@@ -3,10 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use mp_clients::{MediaScraper, ScraperConfig};
+use mp_clients::{HttpClient, MediaScraper, ScraperConfig};
 use mp_core::{AppConfig, Error as CoreError, EventBus};
+use mp_engine::SearchEngine;
 use mp_storage::{
-    BoundedCache, Database, MetadataCacheRepo, StorageError, SystemConfigRepo, UserRepo,
+    BoundedCache, CredentialVault, Database, MetadataCacheRepo, SiteRepo, SiteStatisticRepo,
+    StorageError, SystemConfigRepo, UserRepo,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -14,6 +16,9 @@ use tokio::sync::{Mutex, Semaphore};
 
 use crate::error::ApiError;
 use crate::throttle::LoginThrottle;
+
+/// 全局 SSE 流并发上限；超出的流式请求立即返回 429。
+const MAX_CONCURRENT_SSE_STREAMS: usize = 16;
 
 /// 服务端启动错误。
 #[derive(Debug, Error)]
@@ -85,6 +90,18 @@ pub struct AppState {
     pub metadata_cache: MetadataCacheRepo,
     /// 多源元数据刮削编排器（L1/L2 + SingleFlight + 熔断）。
     pub scraper: MediaScraper,
+    /// 站点配置仓储。
+    pub sites: SiteRepo,
+    /// 站点访问统计仓储。
+    pub site_stats: SiteStatisticRepo,
+    /// 共享 HTTP 传输层（含按站点流控与熔断）。
+    pub http: HttpClient,
+    /// 聚合搜索引擎（搜索、流式搜索、种子缓存与站点浏览）。
+    pub search: SearchEngine,
+    /// 全局 SSE 并发信号量（上限 16）；满载时流式端点返回 429。
+    pub sse_semaphore: Arc<Semaphore>,
+    /// SSE 固定墙钟超时（毫秒，默认 120000）；测试可注入较短值验证资源释放。
+    pub sse_absolute_timeout_ms: Arc<AtomicU64>,
     /// 串行化 scraper 配置“写库 + 失效缓存 + 原子重载”。
     pub(crate) scraper_config_lock: Arc<Mutex<()>>,
     /// 有界异步事件总线。
@@ -186,9 +203,22 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let pool = db.pool().clone();
     let users = UserRepo::new(pool.clone());
     let system_config = SystemConfigRepo::new(pool.clone());
+    let vault_key = config.vault_key.clone().ok_or_else(|| {
+        CoreError::Config("vault_key was not resolved by ensure_secrets".to_owned())
+    })?;
+    let vault = CredentialVault::from_master_key(vault_key.as_bytes())?;
+    let sites = SiteRepo::new(pool.clone(), vault);
+    let site_stats = SiteStatisticRepo::new(pool.clone());
     let metadata_cache = MetadataCacheRepo::new(pool);
     let scraper = MediaScraper::new(ScraperConfig::default(), metadata_cache.clone())
         .map_err(|error| ServerError::Client(error.to_string()))?;
+    let http = scraper.http_client();
+    let search = SearchEngine::new(
+        http.clone(),
+        sites.clone(),
+        site_stats.clone(),
+        scraper.clone(),
+    );
     let secret_key = config.secret_key.clone().ok_or_else(|| {
         CoreError::Config("secret_key was not resolved by ensure_secrets".to_owned())
     })?;
@@ -223,6 +253,12 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         system_config,
         metadata_cache,
         scraper,
+        sites,
+        site_stats,
+        http,
+        search,
+        sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
+        sse_absolute_timeout_ms: Arc::new(AtomicU64::new(120_000)),
         scraper_config_lock: Arc::new(Mutex::new(())),
         events: EventBus::default(),
         security,

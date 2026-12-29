@@ -81,6 +81,15 @@ impl ApiError {
         }
     }
 
+    /// 构造自定义消息的 429 限流错误，并附带 `Retry-After` 秒数。
+    #[must_use]
+    pub fn rate_limited(retry_after: u64, message: impl Into<String>) -> Self {
+        Self {
+            retry_after: Some(retry_after),
+            ..Self::new(StatusCode::TOO_MANY_REQUESTS, message)
+        }
+    }
+
     /// 构造 501 尚未实现错误。
     #[must_use]
     pub fn not_implemented(message: impl Into<String>) -> Self {

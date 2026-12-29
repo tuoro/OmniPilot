@@ -146,6 +146,7 @@ impl Default for ScraperConfig {
 
 struct ScraperState {
     config: ScraperConfig,
+    http: HttpClient,
     tmdb: Option<TmdbClient>,
     douban: Option<DoubanClient>,
 }
@@ -175,6 +176,7 @@ impl ScraperState {
         };
         Ok(Self {
             config,
+            http,
             tmdb,
             douban,
         })
@@ -316,6 +318,12 @@ impl MediaScraper {
             l1,
             generation,
         };
+    }
+
+    /// 共享底层 [`HttpClient`]（站点搜索等子系统复用同一连接池与 TLS 配置）。
+    #[must_use]
+    pub fn http_client(&self) -> HttpClient {
+        self.runtime_read().state.http.clone()
     }
 
     /// 是否配置了可用的 TMDB 数据源。

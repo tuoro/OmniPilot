@@ -752,6 +752,148 @@ async fn subscription_due_query_and_check_state_round_trip() {
 }
 
 #[tokio::test]
+async fn subscription_same_second_cas_is_monotonic_and_completed_is_terminal() {
+    let (db, vault, _dir) = test_db("subscription-cas-terminal").await;
+    let user = create_user(&db, &vault, "dora").await;
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let make = |media_id: &str, status: SubscriptionStatus| NewSubscription {
+        user_id: user.id,
+        title: format!("Title {media_id}"),
+        media_type: MediaType::Movie,
+        media_source: "douban".to_owned(),
+        media_id: media_id.to_owned(),
+        year: None,
+        season: None,
+        total_episodes: None,
+        downloaded_episodes: Vec::new(),
+        quality_filter: None,
+        resolution_filter: None,
+        site_ids: Vec::new(),
+        downloader_id: None,
+        save_path: None,
+        status,
+        check_interval_secs: 300,
+        next_check_at: Some(100),
+    };
+    let created = repo
+        .create(&make("same-second", SubscriptionStatus::Active))
+        .await
+        .expect("create active");
+    let patched = repo
+        .update(
+            created.id,
+            Some(user.id),
+            &SubscriptionPatch {
+                title: Some("Patched".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("patch")
+        .expect("exists");
+    assert!(
+        patched.updated_at > created.updated_at,
+        "updated_at must strictly increase even within the same Unix second"
+    );
+    // 旧 expected_updated_at 的 CAS 必须失败且不能覆盖同秒 PATCH。
+    let stale = repo
+        .update_check_state(
+            created.id,
+            user.id,
+            created.updated_at,
+            &omni_storage::CheckStateUpdate {
+                downloaded_episodes: &[1],
+                status: SubscriptionStatus::Completed,
+                last_checked_at: 1_000,
+                next_check_at: 1_300,
+                last_error: None,
+            },
+        )
+        .await
+        .expect("stale cas");
+    assert!(stale.is_none());
+    let unchanged = repo
+        .get_by_id(created.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(unchanged.title, "Patched");
+    assert_eq!(unchanged.status, SubscriptionStatus::Active);
+    assert!(unchanged.downloaded_episodes.is_empty());
+    // 第二次 PATCH 仍严格递增。
+    let patched_again = repo
+        .update(
+            created.id,
+            Some(user.id),
+            &SubscriptionPatch {
+                title: Some("Patched Again".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("patch again")
+        .expect("exists");
+    assert!(patched_again.updated_at > patched.updated_at);
+    let cas_after_patch = repo
+        .update_check_state(
+            created.id,
+            user.id,
+            patched_again.updated_at,
+            &omni_storage::CheckStateUpdate {
+                downloaded_episodes: &[2],
+                status: SubscriptionStatus::Active,
+                last_checked_at: 1_100,
+                next_check_at: 1_400,
+                last_error: None,
+            },
+        )
+        .await
+        .expect("cas after patch")
+        .expect("exists");
+    assert!(cas_after_patch.updated_at > patched_again.updated_at);
+
+    // Completed 是绝对不可逆终态：pause / PATCH→Paused / PATCH→Active / resume 全部 Conflict。
+    let completed = repo
+        .create(&make("terminal", SubscriptionStatus::Completed))
+        .await
+        .expect("create completed");
+    for result in [
+        repo.pause(completed.id, Some(user.id)).await,
+        repo.update(
+            completed.id,
+            Some(user.id),
+            &SubscriptionPatch {
+                status: Some(SubscriptionStatus::Paused),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await,
+        repo.update(
+            completed.id,
+            Some(user.id),
+            &SubscriptionPatch {
+                status: Some(SubscriptionStatus::Active),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await,
+        repo.resume(completed.id, Some(user.id)).await,
+    ] {
+        assert!(
+            matches!(result, Err(StorageError::Conflict(_))),
+            "completed subscription transition must conflict: {result:?}"
+        );
+    }
+    let still_completed = repo
+        .get_by_id(completed.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(still_completed.status, SubscriptionStatus::Completed);
+    assert_eq!(still_completed.updated_at, completed.updated_at);
+}
+
+#[tokio::test]
 async fn watch_overlap_active_source_conflict_and_template_extension_validation() {
     let (db, _vault, _dir) = test_db("watch-overlap").await;
     let repo = WatchDirectoryRepo::new(db.pool().clone());
@@ -868,6 +1010,31 @@ async fn watch_overlap_active_source_conflict_and_template_extension_validation(
         .expect("second enables")
         .expect("exists");
     assert!(enabled.is_active);
+
+    // 跨规则 target <-> source 双向重叠：链式 A(/chain-s -> /chain-t) 与
+    // B(/chain-t -> /chain-u)、反向回环 C(/chain-u -> /chain-s) 均必须 Conflict。
+    let chain_s = root.path.join("chain-s");
+    let chain_t = root.path.join("chain-t");
+    let chain_u = root.path.join("chain-u");
+    std::fs::create_dir_all(&chain_s).expect("chain s");
+    std::fs::create_dir_all(&chain_t).expect("chain t");
+    std::fs::create_dir_all(&chain_u).expect("chain u");
+    repo.create(&make("chain-a", &chain_s, &chain_t, None, true))
+        .await
+        .expect("chain a creates");
+    for (name, from, to) in [
+        ("chain-b", &chain_t, &chain_u),
+        ("chain-c", &chain_u, &chain_s),
+        ("chain-reverse", &chain_t, &chain_s),
+    ] {
+        assert!(
+            matches!(
+                repo.create(&make(name, from, to, None, true)).await,
+                Err(StorageError::Conflict(_))
+            ),
+            "{name} must be rejected for cross-rule target/source overlap"
+        );
+    }
 }
 
 #[tokio::test]

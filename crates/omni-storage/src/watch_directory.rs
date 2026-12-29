@@ -476,6 +476,36 @@ pub struct WatchDirectoryRepo {
     pool: SqlitePool,
 }
 
+async fn active_watch_path_conflict(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    source: &str,
+    target: &str,
+    exclude_id: Option<i64>,
+) -> Result<bool, StorageError> {
+    let sql = match exclude_id {
+        Some(_) => {
+            "SELECT source_dir, target_dir FROM watch_directories WHERE is_active = 1 AND id <> ?"
+        }
+        None => "SELECT source_dir, target_dir FROM watch_directories WHERE is_active = 1",
+    };
+    let mut query = sqlx::query(sql);
+    if let Some(id) = exclude_id {
+        query = query.bind(id);
+    }
+    let rows = query.fetch_all(&mut **transaction).await?;
+    for row in rows {
+        let other_source: String = row.try_get("source_dir")?;
+        let other_target: String = row.try_get("target_dir")?;
+        if watch_paths_overlap(source, &other_source)
+            || watch_paths_overlap(target, &other_source)
+            || watch_paths_overlap(source, &other_target)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl WatchDirectoryRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
@@ -563,21 +593,14 @@ impl WatchDirectoryRepo {
                 "source_dir and target_dir must not overlap".to_owned(),
             ));
         }
-        if watch.is_active {
-            let others: Vec<String> =
-                sqlx::query_scalar("SELECT source_dir FROM watch_directories WHERE is_active = 1")
-                    .fetch_all(&mut *transaction)
-                    .await?;
-            if others
-                .iter()
-                .any(|other| watch_paths_overlap(&source_dir, other))
-            {
-                transaction.rollback().await?;
-                return Err(StorageError::Conflict(
-                    "an active watch directory already monitors an overlapping source_dir"
-                        .to_owned(),
-                ));
-            }
+        if watch.is_active
+            && active_watch_path_conflict(&mut transaction, &source_dir, &target_dir, None).await?
+        {
+            transaction.rollback().await?;
+            return Err(StorageError::Conflict(
+                "an active watch directory already overlaps this source_dir or target_dir"
+                    .to_owned(),
+            ));
         }
         let result = sqlx::query(
             "INSERT INTO watch_directories (name, source_dir, target_dir, transfer_mode, media_type, \
@@ -666,23 +689,20 @@ impl WatchDirectoryRepo {
                 "source_dir and target_dir must not overlap".to_owned(),
             ));
         }
-        if effective_active {
-            let others: Vec<String> = sqlx::query_scalar(
-                "SELECT source_dir FROM watch_directories WHERE is_active = 1 AND id <> ?",
+        if effective_active
+            && active_watch_path_conflict(
+                &mut transaction,
+                effective_source,
+                effective_target,
+                Some(id),
             )
-            .bind(id)
-            .fetch_all(&mut *transaction)
-            .await?;
-            if others
-                .iter()
-                .any(|other| watch_paths_overlap(effective_source, other))
-            {
-                transaction.rollback().await?;
-                return Err(StorageError::Conflict(
-                    "an active watch directory already monitors an overlapping source_dir"
-                        .to_owned(),
-                ));
-            }
+            .await?
+        {
+            transaction.rollback().await?;
+            return Err(StorageError::Conflict(
+                "an active watch directory already overlaps this source_dir or target_dir"
+                    .to_owned(),
+            ));
         }
         if let Some(name) = name.as_deref() {
             let duplicate: i64 = sqlx::query_scalar(

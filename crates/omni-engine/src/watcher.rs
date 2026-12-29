@@ -95,26 +95,48 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 struct Generation {
     token: CancellationToken,
     watcher: Option<RecommendedWatcher>,
-    handles: Vec<JoinHandle<()>>,
+    dispatcher: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
+    job_tx: mpsc::Sender<TransferJob>,
     pending: PendingState,
 }
 
 impl Generation {
-    async fn shutdown(self, timeout: Duration) {
+    async fn shutdown(mut self, timeout: Duration) {
         self.token.cancel();
-        drop(self.watcher);
+        drop(self.watcher.take());
         let deadline = Instant::now() + timeout;
-        for mut handle in self.handles {
+        // 1) 先等 dispatcher 退出：它会把未发送的 due 路径回放进 pending，
+        //    并结束 raw 事件循环。
+        if let Some(mut dispatcher) = self.dispatcher.take() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                tracing::warn!("watcher shutdown timed out; aborting remaining task");
-                handle.abort();
+                tracing::warn!("watcher shutdown timed out; aborting dispatcher");
+                dispatcher.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(100), dispatcher).await;
+            } else if tokio::time::timeout(remaining, &mut dispatcher)
+                .await
+                .is_err()
+            {
+                tracing::warn!("watcher shutdown timed out; aborting dispatcher");
+                dispatcher.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(100), dispatcher).await;
+            }
+        }
+        // 2) 关闭任务发送端；worker 不再拉取新任务，但正在执行的单个 transfer_file
+        //    会自然跑完并落盘，只有 shutdown_timeout 超时才 abort。
+        drop(self.job_tx);
+        for mut worker in self.workers.drain(..) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!("watcher shutdown timed out; aborting remaining worker");
+                worker.abort();
                 continue;
             }
-            if tokio::time::timeout(remaining, &mut handle).await.is_err() {
-                tracing::warn!("watcher shutdown timed out; aborting remaining task");
-                handle.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+            if tokio::time::timeout(remaining, &mut worker).await.is_err() {
+                tracing::warn!("watcher shutdown timed out; aborting remaining worker");
+                worker.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(100), worker).await;
             }
         }
     }
@@ -211,6 +233,12 @@ impl DirectoryWatcher {
             Arc::new(Mutex::new(HashMap::new()))
         };
         let watch_dirs = self.inner.watch_directories.list_active().await?;
+        // 空载惰性启动：没有活跃监控目录时不创建 notify watcher，也不拉起
+        // dispatcher/worker 任务（0 线程、0 额外 RSS）；后续新增/启用目录触发
+        // reload 时再即时启动。
+        if watch_dirs.is_empty() {
+            return Ok(());
+        }
         let mut watched: Vec<WatchedDir> = Vec::with_capacity(watch_dirs.len());
         for record in watch_dirs {
             let source = record.source_dir.clone();
@@ -311,13 +339,13 @@ impl DirectoryWatcher {
         let token = CancellationToken::new();
         let (job_tx, job_rx) = mpsc::channel::<TransferJob>(MAX_TRANSFER_QUEUE);
         let job_rx = Arc::new(AsyncMutex::new(job_rx));
-        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(TRANSFER_WORKERS + 1);
+        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(TRANSFER_WORKERS);
         for _ in 0..TRANSFER_WORKERS {
             let rx = Arc::clone(&job_rx);
             let transfer = self.inner.transfer.clone();
             let worker_token = token.clone();
             let worker_pending = Arc::clone(&pending);
-            handles.push(tokio::spawn(async move {
+            workers.push(tokio::spawn(async move {
                 loop {
                     let job = {
                         let mut guard = rx.lock().await;
@@ -333,20 +361,25 @@ impl DirectoryWatcher {
                     let Some(job) = job else {
                         break;
                     };
+                    if worker_token.is_cancelled() {
+                        // 尚未开始执行的新任务回流，不产生外部副作用。
+                        requeue_job(&worker_pending, &job, Instant::now() + debounce);
+                        let mut guard = rx.lock().await;
+                        requeue_buffered(&mut guard, &worker_pending, debounce);
+                        break;
+                    }
                     let path = job.path.to_string_lossy().into_owned();
-                    tokio::select! {
-                        biased;
-                        _ = worker_token.cancelled() => {
-                            requeue_job(&worker_pending, &job, Instant::now() + debounce);
-                            let mut guard = rx.lock().await;
-                            requeue_buffered(&mut guard, &worker_pending, debounce);
-                            break;
-                        }
-                        result = transfer.transfer_file(job.watch_dir_id, &path, None) => {
-                            if let Err(error) = result {
-                                tracing::debug!("watched transfer skipped: {error}");
-                            }
-                        }
+                    // 不在 select! 中取消正在执行的 transfer_file：一旦开始就必须
+                    // 写完 NFO/封面并更新记录为 Completed；仅由 shutdown_timeout
+                    // 的外层超时 abort 兜底。
+                    let result = transfer.transfer_file(job.watch_dir_id, &path, None).await;
+                    if let Err(error) = result {
+                        tracing::debug!("watched transfer skipped: {error}");
+                    }
+                    if worker_token.is_cancelled() {
+                        let mut guard = rx.lock().await;
+                        requeue_buffered(&mut guard, &worker_pending, debounce);
+                        break;
                     }
                 }
             }));
@@ -354,7 +387,8 @@ impl DirectoryWatcher {
         let dispatcher_token = token.clone();
         let dispatcher_dirs = active.clone();
         let dispatcher_pending = Arc::clone(&pending);
-        handles.push(tokio::spawn(async move {
+        let dispatcher_job_tx = job_tx.clone();
+        let dispatcher = tokio::spawn(async move {
             let mut recent: HashMap<PathBuf, (Instant, u64)> = HashMap::new();
             loop {
                 let sleep_for = {
@@ -386,7 +420,7 @@ impl DirectoryWatcher {
                         process_due(
                             &dispatcher_pending,
                             &mut recent,
-                            &job_tx,
+                            &dispatcher_job_tx,
                             &dispatcher_token,
                             Instant::now(),
                             debounce,
@@ -395,7 +429,7 @@ impl DirectoryWatcher {
                     }
                 }
             }
-        }));
+        });
         let mut guard = self
             .inner
             .generation
@@ -404,7 +438,9 @@ impl DirectoryWatcher {
         *guard = Some(Generation {
             token,
             watcher: Some(watcher),
-            handles,
+            dispatcher: Some(dispatcher),
+            workers,
+            job_tx,
             pending,
         });
         Ok(())
@@ -432,6 +468,17 @@ impl DirectoryWatcher {
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
         self.inner.shutdown.is_cancelled()
+    }
+
+    /// 是否持有已启动的监控 generation（空载惰性启动时为 `false`）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.inner
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// 一次性有界扫描指定监控目录的存量媒体文件并逐个转移。
@@ -516,7 +563,9 @@ impl Drop for WatcherInner {
             generation.token.cancel();
             // 显式释放 notify watcher；JoinHandle 被丢弃后任务会在下一个取消点退出。
             drop(generation.watcher);
-            drop(generation.handles);
+            drop(generation.dispatcher);
+            drop(generation.workers);
+            drop(generation.job_tx);
         }
     }
 }
@@ -619,12 +668,13 @@ fn handle_raw_event(
 }
 
 fn match_dir<'a>(dirs: &'a [WatchedDir], path: &Path) -> Option<&'a WatchedDir> {
+    // 全局排除：落在任一活跃规则 target_dir 子树下的路径绝不触发转移，
+    // 即使它同时位于另一条规则的 source_dir 内。
+    if dirs.iter().any(|dir| path.starts_with(&dir.target_root)) {
+        return None;
+    }
     let mut best: Option<&WatchedDir> = None;
     for dir in dirs {
-        // 纵深防御：落在任一活跃 target_dir 子树下的路径绝不回环触发转移。
-        if path.starts_with(&dir.target_root) {
-            continue;
-        }
         if path.starts_with(&dir.root)
             && best
                 .is_none_or(|current| dir.root.as_os_str().len() > current.root.as_os_str().len())
@@ -660,16 +710,20 @@ async fn process_due(
     };
     for (path, mut entry) in due {
         if token.is_cancelled() {
-            let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
-            if map.len() < MAX_PENDING_PATHS {
-                map.insert(path, entry);
-            }
+            requeue_pending_entry(pending, path, entry);
             continue;
         }
         if now.duration_since(entry.first_seen) > MAX_PENDING_AGE {
             continue;
         }
-        let metadata = match tokio::fs::metadata(&path).await {
+        let metadata_result = tokio::fs::metadata(&path).await;
+        if token.is_cancelled() {
+            // metadata().await 期间收到停机/重载：保留路径给新 generation，
+            // 不向可能已关闭的任务通道发送。
+            requeue_pending_entry(pending, path, entry);
+            continue;
+        }
+        let metadata = match metadata_result {
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
@@ -689,6 +743,10 @@ async fn process_due(
                 if recent.get(&path).is_some_and(|(seen_at, seen_size)| {
                     *seen_size == size && now.duration_since(*seen_at) < RECENT_DEDUPE_WINDOW
                 }) {
+                    continue;
+                }
+                if token.is_cancelled() {
+                    requeue_pending_entry(pending, path, entry);
                     continue;
                 }
                 if job_tx
@@ -713,21 +771,22 @@ async fn process_due(
                 } else {
                     // 任务队列满：保留下次再试，不静默丢失。
                     entry.deadline = now + debounce;
-                    let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
-                    if map.len() < MAX_PENDING_PATHS {
-                        map.insert(path, entry);
-                    }
+                    requeue_pending_entry(pending, path, entry);
                 }
             }
             _ => {
                 entry.size = Some(size);
                 entry.deadline = now + IDLE_TICK;
-                let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
-                if map.len() < MAX_PENDING_PATHS {
-                    map.insert(path, entry);
-                }
+                requeue_pending_entry(pending, path, entry);
             }
         }
+    }
+}
+
+fn requeue_pending_entry(pending: &PendingState, path: PathBuf, entry: PendingFile) {
+    let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
+    if map.len() < MAX_PENDING_PATHS {
+        map.insert(path, entry);
     }
 }
 
@@ -803,7 +862,7 @@ mod tests {
             WatchedDir {
                 id: 1,
                 root: Path::new("/media/source").to_path_buf(),
-                target_root: Path::new("/media/source/out").to_path_buf(),
+                target_root: Path::new("/media/other/out").to_path_buf(),
             },
             WatchedDir {
                 id: 2,
@@ -812,8 +871,9 @@ mod tests {
             },
         ];
         assert!(match_dir(&dirs, Path::new("/media/source/movie.mkv")).is_some());
-        assert!(match_dir(&dirs, Path::new("/media/source/out/movie.mkv")).is_none());
-        assert!(match_dir(&dirs, Path::new("/media/source/out")).is_none());
+        // 命中规则 1 的 target 子树时全局排除，即使同时位于规则 2 的 source 下。
+        assert!(match_dir(&dirs, Path::new("/media/other/out/movie.mkv")).is_none());
+        assert!(match_dir(&dirs, Path::new("/media/other/out")).is_none());
         assert!(match_dir(&dirs, Path::new("/media/other/show.mkv")).is_some());
         assert!(match_dir(&dirs, Path::new("/media/other-target/show.mkv")).is_none());
     }

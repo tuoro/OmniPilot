@@ -580,6 +580,7 @@ impl SubscriptionRepo {
             return Ok(None);
         };
         let existing = subscription_from_row(&row)?;
+        let existing_updated_at = existing.updated_at;
         let merged = merge_patch(existing, patch)?;
         if merged.status != SubscriptionStatus::Completed {
             let duplicate: i64 = sqlx::query_scalar(
@@ -603,7 +604,7 @@ impl SubscriptionRepo {
         }
         let downloaded_json = encode_episodes(&merged.downloaded_episodes)?;
         let site_ids_json = encode_site_ids(&merged.site_ids)?;
-        let now = unix_now();
+        let next_updated = unix_now().max(existing_updated_at.saturating_add(1));
         let result = sqlx::query(
             "UPDATE subscriptions SET \
                 title = ?, media_type = ?, media_source = ?, media_id = ?, year = ?, season = ?, \
@@ -631,7 +632,7 @@ impl SubscriptionRepo {
         .bind(merged.last_checked_at)
         .bind(merged.next_check_at)
         .bind(merged.last_error.as_deref())
-        .bind(now)
+        .bind(next_updated)
         .bind(id)
         .execute(&mut *transaction)
         .await
@@ -767,8 +768,27 @@ impl SubscriptionRepo {
         let episodes = validate_episodes(update.downloaded_episodes)?;
         let episodes_json = encode_episodes(&episodes)?;
         let error = sanitize_error(update.last_error);
-        let now = unix_now().max(expected_updated_at.saturating_add(1));
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing_sql = format!(
+            "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ? AND user_id = ?"
+        );
+        let existing_row = sqlx::query(&existing_sql)
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let Some(existing_row) = existing_row else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+        let existing = subscription_from_row(&existing_row)?;
+        if existing.status != SubscriptionStatus::Active
+            || existing.updated_at != expected_updated_at
+        {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let next_updated = unix_now().max(existing.updated_at.saturating_add(1));
         let result = sqlx::query(
             "UPDATE subscriptions SET downloaded_episodes_json = ?, status = ?, last_checked_at = ?, \
              next_check_at = ?, last_error = ?, updated_at = ? \
@@ -779,7 +799,7 @@ impl SubscriptionRepo {
         .bind(update.last_checked_at)
         .bind(update.next_check_at)
         .bind(error.as_deref())
-        .bind(now)
+        .bind(next_updated)
         .bind(id)
         .bind(user_id)
         .bind(expected_updated_at)
@@ -802,28 +822,80 @@ impl SubscriptionRepo {
         Ok(updated)
     }
 
-    /// 恢复已暂停的订阅并立即进入调度窗口；已完成订阅不可恢复（返回 `Ok(None)`）。
+    /// 暂停订阅（幂等；`Completed` 为不可逆终态，返回 [`StorageError::Conflict`]）。
+    pub async fn pause(
+        &self,
+        id: i64,
+        owner: Option<i64>,
+    ) -> Result<Option<SubscriptionRecord>, StorageError> {
+        self.update(
+            id,
+            owner,
+            &SubscriptionPatch {
+                status: Some(SubscriptionStatus::Paused),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+    }
+
+    /// 恢复已暂停的订阅并立即进入调度窗口；已完成订阅为不可逆终态，返回 `Conflict`。
     pub async fn resume(
         &self,
         id: i64,
         owner: Option<i64>,
     ) -> Result<Option<SubscriptionRecord>, StorageError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let sql = match owner {
+            Some(_) => format!(
+                "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ? AND user_id = ?"
+            ),
+            None => format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?"),
+        };
+        let mut query = sqlx::query(&sql).bind(id);
+        if let Some(user_id) = owner {
+            query = query.bind(user_id);
+        }
+        let row = query.fetch_optional(&mut *transaction).await?;
+        let Some(row) = row else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+        let existing = subscription_from_row(&row)?;
+        if existing.status == SubscriptionStatus::Completed {
+            transaction.rollback().await?;
+            return Err(StorageError::Conflict(
+                "completed subscription cannot be resumed".to_owned(),
+            ));
+        }
         let now = unix_now();
+        let next_updated = now.max(existing.updated_at.saturating_add(1));
         let result = sqlx::query(
             "UPDATE subscriptions SET status = 'active', next_check_at = ?, updated_at = ? \
              WHERE id = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'",
         )
         .bind(now)
-        .bind(now)
+        .bind(next_updated)
         .bind(id)
         .bind(owner)
         .bind(owner)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
+            transaction.rollback().await?;
             return Ok(None);
         }
-        self.get_by_id(id).await
+        let sql = format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => subscription_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
     }
 }
 
@@ -899,9 +971,9 @@ fn merge_patch(
         None => existing.save_path,
     };
     let status = patch.status.unwrap_or(existing.status);
-    if existing.status == SubscriptionStatus::Completed && status == SubscriptionStatus::Active {
+    if existing.status == SubscriptionStatus::Completed && status != SubscriptionStatus::Completed {
         return Err(StorageError::Conflict(
-            "completed subscription cannot be reactivated".to_owned(),
+            "completed subscription is terminal and cannot change status".to_owned(),
         ));
     }
     let check_interval_secs = match patch.check_interval_secs {

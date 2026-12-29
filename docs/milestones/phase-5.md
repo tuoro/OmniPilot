@@ -92,18 +92,18 @@
 
 ## 5. 测试与门禁
 
-- 新增测试（52 个，含 Fix Round 1 回归 22 个）：
-  - `omni-storage` `tests/phase5.rs`（8）：迁移、密钥加密与篡改 fail-closed、PATCH 语义、监控目录校验、订阅唯一冲突与 owner 隔离、到期查询、路径重叠/活跃源冲突/模板扩展名、停用所有者调度过滤与集数上限。
-  - `omni-clients` `tests/media_server.rs`（8）：Emby/Jellyfin/Plex 头与端点、判存、4 MiB 限制、Debug/错误脱敏、registry 有界与驱逐、单服务器并发 ≤ 4、前导空白 64 KiB 边界密钥前缀零泄漏。
-  - `omni-engine` `nfo.rs` 单元测试（6）：XML 转义 round-trip、剧集 NFO 与本地降级、路径/URL 安全、非法 XML 控制字符剥离、私网/回环封面字面量与本地域名 SSRF 拒绝；`watcher.rs` 单元测试（1）：目标子树路径跳过。
-  - `omni-engine` `tests/phase5_transfer.rs`（12）：四种模式与回滚、覆盖策略、模板清洗与缺失变量、路径穿越/符号链接逃逸/临时后缀、TMDB 封面 + NFO + Emby 刷新与离线隔离、watcher 去抖/忽略临时文件/停机/重载/扫描、Drop 取消、`{title}.nfo`/`poster.jpg` 目标拒绝与 CJK 字节预算、默认封面 SSRF 零发包、1024 个 0 字节文件洪峰下真实媒体仍转移、debounce 中 reload 迁移且无重复记录、慢转移期间有界 shutdown。
-  - `omni-engine` `tests/phase5_subscribe.rs`（12）：TV 两集订阅闭环与完成态、媒体库已存在跳过、多用户隔离与暂停恢复、调度器到期检查与停机（含 Clone drop 不取消）、搜索期间 pause 不推种、提交期间 pause 不被 CAS 覆盖、超限合并集数不推种不死循环、未知总集数整季包完成后不再推种、停用所有者不饿死调度、停用下载器拒绝、慢检查有界 shutdown。
-  - `omni-server` `tests/phase5.rs`（4）：媒体服务器 CRUD/权限/脱敏/连通性、watcher 与 transfer 生命周期/权限（含路径重叠 422、同源活跃规则 409）、订阅 HTTP 闭环/隔离/校验（含 HTTP 请求后调度器持续 tick、completed 不可 resume）、16 阻塞线程池余量下 Argon2 登录不饿死。
+- 新增测试（60 个，含 Fix Round 1 回归 22 个 + Fix Round 2 回归 8 个）：
+  - `omni-storage` `tests/phase5.rs`（9）：迁移、密钥加密与篡改 fail-closed、PATCH 语义、监控目录校验、订阅唯一冲突与 owner 隔离、到期查询、路径重叠/活跃源冲突/模板扩展名、停用所有者调度过滤与集数上限、同秒 PATCH 严格单调 CAS 与 Completed 不可逆终态。
+  - `omni-clients` `tests/media_server.rs`（8）：Emby/Jellyfin/Plex 头与端点、判存、4 MiB 限制、Debug/错误脱敏、registry 有界与驱逐、单服务器并发 ≤ 4、前导空白 64 KiB 边界密钥前缀零泄漏；`http.rs` 单测含 VT/NBSP/全角空格 Unicode 空白边界零前缀泄漏。
+  - `omni-engine` `nfo.rs` 单元测试（7）：XML 转义 round-trip、剧集 NFO 与本地降级、路径/URL 安全、非法 XML 控制字符剥离、`imdb_id`/`poster_path` 含 C0 控制字符的 `uniqueid`/`thumb` 合法 XML、私网/回环封面字面量与本地域名 SSRF 拒绝；`watcher.rs` 单元测试（1）：全局排除任一活跃 target 子树。
+  - `omni-engine` `tests/phase5_transfer.rs`（16）：四种模式与回滚、覆盖策略、模板清洗与缺失变量、路径穿越/符号链接逃逸/临时后缀、TMDB 封面 + NFO + Emby 刷新与离线隔离、watcher 去抖/忽略临时文件/停机/重载/扫描、Drop 取消、`{title}.nfo`/`poster.jpg` 目标拒绝与 CJK 字节预算、默认封面 SSRF 零发包、1024 个 0 字节文件洪峰下真实媒体仍转移、debounce 中 reload 迁移且无重复记录、慢转移期间有界 shutdown、默认无模板长中文/Emoji/组合字符保留 `.mkv`、302 跳转回环零命中、慢封面期间 reload 等待 in-flight 完成且仅 1 条 Completed、空载惰性启动与新增目录后即时启动。
+  - `omni-engine` `tests/phase5_subscribe.rs`（13）：TV 两集订阅闭环与完成态、媒体库已存在跳过、多用户隔离与暂停恢复、调度器到期检查与停机（含 Clone drop 不取消）、搜索期间 pause 不推种、提交期间 pause 不被 CAS 覆盖、超限合并集数不推种不死循环、未知总集数整季包完成后不再推种、停用所有者不饿死调度、停用下载器拒绝、慢检查有界 shutdown、调度器停机宽限期完成 qB add 后 upsert + CAS 写回且二次检查成功。
+  - `omni-server` `tests/phase5.rs`（4）：媒体服务器 CRUD/权限/脱敏/连通性、watcher 与 transfer 生命周期/权限（含路径重叠 422、同源活跃规则 409、轮询等待实时记录 Completed 而非仅 total）、订阅 HTTP 闭环/隔离/校验（含 HTTP 请求后调度器持续 tick、completed 不可 pause/resume）、16 个阻塞任务完全占满 Tokio blocking 池时专用线程 Argon2 登录快速完成。
 - 全量门禁（macOS arm64）：
   - `cargo fmt --all -- --check`：通过。
   - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
-  - `cargo test --workspace`：**641 passed, 0 failed**（基线 589 + 新增 52，其中 Fix Round 1 回归 22）。
-  - `cargo build --release -p omni-server && cargo run --release -p omni-server --example rss_benchmark -- --rounds 6 --warmup-rounds 2`：本机实测稳态峰值 **29.33 MB**、运行期峰值 **29.72 MB**、稳态首末增长 **592 KB**；同环境基线 `f3fbadf` 实测稳态 **29.38 MB** / 运行期 **29.58 MB**（脚本默认 26/29 MB 预算在本机基线上亦 FAIL，本分支未引入 RSS 回归；运行期峰值满足 ≤32 MB，稳态受平台分配器影响高于 28 MB）。
+  - `cargo test --workspace`：**649 passed, 0 failed**（基线 589 + 新增 60，其中 Fix Round 1 回归 22、Fix Round 2 回归 8）。
+  - `cargo build --release -p omni-server && cargo run --release -p omni-server --example rss_benchmark -- --rounds 6 --warmup-rounds 2`：本机多次实测稳态峰值 **29.17–29.70 MB**（最近一次 29.70 MB）、运行期峰值 **30.06–30.31 MB**、稳态首末增长 **112–656 KB**；同环境基线 `f3fbadf` 实测稳态 **29.38 MB** / 运行期 **29.58 MB**（脚本默认 26/29 MB 预算在本机基线上亦 FAIL，本分支未引入 RSS 回归；运行期峰值满足 ≤32 MB，稳态受平台分配器影响仍高于 28 MB；空载 watcher 在 HEAD 已提前返回不创建 notify，本次显式前置并补充行为测试）。
 
 ## 6. 设计决策与残余风险
 
@@ -132,3 +132,19 @@
 - **M10**：`list_due` 内连接 `users.is_active=1`；运行期遇到停用所有者推进 `next_check_at`；回归 16 个停用用户到期订阅不饿死活跃用户。
 - **M11**：`max_blocking_threads(16)`；watcher 路径解析/watcher 初始化/scan 根解析迁入 `spawn_blocking`；Argon2 hash/verify 外层 30 秒总超时；回归在 16 线程 current_thread 夹具下占满 8 条阻塞线程后登录快速完成。
 - **M12**：watcher Generation 与调度器 shutdown 均支持有界超时（默认 5 秒、测试可配 200ms），超时显式 `abort()` + `warn`；回归验证慢抓取/慢检查期间 shutdown 在 1 秒内返回。
+
+
+## 8. Fix Round 2（红队独立探针）
+
+针对红队 Round 2 的 8 项动态 Major、2 项静态 Major、1 处测试竞态与 2 项小修全部闭环：
+
+- **R2-1**：`truncate_for_message` 在切窗口前按 UTF-8 字符零分配跳过全部 Unicode 空白（VT/NBSP/全角空格），后续仅 `trim_end`；补充 3 组 64 KiB 边缘零前缀泄漏单测。
+- **R2-2/R2-3**：`update`/`pause`/`resume`/`update_check_state` 均在 `BEGIN IMMEDIATE` 内令 `updated_at = max(now, existing+1)` 严格单调；`Completed` 不可逆，pause/resume/PATCH 改状态统一 409；回归同秒 PATCH 后旧 CAS 必失败、completed pause/resume/PATCH 均 Conflict。
+- **R2-4**：默认无模板分支先拆 stem 与 `.{ext}`，仅清洗/截断 stem（预算 200 - ext - 1）再拼回扩展名；回归 70 中文字符、Emoji、组合字符 `.mkv` 均成功转移且段长 ≤255 字节。
+- **R2-5**：存储层活跃规则创建/更新校验新 source/target 与其他活跃规则 source/target 的双向重叠（409）；`match_dir` 先全局排除任一活跃 target 子树；回归链式 A→B、反向回环、跨规则 target 子树均拒绝/不匹配。
+- **R2-6**：dispatcher 在 `metadata().await` 后与 `try_send` 前检查取消并回放 pending；`Generation::shutdown` 先等 dispatcher 退出、关闭 job 发送端，再等 workers；worker 不再用 `select!` 半途取消 `transfer_file`，仅停机拉取新任务，未开始任务回流，超时才 abort；回归慢封面期间 reload 原转移正常 Completed、仅 1 条记录、artwork 落盘且 shutdown 有界。
+- **R2-7**：Argon2 hash/verify 拿许可后启动 `omni-argon2` 专用 OS 线程 + oneshot（permit 移入闭包），空闲 0 线程；初始化 dummy hash 同样隔离；回归 16 个阻塞任务填满 Tokio blocking 池时登录快速完成。
+- **R2-8**：`run_check` 接收可选取消令牌，进入 `submit_download` 前检查取消并零副作用早退；scheduler 不再 `select!` 丢弃检查任务，停机时排空任务等待 upsert + CAS 写回，超时才 abort；回归 qB add 暂停期间 shutdown 仍落盘 download_tasks、推进 downloaded_episodes，二次检查成功选 E02。
+- **R2-S1/S5/S4**：封面 DNS 解析 5 秒超时，拿到已验证地址后构造 `resolve_to_addrs` 且 `redirect::Policy::none()` 的临时客户端固定连接并禁止重定向；`uniqueid`/`thumb` 全部经 `sanitize_xml_text`；回归 C0 控制字符合法 XML、302 跳转 127.0.0.1 零命中。
+- **Flaky**：`watchers_and_transfers_lifecycle_and_permissions` 轮询等待实时记录 `completed` 且无 `pending`（保留手工 `rolled_back` 记录）后再断言目标文件存在；连续 5 次 `--exact` 运行 5/5 通过。
+- **空载惰性**：`reload()` 在 `list_active()` 为空时立即返回（不初始化 notify、不拉起任务），新增 `is_running` 测试断言空载 false、新增活跃目录 reload 后 true 并成功转移；RSS 实测见第 5 节（HEAD 原实现已在 notify 创建前返回，本次显式前置并固化行为）。

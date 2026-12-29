@@ -44,6 +44,12 @@
 - 错误响应摘要先零分配跳过前导 ASCII 空白，再取 `64 KiB + max_secret_len` UTF-8 安全窗口完成精确凭据脱敏，最后截断到 256 字符；杜绝前导空白把 API Key 挤出窗口造成前缀泄漏。
 - 封面 URL 默认只允许公网：相对路径固定映射 TMDB 图片域；绝对 `http(s)` URL 拒绝回环/私网/链路本地/未指定/ULA/保留地址，域名在请求前经 `lookup_host` 校验全部解析结果为全局公网 IP；共享客户端仅允许同源重定向；测试夹具需显式 `with_private_artwork_for_tests` 才允许回环（生产默认严格禁止）。
 - 转移目标最终扩展名必须是 `MEDIA_EXTENSIONS` 白名单成员（创建/更新模板与渲染后、执行前双重校验）；NFO/封面写入前再次断言路径不等于目标视频；NFO 文本节点剥离非法 XML 1.0 控制字符，路径变量按 UTF-8 安全 200 字节预算截断。
+- 错误摘要按 UTF-8 字符零分配跳过全部前导 Unicode 空白（含 VT/NBSP/全角空格）后再取 `64 KiB + max_secret_len` 窗口，仅 `trim_end`，精确脱敏→通用脱敏→256 字符截断。
+- 订阅每次写操作（PATCH/pause/resume/检查 CAS）在同一 `BEGIN IMMEDIATE` 事务内令 `updated_at` 严格单调递增，杜绝同秒 PATCH 绕过 CAS；`Completed` 为不可逆终态，暂停/恢复/改状态统一 409。
+- 封面下载对 `lookup_host` 加 5 秒超时，校验全部解析为公网地址后用 `reqwest::ClientBuilder::resolve_to_addrs` 固定连接目标并禁用重定向（302 跳回环也零命中）；NFO 的 `uniqueid`/`thumb` 等全部文本节点统一净化非法 XML 控制字符。
+- 监控规则活跃时校验 `target <-> source` 双向跨规则重叠；事件匹配全局排除任一活跃规则的 `target_dir` 子树；watcher 空载（0 活跃目录）不初始化 notify/不拉起任务，新增目录后 reload 即时启动。
+- watcher 重载/停机先停 dispatcher 再等 workers：正在执行的 `transfer_file` 不再被 `select!` 半途丢弃，会写完 NFO/封面与 Completed 记录；未开始任务回流新 generation，超时才 abort。
+- Argon2 哈希/校验在拿到容量 2 的许可后启动专用 OS 线程（`omni-argon2`）并经 oneshot 返回，空闲 0 线程，彻底不受 Tokio `spawn_blocking` 池耗尽影响；调度器停机允许已进入推种的检查在宽限期完成 upsert + CAS 写回。
 - 媒体服务器 API Key 经 AEAD 加密（AAD 绑定 `media_servers.api_key` 与行主键），读取非 `enc:v1:` fail-closed，列表选项不解密；Key 仅走 `X-Emby-Token`/`X-Plex-Token` 请求头，不进入 URL；PATCH 缺省或 `"[REDACTED"` 保留旧密文、`null` 清空；每个服务器独立熔断与 `Semaphore(4)`，注册表容量 64、空闲 30 分钟过期，变更后立即驱逐。
 - 整理转移：源/目标根 canonicalize 后校验边界，拒绝 `..`、绝对路径、非媒体/临时后缀、符号链接源与父链符号链接；模板变量清洗 + 逐段校验（空段/点段/Windows 保留名/尾点）；`Move` 跨文件系统使用临时文件 + `sync_all` + 原子重命名；回滚仅允许 `completed` 记录并再次校验目标位于 `target_dir` 内。
 - 目录监控：notify 回调只 `try_send` 有界通道（256）；单 dispatcher 去抖（pending 上限 1024、最长 600 秒、同路径同大小 10 秒去重窗口）+ 任务队列 64 + 2 个 worker；`scan` 不跟随符号链接、深度 ≤ 16、单次 ≤ 2000 条；`reload/shutdown` 等待旧任务退出。
@@ -96,12 +102,12 @@ cargo build --release -p omni-server && cargo run --release -p omni-server --exa
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | **641 passed, 0 failed**（34 个测试二进制 + 6 组文档测试，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、Fix Round 1 并发/SSRF/路径安全回归与 P0 端到端闭环） |
+| 工作区测试 | **649 passed, 0 failed**（34 个测试二进制 + 6 组文档测试，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、Fix Round 1/2 并发/SSRF/路径/XML/DNS Pinning 安全回归与 P0 端到端闭环） |
 | `omni-meta` release 单核吞吐 | **227,001 标题/秒**（200,000 次解析，0.881s） |
-| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **29.33 MB**（同环境基线 29.38 MB；脚本默认 26 MB 预算在本机基线亦未通过） |
-| 稳态首末增长 | **592 KB**（< 2 MB） |
-| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **29.72 MB**（≤ 32 MB） |
-| 恶意轮结束 RSS | **29.77 MB** |
+| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **29.17–29.70 MB**（最近一次 29.70 MB；同环境基线 29.38 MB；脚本默认 26 MB 预算在本机基线亦未通过） |
+| 稳态首末增长 | **112–656 KB**（最近一次 656 KB，< 2 MB） |
+| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **30.06–30.31 MB**（≤ 32 MB） |
+| 恶意轮结束 RSS | **30.36 MB** |
 
 > 基准示例（`crates/omni-server/examples/rss_benchmark.rs`，纯 Rust，零 Python 依赖）使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。支持 `--rounds`、`--warmup-rounds`、`--steady-budget-mb`、`--peak-budget-mb`、`--growth-budget-mb` 与 `--server-bin` 参数；RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 5 里程碑](docs/milestones/phase-5.md)、[Phase 4 里程碑](docs/milestones/phase-4.md)、[PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md) 与 [P0 地基加固里程碑](docs/milestones/p0-hardening.md)。
 

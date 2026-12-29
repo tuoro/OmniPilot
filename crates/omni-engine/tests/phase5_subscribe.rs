@@ -546,6 +546,21 @@ async fn tv_subscription_submits_each_episode_once_and_completes() {
     assert_eq!(third.message, "already_completed");
     assert_eq!(qb.add_requests(), 2);
     assert!(events.try_recv().is_err());
+    // Completed 为不可逆终态：pause 与 resume 均返回 Conflict。
+    assert!(matches!(
+        harness.subscription_service.pause(&admin, record.id).await,
+        Err(SubscribeError::Conflict(_))
+    ));
+    assert!(matches!(
+        harness.subscription_service.resume(&admin, record.id).await,
+        Err(SubscribeError::Conflict(_))
+    ));
+    let still_completed = harness
+        .subscription_service
+        .get(&admin, record.id)
+        .await
+        .expect("still visible");
+    assert_eq!(still_completed.status, SubscriptionStatus::Completed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1205,6 +1220,83 @@ async fn scheduler_shutdown_is_bounded_during_slow_check() {
     assert!(scheduler.is_shutdown());
     assert_eq!(qb.add_requests(), 0);
     gate.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_shutdown_gracefully_finishes_inflight_submission_writeback() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let feed_addr = spawn_feed(feed_items()).await;
+    let (qb_addr, qb) = spawn_qb_mock_with_gate(Arc::clone(&gate)).await;
+    let harness = Harness::new("scheduler-graceful-submit", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "GracefulSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let record = harness
+        .subscription_service
+        .create(&admin, tv_subscription(admin.id, downloader_id, site_id))
+        .await
+        .expect("subscription creates");
+    let scheduler = SubscriptionScheduler::with_shutdown_timeout(
+        harness.subscription_service.clone(),
+        Duration::from_millis(50),
+        16,
+        2,
+        Duration::from_secs(2),
+    );
+    scheduler.start();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while qb.add_started() == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        qb.add_started() >= 1,
+        "scheduled submission did not reach qBittorrent add"
+    );
+    let scheduler_for_shutdown = scheduler.clone();
+    let shutdown = tokio::spawn(async move {
+        scheduler_for_shutdown.shutdown().await;
+    });
+    // 让 shutdown 进入等待宽限期后再放行 qB add。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), shutdown)
+        .await
+        .expect("scheduler shutdown completes within grace")
+        .expect("shutdown task joins");
+    assert!(scheduler.is_shutdown());
+    let (tasks, total) = harness
+        .tasks
+        .list_page(Some(admin.id), 1, 10)
+        .await
+        .expect("download tasks list");
+    assert_eq!(
+        total, 1,
+        "in-flight submission must upsert download_tasks before shutdown returns: {tasks:?}"
+    );
+    let stored = harness
+        .subscriptions
+        .get_by_id(record.id)
+        .await
+        .expect("read subscription")
+        .expect("exists");
+    assert_eq!(stored.downloaded_episodes, vec![1]);
+    assert_eq!(stored.status, SubscriptionStatus::Active);
+    assert!(
+        stored.last_checked_at.is_some(),
+        "CAS writeback must complete before graceful shutdown returns"
+    );
+    // 二次手动检查应选择 E02 并成功，而不是重推 E01 报永久 torrent_already_exists。
+    gate.notify_one();
+    let second = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("second check after graceful shutdown");
+    assert!(second.checked && second.submitted, "{second:?}");
+    assert_eq!(second.new_episodes, vec![2]);
+    let title = second.torrent_title.clone().unwrap_or_default();
+    assert!(title.contains("S02E02"), "second title: {title}");
+    assert_eq!(qb.add_requests(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

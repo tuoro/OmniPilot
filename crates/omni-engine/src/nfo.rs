@@ -5,8 +5,9 @@
 //! 结果（[`MediaInfo`]）可选，未配置上游时优雅降级仅用本地识别信息。
 
 use std::borrow::Cow;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use omni_clients::MediaInfo;
 use omni_meta::MetaInfo;
@@ -152,7 +153,8 @@ fn write_uniqueid(
     start.push_attribute(("type", id_type));
     start.push_attribute(("default", if default { "true" } else { "false" }));
     writer.write_event(Event::Start(start))?;
-    writer.write_event(Event::Text(BytesText::new(value)))?;
+    let sanitized = sanitize_xml_text(value);
+    writer.write_event(Event::Text(BytesText::new(sanitized.as_ref())))?;
     writer.write_event(Event::End(BytesEnd::new("uniqueid")))?;
     Ok(())
 }
@@ -274,7 +276,8 @@ fn write_artwork(
         let mut start = BytesStart::new("thumb");
         start.push_attribute(("aspect", "poster"));
         writer.write_event(Event::Start(start))?;
-        writer.write_event(Event::Text(BytesText::new(poster)))?;
+        let sanitized = sanitize_xml_text(poster);
+        writer.write_event(Event::Text(BytesText::new(sanitized.as_ref())))?;
         writer.write_event(Event::End(BytesEnd::new("thumb")))?;
     }
     if let Some(backdrop) = info
@@ -285,7 +288,8 @@ fn write_artwork(
     {
         writer.write_event(Event::Start(BytesStart::new("fanart")))?;
         writer.write_event(Event::Start(BytesStart::new("thumb")))?;
-        writer.write_event(Event::Text(BytesText::new(backdrop)))?;
+        let sanitized = sanitize_xml_text(backdrop);
+        writer.write_event(Event::Text(BytesText::new(sanitized.as_ref())))?;
         writer.write_event(Event::End(BytesEnd::new("thumb")))?;
         writer.write_event(Event::End(BytesEnd::new("fanart")))?;
     }
@@ -453,31 +457,54 @@ pub fn artwork_url_with_policy(raw: &str, allow_private: bool) -> Option<Url> {
     Some(url)
 }
 
-/// 封面 URL 是否允许发起网络请求：字面量主机必须是公网 IP/非本地域名，域名必须
-/// 通过 `lookup_host` 且全部解析结果均为全局公网 IP（防止 DNS 指向回环/内网）。
-pub async fn artwork_url_is_public(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => is_public_ipv4(ip),
-        Some(Host::Ipv6(ip)) => is_public_ipv6(ip),
-        Some(Host::Domain(domain)) => {
-            if is_local_domain(domain) {
-                return false;
+/// 封面 DNS 解析超时（防止慢 DNS 长时间占用任务）。
+const ARTWORK_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 校验封面 URL 并返回可用于 DNS Pinning 的已验证公网地址列表。
+///
+/// 字面量主机必须是公网 IP/非本地域名；域名经 5 秒超时包裹的 `lookup_host`
+/// 解析，且所有结果都必须为全局公网 IP（任一私网/回环/保留地址即整体拒绝）。
+pub async fn artwork_public_addrs(url: &Url) -> Option<Vec<SocketAddr>> {
+    artwork_resolved_addrs(url, false).await
+}
+
+/// 按策略解析封面地址并返回可固定到连接层的地址列表。
+///
+/// `allow_private = false` 为生产严格策略（校验公网与本地域名）；仅测试夹具
+/// 传 `true` 才允许回环/私网地址。DNS 解析统一包裹 5 秒超时。
+#[doc(hidden)]
+pub async fn artwork_resolved_addrs(url: &Url, allow_private: bool) -> Option<Vec<SocketAddr>> {
+    let port = url.port_or_known_default().unwrap_or(443);
+    match url.host()? {
+        Host::Ipv4(ip) => (allow_private || is_public_ipv4(ip))
+            .then(|| vec![SocketAddr::new(IpAddr::V4(ip), port)]),
+        Host::Ipv6(ip) => (allow_private || is_public_ipv6(ip))
+            .then(|| vec![SocketAddr::new(IpAddr::V6(ip), port)]),
+        Host::Domain(domain) => {
+            if !allow_private && is_local_domain(domain) {
+                return None;
             }
-            let port = url.port_or_known_default().unwrap_or(443);
-            let Ok(addresses) = tokio::net::lookup_host((domain, port)).await else {
-                return false;
-            };
-            let mut found = false;
-            for address in addresses {
-                found = true;
-                if !is_public_ip(address.ip()) {
-                    return false;
+            let resolved =
+                tokio::time::timeout(ARTWORK_DNS_TIMEOUT, tokio::net::lookup_host((domain, port)))
+                    .await
+                    .ok()?
+                    .ok()?;
+            let mut validated = Vec::new();
+            for address in resolved {
+                if !allow_private && !is_public_ip(address.ip()) {
+                    return None;
                 }
+                validated.push(address);
             }
-            found
+            (!validated.is_empty()).then_some(validated)
         }
-        None => false,
     }
+}
+
+/// 封面 URL 是否允许发起网络请求：字面量主机必须是公网 IP/非本地域名，域名必须
+/// 通过 `lookup_host`（5 秒超时）且全部解析结果均为全局公网 IP。
+pub async fn artwork_url_is_public(url: &Url) -> bool {
+    artwork_public_addrs(url).await.is_some()
 }
 
 fn host_literal_is_public(url: &Url) -> bool {
@@ -810,6 +837,43 @@ mod tests {
             .find(|(tag, _)| tag == "title")
             .map(|(_, value)| value.as_str());
         assert_eq!(title, Some("BadTitle"));
+    }
+
+    #[test]
+    fn nfo_sanitizes_control_chars_in_uniqueid_and_artwork_text() {
+        let meta = meta(MediaType::Movie, "Clean Title");
+        let media = MediaInfo {
+            media_type: MediaType::Movie,
+            title: "Clean Title".to_owned(),
+            imdb_id: Some("tt\u{0}123\u{1}".to_owned()),
+            poster_path: Some("/p\u{0}oster.jpg".to_owned()),
+            backdrop_path: Some("https://img.example/b\u{0}ack.jpg".to_owned()),
+            source: "tmdb".to_owned(),
+            ..MediaInfo::default()
+        };
+        let xml =
+            String::from_utf8(build_nfo_xml(&meta, Some(&media), None, None).expect("nfo builds"))
+                .expect("utf8");
+        assert!(!xml.contains('\u{0}'), "NUL survived in XML: {xml:?}");
+        let texts = parse_texts(&xml);
+        assert!(
+            texts
+                .iter()
+                .any(|(tag, value)| tag == "uniqueid" && value == "tt123"),
+            "uniqueid texts: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(tag, value)| tag == "thumb" && value == "/poster.jpg"),
+            "thumb texts: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(tag, value)| tag == "thumb" && value == "https://img.example/back.jpg"),
+            "thumb texts: {texts:?}"
+        );
     }
 
     #[test]

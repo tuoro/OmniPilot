@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use common::{Harness, spawn_router};
 use omni_clients::{ScraperConfig, TmdbConfig};
@@ -1016,6 +1016,64 @@ async fn template_rejects_nfo_poster_targets_and_truncates_cjk_safely() {
 }
 
 #[tokio::test]
+async fn default_no_template_preserves_extension_for_long_cjk_emoji_and_combining_names() {
+    let harness = Harness::new("default-long-names", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    let watch = harness
+        .add_watch(
+            "default-long-names",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+    let names = [
+        format!("{}.mkv", "中".repeat(70)),
+        format!("{}.mkv", "😀".repeat(40)),
+        format!("{}.mkv", "e\u{0301}".repeat(60)),
+    ];
+    for (index, name) in names.iter().enumerate() {
+        let payload = format!("long name payload {index}").into_bytes();
+        write_file(&src.join(name), &payload);
+        let record = harness
+            .transfers
+            .transfer_file(watch.id, name, None)
+            .await
+            .expect("long default-name transfer");
+        assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+        let target = std::path::PathBuf::from(&record.target_path);
+        assert_eq!(
+            target.extension().and_then(|ext| ext.to_str()),
+            Some("mkv"),
+            "extension lost for {name:?}"
+        );
+        let file_name = target
+            .file_name()
+            .and_then(|value| value.to_str())
+            .expect("utf8 target");
+        assert!(
+            file_name.len() <= 255,
+            "target segment exceeds 255 bytes: {}",
+            file_name.len()
+        );
+        assert!(
+            file_name.ends_with(".mkv"),
+            "target must keep .mkv suffix: {file_name:?}"
+        );
+        assert_eq!(std::fs::read(&target).expect("target readable"), payload);
+    }
+}
+
+#[tokio::test]
 async fn artwork_ssrf_is_rejected_by_default_without_any_request() {
     let (tmdb_addr, tmdb_mock) = spawn_tmdb_mock().await;
     let config = ScraperConfig {
@@ -1196,6 +1254,310 @@ async fn watcher_reload_migrates_pending_files_without_duplicates() {
         "reload after shutdown must be rejected"
     );
     let _ = watch;
+}
+
+#[derive(Clone)]
+struct RedirectArtworkMock {
+    base: String,
+    loopback_url: String,
+    poster_requests: Arc<AtomicUsize>,
+}
+
+async fn redirect_search(State(mock): State<RedirectArtworkMock>) -> Json<Value> {
+    Json(json!({
+        "page": 1,
+        "total_pages": 1,
+        "total_results": 1,
+        "results": [{
+            "id": 123,
+            "title": "Redirect Movie",
+            "release_date": "2020-05-01",
+            "poster_path": format!("{}/redirect-poster", mock.base)
+        }]
+    }))
+}
+
+async fn redirect_movie(State(mock): State<RedirectArtworkMock>) -> Json<Value> {
+    Json(json!({
+        "id": 123,
+        "title": "Redirect Movie",
+        "release_date": "2020-05-01",
+        "poster_path": format!("{}/redirect-poster", mock.base)
+    }))
+}
+
+async fn redirect_poster(State(mock): State<RedirectArtworkMock>) -> Response {
+    mock.poster_requests.fetch_add(1, Ordering::SeqCst);
+    Redirect::temporary(&mock.loopback_url).into_response()
+}
+
+async fn loopback_poster(State(hits): State<Arc<AtomicUsize>>) -> Response {
+    hits.fetch_add(1, Ordering::SeqCst);
+    Bytes::from_static(b"LOOPBACK-POSTER").into_response()
+}
+
+#[tokio::test]
+async fn artwork_redirect_to_loopback_is_never_followed() {
+    let loopback_hits = Arc::new(AtomicUsize::new(0));
+    let loopback_router = Router::new()
+        .route("/poster.jpg", get(loopback_poster))
+        .with_state(Arc::clone(&loopback_hits));
+    let loopback_addr = spawn_router(loopback_router).await;
+    let poster_requests = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("redirect mock binds");
+    let addr = listener.local_addr().expect("redirect mock addr");
+    let base = format!("http://{addr}");
+    let mock = RedirectArtworkMock {
+        base: base.clone(),
+        loopback_url: format!("http://{loopback_addr}/poster.jpg"),
+        poster_requests: Arc::clone(&poster_requests),
+    };
+    let router = Router::new()
+        .route("/search/movie", get(redirect_search))
+        .route("/movie/123", get(redirect_movie))
+        .route("/redirect-poster", get(redirect_poster))
+        .with_state(mock.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let config = ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: base,
+            api_key: Some("tmdb-test-key".to_owned()),
+            bearer_token: None,
+            language: "en-US".to_owned(),
+            timeout: Duration::from_secs(5),
+        }),
+        ..ScraperConfig::default()
+    };
+    let harness = Harness::new("artwork-redirect", config).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(
+        &src.join("Redirect Movie (2020).mkv"),
+        b"redirect movie bytes",
+    );
+    let watch = harness
+        .add_watch(
+            "artwork-redirect",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            true,
+            true,
+            false,
+        )
+        .await;
+    let record = harness
+        .transfers
+        .transfer_file(watch.id, "Redirect Movie (2020).mkv", None)
+        .await
+        .expect("redirect artwork transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    assert!(
+        !record.artwork_written,
+        "302 redirect must not write artwork"
+    );
+    assert_eq!(poster_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        loopback_hits.load(Ordering::SeqCst),
+        0,
+        "302 redirect to loopback must never be followed"
+    );
+    assert!(!dst.join("poster.jpg").exists());
+}
+
+#[derive(Clone)]
+struct SlowPosterMock {
+    base: String,
+    gate: Arc<tokio::sync::Notify>,
+    poster_hits: Arc<AtomicUsize>,
+}
+
+async fn slow_poster_search(State(mock): State<SlowPosterMock>) -> Json<Value> {
+    Json(json!({
+        "page": 1,
+        "total_pages": 1,
+        "total_results": 1,
+        "results": [{
+            "id": 123,
+            "title": "Slow Poster Movie",
+            "release_date": "2020-05-01",
+            "poster_path": format!("{}/poster.jpg", mock.base)
+        }]
+    }))
+}
+
+async fn slow_poster_movie(State(mock): State<SlowPosterMock>) -> Json<Value> {
+    Json(json!({
+        "id": 123,
+        "title": "Slow Poster Movie",
+        "release_date": "2020-05-01",
+        "poster_path": format!("{}/poster.jpg", mock.base)
+    }))
+}
+
+async fn slow_poster(State(mock): State<SlowPosterMock>) -> Response {
+    mock.poster_hits.fetch_add(1, Ordering::SeqCst);
+    mock.gate.notified().await;
+    Bytes::from_static(b"SLOW-POSTER-BYTES").into_response()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_reload_waits_for_inflight_artwork_and_completes_record() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let poster_hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("slow poster mock binds");
+    let addr = listener.local_addr().expect("slow poster addr");
+    let mock = SlowPosterMock {
+        base: format!("http://{addr}"),
+        gate: Arc::clone(&gate),
+        poster_hits: Arc::clone(&poster_hits),
+    };
+    let router = Router::new()
+        .route("/search/movie", get(slow_poster_search))
+        .route("/movie/123", get(slow_poster_movie))
+        .route("/poster.jpg", get(slow_poster))
+        .with_state(mock.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let config = ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some("tmdb-test-key".to_owned()),
+            bearer_token: None,
+            language: "en-US".to_owned(),
+            timeout: Duration::from_secs(30),
+        }),
+        ..ScraperConfig::default()
+    };
+    let harness = Harness::new("reload-inflight-artwork", config).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    harness
+        .add_watch(
+            "reload-inflight-artwork",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            true,
+            true,
+            false,
+        )
+        .await;
+    let watcher = harness.watcher_with_shutdown_timeout(50, 2_000);
+    watcher.start().await.expect("watcher starts");
+    assert!(watcher.is_running(), "active watch must start a generation");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write_file(
+        &src.join("Slow Poster Movie (2020).mkv"),
+        b"slow poster movie bytes",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while poster_hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        poster_hits.load(Ordering::SeqCst) >= 1,
+        "transfer did not reach slow artwork download"
+    );
+    let reload_watcher = watcher.clone();
+    let reload = tokio::spawn(async move { reload_watcher.reload().await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !reload.is_finished(),
+        "reload must wait for in-flight transfer instead of dropping it"
+    );
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), reload)
+        .await
+        .expect("reload finishes after in-flight transfer")
+        .expect("reload task joins")
+        .expect("reload succeeds");
+    let (records, total) = harness
+        .records
+        .list_page(None, None, 1, 50)
+        .await
+        .expect("records");
+    assert_eq!(total, 1, "reload must not duplicate records: {records:?}");
+    assert_eq!(
+        records[0].status,
+        TransferStatus::Completed,
+        "in-flight transfer must reach Completed before reload returns: {records:?}"
+    );
+    assert!(records[0].artwork_written);
+    assert_eq!(
+        std::fs::read(dst.join("poster.jpg")).expect("poster written"),
+        b"SLOW-POSTER-BYTES"
+    );
+    assert!(dst.join("Slow Poster Movie (2020).mkv").exists());
+    watcher.shutdown().await;
+    assert!(watcher.is_shutdown());
+    assert!(!watcher.is_running());
+}
+
+#[tokio::test]
+async fn watcher_starts_lazily_only_when_active_directory_exists() {
+    let harness = Harness::new("lazy-watcher", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    let watcher = harness.watcher(50);
+    watcher.start().await.expect("empty watcher starts lazily");
+    assert!(
+        !watcher.is_running(),
+        "zero active directories must not create notify watcher or spawn tasks"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!watcher.is_running());
+    harness
+        .add_watch(
+            "lazy-watcher",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+    watcher.reload().await.expect("reload starts lazily");
+    assert!(
+        watcher.is_running(),
+        "active directory must start generation"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write_file(&src.join("Lazy Movie (2020).mkv"), b"lazy movie bytes");
+    let target = dst.join("Lazy Movie (2020).mkv");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !target.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(target.exists(), "lazily started watcher did not transfer");
+    assert_eq!(
+        std::fs::read(&target).expect("target readable"),
+        b"lazy movie bytes"
+    );
+    watcher.shutdown().await;
 }
 
 #[derive(Clone)]

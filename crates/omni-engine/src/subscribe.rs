@@ -69,6 +69,13 @@ fn conflict(message: impl Into<String>) -> SubscribeError {
     SubscribeError::Conflict(message.into())
 }
 
+fn map_storage_error(error: StorageError) -> SubscribeError {
+    match error {
+        StorageError::Conflict(message) => SubscribeError::Conflict(message),
+        other => SubscribeError::Storage(other),
+    }
+}
+
 fn invalid(field: &'static str, message: impl Into<String>) -> SubscribeError {
     SubscribeError::InvalidInput {
         field,
@@ -237,7 +244,8 @@ impl SubscriptionService {
         }
         self.subscriptions
             .update(id, Self::owner_filter(actor), patch)
-            .await?
+            .await
+            .map_err(map_storage_error)?
             .ok_or_else(|| SubscribeError::NotFound("subscription not found".to_owned()))
     }
 
@@ -260,15 +268,9 @@ impl SubscriptionService {
     pub async fn pause(&self, actor: &User, id: i64) -> Result<(), SubscribeError> {
         let updated = self
             .subscriptions
-            .update(
-                id,
-                Self::owner_filter(actor),
-                &SubscriptionPatch {
-                    status: Some(SubscriptionStatus::Paused),
-                    ..SubscriptionPatch::default()
-                },
-            )
-            .await?;
+            .pause(id, Self::owner_filter(actor))
+            .await
+            .map_err(map_storage_error)?;
         if updated.is_none() {
             return Err(SubscribeError::NotFound(
                 "subscription not found".to_owned(),
@@ -282,7 +284,8 @@ impl SubscriptionService {
         let updated = self
             .subscriptions
             .resume(id, Self::owner_filter(actor))
-            .await?;
+            .await
+            .map_err(map_storage_error)?;
         if updated.is_some() {
             return Ok(());
         }
@@ -317,23 +320,32 @@ impl SubscriptionService {
         id: i64,
     ) -> Result<SubscriptionCheckResult, SubscribeError> {
         let record = self.get(actor, id).await?;
-        self.run_check(record).await
+        self.run_check(record, None).await
     }
 
     /// 调度器入口：按主键检查（仅处理仍为 `active` 的订阅）。
     pub async fn check_due(&self, id: i64) -> Result<(), SubscribeError> {
+        self.check_due_with_cancel(id, None).await
+    }
+
+    async fn check_due_with_cancel(
+        &self,
+        id: i64,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), SubscribeError> {
         let Some(record) = self.subscriptions.get_by_id(id).await? else {
             return Ok(());
         };
         if record.status != SubscriptionStatus::Active {
             return Ok(());
         }
-        self.run_check(record).await.map(|_| ())
+        self.run_check(record, cancel).await.map(|_| ())
     }
 
     async fn run_check(
         &self,
         record: SubscriptionRecord,
+        cancel: Option<&CancellationToken>,
     ) -> Result<SubscriptionCheckResult, SubscribeError> {
         let _guard = CheckGuard::try_enter(Arc::clone(&self.in_flight), record.id)?;
         if record.status == SubscriptionStatus::Completed {
@@ -535,7 +547,12 @@ impl SubscriptionService {
             return Err(conflict("subscription changed during check"));
         }
 
-        // 5. 以订阅所有者身份提交下载。
+        // 5. 以订阅所有者身份提交下载。进入外部副作用前检查调度器取消信号：
+        // 已取消则零副作用安全早退；一旦进入 submit_download，scheduler 停机
+        // 不再中途 drop 本次检查，而是在宽限期内等待 upsert/CAS 落盘完成。
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(conflict("subscription check cancelled before submission"));
+        }
         let input = SubmitDownloadInput {
             enclosure: Some(plan.enclosure.clone()),
             torrent_cache_hash: None,
@@ -1081,6 +1098,9 @@ impl SchedulerInner {
                 if due.is_empty() {
                     continue;
                 }
+                if token.is_cancelled() {
+                    break;
+                }
                 let semaphore = Arc::new(Semaphore::new(concurrency));
                 let mut tasks = FuturesUnordered::new();
                 for record in due {
@@ -1096,24 +1116,29 @@ impl SchedulerInner {
                         let Ok(_permit) = permit else {
                             return;
                         };
-                        tokio::select! {
-                            biased;
-                            _ = task_token.cancelled() => {}
-                            result = service.check_due(record.id) => {
-                                if let Err(error) = result {
-                                    tracing::debug!(
-                                        subscription_id = record.id,
-                                        "scheduled check skipped: {error}"
-                                    );
-                                }
-                            }
+                        // 不在此处 select! 取消 check_due：已进入 submit_download 的
+                        // 检查必须跑完 upsert + CAS 写回；尚未提交的检查会在
+                        // run_check 的取消检查点安全早退。
+                        if let Err(error) = service
+                            .check_due_with_cancel(record.id, Some(&task_token))
+                            .await
+                        {
+                            tracing::debug!(
+                                subscription_id = record.id,
+                                "scheduled check skipped: {error}"
+                            );
                         }
                     });
                 }
                 loop {
                     tokio::select! {
                         biased;
-                        _ = token.cancelled() => break,
+                        _ = token.cancelled() => {
+                            // 停机宽限期：等待所有在途检查自然结束（已提交的会写完
+                            // 数据库，未提交的会在取消检查点零副作用退出）。
+                            while tasks.next().await.is_some() {}
+                            break;
+                        }
                         next = tasks.next() => {
                             if next.is_none() {
                                 break;

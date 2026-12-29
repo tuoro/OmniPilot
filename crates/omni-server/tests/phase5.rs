@@ -874,6 +874,7 @@ async fn watchers_and_transfers_lifecycle_and_permissions() {
     write_file(&src.join("Realtime Movie (2022).mkv"), b"realtime bytes");
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut realtime = false;
+    let mut last_statuses: Vec<String> = Vec::new();
     while Instant::now() < deadline {
         let response = app
             .request(
@@ -883,14 +884,30 @@ async fn watchers_and_transfers_lifecycle_and_permissions() {
                 None,
             )
             .await;
-        let total = response.json()["total"].as_u64().unwrap_or(0);
-        if total >= 3 {
+        let body = response.json();
+        let total = body["total"].as_u64().unwrap_or(0);
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        last_statuses = items
+            .iter()
+            .filter_map(|item| item["status"].as_str().map(str::to_owned))
+            .collect();
+        let realtime_completed = items.iter().any(|item| {
+            item["status"] == "completed"
+                && item["target_path"]
+                    .as_str()
+                    .is_some_and(|path| path.contains("Realtime Movie (2022)"))
+        });
+        let no_pending = items.iter().all(|item| item["status"] != "pending");
+        if total >= 3 && realtime_completed && no_pending {
             realtime = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(realtime, "enabled watcher did not transfer realtime file");
+    assert!(
+        realtime,
+        "enabled watcher did not complete realtime transfer; statuses: {last_statuses:?}"
+    );
     assert!(
         dst.join("Realtime Movie (2022)/Realtime Movie (2022).mkv")
             .exists()
@@ -1485,6 +1502,34 @@ async fn subscriptions_http_isolation_and_end_to_end_check() {
         "{}",
         resume_completed.text()
     );
+    let pause_completed = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/subscriptions/{sub_id}/pause"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        pause_completed.status,
+        StatusCode::CONFLICT,
+        "{}",
+        pause_completed.text()
+    );
+    let resume_after_paused_attempt = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/subscriptions/{sub_id}/resume"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        resume_after_paused_attempt.status,
+        StatusCode::CONFLICT,
+        "{}",
+        resume_after_paused_attempt.text()
+    );
 
     // 第二个订阅：暂停/恢复/校验/删除。
     let movie = app
@@ -1725,8 +1770,8 @@ fn blocking_pool_headroom_keeps_argon2_login_responsive() {
         let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let started = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
-        // 占满 recognize(4) + transfer(2) + SQLite/fs/DNS 余量(2) = 8 条阻塞线程。
-        for _ in 0..8 {
+        // 用 16 个阻塞任务完全占满 Tokio blocking 池。
+        for _ in 0..16 {
             let release = Arc::clone(&release);
             let started = Arc::clone(&started);
             handles.push(tokio::task::spawn_blocking(move || {
@@ -1739,10 +1784,14 @@ fn blocking_pool_headroom_keeps_argon2_login_responsive() {
             }));
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while started.load(Ordering::SeqCst) < 8 && Instant::now() < deadline {
+        while started.load(Ordering::SeqCst) < 16 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(started.load(Ordering::SeqCst), 8);
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            16,
+            "all 16 Tokio blocking threads must be occupied"
+        );
         let login_started = Instant::now();
         let login =
             tokio::time::timeout(Duration::from_secs(5), app.login("admin", "AdminPass123!")).await;

@@ -191,7 +191,14 @@ impl TransferService {
                 },
             )?,
             None => {
-                let sanitized = sanitize_component(&resolved.file_name);
+                let stem = Path::new(&resolved.file_name)
+                    .file_stem()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(&resolved.file_name);
+                let suffix_len = resolved.extension.len().saturating_add(1);
+                let budget = MAX_SANITIZED_COMPONENT_BYTES.saturating_sub(suffix_len);
+                let sanitized_stem = sanitize_component_with_budget(stem, budget);
+                let sanitized = format!("{sanitized_stem}.{}", resolved.extension);
                 validate_path_segment(&sanitized, "target_path")?;
                 sanitized
             }
@@ -456,13 +463,26 @@ impl TransferService {
             else {
                 continue;
             };
-            if !self.artwork_allow_private && !nfo::artwork_url_is_public(&url).await {
+            let Some(addrs) = nfo::artwork_resolved_addrs(&url, self.artwork_allow_private).await
+            else {
                 tracing::warn!("artwork url rejected by public-host policy");
                 continue;
-            }
+            };
+            let host = match url.host() {
+                Some(url::Host::Domain(domain)) => Some(domain.to_owned()),
+                _ => None,
+            };
             match self
                 .http
-                .get_bytes(ProviderKind::Tmdb, &url, &[], ARTWORK_TIMEOUT, &[])
+                .get_bytes_pinned(
+                    ProviderKind::Tmdb,
+                    &url,
+                    host.as_deref(),
+                    &addrs,
+                    &[],
+                    ARTWORK_TIMEOUT,
+                    &[],
+                )
                 .await
             {
                 Ok(bytes) if !bytes.is_empty() && bytes.len() <= ARTWORK_MAX_BYTES => {
@@ -858,6 +878,10 @@ fn render_segment(segment: &str, vars: &TemplateVars<'_>) -> Result<String, Tran
 /// 把变量值清洗成安全路径段：替换禁止字符为空格、合并空白、去除尾随点/空格、
 /// 规避 Windows 保留设备名并限制长度。
 fn sanitize_component(raw: &str) -> String {
+    sanitize_component_with_budget(raw, MAX_SANITIZED_COMPONENT_BYTES)
+}
+
+fn sanitize_component_with_budget(raw: &str, max_bytes: usize) -> String {
     let mut output = String::with_capacity(raw.len());
     let mut last_space = false;
     for ch in raw.chars() {
@@ -880,15 +904,23 @@ fn sanitize_component(raw: &str) -> String {
         cleaned = "Unknown".to_owned();
     }
     if is_windows_reserved_name(&cleaned) {
+        if cleaned.len() >= max_bytes && max_bytes > 0 {
+            let truncated = truncate_utf8_bytes(&cleaned, max_bytes - 1).to_owned();
+            cleaned = trim_component(&truncated);
+        }
         cleaned.push('_');
     }
-    if cleaned.len() > MAX_SANITIZED_COMPONENT_BYTES {
-        let truncated = truncate_utf8_bytes(&cleaned, MAX_SANITIZED_COMPONENT_BYTES).to_owned();
+    if cleaned.len() > max_bytes {
+        let truncated = truncate_utf8_bytes(&cleaned, max_bytes).to_owned();
         cleaned = trim_component(&truncated);
         if cleaned.is_empty() {
             cleaned = "Unknown".to_owned();
         }
         if is_windows_reserved_name(&cleaned) {
+            if cleaned.len() >= max_bytes && max_bytes > 0 {
+                let truncated = truncate_utf8_bytes(&cleaned, max_bytes - 1).to_owned();
+                cleaned = trim_component(&truncated);
+            }
             cleaned.push('_');
         }
     }

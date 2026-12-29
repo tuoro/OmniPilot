@@ -657,6 +657,46 @@ impl HttpClient {
             .await
     }
 
+    /// GET 请求并返回原始响应体，使用预解析并固定的地址建立连接且禁止任何重定向。
+    ///
+    /// 专用于封面下载：调用方先完成公网地址校验，再把通过校验的 `host` +
+    /// `addrs` 死锁到本次临时客户端，杜绝 DNS Rebinding 与 302 跳转内网。
+    /// 临时客户端随请求结束释放；并发许可与响应体上限仍复用共享传输层。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_bytes_pinned(
+        &self,
+        provider: ProviderKind,
+        url: &Url,
+        host: Option<&str>,
+        addrs: &[std::net::SocketAddr],
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        secrets: &[&str],
+    ) -> Result<Vec<u8>, ClientError> {
+        let permits = self.acquire(provider).await?;
+        let mut builder = Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .gzip(true)
+            .brotli(true);
+        if let Some(host) = host {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let client = builder.build().map_err(ClientError::from_reqwest)?;
+        self.send_get_bytes_with_client(
+            provider.as_str(),
+            permits,
+            &client,
+            url,
+            headers,
+            timeout,
+            secrets,
+        )
+        .await
+    }
+
     /// 仅受全局并发信号量约束的 GET（供 CookieCloud 等非数据源调用复用同一传输层）。
     pub(crate) async fn get_bytes_global(
         &self,
@@ -687,13 +727,36 @@ impl HttpClient {
     async fn send_get_bytes(
         &self,
         provider_label: &str,
-        _permits: HttpPermits,
+        permits: HttpPermits,
         url: &Url,
         headers: &[(&str, &str)],
         timeout: Duration,
         secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
-        let mut request = self.inner.client.get(url.clone()).timeout(timeout);
+        self.send_get_bytes_with_client(
+            provider_label,
+            permits,
+            &self.inner.client,
+            url,
+            headers,
+            timeout,
+            secrets,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_get_bytes_with_client(
+        &self,
+        provider_label: &str,
+        _permits: HttpPermits,
+        client: &Client,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        secrets: &[&str],
+    ) -> Result<Vec<u8>, ClientError> {
+        let mut request = client.get(url.clone()).timeout(timeout);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -1039,18 +1102,15 @@ async fn read_limited(
 /// 窗口既保留该不变式（窗口远大于 256 字符），又杜绝 4 MiB 响应体在摘要路径上的
 /// 内存与 CPU 放大。
 fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
-    // 先零分配跳过前导 ASCII 空白，避免 "空格 * (64KiB - N) + secret" 把完整凭据
-    // 挤出窗口后 trim 成前缀泄漏。
-    let start = body
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(body.len());
-    let body = &body[start..];
+    // 先零分配按 UTF-8 字符跳过全部前导 Unicode 空白（含 VT/NBSP/全角空格），
+    // 避免任何空白把完整凭据挤出窗口；后续只做 trim_end，绝不再裁掉开头，
+    // 否则被窗口截断的 secret 会以“前缀”形式残留。
+    let body = &body[skip_leading_unicode_whitespace(body)..];
     let max_secret = secrets.iter().map(|secret| secret.len()).max().unwrap_or(0);
     let window_limit = MAX_REDACT_WINDOW_BYTES.saturating_add(max_secret);
     let window = bounded_utf8_prefix(body, window_limit);
     let text = String::from_utf8_lossy(window);
-    let trimmed = text.trim();
+    let trimmed = text.trim_end();
     let exact = redact_exact_secrets(trimmed, secrets);
     let redacted = redact_secrets_in_text(&exact);
     let mut message: String = redacted.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
@@ -1058,6 +1118,40 @@ fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
         message.push('…');
     }
     message
+}
+
+/// 跳过前导 Unicode `White_Space`，返回首个非空白字节偏移。
+///
+/// 逐字符解码合法 UTF-8；遇到非空白字符或非法 UTF-8 立即停止，全程零分配。
+fn skip_leading_unicode_whitespace(body: &[u8]) -> usize {
+    let mut index = 0;
+    while index < body.len() {
+        let first = body[index];
+        let width = match first {
+            0x00..=0x7F => 1,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => break,
+        };
+        let Some(end) = index.checked_add(width) else {
+            break;
+        };
+        let Some(slice) = body.get(index..end) else {
+            break;
+        };
+        let Ok(decoded) = std::str::from_utf8(slice) else {
+            break;
+        };
+        let Some(ch) = decoded.chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        index = end;
+    }
+    index
 }
 
 /// 返回 `body` 中不超过 `limit` 字节的最长 UTF-8 合法前缀。
@@ -1196,6 +1290,31 @@ mod tests {
             message.contains("[REDACTED"),
             "unexpected message: {message}"
         );
+    }
+
+    #[test]
+    fn truncate_for_message_skips_unicode_whitespace_variants_before_window() {
+        let secret = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+        for pad in ["\u{000B}", "\u{00A0}", "\u{3000}"] {
+            let fill = pad.repeat(MAX_REDACT_WINDOW_BYTES);
+            let body = format!("{fill}{secret}");
+            let message = truncate_for_message(body.as_bytes(), &[secret]);
+            for needle in [
+                secret,
+                "A1B2C3D4E5F60718293A4B5C6D7E8F",
+                "A1B2C3D4E5F60718293A4B5C6D7E8",
+            ] {
+                assert!(
+                    !message.contains(needle),
+                    "secret leaked for pad {pad:?}: {message}"
+                );
+            }
+            assert!(
+                message.contains("[REDACTED"),
+                "unexpected message for pad {pad:?}: {message}"
+            );
+            assert!(message.chars().count() <= 257);
+        }
     }
 
     #[test]

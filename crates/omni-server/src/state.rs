@@ -249,37 +249,52 @@ async fn acquire_bounded_semaphore(
 const PASSWORD_HASH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 在 Argon2 并发许可下异步计算密码哈希。
+///
+/// 拿到许可后启动专用 OS 线程（至多 2 条，空闲时 0 条），完全不占用也不受
+/// Tokio `spawn_blocking` 池影响；`permit` 移入线程闭包，计算结束才释放。
 pub(crate) async fn hash_password_bounded(
     state: &AppState,
     password: String,
 ) -> Result<String, ApiError> {
     let permit = acquire_argon2_permit(state).await?;
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        omni_storage::hash_password(&password)
-    });
-    tokio::time::timeout(PASSWORD_HASH_TIMEOUT, task)
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("omni-argon2".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let result = omni_storage::hash_password(&password);
+            let _ = sender.send(result);
+        })
+        .map_err(|_| ApiError::internal("argon2 worker thread spawn failed"))?;
+    let result = tokio::time::timeout(PASSWORD_HASH_TIMEOUT, receiver)
         .await
         .map_err(|_| ApiError::internal("argon2 hash timed out"))?
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::internal)
+        .map_err(|_| ApiError::internal("argon2 hash task failed"))?;
+    result.map_err(ApiError::internal)
 }
 
 /// 在 Argon2 并发许可下异步校验密码。
+///
+/// 与哈希一致使用有界专用 OS 线程，彻底隔离 Tokio blocking 池。
 pub(crate) async fn verify_password_bounded(
     state: &AppState,
     password: String,
     encoded_hash: String,
 ) -> Result<bool, ApiError> {
     let permit = acquire_argon2_permit(state).await?;
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        omni_storage::verify_password(&password, &encoded_hash)
-    });
-    tokio::time::timeout(PASSWORD_HASH_TIMEOUT, task)
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("omni-argon2".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let result = omni_storage::verify_password(&password, &encoded_hash);
+            let _ = sender.send(result);
+        })
+        .map_err(|_| ApiError::internal("argon2 worker thread spawn failed"))?;
+    tokio::time::timeout(PASSWORD_HASH_TIMEOUT, receiver)
         .await
         .map_err(|_| ApiError::internal("argon2 verification timed out"))?
-        .map_err(ApiError::internal)
+        .map_err(|_| ApiError::internal("argon2 verification task failed"))
 }
 
 /// 每用户 SSE 并发槽位守卫；Drop 时归还计数，计数归零即删除条目。
@@ -423,11 +438,22 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         .acquire_owned()
         .await
         .map_err(|error| CoreError::Config(format!("argon2 semaphore closed: {error}")))?;
-    let dummy_password_hash = tokio::task::spawn_blocking(move || {
-        let _permit = dummy_permit;
-        omni_storage::hash_password("omnipilot-dummy-password-for-timing")
-    })
-    .await??;
+    let (dummy_sender, dummy_receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("omni-argon2".to_owned())
+        .spawn(move || {
+            let _permit = dummy_permit;
+            let _ = dummy_sender.send(omni_storage::hash_password(
+                "omnipilot-dummy-password-for-timing",
+            ));
+        })
+        .map_err(|error| {
+            CoreError::Config(format!("argon2 worker thread spawn failed: {error}"))
+        })?;
+    let dummy_password_hash = tokio::time::timeout(PASSWORD_HASH_TIMEOUT, dummy_receiver)
+        .await
+        .map_err(|_| CoreError::Config("argon2 hash timed out".to_owned()))?
+        .map_err(|_| CoreError::Config("argon2 hash task failed".to_owned()))??;
 
     let state = AppState {
         db,

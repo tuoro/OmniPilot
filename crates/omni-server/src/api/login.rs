@@ -9,10 +9,12 @@ use axum::response::{IntoResponse, Response};
 use omni_storage::{InitializationOutcome, NewUser, User};
 use serde::{Deserialize, Serialize};
 
+use crate::api::user::validate_name;
 use crate::api::validation::{EmptyQuery, body_rejection, field_error, validate_password};
 use crate::auth::{
-    PURPOSE_AUTHENTICATION, PURPOSE_RESOURCE, clear_resource_cookie_header, current_timestamp,
-    issue_token, request_is_secure, resource_cookie_header,
+    PURPOSE_AUTHENTICATION, PURPOSE_RESOURCE, authenticate_optional_headers,
+    clear_resource_cookie_header, current_timestamp, issue_token, request_is_secure,
+    resource_cookie_header,
 };
 use crate::error::ApiError;
 use crate::state::{
@@ -20,6 +22,8 @@ use crate::state::{
 };
 
 const MAX_USERNAME_CHARS: usize = 50;
+/// 登录接口在进入 Argon2 校验前拒绝超长密码，避免无界 CPU 消耗。
+const MAX_LOGIN_PASSWORD_CHARS: usize = 128;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct InitializationStatus {
@@ -66,14 +70,7 @@ pub(crate) async fn post_initialization(
     payload: Result<Json<InitializationRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(payload) = payload.map_err(|_| body_rejection())?;
-    let username = payload.username.trim();
-    if username.is_empty() || username.chars().count() > MAX_USERNAME_CHARS {
-        return Err(field_error(
-            "body",
-            "username",
-            format!("用户名长度须为 1 至 {MAX_USERNAME_CHARS} 个字符"),
-        ));
-    }
+    let username = validate_name(&payload.username)?;
     validate_password(&payload.password)?;
     if payload.confirm_password != payload.password {
         return Err(field_error(
@@ -152,15 +149,15 @@ pub(crate) async fn login(
         ));
     }
     let client_ip = connect_info.0.ip();
-    let _guard = state
-        .login_throttle
-        .lock_attempt(client_ip, &username)
-        .await;
     if let Some(retry_after) = state.login_throttle.check(client_ip, &username) {
         return Err(ApiError::rate_limited(
             "登录尝试过于频繁，请稍后重试",
             Some(retry_after),
         ));
+    }
+    if payload.password.chars().count() > MAX_LOGIN_PASSWORD_CHARS {
+        state.login_throttle.record_failure(client_ip, &username);
+        return Err(ApiError::unauthorized("用户名或密码错误"));
     }
 
     let candidate = state
@@ -230,12 +227,23 @@ pub(crate) async fn login(
     Ok(response)
 }
 
-/// `POST /api/v1/auth/logout`：清除资源 Cookie，返回 204。
+/// `POST /api/v1/auth/logout`：服务端原子撤销当前用户全部旧令牌并清除资源 Cookie。
+///
+/// 无凭据或凭据已失效时保持幂等：仍返回 204 并清除 Cookie；携带有效 Bearer 或
+/// 资源 Cookie 时递增 `token_version`，使该用户此前签发的所有 JWT / Cookie 立即 401。
 pub(crate) async fn logout(
+    State(state): State<AppState>,
     uri: Uri,
     headers: HeaderMap,
     _query: EmptyQuery,
 ) -> Result<Response, ApiError> {
+    if let Some(user) = authenticate_optional_headers(&headers, &state).await {
+        state
+            .users
+            .bump_token_version(user.id)
+            .await
+            .map_err(ApiError::internal)?;
+    }
     let secure = request_is_secure(&uri, &headers);
     let cookie = clear_resource_cookie_header(secure)?;
     let mut response = StatusCode::NO_CONTENT.into_response();

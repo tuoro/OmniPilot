@@ -8,11 +8,10 @@ use sqlx::sqlite::{SqlitePool, SqliteRow};
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
-const USER_COLUMNS: &str =
-    "id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret";
-const SELECT_USER_BY_ID: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret FROM users WHERE id = ?";
-const SELECT_USER_BY_NAME: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret FROM users WHERE name = ?";
-const SELECT_ACTIVE_SUPERUSER: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret FROM users WHERE is_active = 1 AND is_superuser = 1 ORDER BY id LIMIT 1";
+const USER_COLUMNS: &str = "id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, token_version";
+const SELECT_USER_BY_ID: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, token_version FROM users WHERE id = ?";
+const SELECT_USER_BY_NAME: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, token_version FROM users WHERE name = ?";
+const SELECT_ACTIVE_SUPERUSER: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, token_version FROM users WHERE is_active = 1 AND is_superuser = 1 ORDER BY id LIMIT 1";
 const INSERT_USER: &str = "INSERT INTO users (name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)";
 const LOCK_SUPERUSERS: &str = "UPDATE users SET is_superuser = is_superuser WHERE is_superuser = 1";
 const COUNT_ACTIVE_SUPERUSERS: &str =
@@ -43,6 +42,9 @@ pub struct User {
     /// OTP 密钥明文（仅内存），仅内部使用，不参与序列化。
     #[serde(skip_serializing)]
     pub otp_secret: Option<String>,
+    /// 令牌版本：改密/停用/改名/权限变更/logout 时原子递增以撤销旧令牌。
+    #[serde(skip_serializing)]
+    pub token_version: i64,
 }
 
 /// 创建用户所需的字段集合。
@@ -95,6 +97,7 @@ impl fmt::Debug for User {
             .field("avatar", &self.avatar)
             .field("is_otp", &self.is_otp)
             .field("otp_secret", &"[REDACTED]")
+            .field("token_version", &self.token_version)
             .finish()
     }
 }
@@ -316,19 +319,32 @@ impl UserRepo {
         };
         let existing = user_from_row(&existing_row, &self.vault)?;
         let mut merged = existing.clone();
+        let mut bump_token_version = false;
         if let Some(name) = &patch.name {
+            if *name != existing.name {
+                bump_token_version = true;
+            }
             merged.name = name.clone();
         }
         if let Some(email) = &patch.email {
             merged.email = email.clone();
         }
         if let Some(hashed_password) = &patch.hashed_password {
+            if existing.hashed_password.as_deref() != Some(hashed_password.as_str()) {
+                bump_token_version = true;
+            }
             merged.hashed_password = Some(hashed_password.clone());
         }
         if let Some(is_active) = patch.is_active {
+            if is_active != existing.is_active {
+                bump_token_version = true;
+            }
             merged.is_active = is_active;
         }
         if let Some(is_superuser) = patch.is_superuser {
+            if is_superuser != existing.is_superuser {
+                bump_token_version = true;
+            }
             merged.is_superuser = is_superuser;
         }
         if let Some(avatar) = &patch.avatar {
@@ -365,7 +381,9 @@ impl UserRepo {
         };
         let update_result = sqlx::query(
             "UPDATE users SET name = ?, email = ?, hashed_password = ?, is_active = ?, \
-             is_superuser = ?, avatar = ?, is_otp = ?, otp_secret = ? \
+             is_superuser = ?, avatar = ?, is_otp = ?, otp_secret = ?, \
+             token_version = CASE WHEN token_version < 9223372036854775807 \
+                 THEN token_version + ? ELSE token_version END \
              WHERE id = ?",
         )
         .bind(&merged.name)
@@ -376,6 +394,7 @@ impl UserRepo {
         .bind(&merged.avatar)
         .bind(merged.is_otp)
         .bind(encrypted_otp)
+        .bind(if bump_token_version { 1_i64 } else { 0_i64 })
         .bind(user_id)
         .execute(&mut *transaction)
         .await;
@@ -390,6 +409,22 @@ impl UserRepo {
         let updated = user_from_row(&updated_row, &self.vault)?;
         transaction.commit().await?;
         Ok(updated)
+    }
+
+    /// 原子递增用户 `token_version`，立即撤销该用户所有已签发 JWT 与资源 Cookie。
+    ///
+    /// 返回 `false` 表示用户不存在。
+    pub async fn bump_token_version(&self, user_id: i64) -> Result<bool, StorageError> {
+        let result = sqlx::query(
+            "UPDATE users SET token_version = CASE \
+                 WHEN token_version < 9223372036854775807 THEN token_version + 1 \
+                 ELSE token_version END \
+             WHERE id = ?",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// 原子删除用户；删除最后一个启用的超级管理员会被拒绝。
@@ -517,6 +552,7 @@ fn user_from_row(row: &SqliteRow, vault: &CredentialVault) -> Result<User, Stora
         avatar: row.try_get("avatar")?,
         is_otp: row.try_get("is_otp")?,
         otp_secret,
+        token_version: row.try_get("token_version")?,
     })
 }
 

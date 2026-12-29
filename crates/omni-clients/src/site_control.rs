@@ -26,6 +26,10 @@ const SITE_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(65 * 60);
 const SITE_PER_SITE_CONCURRENCY: usize = 4;
 /// 滑动窗口内保留的请求时间戳硬上限（同时限制生效的 `count` 上限）。
 const SITE_RATE_WINDOW_CAPACITY: usize = 1024;
+/// DB 读入的窗口长度上限（秒）：极端 i64 值被 clamp，避免 `Instant` 溢出。
+const MAX_RATE_INTERVAL_SECS: u64 = 86_400;
+/// DB 读入的最小间隔上限（秒）。
+const MAX_MIN_INTERVAL_SECS: u64 = 3_600;
 
 /// 单个站点的流控配置（由 `site` 表的三列派生）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,15 +46,16 @@ impl SiteRateLimits {
     /// 从站点记录读取三列流控配置；非正数或 `None` 视为未配置。
     #[must_use]
     pub fn from_site(site: &omni_storage::SiteRecord) -> Self {
-        let positive = |value: Option<i64>| {
+        let bounded = |value: Option<i64>, max: u64| {
             value
                 .and_then(|value| u64::try_from(value).ok())
                 .filter(|value| *value > 0)
+                .map(|value| value.min(max))
         };
         Self {
-            interval_secs: positive(site.limit_interval),
-            count: positive(site.limit_count),
-            min_interval_secs: positive(site.limit_seconds),
+            interval_secs: bounded(site.limit_interval, MAX_RATE_INTERVAL_SECS),
+            count: bounded(site.limit_count, SITE_RATE_WINDOW_CAPACITY as u64),
+            min_interval_secs: bounded(site.limit_seconds, MAX_MIN_INTERVAL_SECS),
         }
     }
 
@@ -62,7 +67,7 @@ impl SiteRateLimits {
 
     /// 生效的窗口 `(窗口秒数, 允许次数)`；两个维度必须同时为正才启用。
     fn window(&self) -> Option<(Duration, usize)> {
-        let window = self.interval_secs.unwrap_or(0);
+        let window = self.interval_secs.unwrap_or(0).min(MAX_RATE_INTERVAL_SECS);
         let count = self.count.unwrap_or(0);
         if window == 0 || count == 0 {
             return None;
@@ -118,15 +123,28 @@ impl SiteRateLimiter {
     /// 成功时记录本次请求并返回 `Ok(())`；受限时**不修改任何状态**，返回距离下一次
     /// 可用许可的等待时长。窗口条目数硬上限为 1024，超出部分的 `count` 按 1024 生效。
     pub fn try_acquire(&self, limits: &SiteRateLimits, now: Instant) -> Result<(), Duration> {
-        let min_interval = limits.min_interval_secs.unwrap_or(0);
+        self.try_acquire_inner(limits, now).map(|_| ())
+    }
+
+    fn try_acquire_inner(
+        &self,
+        limits: &SiteRateLimits,
+        now: Instant,
+    ) -> Result<ReservationMeta, Duration> {
+        let min_interval = limits
+            .min_interval_secs
+            .unwrap_or(0)
+            .min(MAX_MIN_INTERVAL_SECS);
         let window = limits.window();
         let mut state = self.lock_state();
+        let previous_last_started = state.last_started;
         let mut ready = now;
         if min_interval > 0 {
             if let Some(last) = state.last_started {
-                let next = last + Duration::from_secs(min_interval);
-                if next > ready {
-                    ready = next;
+                if let Some(next) = last.checked_add(Duration::from_secs(min_interval)) {
+                    if next > ready {
+                        ready = next;
+                    }
                 }
             }
         }
@@ -134,14 +152,19 @@ impl SiteRateLimiter {
             let active_start = state
                 .starts
                 .iter()
-                .position(|start| *start + window_duration > now)
+                .position(|start| {
+                    start
+                        .checked_add(window_duration)
+                        .is_none_or(|end| end > now)
+                })
                 .unwrap_or(state.starts.len());
             let active_len = state.starts.len() - active_start;
             if active_len >= count {
                 if let Some(oldest) = state.starts.get(active_start + active_len - count).copied() {
-                    let next = oldest + window_duration;
-                    if next > ready {
-                        ready = next;
+                    if let Some(next) = oldest.checked_add(window_duration) {
+                        if next > ready {
+                            ready = next;
+                        }
                     }
                 }
             }
@@ -153,7 +176,10 @@ impl SiteRateLimiter {
         state.last_started = Some(now);
         if let Some((window_duration, count)) = window {
             while let Some(front) = state.starts.front().copied() {
-                if front + window_duration <= now {
+                if front
+                    .checked_add(window_duration)
+                    .is_some_and(|end| end <= now)
+                {
                     state.starts.pop_front();
                 } else {
                     break;
@@ -164,7 +190,63 @@ impl SiteRateLimiter {
                 state.starts.pop_front();
             }
         }
-        Ok(())
+        Ok(ReservationMeta {
+            recorded_at: now,
+            previous_last_started,
+            window,
+        })
+    }
+
+    fn refund(&self, meta: &ReservationMeta) {
+        let mut state = self.lock_state();
+        let was_latest = state.last_started == Some(meta.recorded_at);
+        if let Some(position) = state
+            .starts
+            .iter()
+            .rposition(|start| *start == meta.recorded_at)
+        {
+            state.starts.remove(position);
+        }
+        if was_latest {
+            state.last_started = if meta.window.is_some() {
+                state.starts.back().copied().or(meta.previous_last_started)
+            } else {
+                meta.previous_last_started
+            };
+        }
+    }
+
+    /// 在 `deadline` 之前取得一次请求许可（带取消退还的预约）。
+    ///
+    /// 若所需等待会让当前时刻达到或超过截止时间，立即返回
+    /// [`ClientError::RateLimited`]（不睡眠、不消耗额度）。返回的预约在 `commit`
+    /// 前被取消（future 取消、信号量获取失败或超时）会自动退还本次限流时间戳，
+    /// 防止未真正发出的请求白白扣光窗口配额。
+    pub(crate) async fn acquire_reservation(
+        &self,
+        limits: &SiteRateLimits,
+        deadline: Instant,
+    ) -> Result<RateReservation<'_>, ClientError> {
+        loop {
+            let now = Instant::now();
+            match self.try_acquire_inner(limits, now) {
+                Ok(meta) => {
+                    return Ok(RateReservation {
+                        limiter: self,
+                        meta,
+                        committed: false,
+                    });
+                }
+                Err(wait) => {
+                    if now.checked_add(wait).is_none_or(|at| at >= deadline) {
+                        return Err(ClientError::RateLimited {
+                            retry_after_ms: duration_millis(wait),
+                        });
+                    }
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
     }
 
     /// 在 `deadline` 之前取得一次请求许可。
@@ -176,21 +258,40 @@ impl SiteRateLimiter {
         limits: &SiteRateLimits,
         deadline: Instant,
     ) -> Result<(), ClientError> {
-        loop {
-            let now = Instant::now();
-            match self.try_acquire(limits, now) {
-                Ok(()) => return Ok(()),
-                Err(wait) => {
-                    if now + wait >= deadline {
-                        return Err(ClientError::RateLimited {
-                            retry_after_ms: duration_millis(wait),
-                        });
-                    }
-                    tokio::time::sleep(wait).await;
-                }
-            }
+        self.acquire_reservation(limits, deadline)
+            .await
+            .map(RateReservation::commit)
+    }
+}
+
+/// 一次已记录的限流预约；未 `commit` 即 Drop 时退还时间戳。
+#[derive(Debug)]
+pub(crate) struct RateReservation<'a> {
+    limiter: &'a SiteRateLimiter,
+    meta: ReservationMeta,
+    committed: bool,
+}
+
+impl RateReservation<'_> {
+    /// 确认请求真正发出，保留本次限流配额消耗。
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RateReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.limiter.refund(&self.meta);
         }
     }
+}
+
+#[derive(Debug)]
+struct ReservationMeta {
+    recorded_at: Instant,
+    previous_last_started: Option<Instant>,
+    window: Option<(Duration, usize)>,
 }
 
 fn duration_millis(duration: Duration) -> u64 {
@@ -471,5 +572,86 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
         assert!(Instant::now() - start < Duration::from_secs(1));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_reservation_refunds_rate_quota() {
+        let config = limits(Some(3600), Some(1), None);
+        let limiter = SiteRateLimiter::new(config.clone());
+        let deadline = Instant::now() + Duration::from_secs(7200);
+        {
+            let reservation = limiter
+                .acquire_reservation(&config, deadline)
+                .await
+                .expect("first reservation is immediate");
+            drop(reservation);
+        }
+        let reservation = limiter
+            .acquire_reservation(&config, deadline)
+            .await
+            .expect("cancelled reservation must refund the only slot");
+        reservation.commit();
+        let error = limiter
+            .acquire_reservation(&config, Instant::now() + Duration::from_millis(100))
+            .await
+            .expect_err("committed reservation consumes the slot");
+        assert!(matches!(error, ClientError::RateLimited { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_reservation_refunds_min_interval() {
+        let config = limits(None, None, Some(10));
+        let limiter = SiteRateLimiter::new(config.clone());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        {
+            let reservation = limiter
+                .acquire_reservation(&config, deadline)
+                .await
+                .expect("first reservation is immediate");
+            drop(reservation);
+        }
+        let started = Instant::now();
+        let reservation = limiter
+            .acquire_reservation(&config, Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("refund must restore the min interval slot");
+        reservation.commit();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn extreme_rate_limits_are_clamped_without_overflow() {
+        let site = omni_storage::SiteRecord {
+            id: 1,
+            name: "Extreme".to_owned(),
+            domain: "extreme.test".to_owned(),
+            url: "https://extreme.test".to_owned(),
+            priority: 1,
+            rss: None,
+            cookie: None,
+            ua: None,
+            apikey: None,
+            token: None,
+            filter: None,
+            note: None,
+            limit_interval: Some(i64::MAX),
+            limit_count: Some(i64::MAX),
+            limit_seconds: Some(i64::MAX),
+            timeout: 10,
+            is_active: true,
+            updated_at: 0,
+        };
+        let clamped = SiteRateLimits::from_site(&site);
+        assert_eq!(clamped.interval_secs, Some(MAX_RATE_INTERVAL_SECS));
+        assert_eq!(clamped.count, Some(SITE_RATE_WINDOW_CAPACITY as u64));
+        assert_eq!(clamped.min_interval_secs, Some(MAX_MIN_INTERVAL_SECS));
+
+        let config = limits(Some(u64::MAX), Some(u64::MAX), Some(u64::MAX));
+        let limiter = SiteRateLimiter::new(config.clone());
+        let start = Instant::now();
+        assert_eq!(limiter.try_acquire(&config, start), Ok(()));
+        let wait = limiter
+            .try_acquire(&config, start + Duration::from_secs(1))
+            .expect_err("min interval must clamp and still throttle");
+        assert_eq!(wait, Duration::from_secs(MAX_MIN_INTERVAL_SECS - 1));
     }
 }

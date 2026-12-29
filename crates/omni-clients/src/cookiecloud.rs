@@ -240,7 +240,13 @@ impl CookieCloudClient {
         }
         let body = self
             .http
-            .get_bytes_global("cookiecloud", &url, &[], COOKIECLOUD_TIMEOUT)
+            .get_bytes_global(
+                "cookiecloud",
+                &url,
+                &[],
+                COOKIECLOUD_TIMEOUT,
+                &[config.key.as_str(), config.password.as_str()],
+            )
             .await?;
         let payload: Value = serde_json::from_slice(&body).map_err(|error| {
             ClientError::InvalidResponse(format!("cookiecloud response is not valid json: {error}"))

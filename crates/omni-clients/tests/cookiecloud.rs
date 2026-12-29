@@ -428,3 +428,31 @@ fn sync_debug_redacts_cookie_values() {
         "debug missing count: {rendered}"
     );
 }
+
+#[tokio::test]
+async fn cookiecloud_status_error_redacts_secrets_crossing_truncation_boundary() {
+    let uuid = "boundary-uuid-0123456789";
+    let password = "BOUNDARY-PASSWORD-9876543210";
+    let body = format!("{} {} {} tail", "x".repeat(240), password, uuid);
+    let server = MockServer::start(move |_| MockResponse::text(500, &body)).await;
+    let client = CookieCloudClient::new(HttpClient::new(4, 2).expect("http client builds"));
+    let config = fetch_config(server.base_url(), uuid, password);
+    let error = client.fetch(&config, 0).await.expect_err("500 is an error");
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    for text in [&display, &debug] {
+        assert!(!text.contains(uuid), "cookiecloud key leaked: {text}");
+        assert!(
+            !text.contains(password),
+            "cookiecloud password leaked: {text}"
+        );
+        assert!(
+            !text.contains("BOUNDARY-PASSWORD"),
+            "cookiecloud password prefix leaked: {text}"
+        );
+        assert!(
+            text.contains("[REDACTED]"),
+            "cookiecloud error not redacted: {text}"
+        );
+    }
+}

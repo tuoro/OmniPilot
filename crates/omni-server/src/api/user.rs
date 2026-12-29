@@ -220,7 +220,7 @@ fn parse_user_id_path(path: Result<Path<String>, PathRejection>) -> Result<i64, 
         .ok_or_else(|| field_error("path", "id", "用户 ID 必须为正整数"))
 }
 
-fn validate_name(name: &str) -> Result<&str, ApiError> {
+pub(crate) fn validate_name(name: &str) -> Result<&str, ApiError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.chars().count() > MAX_USERNAME_CHARS {
         return Err(field_error(

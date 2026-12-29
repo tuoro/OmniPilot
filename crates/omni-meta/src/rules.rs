@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 
 /// Maximum number of compiled rule sets kept in the process-wide cache.
 const CACHE_CAPACITY: usize = 32;
@@ -20,6 +20,10 @@ const CACHE_CAPACITY: usize = 32;
 const MAX_RULES: usize = 128;
 /// Maximum accepted raw length (bytes) of a single custom rule line.
 const MAX_RULE_BYTES: usize = 512;
+/// Maximum total accepted raw length (bytes) across one custom rule batch.
+const MAX_TOTAL_RULE_BYTES: usize = 16 * 1024;
+/// Compact regex compiled-size budget per custom pattern (NFA + lazy DFA).
+const REGEX_SIZE_LIMIT: usize = 64 * 1024;
 /// Maximum number of matches applied for one rule in one `apply` call.
 const MAX_MATCHES_PER_RULE: usize = 256;
 /// Maximum number of matches applied across all rules in one `apply` call.
@@ -95,12 +99,72 @@ impl CustomWordRules {
     /// Invalid regular expressions or offset expressions are skipped safely.
     #[must_use]
     pub fn compile(words: &[String]) -> Self {
-        let rules = words
-            .iter()
-            .filter_map(|word| compile_rule(word))
-            .take(MAX_RULES)
-            .collect::<Vec<_>>();
+        let mut rules = Vec::new();
+        let mut total_bytes = 0_usize;
+        for word in words {
+            if rules.len() >= MAX_RULES {
+                break;
+            }
+            let trimmed = word.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.eq_ignore_ascii_case("@global")
+            {
+                continue;
+            }
+            let next_total = total_bytes.saturating_add(word.len());
+            if next_total > MAX_TOTAL_RULE_BYTES {
+                break;
+            }
+            if let Some(rule) = compile_rule(word) {
+                total_bytes = next_total;
+                rules.push(rule);
+            }
+        }
         Self { rules }
+    }
+
+    /// 严格编译：任一条规则语法无效、过于复杂或超出批量预算时返回清晰错误。
+    ///
+    /// 与 [`Self::compile`] 的差异是后者对非法规则静默跳过；服务端入口使用本方法
+    /// 以便把爆炸 NFA / 超限批次映射为 422 校验错误。
+    pub fn try_compile(words: &[String]) -> Result<Self, String> {
+        let mut rules = Vec::new();
+        let mut total_bytes = 0_usize;
+        for (index, word) in words.iter().enumerate() {
+            let trimmed = word.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.eq_ignore_ascii_case("@global")
+            {
+                continue;
+            }
+            if trimmed.len() > MAX_RULE_BYTES {
+                return Err(format!(
+                    "第 {} 条自定义规则超过 {} 字节上限",
+                    index + 1,
+                    MAX_RULE_BYTES
+                ));
+            }
+            if rules.len() >= MAX_RULES {
+                return Err(format!("自定义规则数量超过上限 {MAX_RULES} 条"));
+            }
+            let next_total = total_bytes.saturating_add(word.len());
+            if next_total > MAX_TOTAL_RULE_BYTES {
+                return Err(format!(
+                    "自定义规则总长度超过上限 {MAX_TOTAL_RULE_BYTES} 字节"
+                ));
+            }
+            let Some(rule) = compile_rule(word) else {
+                return Err(format!(
+                    "第 {} 条自定义规则语法无效或正则过于复杂",
+                    index + 1
+                ));
+            };
+            total_bytes = next_total;
+            rules.push(rule);
+        }
+        Ok(Self { rules })
     }
 
     /// Compile a rule set through a small process-wide LRU cache (32 entries).
@@ -617,11 +681,22 @@ fn compile_rule(raw: &str) -> Option<Rule> {
     })
 }
 
+fn compile_bounded_regex(pattern: &str) -> Option<Regex> {
+    if pattern.is_empty() || pattern.len() > MAX_RULE_BYTES {
+        return None;
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
+}
+
 fn compile_pattern(pattern: &str) -> Option<Regex> {
     if pattern.is_empty() {
         return None;
     }
-    let regex = Regex::new(pattern).ok()?;
+    let regex = compile_bounded_regex(pattern)?;
     // Empty-match patterns (e.g. `x*`, `.*`) would explode output on every
     // position and are rejected as unsafe custom words.
     if regex.is_match("") {
@@ -646,8 +721,8 @@ fn compile_offset(
     if front_norm.is_empty() || back_norm.is_empty() {
         return (None, None, None, None);
     }
-    let front = Regex::new(&front_norm).ok();
-    let back = Regex::new(&back_norm).ok();
+    let front = compile_bounded_regex(&front_norm);
+    let back = compile_bounded_regex(&back_norm);
     // Inline flags such as `(?i)` are only valid at the start of a pattern;
     // lift them out of the front locator when building the combined span.
     let (flags, front_body) = match front_norm.strip_prefix("(?i)") {
@@ -655,7 +730,7 @@ fn compile_offset(
         None => ("", front_norm.clone()),
     };
     let span_pattern = format!("{flags}(?:{front_body})(?P<mid>.*?)(?:{back_norm})");
-    let span = Regex::new(&span_pattern).ok();
+    let span = compile_bounded_regex(&span_pattern);
     if front.is_none() || back.is_none() || span.is_none() {
         return (None, None, None, None);
     }

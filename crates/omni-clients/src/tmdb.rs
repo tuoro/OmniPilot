@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use omni_core::MediaType;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::circuit::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
@@ -115,6 +116,16 @@ impl TmdbClient {
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.config.base_url
+    }
+
+    /// 当前凭据的不可逆域分隔指纹（16 hex），用于把 API key / bearer token 隔离进
+    /// L1/L2 与 in-flight 缓存键；绝不暴露明文。
+    #[must_use]
+    pub(crate) fn credential_fingerprint(&self) -> String {
+        credential_fingerprint(
+            self.config.api_key.as_deref().unwrap_or_default(),
+            self.config.bearer_token.as_deref().unwrap_or_default(),
+        )
     }
 
     /// 当前返回语言配置。
@@ -256,7 +267,13 @@ impl TmdbClient {
         let secret_values: Vec<&str> = [api_key, bearer].into_iter().flatten().collect();
         let result = self
             .http
-            .get_json(ProviderKind::Tmdb, &url, &headers, self.config.timeout)
+            .get_json(
+                ProviderKind::Tmdb,
+                &url,
+                &headers,
+                self.config.timeout,
+                &secret_values,
+            )
             .await
             .map_err(|error| error.redact_secrets(&secret_values));
         match &result {
@@ -266,6 +283,23 @@ impl TmdbClient {
         }
         result
     }
+}
+
+/// 凭据指纹：`sha256("omnipilot:cred:v1:" + api_key + "\0" + bearer)[..8]` 的
+/// 16 位小写十六进制表示（域分隔，避免不同字段拼接歧义）。
+fn credential_fingerprint(api_key: &str, bearer: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"omnipilot:cred:v1:");
+    hasher.update(api_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(bearer.as_bytes());
+    let digest = hasher.finalize();
+    let mut tag = String::with_capacity(16);
+    for byte in &digest[..8] {
+        tag.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
+        tag.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    }
+    tag
 }
 
 fn parse_search_page(value: &Value, fixed_type: Option<MediaType>) -> SearchPage {

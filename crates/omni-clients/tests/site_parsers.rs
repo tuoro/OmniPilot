@@ -1833,8 +1833,8 @@ async fn indexer_redacts_site_secrets_from_error_messages() {
         "path secret leaked: {text}"
     );
     assert!(
-        !text.contains("KEYWORDSECRET42"),
-        "keyword secret leaked: {text}"
+        text.contains("KEYWORDSECRET42"),
+        "non-credential search keyword must not be registered as exact secret: {text}"
     );
 
     let mut feed_site = site(&server.base_url());

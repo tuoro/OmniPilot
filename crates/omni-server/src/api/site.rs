@@ -326,6 +326,7 @@ pub(crate) async fn patch_site(
         .await
         .map_err(map_site_storage_error)?
         .ok_or_else(|| ApiError::not_found("站点不存在"))?;
+    state.http.evict_site(updated.id);
     state
         .events
         .publish(Event::site_updated(updated.id, updated.domain.clone()));
@@ -354,6 +355,7 @@ pub(crate) async fn delete_site(
     if !removed {
         return Err(ApiError::not_found("站点不存在"));
     }
+    state.http.evict_site(site_id);
     state
         .events
         .publish(Event::site_deleted(existing.id, existing.domain));
@@ -393,6 +395,7 @@ pub(crate) async fn update_priorities(
         .await
         .map_err(ApiError::internal)?;
     for id in updated_ids {
+        state.http.evict_site(id);
         let domain = domains.get(&id).cloned().unwrap_or_default();
         state.events.publish(Event::site_updated(id, domain));
     }
@@ -432,6 +435,7 @@ pub(crate) async fn set_cookie(
     if !updated {
         return Err(ApiError::not_found("站点不存在"));
     }
+    state.http.evict_site(site_id);
     if let Some(site) = state
         .sites
         .get_by_id(site_id)

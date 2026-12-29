@@ -28,7 +28,7 @@ use crate::api::validation::{
 };
 use crate::auth::{AuthUser, ResourceAuth};
 use crate::error::ApiError;
-use crate::state::AppState;
+use crate::state::{AppState, SseUserSlotGuard};
 
 const MAX_KEYWORD_BYTES: usize = 512;
 const MAX_AREA_BYTES: usize = 32;
@@ -375,6 +375,7 @@ pub(crate) async fn stream_title(
     let search_query = build_title_stream_query(&params, auth.user.id)?;
     let started = tokio::time::Instant::now();
     let permit = acquire_sse_permit(&state)?;
+    let user_slot = SseUserSlotGuard::acquire(&state, auth.user.id)?;
     let timeout_ms = state.sse_absolute_timeout_ms.load(Ordering::SeqCst);
     let deadline = started + Duration::from_millis(timeout_ms.max(1));
     let search_stream =
@@ -388,6 +389,7 @@ pub(crate) async fn stream_title(
     Ok(sse_response_with_timeout(
         search_stream,
         permit,
+        user_slot,
         deadline,
         state.events.clone(),
     ))
@@ -405,6 +407,7 @@ pub(crate) async fn stream_media(
     let search_query = build_media_stream_query(&source, &id, &params, auth.user.id)?;
     let started = tokio::time::Instant::now();
     let permit = acquire_sse_permit(&state)?;
+    let user_slot = SseUserSlotGuard::acquire(&state, auth.user.id)?;
     let timeout_ms = state.sse_absolute_timeout_ms.load(Ordering::SeqCst);
     let deadline = started + Duration::from_millis(timeout_ms.max(1));
     let search_stream =
@@ -418,6 +421,7 @@ pub(crate) async fn stream_media(
     Ok(sse_response_with_timeout(
         search_stream,
         permit,
+        user_slot,
         deadline,
         state.events.clone(),
     ))
@@ -518,6 +522,7 @@ async fn send_sse_non_terminal(
 fn sse_response_with_timeout(
     mut search_stream: SearchStream,
     permit: OwnedSemaphorePermit,
+    user_slot: SseUserSlotGuard,
     deadline: tokio::time::Instant,
     events: EventBus,
 ) -> Response {
@@ -525,6 +530,7 @@ fn sse_response_with_timeout(
     let event_slots = Arc::new(Semaphore::new(SSE_NON_TERMINAL_SLOTS));
     tokio::spawn(async move {
         let _permit = permit;
+        let _user_slot = user_slot;
         loop {
             let slot = tokio::select! {
                 biased;

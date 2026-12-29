@@ -631,6 +631,42 @@ fn push_path_secret(secrets: &mut Vec<String>, raw_segment: &str) {
     }
 }
 
+/// 明显非凭据的 query 参数名：即使值较长也不登记为精确 secret。
+const NON_SECRET_QUERY_KEYS: [&str; 12] = [
+    "page", "search", "q", "keyword", "cat", "sort", "order", "type", "limit", "offset", "start",
+    "count",
+];
+
+/// 敏感 query 参数名标记：非空且长度 ≥ 4 的值继续严格登记。
+const SENSITIVE_QUERY_KEY_MARKERS: [&str; 11] = [
+    "passkey", "apikey", "api_key", "token", "key", "secret", "auth", "sign", "cookie", "session",
+    "uid",
+];
+
+/// 仅把真正像凭据的 query 参数值登记为精确 secret：
+/// * 明显非凭据参数名直接跳过；
+/// * 敏感参数名：值长度 ≥ 4 字节即登记（包括数字型 uid 等）；
+/// * 其它参数名：仅登记长度 ≥ 8 字节且非纯数字的值。
+fn register_query_secret(secrets: &mut Vec<String>, key: &str, value: &str) {
+    let key_lower = key.trim().to_ascii_lowercase();
+    let value = value.trim();
+    if value.is_empty() || NON_SECRET_QUERY_KEYS.contains(&key_lower.as_str()) {
+        return;
+    }
+    let sensitive = SENSITIVE_QUERY_KEY_MARKERS
+        .iter()
+        .any(|marker| key_lower.contains(marker));
+    if sensitive {
+        if value.len() >= 4 {
+            push_secret(secrets, value);
+        }
+        return;
+    }
+    if value.len() >= 8 && !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        push_secret(secrets, value);
+    }
+}
+
 /// 从 URL/模板字符串中提取全部非空 query 参数值与疑似密钥的路径段。
 fn collect_url_secrets(raw: &str, secrets: &mut Vec<String>) {
     let trimmed = raw.trim();
@@ -639,8 +675,8 @@ fn collect_url_secrets(raw: &str, secrets: &mut Vec<String>) {
     }
     if let Some((_, rest)) = trimmed.split_once('?') {
         let query = rest.split('#').next().unwrap_or(rest);
-        for (_, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            push_secret(secrets, &value);
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            register_query_secret(secrets, &key, &value);
         }
     }
     let path_part = match trimmed.find("://") {
@@ -733,6 +769,31 @@ fn sniff_page_kind(content_type: Option<&str>, body: &[u8]) -> PageKind {
     PageKind::Html
 }
 
+/// 拒绝把 `.` / `..`、路径分隔符或编码分隔符放进 `search_path` 的路径段占位符，
+/// 防止 URL 规范化后越出模板声明的路径前缀。
+fn validate_path_placeholder(template: &str, name: &str, value: &str) -> Result<(), ClientError> {
+    let path_part = template.split(['?', '#']).next().unwrap_or(template);
+    let placeholder = format!("{{{name}}}");
+    if !path_part.contains(&placeholder) {
+        return Ok(());
+    }
+    let trimmed = value.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    let escapes = trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || lowered.contains("%2f")
+        || lowered.contains("%5c")
+        || lowered.contains("%2e");
+    if escapes {
+        return Err(ClientError::Config(format!(
+            "site search path placeholder {{{name}}} must not escape its path segment"
+        )));
+    }
+    Ok(())
+}
+
 fn build_page_url(
     site: &SiteRecord,
     kind: PageKind,
@@ -754,9 +815,14 @@ fn build_page_url(
         .filter(|param| !param.is_empty())
         .unwrap_or("page");
     let keyword = keyword.unwrap_or_default().trim();
+    let cat_value = cat.unwrap_or_default().trim();
+    let mtype_value = mtype.unwrap_or_default().trim();
+    validate_path_placeholder(&template, "keyword", keyword)?;
+    validate_path_placeholder(&template, "cat", cat_value)?;
+    validate_path_placeholder(&template, "mtype", mtype_value)?;
     let keyword_encoded = percent_encode(keyword);
-    let cat_encoded = percent_encode(cat.unwrap_or_default().trim());
-    let mtype_encoded = percent_encode(mtype.unwrap_or_default().trim());
+    let cat_encoded = percent_encode(cat_value);
+    let mtype_encoded = percent_encode(mtype_value);
     let has_page_placeholder = template.contains("{page}");
     let mut text = template
         .replace("{keyword}", &keyword_encoded)
@@ -2683,47 +2749,88 @@ fn tag_attribute_value<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
 }
 
 /// 原始 HTML 中是否存在带 `page=` 的 href（默认分页选择器的轻量等价判断）。
+///
+/// 单遍 O(n) 扫描：按标签与属性值边界推进游标，解析完一个属性值后直接跳到值结束
+/// 位置，既避免恶意重复 `href=` 导致的 O(n²) 回退，也不会把其它属性值内部的
+/// `href=` 文本误判为真实属性。
 fn raw_has_page_href(html: &str) -> bool {
     let bytes = html.as_bytes();
-    let mut cursor = 0usize;
-    while cursor + 4 <= bytes.len() {
-        if bytes[cursor..cursor + 4].eq_ignore_ascii_case(b"href") {
-            let after = cursor + 4;
-            if bytes.get(after) == Some(&b'=') {
-                let mut index = after + 1;
-                while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+    let len = bytes.len();
+    let mut cursor = 0_usize;
+    while cursor < len {
+        if bytes[cursor] != b'<' {
+            cursor += 1;
+            continue;
+        }
+        let mut index = cursor + 1;
+        while index < len
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'>' | b'/')
+        {
+            index += 1;
+        }
+        while index < len {
+            while index < len && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            if index >= len || bytes[index] == b'>' {
+                break;
+            }
+            if bytes[index] == b'/' {
+                index += 1;
+                continue;
+            }
+            let name_start = index;
+            while index < len
+                && !bytes[index].is_ascii_whitespace()
+                && !matches!(bytes[index], b'=' | b'>' | b'/')
+            {
+                index += 1;
+            }
+            let name_end = index;
+            while index < len && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            if bytes.get(index) != Some(&b'=') {
+                if name_end == name_start {
                     index += 1;
                 }
-                let value = match bytes.get(index) {
-                    Some(b'"') | Some(b'\'') => {
-                        let quote = bytes[index];
-                        index += 1;
-                        let value_start = index;
-                        while index < bytes.len() && bytes[index] != quote {
-                            index += 1;
-                        }
-                        &bytes[value_start..index]
+                continue;
+            }
+            index += 1;
+            while index < len && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            let (value_start, value_end, after) = match bytes.get(index).copied() {
+                Some(quote @ (b'"' | b'\'')) => {
+                    let start = index + 1;
+                    let mut end = start;
+                    while end < len && bytes[end] != quote {
+                        end += 1;
                     }
-                    _ => {
-                        let value_start = index;
-                        while index < bytes.len()
-                            && !bytes[index].is_ascii_whitespace()
-                            && bytes[index] != b'>'
-                        {
-                            index += 1;
-                        }
-                        &bytes[value_start..index]
+                    let after = if end < len { end + 1 } else { end };
+                    (start, end, after)
+                }
+                _ => {
+                    let start = index;
+                    let mut end = start;
+                    while end < len && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
+                        end += 1;
                     }
-                };
-                if value
+                    (start, end, end)
+                }
+            };
+            if name_end - name_start == 4
+                && bytes[name_start..name_end].eq_ignore_ascii_case(b"href")
+                && bytes[value_start..value_end]
                     .windows(5)
                     .any(|window| window.eq_ignore_ascii_case(b"page="))
-                {
-                    return true;
-                }
+            {
+                return true;
             }
+            index = after;
         }
-        cursor += 1;
+        cursor = index.saturating_add(1);
     }
     false
 }
@@ -4703,5 +4810,132 @@ mod tests {
     fn html_prescan_allows_textarea_pseudo_attributes() {
         let html = format!("<textarea>{}</textarea>", pseudo_attributes(99));
         prescan_html(&html).expect("textarea RCDATA must not count pseudo tags");
+    }
+    #[test]
+    fn raw_has_page_href_is_linear_on_malicious_href_repeats() {
+        let mut html = String::from(
+            r#"<!DOCTYPE html><html><body><table class="torrents" id="torrenttable"><thead><tr class="colhead"><th>Type</th><th>Name</th><th>Size</th></tr></thead><tbody><tr class="colhead"><td>Type</td><td>Name</td><td>Size</td><td>S</td><td>L</td><td>C</td><td>Time</td></tr><tr><td class="rowfollow"><input type="checkbox" name="id[]" value="42"/></td><td class="rowfollow"><a href="?cat=401">Movies</a></td><td class="rowfollow"><a href="details.php?id=42&amp;hit=1" title="Big Movie 2024 1080p">Big Movie 2024 1080p</a></td><td class="rowfollow"><a href="download.php?id=42">Download</a></td></tr></tbody></table><div title=""#,
+        );
+        while html.len() < 1024 * 1024 {
+            html.push_str("href=href=");
+        }
+        html.push_str("\"></div></body></html>");
+        let started = std::time::Instant::now();
+        let page = parse_nexusphp_html(
+            &html,
+            &Url::parse("https://tracker.test/").expect("base url parses"),
+            None,
+        )
+        .expect("malicious html still parses");
+        let elapsed = started.elapsed();
+        assert_eq!(page.items.len(), 1, "valid torrent row must survive filler");
+        assert!(
+            !page.can_continue,
+            "href= inside another attribute value is not pagination"
+        );
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_millis(1_000)
+        } else {
+            std::time::Duration::from_millis(50)
+        };
+        assert!(
+            elapsed < limit,
+            "raw href prescan took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn raw_has_page_href_ignores_href_inside_other_attribute_values() {
+        assert!(raw_has_page_href("<a href=\"?page=2\">next</a>"));
+        assert!(raw_has_page_href("<a href = '?page=3&x=1'>next</a>"));
+        assert!(!raw_has_page_href(
+            "<a title=\"href=?page=2\">not a link</a>"
+        ));
+        assert!(!raw_has_page_href("<a data-href=\"?page=2\">not href</a>"));
+    }
+
+    fn build_with_keyword(
+        site_url: &str,
+        search_path: &str,
+        keyword: &str,
+    ) -> Result<Url, ClientError> {
+        let note = json!({ "search_path": search_path });
+        build_page_url(
+            &site(site_url, Some(note.clone())),
+            PageKind::Html,
+            Some(keyword),
+            None,
+            None,
+            1,
+            Some(&note),
+        )
+    }
+
+    #[test]
+    fn path_placeholders_reject_dot_segments_and_separators() {
+        let template = "/search/{keyword}/list?page={page}";
+        for keyword in [
+            ".", "..", "foo/bar", "foo\\bar", "..%2fetc", "%2e%2e", "a%5cb",
+        ] {
+            let error = build_with_keyword("https://tracker.test", template, keyword)
+                .expect_err("path placeholder traversal must be rejected");
+            assert!(
+                matches!(error, ClientError::Config(_)),
+                "unexpected error for {keyword}: {error:?}"
+            );
+        }
+        // 查询串里的同名占位符不受路径段限制。
+        let query_only = build_with_keyword(
+            "https://tracker.test",
+            "/torrents.php?search={keyword}&page={page}",
+            "..",
+        )
+        .expect("query placeholder may contain dots");
+        assert!(query_only.as_str().contains("search=.."));
+        let note = json!({ "search_path": "/search/{cat}/list?page={page}" });
+        let error = build_page_url(
+            &site("https://tracker.test", Some(note.clone())),
+            PageKind::Html,
+            None,
+            None,
+            Some(".."),
+            1,
+            Some(&note),
+        )
+        .expect_err("cat path placeholder traversal must be rejected");
+        assert!(matches!(error, ClientError::Config(_)));
+    }
+
+    #[test]
+    fn query_secret_collection_skips_non_credential_fields_and_short_values() {
+        let mut secrets = Vec::new();
+        collect_url_secrets(
+            "https://tracker.test/torrents.php?search=a&page=1&sort=desc&limit=100",
+            &mut secrets,
+        );
+        assert!(
+            secrets.is_empty(),
+            "non-credential values registered: {secrets:?}"
+        );
+
+        let mut secrets = Vec::new();
+        collect_url_secrets(
+            "https://tracker.test/torrents.php?search=a&page=1&passkey=LONGPASSKEY42&uid=12345",
+            &mut secrets,
+        );
+        assert!(secrets.iter().any(|value| value == "LONGPASSKEY42"));
+        assert!(secrets.iter().any(|value| value == "12345"));
+        assert!(!secrets.iter().any(|value| value == "a"));
+        assert!(!secrets.iter().any(|value| value == "1"));
+
+        let mut secrets = Vec::new();
+        collect_url_secrets(
+            "https://tracker.test/torrents.php?token=abc&api_key=123",
+            &mut secrets,
+        );
+        assert!(
+            secrets.is_empty(),
+            "too-short sensitive values registered: {secrets:?}"
+        );
     }
 }

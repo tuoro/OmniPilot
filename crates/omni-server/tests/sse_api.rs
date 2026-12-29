@@ -639,3 +639,109 @@ async fn saturated_sse_media_stream_is_429_without_tmdb_requests() {
     drop(held);
     assert_eq!(app.state.sse_semaphore.available_permits(), 16);
 }
+
+#[tokio::test]
+async fn sse_per_user_quota_limits_one_user_without_blocking_others() {
+    let mock = MockState::default();
+    let site_addr = spawn_router(site_router(mock.clone())).await;
+    let app = TestApp::new("sse-user-quota").await;
+    let (admin, _) = app.bootstrap_admin("sse-user-quota").await;
+    create_site(
+        &app,
+        &admin,
+        site_addr,
+        "MockSlowQuota",
+        "mock-slow-quota.example",
+        "/api/slow?search={keyword}&page={page}",
+    )
+    .await;
+    app.state
+        .sse_absolute_timeout_ms
+        .store(5_000, Ordering::SeqCst);
+
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/users",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "normal-user",
+                "password": "UserPass123!"
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let normal = app.login("normal-user", "UserPass123!").await;
+
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let response = app
+            .app
+            .clone()
+            .oneshot(app.build_request(
+                Method::GET,
+                "/api/v1/search/title/stream?keyword=Fight",
+                Auth::Cookie(&normal.cookie),
+                None,
+            ))
+            .await
+            .expect("router responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    let limited = app
+        .request(
+            Method::GET,
+            "/api/v1/search/title/stream?keyword=Fight",
+            Auth::Cookie(&normal.cookie),
+            None,
+        )
+        .await;
+    assert_eq!(
+        limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        limited.text()
+    );
+    assert_eq!(limited.json()["code"], "rate_limited");
+
+    let other = app
+        .app
+        .clone()
+        .oneshot(app.build_request(
+            Method::GET,
+            "/api/v1/search/title/stream?keyword=Fight",
+            Auth::Cookie(&admin.cookie),
+            None,
+        ))
+        .await
+        .expect("router responds");
+    assert_eq!(
+        other.status(),
+        StatusCode::OK,
+        "another user must still be able to stream"
+    );
+    drop(other);
+    drop(held);
+    wait_until("per-user sse slots release", || {
+        app.state.sse_semaphore.available_permits() == 16
+    })
+    .await;
+    let again = app
+        .app
+        .clone()
+        .oneshot(app.build_request(
+            Method::GET,
+            "/api/v1/search/title/stream?keyword=Fight",
+            Auth::Cookie(&normal.cookie),
+            None,
+        ))
+        .await
+        .expect("router responds");
+    assert_eq!(again.status(), StatusCode::OK);
+    drop(again);
+    wait_until("sse slots release after cleanup", || {
+        app.state.sse_semaphore.available_permits() == 16
+    })
+    .await;
+}

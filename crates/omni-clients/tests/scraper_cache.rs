@@ -525,3 +525,145 @@ async fn douban_detail_is_cached_with_type_hint_in_key() {
     assert_eq!(server.request_count(), 2);
     assert_eq!(server.paths(), ["/tv/12345", "/movie/12345"]);
 }
+
+#[tokio::test]
+async fn tmdb_credential_rotation_isolates_l1_l2_and_inflight_cache_keys() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/search/multi" => {
+            let key = request.query_param("api_key").unwrap_or_default();
+            let (id, title) = if key == "key-a" {
+                (1, "Key A Movie")
+            } else {
+                (2, "Key B Movie")
+            };
+            MockResponse::json(
+                200,
+                json!({
+                    "page": 1,
+                    "total_pages": 1,
+                    "total_results": 1,
+                    "results": [{
+                        "media_type": "movie",
+                        "id": id,
+                        "title": title,
+                        "original_title": title,
+                        "release_date": "2024-01-01"
+                    }]
+                }),
+            )
+        }
+        _ => MockResponse::text(404, "unexpected path"),
+    })
+    .await;
+    let (repo, _dir) = test_repo("cred-rotation").await;
+    let config = |key: &str| ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: server.base_url(),
+            api_key: Some(key.to_owned()),
+            ..TmdbConfig::default()
+        }),
+        douban: DoubanConfig {
+            enabled: false,
+            ..DoubanConfig::default()
+        },
+        cache_ttl: Duration::from_secs(60),
+        l2_max_entries: 64,
+        ..ScraperConfig::default()
+    };
+    let scraper = MediaScraper::new(config("key-a"), repo.clone()).expect("scraper builds");
+    let first = scraper
+        .search("Dune", None, 1, 8)
+        .await
+        .expect("first search succeeds");
+    assert_eq!(first.results[0].title, "Key A Movie");
+    assert_eq!(server.request_count(), 1);
+
+    scraper.update_config(config("key-b"));
+    let second = scraper
+        .search("Dune", None, 1, 8)
+        .await
+        .expect("search after rotation succeeds");
+    assert_eq!(
+        second.results[0].title, "Key B Movie",
+        "rotated credential must hit upstream and return key-B data"
+    );
+    assert_eq!(
+        server.request_count(),
+        2,
+        "old key-A L2 entry must not be reused for key-B"
+    );
+    drop(scraper);
+
+    let restarted = MediaScraper::new(config("key-b"), repo).expect("scraper rebuilds");
+    let cached = restarted
+        .search("Dune", None, 1, 8)
+        .await
+        .expect("key-B L2 hit succeeds");
+    assert_eq!(cached.results[0].title, "Key B Movie");
+    assert_eq!(
+        server.request_count(),
+        2,
+        "key-B L2 entry should be reusable after restart"
+    );
+}
+
+#[tokio::test]
+async fn douban_movie_and_tv_searches_do_not_share_cache() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/search/movie" => MockResponse::json(
+            200,
+            json!({
+                "subjects": [
+                    {"id": "100", "title": "三体", "type": "movie", "year": "2023"},
+                    {"id": "200", "title": "三体", "type": "tv", "year": "2023"}
+                ]
+            }),
+        ),
+        _ => MockResponse::text(404, "unexpected path"),
+    })
+    .await;
+    let (repo, _dir) = test_repo("douban-kind").await;
+    let scraper = MediaScraper::new(
+        ScraperConfig {
+            tmdb: None,
+            douban: DoubanConfig {
+                enabled: true,
+                base_url: server.base_url(),
+                ..DoubanConfig::default()
+            },
+            cache_ttl: Duration::from_secs(60),
+            l2_max_entries: 64,
+            ..ScraperConfig::default()
+        },
+        repo,
+    )
+    .expect("scraper builds");
+    let movie = scraper
+        .search("三体", Some("movie"), 1, 8)
+        .await
+        .expect("movie search succeeds");
+    assert!(!movie.results.is_empty());
+    assert!(
+        movie
+            .results
+            .iter()
+            .all(|result| result.media_type == MediaType::Movie),
+        "movie search must not return tv results"
+    );
+    let tv = scraper
+        .search("三体", Some("tv"), 1, 8)
+        .await
+        .expect("tv search succeeds");
+    assert!(!tv.results.is_empty());
+    assert!(
+        tv.results
+            .iter()
+            .all(|result| result.media_type == MediaType::Tv),
+        "tv search must not return movie results"
+    );
+    assert_eq!(
+        server.request_count(),
+        2,
+        "douban movie and tv searches must use independent cache keys"
+    );
+}

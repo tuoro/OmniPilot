@@ -16,7 +16,7 @@ use crate::redact::sanitize_for_log;
 use crate::singleflight::{SingleFlight, SingleFlightError};
 use crate::tmdb::{TmdbClient, TmdbConfig};
 
-const CACHE_KEY_VERSION: &str = "v2";
+const CACHE_KEY_VERSION: &str = "v3";
 const SOURCE_TMDB: &str = "tmdb";
 const SOURCE_DOUBAN: &str = "douban";
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -403,8 +403,9 @@ impl MediaScraper {
                 SearchKind::Tv => "search_tv",
             };
             let key = format!(
-                "{CACHE_KEY_VERSION}:{SOURCE_TMDB}:{op}:sources={sources_token}:lang={}:q={title}:page={page}:base={:016x}",
+                "{CACHE_KEY_VERSION}:{SOURCE_TMDB}:{op}:sources={sources_token}:lang={}:cred={}:q={title}:page={page}:base={:016x}",
                 client.language().trim(),
+                client.credential_fingerprint(),
                 fingerprint(client.base_url())
             );
             let query = title.to_owned();
@@ -420,6 +421,7 @@ impl MediaScraper {
                 .await;
             match result {
                 Ok(mut found) => {
+                    filter_search_kind(&mut found.results, kind);
                     found.results.truncate(count as usize);
                     if !found.results.is_empty() {
                         return Ok(found);
@@ -433,7 +435,8 @@ impl MediaScraper {
         if let Some(client) = douban {
             let start = page.saturating_sub(1).saturating_mul(count);
             let key = format!(
-                "{CACHE_KEY_VERSION}:{SOURCE_DOUBAN}:search_movie:sources={sources_token}:q={title}:page={page}:count={count}:base={:016x}",
+                "{CACHE_KEY_VERSION}:{SOURCE_DOUBAN}:search:kind={}:sources={sources_token}:q={title}:page={page}:count={count}:base={:016x}",
+                kind.cache_token(),
                 fingerprint(client.base_url())
             );
             let query = title.to_owned();
@@ -444,6 +447,7 @@ impl MediaScraper {
                 .await;
             match result {
                 Ok(mut found) => {
+                    filter_search_kind(&mut found.results, kind);
                     found.results.truncate(count as usize);
                     if !found.results.is_empty() {
                         return Ok(found);
@@ -522,8 +526,9 @@ impl MediaScraper {
             return Err(ClientError::NoProvider);
         };
         let key = format!(
-            "{CACHE_KEY_VERSION}:{SOURCE_TMDB}:tv_season_detail:lang={}:id={tmdb_id}:season={season}:base={:016x}",
+            "{CACHE_KEY_VERSION}:{SOURCE_TMDB}:tv_season_detail:lang={}:cred={}:id={tmdb_id}:season={season}:base={:016x}",
             client.language().trim(),
+            client.credential_fingerprint(),
             fingerprint(client.base_url())
         );
         let loader_client = client.clone();
@@ -609,6 +614,7 @@ impl MediaScraper {
             return Err(ClientError::NoProvider);
         }
         let type_hint = meta_type_hint(meta);
+        let kind = SearchKind::from_hint(type_hint);
         let sources_token = sources.cache_token();
         let source = meta
             .media_source
@@ -646,7 +652,7 @@ impl MediaScraper {
             .search_with_sources(&query, type_hint, 1, RECOGNIZE_SEARCH_COUNT, sources)
             .await
         {
-            Ok(page) => Ok(select_best_match(page.results, meta)),
+            Ok(page) => Ok(select_best_match(page.results, meta, kind)),
             Err(_) => Ok(None),
         }
     }
@@ -738,8 +744,9 @@ impl MediaScraper {
     ) -> Result<MediaInfo, ClientError> {
         let op = if tv { "tv_detail" } else { "movie_detail" };
         let key = format!(
-            "{CACHE_KEY_VERSION}:{SOURCE_TMDB}:{op}:sources={sources_token}:lang={}:id={tmdb_id}:base={:016x}",
+            "{CACHE_KEY_VERSION}:{SOURCE_TMDB}:{op}:sources={sources_token}:lang={}:cred={}:id={tmdb_id}:base={:016x}",
             client.language().trim(),
+            client.credential_fingerprint(),
             fingerprint(client.base_url())
         );
         let loader_client = client.clone();
@@ -940,6 +947,24 @@ impl SearchKind {
             _ => Self::Any,
         }
     }
+
+    /// 缓存键中的媒体类型标记（避免 movie / tv 搜索结果串缓存）。
+    fn cache_token(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Movie => "movie",
+            Self::Tv => "tv",
+        }
+    }
+
+    /// 请求的媒体类型过滤条件；`Any` 不过滤。
+    fn media_type(self) -> Option<MediaType> {
+        match self {
+            Self::Any => None,
+            Self::Movie => Some(MediaType::Movie),
+            Self::Tv => Some(MediaType::Tv),
+        }
+    }
 }
 
 fn unix_now_seconds() -> i64 {
@@ -958,6 +983,14 @@ fn fingerprint(text: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+fn filter_search_kind(results: &mut Vec<MediaInfo>, kind: SearchKind) {
+    match kind {
+        SearchKind::Movie => results.retain(|info| info.media_type == MediaType::Movie),
+        SearchKind::Tv => results.retain(|info| info.media_type == MediaType::Tv),
+        SearchKind::Any => {}
+    }
 }
 
 fn meta_type_hint(meta: &omni_meta::MetaInfo) -> Option<&'static str> {
@@ -983,7 +1016,14 @@ fn recognition_query(meta: &omni_meta::MetaInfo) -> String {
         .to_owned()
 }
 
-fn select_best_match(results: Vec<MediaInfo>, meta: &omni_meta::MetaInfo) -> Option<MediaInfo> {
+fn select_best_match(
+    mut results: Vec<MediaInfo>,
+    meta: &omni_meta::MetaInfo,
+    kind: SearchKind,
+) -> Option<MediaInfo> {
+    if let Some(expected) = kind.media_type() {
+        results.retain(|info| info.media_type == expected);
+    }
     let year = meta.year.trim();
     let names: Vec<&str> = [
         meta.name.as_str(),

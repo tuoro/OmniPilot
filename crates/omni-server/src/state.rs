@@ -23,7 +23,7 @@ pub(crate) const MAX_CONCURRENT_SSE_STREAMS: usize = 16;
 /// 单个用户允许同时持有的 SSE 流数量上限。
 pub(crate) const MAX_SSE_STREAMS_PER_USER: usize = 4;
 /// 自定义规则识别/编译阻塞任务的最大并发数（满载立即 429，不排队）。
-pub(crate) const MAX_RECOGNIZE_CONCURRENCY: usize = 8;
+pub(crate) const MAX_RECOGNIZE_CONCURRENCY: usize = 4;
 /// Argon2 许可等待队列上限（不含正在计算的 2 个许可）。
 const MAX_ARGON2_WAITERS: usize = 16;
 /// Argon2 许可等待超时。
@@ -131,7 +131,7 @@ pub struct AppState {
     pub(crate) argon2_semaphore: Arc<Semaphore>,
     /// 正在等待 Argon2 许可的有界等待者数量。
     pub(crate) argon2_waiters: Arc<AtomicUsize>,
-    /// 自定义规则编译/识别阻塞任务并发上限（8）。
+    /// 自定义规则编译/识别阻塞任务并发上限（4）。
     pub(crate) recognize_semaphore: Arc<Semaphore>,
     /// 每用户活跃 SSE 流计数（无活跃连接时条目即删除，天然有界）。
     pub(crate) sse_per_user: Arc<std::sync::Mutex<HashMap<i64, usize>>>,
@@ -177,6 +177,35 @@ pub(crate) async fn acquire_argon2_permit(
     acquire_bounded_semaphore(&state.argon2_semaphore, &state.argon2_waiters).await
 }
 
+/// 有界等待者计数守卫：构造时 CAS 递增，Drop 时归还；覆盖成功、超时、取消与 panic。
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn try_acquire(waiters: &'a AtomicUsize) -> Option<Self> {
+        let mut current = waiters.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_ARGON2_WAITERS {
+                return None;
+            }
+            match waiters.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self(waiters)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 async fn acquire_bounded_semaphore(
     semaphore: &Arc<Semaphore>,
     waiters: &Arc<AtomicUsize>,
@@ -184,14 +213,11 @@ async fn acquire_bounded_semaphore(
     if let Ok(permit) = semaphore.clone().try_acquire_owned() {
         return Ok(permit);
     }
-    let waiting = waiters.fetch_add(1, Ordering::SeqCst);
-    if waiting >= MAX_ARGON2_WAITERS {
-        waiters.fetch_sub(1, Ordering::SeqCst);
+    let Some(_waiter) = WaiterGuard::try_acquire(waiters) else {
         return Err(ApiError::rate_limited("服务器繁忙，请稍后再试", Some(1)));
-    }
+    };
     let result =
         tokio::time::timeout(ARGON2_ACQUIRE_TIMEOUT, semaphore.clone().acquire_owned()).await;
-    waiters.fetch_sub(1, Ordering::SeqCst);
     match result {
         Ok(Ok(permit)) => Ok(permit),
         _ => Err(ApiError::rate_limited("服务器繁忙，请稍后再试", Some(1))),
@@ -442,6 +468,67 @@ mod tests {
                 .expect("queued waiter acquires a permit");
             drop(permit);
         }
+        assert_eq!(waiters.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn aborted_argon2_waiters_return_all_permits_and_allow_new_requests() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use tokio::sync::Semaphore;
+
+        use super::{MAX_ARGON2_WAITERS, acquire_bounded_semaphore};
+
+        let semaphore = Arc::new(Semaphore::new(2));
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let held_one = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("first permit");
+        let held_two = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("second permit");
+        let mut tasks = Vec::new();
+        for _ in 0..MAX_ARGON2_WAITERS {
+            let semaphore = Arc::clone(&semaphore);
+            let waiters = Arc::clone(&waiters);
+            tasks.push(tokio::spawn(async move {
+                acquire_bounded_semaphore(&semaphore, &waiters).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            waiters.load(Ordering::SeqCst),
+            MAX_ARGON2_WAITERS,
+            "all queued waiters must be counted"
+        );
+
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        assert_eq!(
+            waiters.load(Ordering::SeqCst),
+            0,
+            "aborted waiters must return their counter via Drop"
+        );
+
+        drop(held_one);
+        drop(held_two);
+        let permit = tokio::time::timeout(
+            Duration::from_millis(200),
+            acquire_bounded_semaphore(&semaphore, &waiters),
+        )
+        .await
+        .expect("new request must not be blocked by leaked waiters")
+        .expect("new request acquires a released permit");
+        drop(permit);
         assert_eq!(waiters.load(Ordering::SeqCst), 0);
     }
 }

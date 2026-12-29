@@ -3,12 +3,15 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use common::{Auth, TestApp};
 use futures_util::future::join_all;
 use serde_json::json;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt as _;
 
 async fn me_status(app: &TestApp, auth: Auth<'_>) -> StatusCode {
@@ -405,4 +408,108 @@ async fn logout_with_invalid_bearer_still_revokes_valid_cookie() {
         me_status(&app, Auth::Bearer(&admin.access_token)).await,
         StatusCode::UNAUTHORIZED
     );
+}
+
+async fn open_login_request(addr: SocketAddr, username: String, password: &str) -> TcpStream {
+    let body = serde_json::to_vec(&json!({
+        "username": username,
+        "password": password
+    }))
+    .expect("login body serializes");
+    let mut request = format!(
+        "POST /api/v1/auth/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(&body);
+    let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
+    stream
+        .write_all(&request)
+        .await
+        .expect("write login request");
+    stream.flush().await.expect("flush login request");
+    stream
+}
+
+async fn read_login_status(mut stream: TcpStream) -> StatusCode {
+    let mut response = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk))
+            .await
+            .expect("login response arrives before timeout")
+            .expect("login response readable");
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..read]);
+        if response.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&response);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("response starts with HTTP status line");
+    StatusCode::from_u16(status).expect("valid status code")
+}
+
+#[tokio::test]
+async fn closed_login_connections_release_argon2_waiters_and_do_not_lock_out_new_logins() {
+    let app = TestApp::new("p0-argon2-disconnect").await;
+    let _ = app.bootstrap_admin("p0-argon2-disconnect").await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("tcp listener binds");
+    let addr = listener.local_addr().expect("listener local addr");
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.app
+                .clone()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+
+    // 18 个并发登录：2 个拿到 Argon2 permit，16 个进入有界等待队列；随后强制断开连接。
+    let mut pending = Vec::new();
+    for index in 0..18 {
+        pending.push(open_login_request(
+            addr,
+            format!("flood-{index}"),
+            "FloodPass123!",
+        ));
+    }
+    let streams = join_all(pending).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    drop(streams);
+    // 等待首批 2 个 Argon2 校验结束、permit 释放，同时让被取消的等待任务完成 drop。
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 再占满 2 个 Argon2 permit，使后续合法登录必须进入等待队列；若等待计数泄漏，
+    // 它会立即命中“服务器繁忙”429，而不是在 permit 释放后成功。
+    let mut holders = Vec::new();
+    for index in 0..2 {
+        holders.push(open_login_request(
+            addr,
+            format!("holder-{index}"),
+            "FloodPass123!",
+        ));
+    }
+    let holder_streams = join_all(holders).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let stream = open_login_request(addr, "admin".to_owned(), "AdminPass123!").await;
+    let status = read_login_status(stream).await;
+    drop(holder_streams);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "legal login must succeed after cancelled waiters released their slots"
+    );
+    server.abort();
 }

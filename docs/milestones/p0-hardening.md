@@ -12,7 +12,7 @@
 |---|---|---|
 | C-1 | `site_indexer::raw_has_page_href` 改为单遍、标签/属性感知的 O(n) 扫描：跳过属性值，不把其他属性值内的 `href=` 或 `data-href` 当作翻页链接 | 1 MiB 恶意重复 `href=` 解析线性耗时且不误判；属性值内伪 `href` 不触发翻页 |
 | C-2 | `redact_secrets_in_text` 改为单遍扫描（首字节过滤 + 不重复回扫）；`redact_exact_secrets` 忽略长度 < 4 的密钥；HTTP 错误消息先在 64 KiB UTF-8 前缀窗口内完成精确/通用脱敏，再截断到 256 字符 | 4 MiB 重复 `token=` 线性脱敏；跨 256 字符截断边界的 TMDB/CookieCloud 密钥不泄露；UTF-8 边界与数字串不误伤 |
-| C-3 | 规则正则使用 `RegexBuilder` 限制 `size_limit`/`dfa_size_limit`（64 KiB）；自定义词规则总字节预算 16 KiB；新增 `try_compile`；`/media/recognize` 与 `/media/recognize-path` 将编译与识别移入 `spawn_blocking`，自定义词编译失败返回 422，识别并发信号量上限 8（满则 429） | 指数回溯规则快速 422；超长自定义词总量拒绝；并发识别有界 |
+| C-3 | 规则正则使用 `RegexBuilder` 限制 `size_limit`/`dfa_size_limit`（64 KiB）；自定义词规则总字节预算 16 KiB；新增 `try_compile`；`/media/recognize` 与 `/media/recognize-path` 将编译与识别移入 `spawn_blocking`，自定义词编译失败返回 422，识别并发信号量上限 4（满则 429） | 指数回溯规则快速 422；超长自定义词总量拒绝；并发识别有界 |
 | m-2 | 季/集编号范围限制为 `MAX_SEASON=10_000`、`MAX_EPISODE=100_000`，范围展开使用饱和/受检运算，过滤越界结果，避免极端数字溢出或 panic | 极端季/集号与范围输入不 panic、不溢出 |
 | m-11/m-12 | 站点限流参数钳制（`limit_interval ≤ 86400`、`limit_count ≤ 3600`、`limit_seconds` 等），`Instant` 运算全部受检；限流预约改为 `RateReservation`，仅在真正发送站点请求前 `commit`，取消/失败时 Drop 退还时间戳与 `last_started` | 取消预约退还配额与最小间隔；极端限流参数不溢出 |
 | m-10 | 单用户 SSE 并发槽位上限 4（全局槽位仍为 16），超限返回 429；槽位随流结束/取消释放 | 单用户占满 4 路后第 5 路 429，另一用户仍可建立流；释放后恢复 |

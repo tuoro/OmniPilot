@@ -1,0 +1,190 @@
+//! OmniPilot HTTP 服务端（Route A：纯 REST + SSE）。
+//!
+//! 路由前缀默认 `/api/v1`，健康检查位于根路径 `/health/live` 与 `/health/ready`。
+//! 成功响应直接返回资源体；创建返回 `201 Created`；删除与无响应体写操作返回
+//! `204 No Content`；错误统一为 `{code,message,details?}` JSON（含 404/405 fallback）。
+
+mod api;
+mod auth;
+mod error;
+mod scraper_config;
+mod state;
+mod throttle;
+
+pub use auth::{AuthUser, ResourceAuth, Superuser};
+pub use error::{ApiError, ValidationIssue};
+pub use state::{
+    AppState, SecurityConfig, ServerError, get_setting_cached, init_state, invalidate_setting_cache,
+};
+
+use std::io::Write as _;
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::middleware;
+use axum::routing::{delete, get, post, put};
+use omni_core::AppConfig;
+use tokio::net::TcpListener;
+
+/// 使用已初始化的应用状态构造 Axum 路由。
+pub fn build_app(state: AppState) -> Router {
+    let prefix = state.security.api_prefix.clone();
+    let path = |suffix: &str| format!("{prefix}{suffix}");
+    Router::new()
+        // 健康探针（根路径）
+        .route("/health/live", get(api::health::live))
+        .route("/health/ready", get(api::health::ready))
+        // 认证
+        .route(
+            &path("/auth/initialization"),
+            get(api::login::get_initialization).post(api::login::post_initialization),
+        )
+        .route(&path("/auth/login"), post(api::login::login))
+        .route(&path("/auth/logout"), post(api::login::logout))
+        // 系统信息与设置
+        .route(&path("/system/info"), get(api::system::info))
+        .route(
+            &path("/system/settings/{key}"),
+            get(api::system::get_setting)
+                .put(api::system::put_setting)
+                .delete(api::system::delete_setting),
+        )
+        // 用户
+        .route(
+            &path("/users"),
+            get(api::user::list_users).post(api::user::create_user),
+        )
+        .route(&path("/users/me"), get(api::user::get_me))
+        .route(
+            &path("/users/{id}"),
+            get(api::user::get_user)
+                .patch(api::user::patch_user)
+                .delete(api::user::delete_user),
+        )
+        // 媒体识别、搜索、详情与 TMDB 季信息
+        .route(&path("/media/recognize"), get(api::media::recognize))
+        .route(
+            &path("/media/recognize-path"),
+            get(api::media::recognize_path),
+        )
+        .route(&path("/media/search"), get(api::media::search))
+        .route(&path("/media/tmdb/{id}/seasons"), get(api::tmdb::seasons))
+        .route(
+            &path("/media/tmdb/{id}/seasons/{season}"),
+            get(api::tmdb::season_detail),
+        )
+        .route(&path("/media/{source}/{id}"), get(api::media::detail))
+        // 站点
+        .route(
+            &path("/sites"),
+            get(api::site::list_sites).post(api::site::create_site),
+        )
+        .route(
+            &path("/sites/priorities"),
+            put(api::site::update_priorities),
+        )
+        .route(&path("/sites/statistics"), get(api::site::list_statistics))
+        .route(
+            &path("/sites/statistics/{domain}"),
+            get(api::site::get_statistics),
+        )
+        .route(
+            &path("/sites/cookiecloud/sync"),
+            post(api::site::cookiecloud_sync),
+        )
+        .route(
+            &path("/sites/{id}"),
+            get(api::site::get_site)
+                .patch(api::site::patch_site)
+                .delete(api::site::delete_site),
+        )
+        .route(&path("/sites/{id}/cookie"), put(api::site::set_cookie))
+        .route(&path("/sites/{id}/test"), post(api::site::test_site))
+        .route(
+            &path("/sites/{id}/resources"),
+            get(api::site::site_resources),
+        )
+        // 搜索
+        .route(&path("/search/title"), get(api::search::search_title))
+        .route(
+            &path("/search/title/stream"),
+            get(api::search::stream_title),
+        )
+        .route(
+            &path("/search/media/{source}/{id}"),
+            get(api::search::search_media),
+        )
+        .route(
+            &path("/search/media/{source}/{id}/stream"),
+            get(api::search::stream_media),
+        )
+        .route(&path("/search/last"), get(api::search::search_last))
+        .route(
+            &path("/search/last/context"),
+            get(api::search::search_last_context),
+        )
+        // 种子缓存
+        .route(
+            &path("/torrents/cache"),
+            get(api::torrent::list_torrent_cache).delete(api::torrent::clear_torrent_cache),
+        )
+        .route(
+            &path("/torrents/cache/{domain}/{hash}"),
+            delete(api::torrent::delete_torrent_cache_entry),
+        )
+        .route(
+            &path("/torrents/cache/{domain}/{hash}/reidentify"),
+            post(api::torrent::reidentify_torrent),
+        )
+        .fallback(error::route_not_found)
+        .method_not_allowed_fallback(error::method_not_allowed)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::refresh_resource_cookie,
+        ))
+        .with_state(state)
+}
+
+/// 初始化数据库并启动 HTTP 服务，支持 `SIGINT`/`SIGTERM` 优雅停机。
+pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
+    let host = config.host.clone();
+    let port = config.port;
+    let state = init_state(config).await?;
+    let listener = TcpListener::bind((host.as_str(), port)).await?;
+    let local_addr = listener.local_addr()?;
+    println!("omnipilot listening on http://{local_addr}");
+    let _ = std::io::stdout().flush();
+
+    let app = build_app(state.clone());
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
+    state.db.close().await;
+    result.map_err(ServerError::from)
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

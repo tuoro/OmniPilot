@@ -1,15 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/mp-core",
-    "crates/mp-meta",
-    "crates/mp-storage",
-    "crates/mp-clients",
-    "crates/mp-engine",
-    "crates/mp-music",
-    "crates/mp-agent",
-    "crates/mp-plugin",
-    "crates/mp-server",
+    "crates/omni-core",
+    "crates/omni-meta",
+    "crates/omni-storage",
+    "crates/omni-clients",
+    "crates/omni-engine",
+    "crates/omni-server",
 ]
 
 [workspace.package]

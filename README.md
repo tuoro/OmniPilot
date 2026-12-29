@@ -1,12 +1,104 @@
 # OmniPilot
 
-High-performance, ultra-low-memory Rust rewrite of MoviePilot v3 (Media, Music & AI Agent / MCP).
+独立、纯 Rust 的媒体元数据识别与聚合搜索服务，对外提供现代 REST + SSE API（Route A）。
+本仓库不再沿用旧版 v3 的响应壳、路由、数据库死列或品牌残留；长期方向是 MCP-First，本阶段交付的是可独立运行、可验证的 HTTP/SSE 核心。
 
-## Goals
+## 已交付能力（Route A）
 
-- **Ultra-low memory footprint**: Target ≤ 35 MB idle RSS, bounded `moka` caches, `mimalloc` global allocator.
-- **High throughput**: Zero-backtracking media filename recognition (`regex` + `aho-corasick`), native async I/O (`tokio` + `axum` + `sqlx`).
-- **Full v3 parity**: Aligned with MoviePilot v3 REST API contract (`/api/v1`), covering media search/scrape/download, organization/subscriptions, music library, AI Agent & MCP, and lightweight plugins.
+- **认证**：`GET/POST /api/v1/auth/initialization`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout`。支持 `Authorization: Bearer`、`X-API-Key` 与 `HttpOnly` 资源 Cookie；查询参数凭据一律拒绝。
+- **系统与用户**：`/api/v1/system/info`、`/api/v1/system/settings/{key}`（超级管理员；敏感值读取脱敏）、`/api/v1/users` 与 `/api/v1/users/{id}`、`/api/v1/users/me`。
+- **媒体**：`/api/v1/media/recognize`、`/api/v1/media/recognize-path`、`/api/v1/media/search`、`/api/v1/media/{source}/{id}`、`/api/v1/media/tmdb/{id}/seasons` 与 `/seasons/{season}`。
+- **站点**：`/api/v1/sites` 增删改查、`PUT /sites/priorities`、`PUT /sites/{id}/cookie`、`POST /sites/{id}/test`、`GET /sites/{id}/resources`、`POST /sites/cookiecloud/sync`、`GET /sites/statistics` 与 `/sites/statistics/{domain}`。
+- **搜索**：`GET /api/v1/search/title`、`/search/title/stream`、`/search/media/{source}/{id}`、`/search/media/{source}/{id}/stream`、`/search/last`、`/search/last/context`。
+- **种子缓存**：`GET/DELETE /api/v1/torrents/cache`、`DELETE /torrents/cache/{domain}/{hash}`、`POST /torrents/cache/{domain}/{hash}/reidentify`。
+- **健康检查**：根路径 `GET /health/live`、`GET /health/ready`。
+
+### API 契约
+
+- **统一分页体**：`{ "items": [...], "total": n, "page": 1, "page_size": 20 }`；`page` 为 1-based，`page_size` 默认 20、最大 200。
+- **统一错误体**：`{ "code": "...", "message": "...", "details": ... }`；404 与 405 fallback 同样返回 JSON。
+- **状态码**：创建返回 `201`，删除/退出/优先级更新返回 `204`，重复/冲突返回 `409`，校验失败返回 `422`，未认证 `401`，权限不足 `403`，限流 `429` + `Retry-After`。
+- **媒体类型**：强类型英文 `movie` / `tv` / `music` / `collection` / `unknown`；查询输入兼容中文别名，响应只输出规范英文。
+- **SSE**：仅接受资源 Cookie；事件为 `data: {"type":"start"|"site"|"result"|"done"|"error",...}`。有界通道、绝对超时、慢消费者与断连取消、并发上限 16（超限返回 `429`）。
+- **严格参数**：请求体/查询参数拒绝未知字段；已删除的旧参数与旧字段返回 `422`。
+
+## 架构
+
+| crate | 职责 |
+| --- | --- |
+| `omni-core` | 配置、统一错误、`MediaType`、`Page`、有界事件总线 `EventBus`/`OmniEvent` |
+| `omni-meta` | 零回溯媒体识别（正则 + Aho-Corasick），标题/路径识别与自定义词规则 |
+| `omni-storage` | SQLite WAL 仓储、0004 规范化迁移、全凭据 AEAD 保管库、启动期凭据迁移与明文清理 |
+| `omni-clients` | TMDB/豆瓣/站点 HTTP 客户端、NexusPHP/JSON/Torznab 站点索引、CookieCloud、缓存与熔断 |
+| `omni-engine` | 标题/媒体聚合搜索、SSE 事件流、确定性评分、种子缓存与重新识别 |
+| `omni-server` | Axum REST/SSE 服务、认证/授权、统一错误、限流与优雅停机；二进制名 `omnipilot` |
+
+## 安全与资源边界
+
+- 工作区禁止 `unsafe`，`clippy::unwrap_used` 与 `clippy::mem_forget` 为 deny；全局分配器为 mimalloc；许可证 GPL-3.0-only。
+- 用户密码使用 Argon2id（全局并发信号量 2），登录失败指数退避；`LoginThrottle` 为 64-shard 有界结构。
+- 站点凭据、用户 OTP、系统敏感设置全部 AEAD 加密；AAD 绑定表/列/行主键，篡改或跨行搬运 fail-closed。启动期把旧明文/旧 AAD 凭据迁移并执行 `secure_delete + VACUUM + WAL TRUNCATE`。
+- HTML 解析使用 html5ever 有界解析；上游响应上限 4 MiB；重定向仅允许同源；SSE 使用绝对 deadline 与预留终态槽，防止慢消费者阻塞终态。
+- 缓存均有容量/字节/TTL 上界；搜索最多 64 个站点、并发 8 个站点请求。
+
+## 快速开始
+
+```bash
+cargo build --release -p omni-server
+./target/release/omnipilot serve --host 127.0.0.1 --port 8000 --data-dir ./data
+```
+
+首次启动后：
+
+```bash
+curl -s http://127.0.0.1:8000/health/live
+curl -s http://127.0.0.1:8000/api/v1/system/info
+```
+
+初始化与登录示例：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/auth/initialization \
+  -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"<strong-password>","confirm_password":"<strong-password>","api_key":"<api-key>"}'
+
+curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"<strong-password>"}'
+```
+
+生产部署请显式提供 `OMNIPILOT_SECRET_KEY`、`OMNIPILOT_RESOURCE_SECRET_KEY`、`OMNIPILOT_VAULT_KEY`（或允许服务在数据目录持久化生成的密钥文件），并妥善保护数据目录。
+
+## 验证与基准
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p omni-meta --release --test throughput -- --nocapture
+python3 scripts/rss_benchmark.py
+```
+
+当前环境（macOS arm64，release，thin LTO）实测：
+
+| 指标 | 结果 |
+| --- | --- |
+| 工作区测试 | 全部通过（含迁移/凭据残留扫描、REST/SSE 契约与安全测试） |
+| `omni-meta` release 单核吞吐 | **227,601 标题/秒**（200,000 次解析，0.879s） |
+| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **24.27 MB**（≤ 25 MB） |
+| 稳态首末增长 | **288 KB**（< 2 MB） |
+| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **24.72 MB**（≤ 28 MB） |
+| 恶意轮结束 RSS | **24.72 MB** |
+
+> 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条），每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md)。
+
+## 文档
+
+- [PR #5 Route A 里程碑与验收](docs/milestones/pr5-route-a.md)
+- 历史冻结参考（仅供对照，不代表当前契约）：
+  - [旧上游 v3 契约基线](docs/archive/v3-contract.md)
+  - [媒体识别黄金夹具来源](docs/archive/upstream-metainfo-fixtures.md)
+  - [Phase 1](docs/archive/phase-1.md)、[Phase 2](docs/archive/phase-2.md)、[Phase 3](docs/archive/phase-3.md)
 
 ## License
 

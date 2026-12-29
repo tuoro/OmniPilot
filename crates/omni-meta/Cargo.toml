@@ -1,0 +1,19 @@
+[package]
+name = "omni-meta"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+omni-core = { path = "../omni-core" }
+aho-corasick = "1"
+regex = "1"
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

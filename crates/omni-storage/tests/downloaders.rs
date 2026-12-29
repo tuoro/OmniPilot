@@ -1344,6 +1344,7 @@ async fn download_task_listing_orders_by_created_at_desc_and_filters_by_user() {
 async fn download_task_update_status_fields_and_delete_round_trip() {
     let (database, _dir, _db_path) = test_database("task-update").await;
     let alice = insert_user(&database, "alice").await;
+    let bob = insert_user(&database, "bob").await;
     let site = insert_site(&database, "site.example.com").await;
     let downloaders = DownloaderRepo::new(database.pool().clone(), test_vault(0x63));
     let downloader = downloaders
@@ -1363,7 +1364,13 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
         .await
         .expect("reset updated_at");
     let updated = tasks
-        .update_status(downloader.id, &hash, DownloadStatus::Completed)
+        .update_status(
+            downloader.id,
+            &hash,
+            alice,
+            created.id,
+            DownloadStatus::Completed,
+        )
         .await
         .expect("status")
         .expect("exists");
@@ -1373,7 +1380,13 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
     assert_eq!(updated.tags, created.tags);
     assert!(
         tasks
-            .update_status(downloader.id, &info_hash('e'), DownloadStatus::Failed)
+            .update_status(
+                downloader.id,
+                &info_hash('e'),
+                alice,
+                created.id,
+                DownloadStatus::Failed
+            )
             .await
             .expect("missing status")
             .is_none()
@@ -1388,6 +1401,8 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
         .update_fields(
             downloader.id,
             &hash,
+            alice,
+            created.id,
             &DownloadTaskPatch {
                 title: Some("Renamed".to_owned()),
                 site_id: Some(None),
@@ -1424,7 +1439,13 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
     assert_eq!(patched.created_at, created.created_at);
 
     let preserved = tasks
-        .update_fields(downloader.id, &hash, &DownloadTaskPatch::default())
+        .update_fields(
+            downloader.id,
+            &hash,
+            alice,
+            created.id,
+            &DownloadTaskPatch::default(),
+        )
         .await
         .expect("empty patch")
         .expect("exists");
@@ -1440,17 +1461,92 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
         .await
         .expect("reset updated_at");
     let refreshed = tasks
-        .update_fields(downloader.id, &hash, &DownloadTaskPatch::default())
+        .update_fields(
+            downloader.id,
+            &hash,
+            alice,
+            created.id,
+            &DownloadTaskPatch::default(),
+        )
         .await
         .expect("empty patch")
         .expect("exists");
     assert!(refreshed.updated_at > 1, "updated_at is always refreshed");
+
+    assert!(
+        tasks
+            .update_status(
+                downloader.id,
+                &hash,
+                bob,
+                created.id,
+                DownloadStatus::Failed
+            )
+            .await
+            .expect("wrong owner status")
+            .is_none()
+    );
+    assert!(
+        tasks
+            .update_status(
+                downloader.id,
+                &hash,
+                alice,
+                created.id + 999,
+                DownloadStatus::Failed
+            )
+            .await
+            .expect("wrong id status")
+            .is_none()
+    );
+    assert!(
+        tasks
+            .update_fields(
+                downloader.id,
+                &hash,
+                bob,
+                created.id,
+                &DownloadTaskPatch {
+                    title: Some("Hijack".to_owned()),
+                    ..DownloadTaskPatch::default()
+                },
+            )
+            .await
+            .expect("wrong owner patch")
+            .is_none()
+    );
+    assert!(
+        tasks
+            .update_fields(
+                downloader.id,
+                &hash,
+                alice,
+                created.id + 999,
+                &DownloadTaskPatch {
+                    title: Some("Hijack".to_owned()),
+                    ..DownloadTaskPatch::default()
+                },
+            )
+            .await
+            .expect("wrong id patch")
+            .is_none()
+    );
+    let unchanged = tasks
+        .get_by_key(downloader.id, &hash)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(unchanged.title, "Renamed");
+    assert_eq!(unchanged.status, DownloadStatus::Paused);
+    assert_eq!(unchanged.tags, ["hevc"]);
 
     assert!(matches!(
         tasks
             .update_fields(
                 downloader.id,
                 &hash,
+                alice,
+                created.id,
                 &DownloadTaskPatch {
                     media_source: Some(Some("imdb".to_owned())),
                     ..DownloadTaskPatch::default()
@@ -1464,6 +1560,8 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
             .update_fields(
                 downloader.id,
                 &hash,
+                alice,
+                created.id,
                 &DownloadTaskPatch {
                     tags: Some(vec!["x".repeat(129)]),
                     ..DownloadTaskPatch::default()
@@ -1477,6 +1575,8 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
             .update_fields(
                 downloader.id,
                 &info_hash('f'),
+                alice,
+                created.id,
                 &DownloadTaskPatch::default()
             )
             .await
@@ -1503,6 +1603,49 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
             .expect("get")
             .is_none()
     );
+    let bob_task = tasks
+        .upsert(&new_task(downloader.id, bob, &hash))
+        .await
+        .expect("bob recreate");
+    assert!(
+        tasks
+            .update_status(
+                downloader.id,
+                &hash,
+                alice,
+                created.id,
+                DownloadStatus::Paused
+            )
+            .await
+            .expect("stale status")
+            .is_none()
+    );
+    assert!(
+        tasks
+            .update_fields(
+                downloader.id,
+                &hash,
+                alice,
+                created.id,
+                &DownloadTaskPatch {
+                    title: Some("Stale".to_owned()),
+                    ..DownloadTaskPatch::default()
+                },
+            )
+            .await
+            .expect("stale patch")
+            .is_none()
+    );
+    let bob_after = tasks
+        .get_by_key(downloader.id, &hash)
+        .await
+        .expect("get")
+        .expect("bob task");
+    assert_eq!(bob_after.id, bob_task.id);
+    assert_eq!(bob_after.user_id, bob);
+    assert_eq!(bob_after.title, bob_task.title);
+    assert_eq!(bob_after.status, bob_task.status);
+    assert_eq!(bob_after.tags, bob_task.tags);
     database.close().await;
 }
 

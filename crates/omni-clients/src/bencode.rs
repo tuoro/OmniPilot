@@ -23,8 +23,10 @@ const MAX_NAME_BYTES: usize = 4096;
 /// 从 `.torrent` 字节解析出的基本信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrentMeta {
-    /// v1 种子为 40 位小写 SHA-1 hex；仅 v2 种子为 64 位小写 SHA-256 hex。
+    /// v1/hybrid 种子为 40 位小写 SHA-1 hex；仅 v2 种子为 64 位小写 SHA-256 hex。
     pub info_hash: String,
+    /// `meta version == 2` 时的 64 位小写 SHA-256 hex（含 hybrid 与 v2-only）；v1 为 `None`。
+    pub info_hash_v2: Option<String>,
     /// `info["name.utf-8"]`，缺失时回退到 `info["name"]`。
     pub name: String,
     /// 单文件为 `info["length"]`；多文件为 `info["files"][*]["length"]` 之和。
@@ -246,32 +248,58 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn validate_path_segment(segment: &[u8]) -> Result<(), String> {
-    let text = std::str::from_utf8(segment)
-        .map_err(|_| "torrent path segment is not valid UTF-8".to_owned())?;
-    if text.is_empty() || text == "." || text == ".." {
-        return Err("torrent path segment is invalid".to_owned());
+fn is_windows_reserved_name(text: &str) -> bool {
+    let stem = text.split('.').next().unwrap_or(text).to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
+fn validate_component_safety(text: &str, label: &str) -> Result<(), String> {
+    if text.is_empty() || text == "." || text == ".." || text.ends_with('.') || text.ends_with(' ')
+    {
+        return Err(format!("torrent {label} is invalid"));
     }
     if text
         .chars()
-        .any(|ch| ch == '/' || ch == '\\' || ch == '\0' || ch.is_control())
+        .any(|ch| ch == '/' || ch == '\\' || ch == ':' || ch == '\0' || ch.is_control())
     {
-        return Err("torrent path segment contains forbidden characters".to_owned());
+        return Err(format!("torrent {label} contains forbidden characters"));
+    }
+    if is_windows_reserved_name(text) {
+        return Err(format!(
+            "torrent {label} uses a reserved Windows device name"
+        ));
     }
     Ok(())
 }
 
+fn validate_path_segment(segment: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(segment)
+        .map_err(|_| "torrent path segment is not valid UTF-8".to_owned())?;
+    validate_component_safety(text, "path segment")
+}
+
 fn validate_root_name(name: &str) -> Result<(), String> {
-    if name == "." || name == ".." {
-        return Err("torrent name is invalid".to_owned());
+    validate_component_safety(name, "name")
+}
+
+fn validate_name_field(bytes: &[u8], label: &str) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err(format!("torrent {label} must not be empty"));
     }
-    if name
-        .chars()
-        .any(|ch| ch == '/' || ch == '\\' || ch == '\0' || ch.is_control())
-    {
-        return Err("torrent name contains forbidden path characters".to_owned());
+    if bytes.len() > MAX_NAME_BYTES {
+        return Err(format!("torrent {label} exceeds {MAX_NAME_BYTES} bytes"));
     }
-    Ok(())
+    let name = std::str::from_utf8(bytes)
+        .map_err(|_| format!("torrent {label} is not valid UTF-8"))?
+        .to_owned();
+    validate_root_name(&name)?;
+    Ok(name)
 }
 
 /// `info` 字典中与 [`TorrentMeta`] 相关的字段（均为可选，交由调用方判定）。
@@ -306,6 +334,9 @@ fn parse_info(info: &[u8]) -> Result<InfoFields<'_>, String> {
             b"files" => fields.files_size = Some(parser.parse_files()?),
             b"pieces" => {
                 let pieces = parser.parse_bytes()?;
+                if pieces.is_empty() {
+                    return Err("torrent pieces must not be empty".to_owned());
+                }
                 if pieces.len() % 20 != 0 {
                     return Err("torrent pieces length must be a multiple of 20".to_owned());
                 }
@@ -350,19 +381,17 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, String> {
         .ok_or_else(|| "torrent is missing the info dictionary".to_owned())?;
     let info = &bytes[range];
     let fields = parse_info(info)?;
-    let name_bytes = fields
-        .name_utf8
-        .or(fields.name)
+    let name_utf8 = match fields.name_utf8 {
+        Some(bytes) => Some(validate_name_field(bytes, "name.utf-8")?),
+        None => None,
+    };
+    let name_fallback = match fields.name {
+        Some(bytes) => Some(validate_name_field(bytes, "name")?),
+        None => None,
+    };
+    let name = name_utf8
+        .or(name_fallback)
         .ok_or_else(|| "torrent info is missing name".to_owned())?;
-    if name_bytes.is_empty() {
-        return Err("torrent name must not be empty".to_owned());
-    }
-    if name_bytes.len() > MAX_NAME_BYTES {
-        return Err(format!("torrent name exceeds {MAX_NAME_BYTES} bytes"));
-    }
-    let name = String::from_utf8(name_bytes.to_vec())
-        .map_err(|_| "torrent name is not valid UTF-8".to_owned())?;
-    validate_root_name(&name)?;
     let size_bytes = match (fields.length, fields.files_size) {
         (Some(_), Some(_)) => {
             return Err("torrent info must not contain both length and files".to_owned());
@@ -375,16 +404,18 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, String> {
             return Err("torrent info has neither length nor files".to_owned());
         }
     };
-    let v2_only = fields.meta_version == Some(2) && fields.pieces_len.is_none();
-    let info_hash = if v2_only {
-        let digest = Sha256::digest(info);
-        hex_lower(digest.as_slice())
+    let v2_hash =
+        (fields.meta_version == Some(2)).then(|| hex_lower(Sha256::digest(info).as_slice()));
+    let v2_only = v2_hash.is_some() && fields.pieces_len.is_none();
+    let info_hash = if let (true, Some(v2)) = (v2_only, v2_hash.as_ref()) {
+        v2.clone()
     } else {
         let digest = Sha1::digest(info);
         hex_lower(digest.as_slice())
     };
     Ok(TorrentMeta {
         info_hash,
+        info_hash_v2: v2_hash,
         name,
         size_bytes,
     })
@@ -468,14 +499,32 @@ fn parse_xt(value: &str) -> Option<String> {
 /// 非法长度、非十六进制内容与其他前缀一律忽略；没有合法值时返回 `None`。
 #[must_use]
 pub fn parse_magnet_infohash(uri: &str) -> Option<String> {
-    let parsed = Url::parse(uri.trim()).ok()?;
+    parse_magnet_infohashes(uri).into_iter().next()
+}
+
+/// 从 magnet 链接中按出现顺序提取**所有**合法 info-hash（小写、去重）。
+///
+/// 多个 `xt`（例如同时带 `urn:btih:` 与 `urn:btmh:` 的 hybrid 链接）全部保留，
+/// 供下载器预查时逐一/合并匹配，避免仅取首个 hash 被其他 xt 绕过。
+#[must_use]
+pub fn parse_magnet_infohashes(uri: &str) -> Vec<String> {
+    let Ok(parsed) = Url::parse(uri.trim()) else {
+        return Vec::new();
+    };
     if !parsed.scheme().eq_ignore_ascii_case("magnet") {
-        return None;
+        return Vec::new();
     }
-    parsed
-        .query_pairs()
-        .filter(|(key, _)| key.eq_ignore_ascii_case("xt"))
-        .find_map(|(_, value)| parse_xt(&value))
+    let mut hashes: Vec<String> = Vec::new();
+    for (key, value) in parsed.query_pairs() {
+        if key.eq_ignore_ascii_case("xt") {
+            if let Some(hash) = parse_xt(&value) {
+                if !hashes.contains(&hash) {
+                    hashes.push(hash);
+                }
+            }
+        }
+    }
+    hashes
 }
 
 /// 规范化 API 路径中的 info-hash：只接受 40 或 64 位 ASCII 十六进制并转小写。
@@ -494,7 +543,7 @@ pub fn is_valid_info_hash(raw: &str) -> bool {
 mod tests {
     use super::{
         MAX_BENCODE_BYTES, MAX_BENCODE_DEPTH, hex_lower, is_valid_info_hash, normalize_info_hash,
-        parse_magnet_infohash, parse_torrent,
+        parse_magnet_infohash, parse_magnet_infohashes, parse_torrent,
     };
     use sha1::{Digest, Sha1};
     use sha2::Sha256;
@@ -595,6 +644,90 @@ mod tests {
     }
 
     #[test]
+    fn rejects_dual_name_windows_components_and_reserved_names() {
+        fn single_name_info(name: &[u8]) -> Vec<u8> {
+            let mut info = b"d6:lengthi1e4:name".to_vec();
+            info.extend_from_slice(format!("{}:", name.len()).as_bytes());
+            info.extend_from_slice(name);
+            info.push(b'e');
+            info
+        }
+        fn path_info(segment: &[u8]) -> Vec<u8> {
+            let mut info = b"d5:filesld6:lengthi1e4:pathl".to_vec();
+            info.extend_from_slice(format!("{}:", segment.len()).as_bytes());
+            info.extend_from_slice(segment);
+            info.extend_from_slice(b"eee4:name4:teste");
+            info
+        }
+
+        let evil_fallback = b"d6:lengthi1e4:name7:../evil10:name.utf-89:preferrede";
+        expect_err(&wrap_info(evil_fallback), "name");
+        let evil_utf8 = b"d6:lengthi1e4:name4:good10:name.utf-87:../evile";
+        expect_err(&wrap_info(evil_utf8), "name");
+        let bad_utf8 = b"d6:lengthi1e4:name4:good10:name.utf-82:\xff\xfee";
+        expect_err(&wrap_info(bad_utf8), "not valid UTF-8");
+        let empty_utf8 = b"d6:lengthi1e4:name4:good10:name.utf-80:e";
+        expect_err(&wrap_info(empty_utf8), "must not be empty");
+        let mut oversized_utf8 = b"d6:lengthi1e4:name4:good10:name.utf-8".to_vec();
+        let big = vec![b'a'; 4097];
+        oversized_utf8.extend_from_slice(format!("{}:", big.len()).as_bytes());
+        oversized_utf8.extend_from_slice(&big);
+        oversized_utf8.push(b'e');
+        expect_err(&wrap_info(&oversized_utf8), "exceeds 4096 bytes");
+
+        for bad in [
+            b"foo.".as_slice(),
+            b"foo ",
+            b".. ",
+            b"CON",
+            b"con.txt",
+            b"PRN.log",
+            b"AUX",
+            b"NUL",
+            b"COM1",
+            b"com9.tar",
+            b"LPT1",
+            b"lpt9.x",
+            b"C:",
+            b"foo:bar",
+        ] {
+            expect_err(&wrap_info(&single_name_info(bad)), "torrent name");
+        }
+        for bad in [
+            b"foo.".as_slice(),
+            b"foo ",
+            b".. ",
+            b"CON",
+            b"con.txt",
+            b"PRN",
+            b"AUX.log",
+            b"NUL",
+            b"COM1",
+            b"lpt9.tar",
+            b"a:b",
+            b"C:",
+        ] {
+            expect_err(&wrap_info(&path_info(bad)), "path segment");
+        }
+        for good in [b"COM0".as_slice(), b"console", b"movie.2024", b"a.b"] {
+            parse_torrent(&wrap_info(&single_name_info(good))).expect("safe name accepted");
+        }
+        for good in [b"COM0".as_slice(), b"console", b"a.txt", b"sub"] {
+            parse_torrent(&wrap_info(&path_info(good))).expect("safe segment accepted");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_pieces_for_v1_v2_and_hybrid() {
+        let v1 = b"d6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces0:e";
+        expect_err(&wrap_info(v1), "pieces must not be empty");
+        let v2 = b"d6:lengthi1e12:meta versioni2e4:name4:test6:pieces0:e";
+        expect_err(&wrap_info(v2), "pieces must not be empty");
+        let hybrid = b"d6:lengthi1e12:meta versioni2e4:name4:test12:piece lengthi16384e6:pieces0:e";
+        expect_err(&wrap_info(hybrid), "pieces must not be empty");
+    }
+
+    #[test]
     fn v2_only_torrent_hashes_sha256_without_pieces() {
         let meta = parse_torrent(&wrap_info(V2_INFO)).expect("v2-only torrent parses");
         assert_eq!(meta.info_hash.len(), 64);
@@ -602,6 +735,7 @@ mod tests {
             meta.info_hash,
             "3868f3797c006f994ab7df09ae9aa31cb3034044a856a3bb0db4bfc62c0fe1f3"
         );
+        assert_eq!(meta.info_hash_v2.as_deref(), Some(meta.info_hash.as_str()));
         assert_eq!(
             hex_lower(Sha256::digest(V2_INFO).as_slice()),
             meta.info_hash
@@ -614,7 +748,10 @@ mod tests {
     fn meta_version_two_with_pieces_uses_v1_sha1() {
         let meta = parse_torrent(&wrap_info(HYBRID_INFO)).expect("hybrid torrent parses");
         assert_eq!(meta.info_hash.len(), 40);
+        let expected_v2 = hex_lower(Sha256::digest(HYBRID_INFO).as_slice());
         assert_eq!(meta.info_hash, "8ac28acce8a729f2489dee95cdd7d1e48c31b3f6");
+        assert_eq!(meta.info_hash_v2.as_deref(), Some(expected_v2.as_str()));
+        assert!(expected_v2.starts_with("484078dedc6810f1977a825b267de3b99fdaf1ad"));
     }
 
     #[test]
@@ -878,6 +1015,10 @@ mod tests {
             "magnet:?dn=release&xt=urn:btih:short&xt=urn%3Abtih%3A{HASH_HEX}&xt=urn:btih:{OTHER_HEX}"
         );
         assert_eq!(parse_magnet_infohash(&uri).as_deref(), Some(HASH_HEX));
+        assert_eq!(
+            parse_magnet_infohashes(&uri),
+            vec![HASH_HEX.to_owned(), OTHER_HEX.to_owned()]
+        );
         let upper_key = format!("magnet:?XT=urn:btih:{OTHER_HEX}");
         assert_eq!(
             parse_magnet_infohash(&upper_key).as_deref(),

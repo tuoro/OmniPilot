@@ -33,7 +33,7 @@ mod url_safety;
 
 pub use bencode::{
     MAX_BENCODE_BYTES, MAX_BENCODE_DEPTH, TorrentMeta, is_valid_info_hash, normalize_info_hash,
-    parse_magnet_infohash, parse_torrent,
+    parse_magnet_infohash, parse_magnet_infohashes, parse_torrent,
 };
 pub use circuit::{
     CircuitBreaker, CircuitBreakerConfig, CircuitPermit, CircuitState,

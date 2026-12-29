@@ -300,8 +300,12 @@ pub struct DownloaderTaskUpdate {
 /// 归一化后的下载器种子进度。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloaderTorrent {
-    /// 规范小写 40/64 位十六进制 info hash。
+    /// 规范小写 40/64 位十六进制 info hash（qBittorrent 5.x 为 TorrentID，即优先截断 v2）。
     pub info_hash: String,
+    /// qBittorrent 5.x 返回的完整 v1 infohash（可选；hybrid 匹配用）。
+    pub info_hash_v1: Option<String>,
+    /// qBittorrent 5.x 返回的完整 v2 infohash（可选；hybrid 匹配用）。
+    pub info_hash_v2: Option<String>,
     /// 种子名称。
     pub name: String,
     /// 归一化状态。

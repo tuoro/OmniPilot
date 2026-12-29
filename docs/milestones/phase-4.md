@@ -26,6 +26,7 @@
 - `DownloaderRepo::update`：缺省密码或 `"[REDACTED]"` 保留旧密文；`null` 显式清空；新值重新加密。任何更新/删除由 API 层调用 `HttpClient::evict_downloader(id)` 驱逐会话缓存。
 - 读取时对非空密码强制校验 `enc:v1:` 前缀并按行 AAD 解密，篡改、错密钥、跨行密文挪用全部 fail-closed。
 - `DownloadTaskRepo::upsert` / `upsert_owned`：按 `(downloader_id, info_hash)` 幂等；`upsert` 等价于 `upsert_owned(task, false)`。事务内先查既有行：其他用户任务在 `allow_takeover=false` 时**零写入回滚**并返回 `StorageError::Conflict`；同 owner 或 `allow_takeover=true` 才更新内容字段（`created_at` 始终保留，显式接管同时写入 `user_id`）。`DownloadService` 使用 `upsert_owned(&new_task, actor.is_superuser)` 并把存储冲突映射为 `409 download_task_exists`，不再依赖写入后的归属检查。
+- `DownloadTaskRepo::update_status` / `update_fields`：更新条件绑定 `(downloader_id, info_hash, user_id, id)`；仅当调用方加载并校验过的任务快照仍指向同一记录时才写入，0 行影响返回 `Ok(None)`，杜绝远端操作在途期间任务被删除重建或接管后的 TOCTOU 改写。
 - `credential_migration::validate_all_credentials` 增加 `downloaders.password` 校验；preflight/backfill 路径同样覆盖该列（若出现裸明文则在同一回填事务内加密，常态启动严格 fail-closed）。
 
 ## 2. 驱动层（`omni-clients`）
@@ -34,7 +35,9 @@
 
 - `bencode.rs`：零外部 bencode 依赖，仅复用 workspace `sha1`/`sha2`；无 `unsafe`。
 - 严格校验整数（无前导零/`-0`/溢出）、字节串长度、字典键唯一、尾随字节、深度 ≤ 64、总字节 ≤ 4 MiB、`name`/`name.utf-8` UTF-8 与长度、`length` 与 `files` 互斥及总大小溢出。
-- 路径与结构加固：`files[*].path`（及可选 `path.utf-8`）必须是非空列表，每段为非空合法 UTF-8，拒绝 `.`/`..`、`/`、`\`、NUL 与控制字符；缺失 `path` 的条目直接拒绝；`name` 同样拒绝路径分隔符与控制字符。`pieces` 必须是字节串且长度（存在时）为 20 的倍数；`meta version` 仅接受缺省/1/2，其余拒绝。
+- 路径与结构加固：`files[*].path`（及可选 `path.utf-8`）必须是非空列表，每段为非空合法 UTF-8；`info["name"]` 与 `info["name.utf-8"]` 同时存在时**两者均独立执行**非空、长度（≤4096 bytes）、合法 UTF-8 与安全组件校验，缺失 `path` 或 `name` 均拒绝。
+- Windows 路径安全：`name` 与每段 `path` 拒绝 `.`/`..`、以 `.` 或空格结尾的组件、`/`、`\`、`:`、NUL/控制字符，以及大小写不敏感的 Windows 保留设备名（取首个 `.` 前主干匹配 `CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`）。
+- `pieces` 必须是字节串且**非空**（空串返回 `torrent pieces must not be empty`），长度必须为 20 的倍数；`meta version` 仅接受缺省/1/2，其余拒绝。
 - 提取顶层 `info` 字典**原始字节切片**（不重编码）计算 SHA-1 → 40 位小写十六进制；`meta version == 2` 且无 `pieces` 时计算 SHA-256 → 64 位小写十六进制。
 - `parse_magnet_infohash` 支持 `urn:btih:` 40 位 hex、32 位 base32 归一化，以及 `urn:btmh:` 64 位 hex（含 `1220` 前缀）。
 - `normalize_info_hash` 统一 API 路径/任务表 hash 为 40/64 位小写 hex。
@@ -54,7 +57,8 @@
 
 - `POST /api/v2/auth/login` 表单登录，缓存 `SID`（兼容 `QBT_SID*` 命名）；登录与 401/403 重登由按 `downloader_id` 隔离的异步互斥锁 single-flight 串行化：并发冷启动只登录一次，并发 403 仅首个请求真正重登，其余请求复用已刷新的 `SID` 后重试；每个请求**最多重试 1 次**。
 - `GET /api/v2/app/version`（测试连接）、`GET /api/v2/torrents/info`（归一化状态/速度/进度/ETA/大小/路径/分类/标签）。
-- `POST /api/v2/torrents/add`：磁力链走表单 `urls`；`.torrent` 走纯 Rust 构造的 `multipart/form-data`（`torrents` 原始字节 + `savepath/category/tags/paused/ratioLimit/seedingTimeLimit/dlLimit/upLimit`）。`Fails.` 时按 hash 查询列表，已存在则作为 `duplicate` 幂等成功。
+- `POST /api/v2/torrents/add`：磁力链走表单 `urls`；`.torrent` 走纯 Rust 构造的 `multipart/form-data`（`torrents` 原始字节 + `savepath/category/tags/paused/ratioLimit/seedingTimeLimit/dlLimit/upLimit`）。
+- **提交前预查（G1）**：解析出 `expected_hash`（magnet 提取全部合法 `xt` 候选；hybrid `.torrent` 同时暴露 v1 与完整 v2 hash）后先 `GET /api/v2/torrents/info?hashes=<hash>`（hash 经规范校验并用表单编码构造 query）；命中（大小写不敏感精确匹配，兼容 40/64 位前缀及 qB 5.x 的 `infohash_v1`/`infohash_v2` 字段）立即返回 `duplicate: true` 与既有任务 `info_hash/name`，**不调用 `POST /torrents/add`**，避免真实 qBittorrent 对重复种子返回 `200 Ok.`（不暴露 duplicate 信号；旧版可能返回 `Fails.`）绕过认领防护或修改既有 tracker/tag；首查为空时用其余 `xt` 与 64 位截断 40 位前缀回退预查，仅 btih 候选再查未过滤列表的 `infohash_v1/v2`；查询为空才执行 add，并保留原失败/`Fails.` 后按列表兜底判重。accepted add 后再从未过滤列表解析 qB 实际 TorrentID（hybrid/v2-only 为截断 v2 40 位）作为 outcome 的规范 `info_hash`，保证首次任务键与后续 duplicate/list/pause/delete 一致；引擎在调用下载器前对全部候选 hash（magnet 全部 `xt`、hybrid v1/v2、64 位及其 40 位截断前缀）做本地归属预检查，防止远端条目缺失时先 POST 再 409 的副作用。
 - 控制：`pause`（404 回退 v5 `/stop`）、`resume`（404 回退 `/start`）、`delete`（`deleteFiles`）、`setDownloadLimit`、`setUploadLimit`、`setCategory`、`addTags`、`setShareLimits`、`setLocation`。
 
 ### 2.4 Transmission JSON-RPC
@@ -62,7 +66,7 @@
 - `POST /transmission/rpc` + HTTP Basic Auth；409 读取 `X-Transmission-Session-Id` 存入有界会话并自动重试一次；持续 409 不再循环。
 - `session-get`、`torrent-add`（`filename` 磁力链 / base64 `metainfo` `.torrent` 字节，精确区分 `torrent-added` 与 `torrent-duplicate`）、`torrent-get`、`torrent-start/stop/remove`（`delete-local-data`）、`torrent-set`（限速/标签/分享率）、`torrent-set-location`。
 - 控制操作先通过 `torrent-get` 将规范 hash 解析为数字 `id` 再调用标准 RPC（不依赖非标准 hash 参数）。
-- 限速单位：API 统一 bytes/s，Transmission RPC 使用 KB/s；写入向上取整且至少 1 KB/s（0 表示关闭限速），读取时乘 1024 还原；`torrent-duplicate` 分支不执行 `torrent-set`，避免修改既有任务限速。
+- 限速单位：API 统一 bytes/s，Transmission RPC 使用 KiB/s，**最小粒度为 `1 KiB/s`（1024 bytes/s）**；非零亚 KiB 值按 `div_ceil(1024)` 向上取整（至少 1 KiB/s，0 表示关闭限速），读取时乘 1024 还原；`torrent-duplicate` 分支不执行 `torrent-set`，避免修改既有任务限速。
 - 说明：Transmission 无分类与做种时长上限概念，`category`/`seeding_time_limit` 在 Transmission 路径忽略；qBittorrent 的标签更新使用 `addTags` 追加语义。
 
 ### 2.5 `.torrent` 安全拉取
@@ -77,7 +81,7 @@
 
 - `submit_download`：支持 `enclosure`（magnet/http(s)）或 `torrent_cache`（按缓存 hash 精确取回，走同一站点安全拉取路径；指定 `site_id` 时校验其域名与缓存项 `domain` 一致，不一致返回 422）；缺省下载器取 `is_default && is_active`。采纳下载器返回的规范 info hash（`outcome.info_hash`，缺省回退本地 hash）作为任务键并用于本地归属/查重；普通用户若下载器返回 `duplicate` 且本地无对应记录，返回 `409 torrent_already_exists` 且不写任务行，仅 Superuser 可显式收养未入库远端任务；成功（含合法 duplicate）后原子 upsert 并发布 `OmniEvent::DownloadAdded`。
 - `list_live_downloads`：`FuturesUnordered` 并发查询活跃下载器（最多 64 台），每台独立超时（`timeout_secs + 2s`）隔离；失败写入 `warnings` 不拖垮健康下载器；按 `(downloader_id, info_hash)` 合并任务元信息；普通用户仅见本人任务；硬上限：每下载器最多 2000 条、合并最多 10000 条。
-- `pause_task` / `resume_task` / `update_task` / `delete_task`：仅超级管理员或任务所属 `user_id` 可操作；同步更新任务状态/字段；删除调用下载器（`NotFound` 幂等）后标记 `deleted`；发布 `DownloadUpdated` / `DownloadDeleted` 事件。`pause_task`/`resume_task` 在并发删除导致 `update_status` 返回 `None` 时返回 404，不发布虚假的 `DownloadUpdated` 事件。
+- `pause_task` / `resume_task` / `update_task` / `delete_task`：仅超级管理员或任务所属 `user_id` 可操作；同步更新任务状态/字段；删除调用下载器（`NotFound` 幂等）后标记 `deleted`；发布 `DownloadUpdated` / `DownloadDeleted` 事件。四个控制操作均把加载时校验过的任务快照 `(task.id, task.user_id)` 传入仓储更新条件；若远端操作在途期间任务被删除重建或被接管导致 0 行影响，直接返回 `404` 且不发布成功事件。
 - `test_downloader`：返回 `{ok, kind, version, elapsed_ms, message}`，失败也返回结构化安全消息。
 - `omni-core::OmniEvent` 仅新增真实发射的 `DownloadAdded`、`DownloadUpdated`、`DownloadDeleted`。
 
@@ -105,21 +109,25 @@
 |---|---|---|
 | 格式 | `cargo fmt --all -- --check` | ✅ 零差异 |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | ✅ 零警告 |
-| 测试 | `cargo test --workspace` | ✅ **34 个测试二进制 / 528 passed / 0 failed** |
+| 测试 | `cargo test --workspace` | ✅ **28 个测试二进制 + 6 个 doc-test 段（共 34 个 test result 段） / 543 passed / 0 failed** |
 
 Phase 4 新增覆盖：
 
-- `omni-clients` lib：Bencode/InfoHash 20 项（单文件/多文件精确 SHA-1 向量、v2 SHA-256、畸形/深度/超限拒绝、magnet hex/base32/btmh）；驱动单测 7 项（qB/Transmission 映射、会话 TTL、控制注册表上限与 Debug 脱敏）。
-  - `omni-clients/tests/downloaders.rs` 6 项：Mock qBittorrent 全链路（SID 缓存、403 单次重登、并发冷启动/并发 403 single-flight、multipart 上传原始字节、magnet 添加、重复幂等、列表/暂停/恢复/限速/分类/标签/路径/删除、密码与 SID 零泄露、v5 `/stop`/`/start` 回退）；Mock Transmission 全链路（409 握手单次重试、Basic Auth 脱敏、base64 `metainfo` 与 magnet、`torrent-duplicate` 不改既有任务限速、KB/s↔bytes/s 往返、列表/控制/删除、持续 409 不循环）。
-- `omni-storage/tests/downloaders.rs` 16 项：0005 迁移表/列/索引/版本；密码密文落库与 DB+WAL 零明文扫描；正确 AAD 解密、篡改/错密钥/跨行 AAD 挪用 fail-closed；`[REDACTED]`/缺省保留、`null` 清空；`is_default` 原子单选；名称大小写冲突；base_url 拒绝 userinfo/query/fragment/控制字符/ftp；任务 upsert 幂等保留首 owner/created_at、异 owner 零写入冲突、显式接管、并发提交仅一成功且不覆盖胜者元数据；用户过滤分页；downloader/user 级联删除、site SET NULL；凭据迁移全库校验与回填后明文 fail-closed。
-- `omni-server/tests/phase4_downloaders.rs` 7 项：
+- `omni-clients` lib：Bencode/InfoHash 22 项（单文件/多文件精确 SHA-1 向量、v2 SHA-256、畸形/深度/超限拒绝、magnet hex/base32/btmh、双 name 校验、Windows 路径/保留设备名、空 pieces）；驱动单测 8 项（qB/Transmission 映射、qB hash 精确/大小写/40-64 位前缀匹配、会话 TTL、控制注册表上限与 Debug 脱敏）。
+  - `omni-clients/tests/downloaders.rs` 14 项：Mock qBittorrent 全链路（SID 缓存、403 单次重登、并发冷启动/并发 403 single-flight、multipart 上传原始字节、magnet 添加、重复幂等、列表/暂停/恢复/限速/分类/标签/路径/删除、密码与 SID 零泄露、v5 `/stop`/`/start` 回退）；新增 qB 预查回归（Mock 对 POST add 永远返回 `200 Ok.`、远端已有原生种子时返回 duplicate、校验仅发起 `/torrents/info?hashes=` 且未发起 POST add；覆盖 40 位精确查询、64 位 v2-only 首查为空后回退 40 位截断前缀、多 `xt` hybrid 候选逐个/合并查询、hybrid `.torrent` 经 v2 哈希命中、仅 btih 的 hybrid magnet 经未过滤列表 `infohash_v1` 命中、accepted add 以 qB TorrentID（截断 v2 40 位）为 canonical、多 `xt` 新种子按最后有效 hash 返回 canonical、btih-only hybrid 在 metadata 到达前暂存 v1 而迁移后预查返回当前 TorrentID）；Mock Transmission 全链路（409 握手单次重试、Basic Auth 脱敏、base64 `metainfo` 与 magnet、`torrent-duplicate` 不改既有任务限速、KiB/s↔bytes/s 往返、列表/控制/删除、持续 409 不循环）。
+- `omni-storage/tests/downloaders.rs` 16 项：0005 迁移表/列/索引/版本；密码密文落库与 DB+WAL 零明文扫描；正确 AAD 解密、篡改/错密钥/跨行 AAD 挪用 fail-closed；`[REDACTED]`/缺省保留、`null` 清空；`is_default` 原子单选；名称大小写冲突；base_url 拒绝 userinfo/query/fragment/控制字符/ftp；任务 upsert 幂等保留首 owner/created_at、异 owner 零写入冲突、显式接管、并发提交仅一成功且不覆盖胜者元数据；用户过滤分页；downloader/user 级联删除、site SET NULL；凭据迁移全库校验与回填后明文 fail-closed；`update_status`/`update_fields` 错误 owner/id 及删建后旧快照零影响。
+- `omni-server/tests/phase4_downloaders.rs` 11 项：
   1. 下载器 CRUD、脱敏、校验（含 `base_url` 控制字符 422 `validation_error`）、默认唯一、会话驱逐、角色边界；
   2. **P0 端到端闭环**：Mock TMDB + Mock PT 站点（加密 Cookie）+ Mock qBittorrent & Transmission：登录 → 建站点与下载器 → 搜索媒体并评分排序 → 选最高分种子 → 带站点 Cookie 拉 `.torrent` 算 infohash → 推送下载 → 实时进度合并 → 暂停/恢复/更新/删除 → 历史与事件；并覆盖 `torrent_cache` 与 `site_id` 域名不一致 422；
   3. 安全与隔离：普通用户跨源 SSRF 被拒且内网零命中、停用站点被拒、裸 HTTP 仅超管、他人任务不可见/不可操作/重复提交 409、离线下载器进入 warnings 且不阻塞健康下载器；
   4. qBittorrent 远端已有任务：普通用户 duplicate 提交 409 `torrent_already_exists`、无任务行、pause/PATCH/delete 404、远端元数据未变；超管可显式收养；
   5. Transmission 远端已有任务：普通用户 409 且远端限速/标签/路径不变，超管收养亦不触发 `torrent-set`；
   6. Alice/Bob 并发提交同 hash：一个 201 一个 409，胜者 title/save_path/category/tags/status/user_id 与远端元数据未被覆盖；
-  7. 引擎采纳下载器返回的规范 hash：btmh 64 位 magnet → 201 返回 40 位规范 hash，历史/实时合并/暂停/删除均按规范 hash 命中，其他用户按规范 hash 查重 409。
+  7. 引擎采纳下载器返回的规范 hash：btmh 64 位 magnet → 201 返回 40 位规范 hash，历史/实时合并/暂停/删除均按规范 hash 命中，其他用户按规范 hash 查重 409；
+  8. G1：Mock qBittorrent 对重复 POST add 返回 `200 Ok.` 且远端存在原生种子时，普通用户提交返回 409 `torrent_already_exists`、DB 无任务行、未发起 POST add、远端元数据未变；超管收养同样走预查；
+  9. N1：Alice 的 `pause` 远端请求在途时硬删除其任务并由 Bob 同 key 重建，Alice 的 pause 返回 404，Bob 任务行仍为 queued 且 title/save_path/category/tags/user_id 完整未被覆盖；
+  10. qB 5.x v2-only canonical 一致性：Mock 将 POST add 的 64 位 v2 hash 存为截断 40 位 TorrentID，首次提交返回 40 位并写入任务/实时合并，重复提交预查命中同一 40 位且不再次 POST add、历史仍仅 1 行，pause/delete 用 40 位成功；
+  11. 远端缺失时跨用户预检查：Bob 的 v2-only 任务远端条目被外部删除后，Alice 提交同一 btmh magnet（带攻击者路径/标签）在 POST add 前即被引擎按候选别名键（64 位及其 40 位截断）判定 `409 download_task_exists`，qB 未新增任何条目、Bob 任务元数据保持完整。
 
 ## 6. 稳态 RSS 压测（release）
 
@@ -140,7 +148,7 @@ Phase 4 新增覆盖：
 |---|---|---|
 | C1 | 普通用户不能借 `duplicate=true` 认领远端既有任务：仅 Superuser 可显式收养未入库远端任务，否则 409 `torrent_already_exists` 且不 upsert；Transmission `torrent-duplicate` 分支不再调用 `torrent-set` | qB/Transmission 远端既有任务 409、无任务行、控制接口 404、远端限速/标签/路径不变；超管收养成功 |
 | C2 | 新增 `StorageError::Conflict` 与 `DownloadTaskRepo::upsert_owned`：`BEGIN IMMEDIATE` 内先查归属，异 owner 且未允许接管时零写入回滚；引擎改用原子 upsert 并映射 409 `download_task_exists` | 存储层 Alice/Bob 并发 upsert 一胜一冲突且胜者字段完整；服务端并发同 hash 提交一 201 一 409，历史/实时/远端字段均未被覆盖 |
-| M1 | Transmission 限速 API bytes/s 与 RPC KB/s 双向换算（写入向上取整至少 1 KB/s，读取乘 1024） | 1_048_576 bytes/s ↔ 1024 KB/s 覆盖 add/update/list，1 byte/s → 1 KB/s；重复添加不改限速 |
+| M1 | Transmission 限速 API bytes/s 与 RPC KiB/s 双向换算（写入向上取整至少 1 KiB/s，读取乘 1024） | 1_048_576 bytes/s ↔ 1024 KiB/s 覆盖 add/update/list，1 byte/s → 1 KiB/s；重复添加不改限速 |
 | M2 | 引擎采纳下载器返回的规范 `info_hash`（缺省回退本地 hash），本地查重/任务键/事件/响应/实时合并统一使用规范 hash | btmh 64 位 magnet 经 Mock Transmission 返回 40 位规范 hash：201 返回规范 hash、历史与实时合并命中、pause/delete 成功、其他用户按规范 hash 409 |
 | M3 | `validate_base_url` 在 `Url::parse` 前拒绝任意控制字符；下载器/下载错误映射补充 `StorageError::InvalidData` → 422 `validation_error` | `POST /api/v1/downloaders` 携带换行 `base_url` 返回 422 且 `code=="validation_error"` |
 | M4 + m1 | Bencode 解析加固：`files[*].path` 非空合法 UTF-8 列表且拒绝 `.`/`..`、分隔符、NUL/控制字符，缺失 `path` 拒绝；`name` 同样校验；`pieces` 必须为字节串且长度为 20 的倍数；`meta version` 仅允许缺省/1/2 | `["..","evil"]`、`name="../evil"`、缺失 path、v2 `pieces=i0e`、非字节 pieces、v1 pieces 长度非 20 倍数、未知 meta version 全部拒绝 |
@@ -151,9 +159,21 @@ Phase 4 新增覆盖：
 
 说明：按 C2 契约，Superuser 重复提交其他用户已有任务会显式接管并更新 `user_id`（`created_at` 保留）；普通用户仍受归属冲突保护。
 
-## 8. 配置/环境面与残余未知（kix-discipline）
+## 8. Fix Round 2 修复记录（G1 / N1 / N2+G2+N4 / N5）
+
+| 编号 | 修复内容 | 回归覆盖 |
+|---|---|---|
+| G1 | `QBittorrentClient::add_torrent` 在解析出候选 hash 后、POST add 前先 `GET /api/v2/torrents/info?hashes=<hash>` 精确预查；命中即返回 `duplicate: true` 与既有任务信息，不发起 POST add；解析 magnet 全部合法 `xt` 候选、hybrid `.torrent` 同时带 v1+完整 v2 hash；首查为空时用其余候选与 64 位截断 40 位前缀回退预查，仅 btih 候选再查未过滤列表 `infohash_v1/v2`；accepted add 后从未过滤列表解析 qB 实际 TorrentID 作为 canonical `info_hash`；保留 POST 失败/`Fails.` 后列表兜底；引擎在驱动前按全部候选别名键做本地归属预检查 | 客户端 Mock：`POST /torrents/add` 永远 `200 Ok.` + 远端已有种子 → duplicate 且零 POST add、远端元数据未变；覆盖 40 位精确、v2-only 截断前缀回退、多 `xt` 候选、hybrid `.torrent` v2 匹配、btih-only hybrid magnet `infohash_v1` 匹配、accepted v2-only 返回 40 位且重复不再 POST、accepted 多 `xt` 返回最后有效 hash、btih-only hybrid metadata 迁移后返回当前 TorrentID；服务端 E2E：普通用户 409 `torrent_already_exists`、DB 无任务行、零 POST add；超管收养走预查；qB v2-only 首次 40 位 canonical 与重复/实时合并/pause/delete 一致且历史仅 1 行；远端缺失时 Alice 跨用户提交在 POST 前 409 且远端零副作用 |
+| N1 | `DownloadTaskRepo::update_status` / `update_fields` 增加 `AND user_id = ? AND id = ?`；引擎 `pause_task`/`resume_task`/`update_task`/`delete_task` 全部传入加载时已校验的 `task.user_id` 与 `task.id`，0 行影响返回 404 且不发布成功事件 | 存储测试：错误 owner/id 不修改行、删除重建后旧快照更新返回 `None` 且 Bob 任务完整；服务端 E2E：Alice 在途 pause 期间任务被删并由 Bob 同 key 重建，Alice 404，Bob 任务行 queued 且元数据完整 |
+| N2 + G2 + N4 | Bencode：`name` 与 `name.utf-8` 同时存在时均独立校验非空/长度/UTF-8/安全组件；路径段与根名拒绝尾随 `.`/空格、`:`、Windows 保留设备名（主干大小写不敏感 `CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`）；`pieces` 空串返回 `torrent pieces must not be empty` | 新增 bencode 单测：双 name 任一恶意均拒绝、name.utf-8 非法/空/超长、Windows 尾随/冒号/保留名（根名与路径段）、v1/v2/hybrid 空 pieces 拒绝，并验证 `COM0`/`console`/`movie.2024` 等安全名可通过 |
+| N5 | `bytes_to_kilobytes` 注释与里程碑文档注明 Transmission RPC 限速最小粒度为 `1 KiB/s`（1024 bytes/s），非零亚 KiB 值按 `div_ceil(1024)` 向上取整 | 代码注释与文档同步 |
+
+## 9. 配置/环境面与残余未知（kix-discipline）
 
 - 测试均使用本地临时 SQLite 文件、Mock HTTP 服务与固定测试夹具；生产默认路径为真实 data_dir / 真实下载器服务。
 - 真实 qBittorrent（v4.6 / v5.x）与 Transmission（3.x / 4.x）未在本次环境做真实进程联调；已按公开 API 契约实现并用 Mock 覆盖，但真实服务版本在 `setShareLimits`、Cookie 命名、`paused`/`stopped` 参数、Transmission `ids` 解析等细节上的差异仍属未验证面。
+- qBittorrent 5.x 对**仅 btih 的 hybrid 新 magnet**：accepted 时 metadata 尚未到达，任务键暂存 v1；metadata 到达后 qB 会把 TorrentID 迁移为截断 v2 40 位。当前未实现任务键自动迁移/别名合并（实时列表、控制操作、重复提交可能仍按旧 v1 键失效）；客户端回归 `qbittorrent_btih_only_hybrid_metadata_migration_returns_current_torrent_id` 已固定该行为，完整修复需后续任务键迁移设计。
+- qBittorrent 未过滤列表沿用 `MAX_DOWNLOADER_TORRENTS`（2000 条）上限：超大实例中 btih-only hybrid 预检或 accepted 后 canonical 解析可能漏项并回退到 `expected_hash`；`infohash_v1`/`infohash_v2` 字段与 TorrentID 截断行为目前由复审证据与 Mock 覆盖，未做真实进程联调。
+- 文档对真实 qBittorrent 重复 add 的响应保留兼容口径：部分版本返回 `200 Ok.` 且不暴露 duplicate 信号，旧版可能返回 `Fails.`；预查逻辑不依赖其中任一种响应。
 - TLS/反向代理路径未单独做 Mock 覆盖；驱动复用已验证的 `HttpClient`（rustls、同源重定向、4 MiB 流式上限）。
 - 传输层超时预算按下载器 `timeout_secs`（1–120 秒）执行；实时聚合外层另有 `timeout_secs + 2s` 硬超时；离线下载器的错误分类依赖底层 reqwest 错误映射。

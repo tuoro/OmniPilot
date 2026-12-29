@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use omni_clients::{
     AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, TorrentSource,
-    parse_magnet_infohash, parse_torrent,
+    parse_magnet_infohash, parse_magnet_infohashes, parse_torrent,
 };
 use omni_storage::{DownloaderKind, DownloaderRecord};
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ const QB_PASSWORD: &str = "S3cret-QB-Passw0rd!";
 const TR_PASSWORD: &str = "S3cret-TR-Passw0rd!";
 const MAGNET_A: &str =
     "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Magnet%20Title";
+const MAGNET_A_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn torrent_bytes(name: &str) -> Vec<u8> {
     let mut info = Vec::new();
@@ -69,6 +70,18 @@ fn form_map(body: &[u8]) -> HashMap<String, String> {
         .collect::<HashMap<_, _>>()
 }
 
+fn hybrid_torrent_bytes(name: &str) -> Vec<u8> {
+    let mut info = Vec::new();
+    info.extend_from_slice(b"d6:lengthi1024e12:meta versioni2e4:name");
+    info.extend_from_slice(format!("{}:", name.len()).as_bytes());
+    info.extend_from_slice(name.as_bytes());
+    info.extend_from_slice(b"12:piece lengthi16384e6:pieces20:0123456789abcdefghije");
+    let mut out = b"d4:info".to_vec();
+    out.extend_from_slice(&info);
+    out.push(b'e');
+    out
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -92,6 +105,8 @@ struct QbState {
     login_count: usize,
     always_403: bool,
     rotate_once: bool,
+    always_ok_add: bool,
+    truncate_v2_hash: bool,
     v5: bool,
     torrents: Vec<Value>,
     last_delete_files: Option<String>,
@@ -157,7 +172,7 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     .get("content-type")
                     .cloned()
                     .unwrap_or_default();
-                let (hash, name, save_path, category, tags) =
+                let (mut hash, name, save_path, category, tags) =
                     if content_type.starts_with("multipart/form-data") {
                         let file = multipart_field(&request.body, "torrents")
                             .expect("multipart torrent part");
@@ -175,7 +190,7 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     } else {
                         let form = form_map(&request.body);
                         let link = form.get("urls").cloned().unwrap_or_default();
-                        let hash = parse_magnet_infohash(&link).expect("magnet hash");
+                        let hash = parse_magnet_infohashes(&link).pop().expect("magnet hash");
                         (
                             hash,
                             "Magnet Title".to_owned(),
@@ -184,20 +199,50 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                             form.get("tags").cloned().unwrap_or_default(),
                         )
                     };
-                if state
-                    .torrents
-                    .iter()
-                    .any(|item| item["hash"].as_str() == Some(hash.as_str()))
-                {
+                let mut stored_v2 = None;
+                if state.truncate_v2_hash && hash.len() == 64 {
+                    stored_v2 = Some(hash.clone());
+                    hash = hash[..40].to_owned();
+                }
+                if state.torrents.iter().any(|item| {
+                    item["hash"]
+                        .as_str()
+                        .is_some_and(|existing| test_hash_matches(&hash, existing))
+                }) {
+                    if state.always_ok_add {
+                        return MockResponse::text(200, "Ok.");
+                    }
                     return MockResponse::text(200, "Fails.");
                 }
-                state
-                    .torrents
-                    .push(qb_torrent(&hash, &name, &save_path, &category, &tags));
+                let mut stored = qb_torrent(&hash, &name, &save_path, &category, &tags);
+                if let Some(v2) = stored_v2 {
+                    stored["infohash_v2"] = json!(v2);
+                }
+                state.torrents.push(stored);
                 MockResponse::text(200, "Ok.")
             }
             "/api/v2/torrents/info" => {
-                MockResponse::json(200, Value::Array(state.torrents.clone()))
+                let torrents = match request.query_param("hashes") {
+                    Some(raw) => {
+                        let wanted: Vec<String> = raw
+                            .split('|')
+                            .map(|hash| hash.trim().to_ascii_lowercase())
+                            .filter(|hash| !hash.is_empty())
+                            .collect();
+                        state
+                            .torrents
+                            .iter()
+                            .filter(|item| {
+                                let item_hash =
+                                    item["hash"].as_str().unwrap_or("").to_ascii_lowercase();
+                                wanted.iter().any(|hash| hash == &item_hash)
+                            })
+                            .cloned()
+                            .collect()
+                    }
+                    None => state.torrents.clone(),
+                };
+                MockResponse::json(200, Value::Array(torrents))
             }
             "/api/v2/torrents/pause" | "/api/v2/torrents/stop" => {
                 let v5_path = request.path.ends_with("/stop");
@@ -296,6 +341,14 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
             _ => MockResponse::text(404, "Not Found"),
         }
     }
+}
+
+fn test_hash_matches(left: &str, right: &str) -> bool {
+    let left = left.to_ascii_lowercase();
+    let right = right.to_ascii_lowercase();
+    left == right
+        || (left.len() == 64 && right.len() == 40 && left.starts_with(&right))
+        || (right.len() == 64 && left.len() == 40 && right.starts_with(&left))
 }
 
 fn authorized_ok(authorized: bool, always_403: bool) -> bool {
@@ -429,6 +482,424 @@ async fn qbittorrent_full_flow_session_cache_duplicate_and_redaction() {
         })
         .expect("multipart add recorded");
     assert!(find_subslice(&multipart.body, &bytes).is_some());
+}
+
+#[tokio::test]
+async fn qbittorrent_preflight_blocks_ok_add_native_duplicate() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        always_ok_add: true,
+        torrents: vec![qb_torrent(
+            &MAGNET_A_HASH.to_ascii_uppercase(),
+            "Native.Task",
+            "/native",
+            "native-cat",
+            "native-tag",
+        )],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client
+        .add_torrent(&request)
+        .await
+        .expect("preflight duplicate");
+    assert!(outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(MAGNET_A_HASH));
+    assert_eq!(outcome.name.as_deref(), Some("Native.Task"));
+    let requests = server.requests();
+    assert!(
+        requests.iter().any(|item| {
+            item.path == "/api/v2/torrents/info"
+                && item.query_param("hashes").as_deref() == Some(MAGNET_A_HASH)
+        }),
+        "expected exact preflight query: {requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/add"),
+        "native duplicate must not issue POST add: {requests:?}"
+    );
+    let stored = state.lock().expect("state");
+    assert_eq!(stored.torrents.len(), 1);
+    assert_eq!(stored.torrents[0]["name"], "Native.Task");
+    assert_eq!(stored.torrents[0]["save_path"], "/native");
+    assert_eq!(stored.torrents[0]["category"], "native-cat");
+    assert_eq!(stored.torrents[0]["tags"], "native-tag");
+    assert_eq!(stored.torrents[0]["state"], "downloading");
+}
+
+#[tokio::test]
+async fn qbittorrent_preflight_falls_back_to_truncated_v2_hash() {
+    let prefix40 = "ab".repeat(20);
+    let v2 = format!("{prefix40}{}", "cd".repeat(12));
+    assert_eq!(v2.len(), 64);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        always_ok_add: true,
+        torrents: vec![qb_torrent(
+            &prefix40.to_ascii_uppercase(),
+            "Native.V2",
+            "/native",
+            "native-cat",
+            "native-tag",
+        )],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!(
+            "magnet:?xt=urn:btmh:{v2}&dn=V2"
+        ))),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client
+        .add_torrent(&request)
+        .await
+        .expect("truncated v2 preflight");
+    assert!(outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(prefix40.as_str()));
+    assert_eq!(outcome.name.as_deref(), Some("Native.V2"));
+    let requests = server.requests();
+    let info_queries: Vec<String> = requests
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/info")
+        .filter_map(|item| item.query_param("hashes"))
+        .collect();
+    assert!(
+        info_queries.iter().any(|query| query == &v2),
+        "first query must use expected hash: {info_queries:?}"
+    );
+    assert!(
+        info_queries.iter().any(|query| query == &prefix40),
+        "fallback query must use 40-char prefix: {info_queries:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/add"),
+        "native duplicate must not issue POST add: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn qbittorrent_preflight_checks_all_magnet_xt_candidates() {
+    let v2 = "cd".repeat(32);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        always_ok_add: true,
+        torrents: vec![qb_torrent(
+            &MAGNET_A_HASH.to_ascii_uppercase(),
+            "Native.Hybrid",
+            "/native",
+            "native-cat",
+            "native-tag",
+        )],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!(
+            "magnet:?xt=urn:btmh:{v2}&xt=urn:btih:{MAGNET_A_HASH}&dn=Hybrid"
+        ))),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client
+        .add_torrent(&request)
+        .await
+        .expect("multi-xt preflight");
+    assert!(outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(MAGNET_A_HASH));
+    assert_eq!(outcome.name.as_deref(), Some("Native.Hybrid"));
+    let requests = server.requests();
+    let info_queries: Vec<String> = requests
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/info")
+        .filter_map(|item| item.query_param("hashes"))
+        .collect();
+    assert!(
+        info_queries.iter().any(|query| query == &v2),
+        "first query must use first expected hash: {info_queries:?}"
+    );
+    assert!(
+        info_queries
+            .iter()
+            .any(|query| query.contains(MAGNET_A_HASH)),
+        "fallback query must include other xt hashes: {info_queries:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/add"),
+        "native duplicate must not issue POST add: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn qbittorrent_preflight_detects_hybrid_torrent_by_v2_hash() {
+    let bytes = hybrid_torrent_bytes("Hybrid.Movie");
+    let meta = parse_torrent(&bytes).expect("hybrid parse");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2 hash");
+    let truncated_v2 = v2[..40].to_owned();
+    let mut existing = qb_torrent(
+        &truncated_v2.to_ascii_uppercase(),
+        "Native.Hybrid",
+        "/native",
+        "native-cat",
+        "native-tag",
+    );
+    existing["infohash_v1"] = json!(v1);
+    existing["infohash_v2"] = json!(v2);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        always_ok_add: true,
+        torrents: vec![existing],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Torrent {
+            bytes,
+            filename: "hybrid.torrent".to_owned(),
+        }),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client
+        .add_torrent(&request)
+        .await
+        .expect("hybrid torrent preflight");
+    assert!(outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    assert_eq!(outcome.name.as_deref(), Some("Native.Hybrid"));
+    let requests = server.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/add"),
+        "hybrid duplicate must not issue POST add: {requests:?}"
+    );
+    let queries: Vec<String> = requests
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/info")
+        .filter_map(|item| item.query_param("hashes"))
+        .collect();
+    assert!(
+        queries.iter().any(|query| query == &v1),
+        "first query must use v1 hash: {queries:?}"
+    );
+    assert!(
+        queries.iter().any(|query| query.contains(&v2)),
+        "fallback query must include v2 hash: {queries:?}"
+    );
+}
+
+#[tokio::test]
+async fn qbittorrent_preflight_detects_btih_only_hybrid_magnet_via_infohash_fields() {
+    let bytes = hybrid_torrent_bytes("Hybrid.Magnet");
+    let meta = parse_torrent(&bytes).expect("hybrid parse");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2 hash");
+    let truncated_v2 = v2[..40].to_owned();
+    let mut existing = qb_torrent(
+        &truncated_v2.to_ascii_uppercase(),
+        "Native.Hybrid",
+        "/native",
+        "native-cat",
+        "native-tag",
+    );
+    existing["infohash_v1"] = json!(v1);
+    existing["infohash_v2"] = json!(v2);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        always_ok_add: true,
+        torrents: vec![existing],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!(
+            "magnet:?xt=urn:btih:{v1}&dn=Hybrid"
+        ))),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client
+        .add_torrent(&request)
+        .await
+        .expect("btih-only hybrid magnet preflight");
+    assert!(outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    assert_eq!(outcome.name.as_deref(), Some("Native.Hybrid"));
+    let requests = server.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/add"),
+        "hybrid duplicate must not issue POST add: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(|item| {
+            item.path == "/api/v2/torrents/info" && item.query_param("hashes").is_none()
+        }),
+        "must inspect unfiltered infohash_v1/v2 fields: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn qbittorrent_accepted_add_uses_qb_torrent_id_as_canonical_hash() {
+    let v2 = "ef".repeat(32);
+    let truncated = v2[..40].to_owned();
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        truncate_v2_hash: true,
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!("magnet:?xt=urn:btmh:{v2}"))),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client.add_torrent(&request).await.expect("v2 add");
+    assert!(!outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(truncated.as_str()));
+    assert_eq!(outcome.name.as_deref(), Some("Magnet Title"));
+
+    state.lock().expect("state").always_ok_add = true;
+    let duplicate = client.add_torrent(&request).await.expect("v2 duplicate");
+    assert!(duplicate.duplicate);
+    assert_eq!(duplicate.info_hash.as_deref(), Some(truncated.as_str()));
+    let add_posts = server
+        .requests()
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/add")
+        .count();
+    assert_eq!(
+        add_posts, 1,
+        "second submission must use preflight duplicate"
+    );
+}
+
+#[tokio::test]
+async fn qbittorrent_accepted_multi_xt_uses_last_valid_hash() {
+    let first = MAGNET_A_HASH;
+    let last = "fedcba9876543210fedcba9876543210fedcba98";
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!(
+            "magnet:?xt=urn:btih:{first}&xt=urn:btih:{last}&dn=Last"
+        ))),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client.add_torrent(&request).await.expect("multi-xt add");
+    assert!(!outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(last));
+    assert_ne!(outcome.info_hash.as_deref(), Some(first));
+}
+
+#[tokio::test]
+async fn qbittorrent_btih_only_hybrid_metadata_migration_returns_current_torrent_id() {
+    let bytes = hybrid_torrent_bytes("Hybrid.Migration");
+    let meta = parse_torrent(&bytes).expect("hybrid parse");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2 hash");
+    let truncated_v2 = v2[..40].to_owned();
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!(
+            "magnet:?xt=urn:btih:{v1}&dn=Hybrid"
+        ))),
+        ..AddTorrentRequest::default()
+    };
+    let first = client.add_torrent(&request).await.expect("first add");
+    assert!(!first.duplicate);
+    assert_eq!(first.info_hash.as_deref(), Some(v1.as_str()));
+
+    {
+        let mut state = state.lock().expect("state");
+        state.torrents[0]["hash"] = json!(truncated_v2);
+        state.torrents[0]["infohash_v1"] = json!(v1);
+        state.torrents[0]["infohash_v2"] = json!(v2);
+    }
+    let second = client
+        .add_torrent(&request)
+        .await
+        .expect("post-metadata duplicate");
+    assert!(second.duplicate);
+    assert_eq!(second.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    let add_posts = server
+        .requests()
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/add")
+        .count();
+    assert_eq!(add_posts, 1, "duplicate must not POST add again");
 }
 
 #[tokio::test]

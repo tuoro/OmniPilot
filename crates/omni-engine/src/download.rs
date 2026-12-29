@@ -15,7 +15,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use omni_clients::{
     AddTorrentRequest, ClientError, DownloaderDriver, DownloaderTaskUpdate, HttpClient,
     ProviderKind, SiteHttpRequest, SiteRateLimits, TorrentSource, normalize_info_hash,
-    parse_magnet_infohash, parse_torrent, resolve_site_url,
+    parse_magnet_infohashes, parse_torrent, resolve_site_url,
 };
 use omni_core::{Event, EventBus, MediaType};
 use omni_storage::{
@@ -290,9 +290,23 @@ pub struct DownloaderTestResult {
     pub message: String,
 }
 
+fn push_hash_candidate(candidates: &mut Vec<String>, hash: &str) {
+    if !candidates.iter().any(|existing| existing == hash) {
+        candidates.push(hash.to_owned());
+    }
+}
+
+fn expand_hash_candidate(candidates: &mut Vec<String>, hash: &str) {
+    push_hash_candidate(candidates, hash);
+    if hash.len() == 64 {
+        push_hash_candidate(candidates, &hash[..40]);
+    }
+}
+
 struct ResolvedSource {
     source: TorrentSource,
     info_hash: String,
+    candidate_hashes: Vec<String>,
     title_hint: Option<String>,
     size_bytes: u64,
     site_id: Option<i64>,
@@ -368,6 +382,7 @@ impl DownloadService {
         let ResolvedSource {
             source,
             info_hash,
+            candidate_hashes,
             title_hint,
             size_bytes,
             site_id,
@@ -376,17 +391,23 @@ impl DownloadService {
         } = resolved;
 
         let downloader = self.resolve_downloader(input.downloader_id).await?;
-        let existing = self
-            .tasks
-            .get_by_key(downloader.id, &info_hash)
-            .await
-            .map_err(DownloadError::Storage)?;
-        if let Some(existing) = existing.as_ref() {
-            if !actor.is_superuser && existing.user_id != actor.id {
-                return Err(DownloadError::Conflict(
-                    "download_task_exists",
-                    "该下载任务已被其他用户提交".to_owned(),
-                ));
+        let mut existing = None;
+        for candidate in &candidate_hashes {
+            if let Some(record) = self
+                .tasks
+                .get_by_key(downloader.id, candidate)
+                .await
+                .map_err(DownloadError::Storage)?
+            {
+                if !actor.is_superuser && record.user_id != actor.id {
+                    return Err(DownloadError::Conflict(
+                        "download_task_exists",
+                        "该下载任务已被其他用户提交".to_owned(),
+                    ));
+                }
+                if existing.is_none() {
+                    existing = Some(record);
+                }
             }
         }
 
@@ -684,15 +705,24 @@ impl DownloadService {
         let site_name = site.as_ref().map(|record| record.name.clone());
         let lower = enclosure.to_ascii_lowercase();
         if lower.starts_with("magnet:") {
+            let magnet_hashes = parse_magnet_infohashes(enclosure);
             let info_hash =
-                parse_magnet_infohash(enclosure).ok_or_else(|| DownloadError::InvalidInput {
-                    field: "enclosure",
-                    message: "磁力链缺少合法的 btih/btmh info hash".to_owned(),
-                })?;
+                magnet_hashes
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| DownloadError::InvalidInput {
+                        field: "enclosure",
+                        message: "磁力链缺少合法的 btih/btmh info hash".to_owned(),
+                    })?;
+            let mut candidate_hashes = Vec::new();
+            for hash in &magnet_hashes {
+                expand_hash_candidate(&mut candidate_hashes, hash);
+            }
             let title_hint = magnet_display_name(enclosure);
             return Ok(ResolvedSource {
                 source: TorrentSource::Link(enclosure.to_owned()),
                 info_hash,
+                candidate_hashes,
                 title_hint,
                 size_bytes: cache.as_ref().and_then(|item| item.size).unwrap_or(0),
                 site_id,
@@ -725,9 +755,15 @@ impl DownloadService {
                 "{}.torrent",
                 &meta.info_hash[..12.min(meta.info_hash.len())]
             );
+            let mut candidate_hashes = Vec::new();
+            expand_hash_candidate(&mut candidate_hashes, &meta.info_hash);
+            if let Some(v2) = meta.info_hash_v2.as_deref() {
+                expand_hash_candidate(&mut candidate_hashes, v2);
+            }
             return Ok(ResolvedSource {
                 source: TorrentSource::Torrent { bytes, filename },
                 info_hash: meta.info_hash,
+                candidate_hashes,
                 title_hint: Some(meta.name),
                 size_bytes: meta.size_bytes,
                 site_id,
@@ -1061,7 +1097,13 @@ impl DownloadService {
             .map_err(|error| map_control_error(&error, "暂停"))?;
         let updated = self
             .tasks
-            .update_status(downloader_id, &info_hash, DownloadStatus::Paused)
+            .update_status(
+                downloader_id,
+                &info_hash,
+                task.user_id,
+                task.id,
+                DownloadStatus::Paused,
+            )
             .await
             .map_err(DownloadError::Storage)?;
         if updated.is_none() {
@@ -1095,7 +1137,13 @@ impl DownloadService {
             .map_err(|error| map_control_error(&error, "恢复"))?;
         let updated = self
             .tasks
-            .update_status(downloader_id, &info_hash, DownloadStatus::Queued)
+            .update_status(
+                downloader_id,
+                &info_hash,
+                task.user_id,
+                task.id,
+                DownloadStatus::Queued,
+            )
             .await
             .map_err(DownloadError::Storage)?;
         if updated.is_none() {
@@ -1154,7 +1202,7 @@ impl DownloadService {
         };
         let updated = self
             .tasks
-            .update_fields(downloader_id, &info_hash, &patch)
+            .update_fields(downloader_id, &info_hash, task.user_id, task.id, &patch)
             .await
             .map_err(DownloadError::Storage)?
             .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
@@ -1192,7 +1240,13 @@ impl DownloadService {
             }
         }
         self.tasks
-            .update_status(downloader_id, &info_hash, DownloadStatus::Deleted)
+            .update_status(
+                downloader_id,
+                &info_hash,
+                task.user_id,
+                task.id,
+                DownloadStatus::Deleted,
+            )
             .await
             .map_err(DownloadError::Storage)?
             .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;

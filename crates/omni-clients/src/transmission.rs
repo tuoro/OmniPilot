@@ -372,6 +372,8 @@ impl TransmissionClient {
             };
             torrents.push(DownloaderTorrent {
                 info_hash,
+                info_hash_v1: None,
+                info_hash_v2: None,
                 name,
                 status,
                 progress,
@@ -493,7 +495,8 @@ impl TransmissionClient {
     }
 }
 
-/// API 契约单位为 bytes/s，Transmission RPC 单位为 KB/s（向上取整，至少 1 KB/s）。
+/// API 契约单位为 bytes/s，Transmission RPC 单位为 KiB/s，最小粒度为 1 KiB/s（1024 bytes/s）；
+/// 非零亚 KiB 值按 `div_ceil(1024)` 向上取整，至少 1 KiB/s。
 fn bytes_to_kilobytes(bytes: u64) -> u64 {
     bytes.div_ceil(1024).max(1)
 }

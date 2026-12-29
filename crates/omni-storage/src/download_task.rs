@@ -419,23 +419,30 @@ impl DownloadTaskRepo {
         rows.iter().map(task_from_row).collect()
     }
 
-    /// 更新任务状态并刷新 `updated_at`；任务不存在返回 `Ok(None)`。
+    /// 更新任务状态并刷新 `updated_at`；任务不存在、归属不同或标识不匹配返回 `Ok(None)`。
+    ///
+    /// `user_id` 与 `id` 必须来自调用方加载并校验过的任务快照，防止远端请求在途期间
+    /// 任务被删除重建或接管后，旧操作改写新记录。
     pub async fn update_status(
         &self,
         downloader_id: i64,
         info_hash: &str,
+        user_id: i64,
+        task_id: i64,
         status: DownloadStatus,
     ) -> Result<Option<DownloadTaskRecord>, StorageError> {
         let now = unix_now();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE download_tasks SET status = ?, updated_at = ? \
-             WHERE downloader_id = ? AND info_hash = ?",
+             WHERE downloader_id = ? AND info_hash = ? AND user_id = ? AND id = ?",
         )
         .bind(status.as_str())
         .bind(now)
         .bind(downloader_id)
         .bind(info_hash)
+        .bind(user_id)
+        .bind(task_id)
         .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
@@ -443,11 +450,14 @@ impl DownloadTaskRepo {
             return Ok(None);
         }
         let sql = format!(
-            "SELECT {TASK_COLUMNS} FROM download_tasks WHERE downloader_id = ? AND info_hash = ?"
+            "SELECT {TASK_COLUMNS} FROM download_tasks \
+             WHERE downloader_id = ? AND info_hash = ? AND user_id = ? AND id = ?"
         );
         let row = sqlx::query(&sql)
             .bind(downloader_id)
             .bind(info_hash)
+            .bind(user_id)
+            .bind(task_id)
             .fetch_optional(&mut *transaction)
             .await?;
         let updated = match row.as_ref() {
@@ -458,11 +468,13 @@ impl DownloadTaskRepo {
         Ok(updated)
     }
 
-    /// 原子地部分更新任务字段并刷新 `updated_at`；任务不存在返回 `Ok(None)`。
+    /// 原子地部分更新任务字段并刷新 `updated_at`；任务不存在、归属不同或标识不匹配返回 `Ok(None)`。
     pub async fn update_fields(
         &self,
         downloader_id: i64,
         info_hash: &str,
+        user_id: i64,
+        task_id: i64,
         patch: &DownloadTaskPatch,
     ) -> Result<Option<DownloadTaskRecord>, StorageError> {
         if let Some(media_source) = patch
@@ -494,7 +506,7 @@ impl DownloadTaskRepo {
                 size_bytes = COALESCE(?, size_bytes), \
                 status = COALESCE(?, status), \
                 updated_at = ? \
-             WHERE downloader_id = ? AND info_hash = ?",
+             WHERE downloader_id = ? AND info_hash = ? AND user_id = ? AND id = ?",
         )
         .bind(patch.title.as_deref())
         .bind(patch.site_id.is_some())
@@ -525,6 +537,8 @@ impl DownloadTaskRepo {
         .bind(now)
         .bind(downloader_id)
         .bind(info_hash)
+        .bind(user_id)
+        .bind(task_id)
         .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
@@ -532,11 +546,14 @@ impl DownloadTaskRepo {
             return Ok(None);
         }
         let sql = format!(
-            "SELECT {TASK_COLUMNS} FROM download_tasks WHERE downloader_id = ? AND info_hash = ?"
+            "SELECT {TASK_COLUMNS} FROM download_tasks \
+             WHERE downloader_id = ? AND info_hash = ? AND user_id = ? AND id = ?"
         );
         let row = sqlx::query(&sql)
             .bind(downloader_id)
             .bind(info_hash)
+            .bind(user_id)
+            .bind(task_id)
             .fetch_optional(&mut *transaction)
             .await?;
         let updated = match row.as_ref() {

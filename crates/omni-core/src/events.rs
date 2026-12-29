@@ -14,6 +14,12 @@ pub enum OmniEvent {
     SiteDeleted,
     /// 一次搜索已完成（非流式或流式终态）。
     SearchCompleted,
+    /// 下载任务已提交到下载器并写入持久化任务表。
+    DownloadAdded,
+    /// 下载任务状态或参数已更新（暂停/恢复/限速/标签/路径）。
+    DownloadUpdated,
+    /// 下载任务已删除（标记 deleted）。
+    DownloadDeleted,
 }
 
 impl OmniEvent {
@@ -25,6 +31,9 @@ impl OmniEvent {
             Self::SiteUpdated => "site_updated",
             Self::SiteDeleted => "site_deleted",
             Self::SearchCompleted => "search_completed",
+            Self::DownloadAdded => "download_added",
+            Self::DownloadUpdated => "download_updated",
+            Self::DownloadDeleted => "download_deleted",
         }
     }
 }
@@ -75,6 +84,65 @@ impl Event {
         Self::new(
             OmniEvent::SearchCompleted,
             json!({"scope": scope.into(), "result_count": result_count}),
+        )
+    }
+
+    /// 构造下载添加事件（绝不携带凭据）。
+    #[must_use]
+    pub fn download_added(
+        downloader_id: i64,
+        info_hash: impl Into<String>,
+        user_id: i64,
+        title: impl Into<String>,
+        duplicate: bool,
+    ) -> Self {
+        Self::new(
+            OmniEvent::DownloadAdded,
+            json!({
+                "downloader_id": downloader_id,
+                "info_hash": info_hash.into(),
+                "user_id": user_id,
+                "title": title.into(),
+                "duplicate": duplicate,
+            }),
+        )
+    }
+
+    /// 构造下载更新事件。
+    #[must_use]
+    pub fn download_updated(
+        downloader_id: i64,
+        info_hash: impl Into<String>,
+        user_id: i64,
+        action: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            OmniEvent::DownloadUpdated,
+            json!({
+                "downloader_id": downloader_id,
+                "info_hash": info_hash.into(),
+                "user_id": user_id,
+                "action": action.into(),
+            }),
+        )
+    }
+
+    /// 构造下载删除事件。
+    #[must_use]
+    pub fn download_deleted(
+        downloader_id: i64,
+        info_hash: impl Into<String>,
+        user_id: i64,
+        delete_files: bool,
+    ) -> Self {
+        Self::new(
+            OmniEvent::DownloadDeleted,
+            json!({
+                "downloader_id": downloader_id,
+                "info_hash": info_hash.into(),
+                "user_id": user_id,
+                "delete_files": delete_files,
+            }),
         )
     }
 }

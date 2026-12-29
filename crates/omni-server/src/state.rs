@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use omni_clients::{HttpClient, MediaScraper, ScraperConfig};
 use omni_core::{AppConfig, Error as CoreError, EventBus};
-use omni_engine::SearchEngine;
+use omni_engine::{DownloadService, SearchEngine};
 use omni_storage::{
-    BoundedCache, CredentialVault, Database, MetadataCacheRepo, SiteRepo, SiteStatisticRepo,
-    StorageError, SystemSettingsRepo, UserRepo,
+    BoundedCache, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo, MetadataCacheRepo,
+    SiteRepo, SiteStatisticRepo, StorageError, SystemSettingsRepo, UserRepo,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -98,6 +98,12 @@ pub struct AppState {
     pub http: HttpClient,
     /// 聚合搜索引擎（搜索、流式搜索、种子缓存与站点浏览）。
     pub search: SearchEngine,
+    /// 下载器配置仓储（password AEAD 加密落盘）。
+    pub downloaders: DownloaderRepo,
+    /// 持久化下载任务仓储。
+    pub download_tasks: DownloadTaskRepo,
+    /// 下载服务（安全拉取 .torrent、推送下载器、实时进度聚合与任务控制）。
+    pub downloads: DownloadService,
     /// 全局 SSE 并发信号量（上限 16）；满载时流式端点返回 429。
     pub sse_semaphore: Arc<Semaphore>,
     /// SSE 固定墙钟超时（毫秒，默认 120000）；测试可注入较短值验证资源释放。
@@ -208,7 +214,9 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let pool = db.pool().clone();
     let users = UserRepo::new(pool.clone(), vault.clone());
     let system_settings = SystemSettingsRepo::new(pool.clone(), vault.clone());
-    let sites = SiteRepo::new(pool.clone(), vault);
+    let sites = SiteRepo::new(pool.clone(), vault.clone());
+    let downloaders = DownloaderRepo::new(pool.clone(), vault);
+    let download_tasks = DownloadTaskRepo::new(pool.clone());
     let site_stats = SiteStatisticRepo::new(pool.clone());
     let metadata_cache = MetadataCacheRepo::new(pool);
     let scraper = MediaScraper::new(ScraperConfig::default(), metadata_cache.clone())
@@ -219,6 +227,15 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         sites.clone(),
         site_stats.clone(),
         scraper.clone(),
+    );
+    let events = EventBus::default();
+    let downloads = DownloadService::new(
+        http.clone(),
+        downloaders.clone(),
+        download_tasks.clone(),
+        sites.clone(),
+        search.torrent_cache().clone(),
+        events.clone(),
     );
     let secret_key = config.secret_key.clone().ok_or_else(|| {
         CoreError::Config("secret_key was not resolved by ensure_secrets".to_owned())
@@ -258,10 +275,13 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         site_stats,
         http,
         search,
+        downloaders,
+        download_tasks,
+        downloads,
         sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
         sse_absolute_timeout_ms: Arc::new(AtomicU64::new(120_000)),
         scraper_config_lock: Arc::new(Mutex::new(())),
-        events: EventBus::default(),
+        events,
         security,
         cache,
         config_epoch: Arc::new(AtomicU64::new(0)),

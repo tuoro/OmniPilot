@@ -9,6 +9,7 @@
 - **系统与用户**：`/api/v1/system/info`、`/api/v1/system/settings/{key}`（超级管理员）、`/api/v1/users` 与 `/api/v1/users/{id}`、`/api/v1/users/me`。设置键强制规范小写点分命名；除公开 allowlist（`tmdb.base_url`、`tmdb.language`、`douban.enabled`、`douban.base_url`、`cookiecloud.host`、`cookiecloud.blacklist`）外默认 AEAD 加密存储，敏感设置 GET：`configured=true` 时 `value` 返回 `"[REDACTED]"`，`configured=false` 时返回 `null`；用户响应不再暴露无消费者的 `permissions`/`settings` 字段。
 - **媒体**：`/api/v1/media/recognize`、`/api/v1/media/recognize-path`、`/api/v1/media/search`、`/api/v1/media/{source}/{id}`、`/api/v1/media/tmdb/{id}/seasons` 与 `/seasons/{season}`。`MetaInfo.media_source` 规范输出 `tmdb`/`douban`；动漫路径标签仍被动识别为 `bangumi`/`anilist`。
 - **站点**：`/api/v1/sites` 增删改查、`PUT /sites/priorities`、`PUT /sites/{id}/cookie`、`POST /sites/{id}/test`、`GET /sites/{id}/resources`、`POST /sites/cookiecloud/sync`、`GET /sites/statistics` 与 `/sites/statistics/{domain}`。`GET /api/v1/sites` 按角色投影：超级管理员返回完整 `SiteRecord`（凭据字段脱敏），普通用户仅返回启用站点的 `SiteOption`（公开选项，不含凭据）。
+- **下载器与下载闭环**：`/api/v1/downloaders` 增删改查与 `/downloaders/{id}/test`（超管管理，凭据 AEAD 加密落盘且响应脱敏；普通用户仅见启用选项）；`/api/v1/downloads` 实时进度聚合、`/downloads/history` 持久化历史、`POST /downloads` 推送（magnet 或 `torrent_cache`，HTTP(S) 种子链接强制站点同源 + 启用校验，普通用户禁止裸链接）、任务暂停/恢复/更新/删除。原生支持 qBittorrent WebUI v2 与 Transmission JSON-RPC（`FuturesUnordered` 并发聚合、单下载器超时隔离、有界会话缓存与 30 分钟 TTL、403/409 单次重试），纯 Rust Bencode 解析器提取精确 SHA-1/SHA-256 info hash。
 - **搜索**：`GET /api/v1/search/title`、`/search/title/stream`、`/search/media/{source}/{id}`、`/search/media/{source}/{id}/stream`、`/search/last`、`/search/last/context`。
 - **种子缓存**：`GET/DELETE /api/v1/torrents/cache`、`DELETE /torrents/cache/{domain}/{hash}`、`POST /torrents/cache/{domain}/{hash}/reidentify`。
 - **健康检查**：根路径 `GET /health/live`、`GET /health/ready`。
@@ -87,17 +88,18 @@ python3 scripts/rss_benchmark.py
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | **472 passed, 0 failed**（31 个测试目标，含迁移/凭据残留扫描、REST/SSE 契约与安全测试） |
+| 工作区测试 | **521 passed, 0 failed**（34 个测试目标，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、P0 端到端闭环与安全测试） |
 | `omni-meta` release 单核吞吐 | **227,001 标题/秒**（200,000 次解析，0.881s） |
-| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **24.55 MB**（≤ 25 MB） |
-| 稳态首末增长 | **992 KB**（< 2 MB） |
-| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **24.95 MB**（≤ 28 MB） |
-| 恶意轮结束 RSS | **25.00 MB** |
+| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **25.59 MB**（≤ 26 MB） |
+| 稳态首末增长 | **672 KB**（< 2 MB） |
+| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **25.72 MB**（≤ 29 MB） |
+| 恶意轮结束 RSS | **25.72 MB** |
 
-> 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条），每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md)。
+> 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 4 里程碑](docs/milestones/phase-4.md) 与 [PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md)。
 
 ## 文档
 
+- [Phase 4 下载器与「搜・刮・下」闭环里程碑](docs/milestones/phase-4.md)
 - [PR #5 Route A 里程碑与验收](docs/milestones/pr5-route-a.md)
 - 历史冻结参考（仅供对照，不代表当前契约）：
   - [旧上游 v3 契约基线](docs/archive/v3-contract.md)

@@ -18,6 +18,12 @@ pub enum StorageError {
     /// 站点域名违反 `site.domain` 唯一约束。
     #[error("site domain already exists: {0}")]
     SiteDomainConflict(String),
+    /// 下载器名称违反不区分大小写的唯一约束。
+    #[error("downloader name already exists: {0}")]
+    DownloaderNameConflict(String),
+    /// 资源状态冲突（例如下载任务已被其他用户占用）。
+    #[error("conflict: {0}")]
+    Conflict(String),
     /// 变更会导致系统不再存在启用的超级管理员。
     #[error("at least one active superuser must remain")]
     LastActiveSuperuser,

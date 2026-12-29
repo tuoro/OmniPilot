@@ -1450,10 +1450,13 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "sqlx",
  "thiserror",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -1485,6 +1488,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -1522,6 +1526,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tower",
+ "url",
 ]
 
 [[package]]
@@ -1534,12 +1539,14 @@ dependencies = [
  "getrandom 0.3.4",
  "hkdf",
  "moka",
+ "omni-core",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
  "thiserror",
  "tokio",
+ "url",
  "zeroize",
 ]
 

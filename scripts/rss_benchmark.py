@@ -12,6 +12,7 @@ runtime peak sample.
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import concurrent.futures
 import http.server
@@ -348,6 +349,303 @@ class MockServer:
         self.server.server_close()
 
 
+class DownloaderMockHandler(http.server.BaseHTTPRequestHandler):
+    """Stateful qBittorrent v2 + Transmission JSON-RPC mock for RSS rounds."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+    def _send(
+        self,
+        status: int,
+        content_type: str,
+        body: bytes,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _read_body(self) -> bytes:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        return self.rfile.read(max(0, min(length, 4 * 1024 * 1024)))
+
+    def _qb_authorized(self) -> bool:
+        return "SID=bench-sid" in (self.headers.get("Cookie") or "")
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/v2/app/version":
+            if not self._qb_authorized():
+                self._send(403, "text/plain", b"Forbidden")
+                return
+            self._send(200, "text/plain", b"v4.6.0")
+            return
+        if parsed.path == "/api/v2/torrents/info":
+            if not self._qb_authorized():
+                self._send(403, "text/plain", b"Forbidden")
+                return
+            server = cast(Any, self.server)
+            with server.lock:
+                body = json.dumps(list(server.qb_torrents.values())).encode()
+            self._send(200, "application/json", body)
+            return
+        self._send(404, "text/plain", b"Not Found")
+
+    def _qb_add(self, body: bytes) -> None:
+        server = cast(Any, self.server)
+        content_type = self.headers.get("Content-Type") or ""
+        fields: dict[str, str] = {}
+        urls = ""
+        if content_type.startswith("multipart/form-data"):
+            marker = b'name="urls"\r\n\r\n'
+            start = body.find(marker)
+            if start >= 0:
+                start += len(marker)
+                end = body.find(b"\r\n--", start)
+                if end >= 0:
+                    urls = body[start:end].decode("utf-8", errors="replace")
+            for key in ("savepath", "category", "tags", "paused"):
+                needle = f'name="{key}"\r\n\r\n'.encode()
+                pos = body.find(needle)
+                if pos >= 0:
+                    pos += len(needle)
+                    stop = body.find(b"\r\n--", pos)
+                    if stop >= 0:
+                        fields[key] = body[pos:stop].decode("utf-8", errors="replace")
+        else:
+            parsed_form = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"))
+            urls = (parsed_form.get("urls") or [""])[0]
+            for key in ("savepath", "category", "tags", "paused"):
+                if key in parsed_form:
+                    fields[key] = parsed_form[key][0]
+        match = re.search(r"xt=urn:btih:([0-9a-fA-F]{40})", urls)
+        if not match:
+            self._send(200, "text/plain", b"Fails.")
+            return
+        info_hash = match.group(1).lower()
+        dn_match = re.search(r"[?&]dn=([^&]+)", urls)
+        name = urllib.parse.unquote(dn_match.group(1)) if dn_match else f"Bench {info_hash[:12]}"
+        with server.lock:
+            if info_hash in server.qb_torrents:
+                self._send(200, "text/plain", b"Fails.")
+                return
+            server.qb_torrents[info_hash] = {
+                "hash": info_hash,
+                "name": name,
+                "state": "pausedDL" if fields.get("paused") == "true" else "downloading",
+                "progress": 0.25,
+                "dlspeed": 1024,
+                "upspeed": 128,
+                "eta": 60,
+                "size": 2048,
+                "total_size": 2048,
+                "save_path": fields.get("savepath") or "/downloads",
+                "category": fields.get("category") or "",
+                "tags": fields.get("tags") or "",
+                "ratio": 0.5,
+                "num_seeds": 2,
+                "num_leechs": 1,
+                "added_on": 1_700_000_000,
+                "completion_on": 0,
+                "dl_limit": -1,
+                "up_limit": -1,
+            }
+        self._send(200, "text/plain", b"Ok.")
+
+    def _qb_action(self, path: str, body: bytes) -> None:
+        server = cast(Any, self.server)
+        form = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"))
+        info_hash = (form.get("hashes") or [""])[0].lower()
+        with server.lock:
+            torrent = server.qb_torrents.get(info_hash)
+            if path.endswith("/delete"):
+                server.qb_torrents.pop(info_hash, None)
+                self._send(200, "text/plain", b"")
+                return
+            if torrent is not None:
+                if path.endswith("/pause") or path.endswith("/stop"):
+                    torrent["state"] = "pausedDL"
+                elif path.endswith("/resume") or path.endswith("/start"):
+                    torrent["state"] = "downloading"
+                elif path.endswith("/setDownloadLimit"):
+                    torrent["dl_limit"] = int((form.get("limit") or ["-1"])[0])
+                elif path.endswith("/setUploadLimit"):
+                    torrent["up_limit"] = int((form.get("limit") or ["-1"])[0])
+                elif path.endswith("/setCategory"):
+                    torrent["category"] = (form.get("category") or [""])[0]
+                elif path.endswith("/addTags"):
+                    new_tags = (form.get("tags") or [""])[0]
+                    existing = torrent["tags"]
+                    torrent["tags"] = new_tags if not existing else f"{existing},{new_tags}"
+                elif path.endswith("/setLocation"):
+                    torrent["save_path"] = (form.get("location") or [""])[0]
+                elif path.endswith("/setShareLimits"):
+                    torrent["ratio"] = float((form.get("ratioLimit") or ["0.5"])[0])
+        self._send(200, "text/plain", b"")
+
+    def _transmission(self, body: bytes) -> None:
+        server = cast(Any, self.server)
+        expected_auth = "Basic " + base64.b64encode(b"admin:bench-pass").decode()
+        if self.headers.get("Authorization") != expected_auth:
+            self._send(401, "text/plain", b"Unauthorized")
+            return
+        if self.headers.get("X-Transmission-Session-Id") != "bench-tr-session":
+            self._send(
+                409,
+                "text/plain",
+                b"409: Conflict",
+                {"X-Transmission-Session-Id": "bench-tr-session"},
+            )
+            return
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send(400, "text/plain", b"Bad Request")
+            return
+        method = payload.get("method")
+        arguments = payload.get("arguments") or {}
+        result_arguments: dict[str, Any] = {}
+        with server.lock:
+            if method == "session-get":
+                result_arguments = {"version": "4.0.6"}
+            elif method == "torrent-add":
+                link = arguments.get("filename") or ""
+                match = re.search(r"xt=urn:btih:([0-9a-fA-F]{40})", link)
+                if not match:
+                    self._send(200, "application/json", json.dumps({"result": "invalid or corrupt torrent file", "arguments": {}}).encode())
+                    return
+                info_hash = match.group(1).lower()
+                dn_match = re.search(r"[?&]dn=([^&]+)", link)
+                name = urllib.parse.unquote(dn_match.group(1)) if dn_match else f"Bench {info_hash[:12]}"
+                existing = next((item for item in server.tr_torrents.values() if item["hashString"] == info_hash), None)
+                if existing is not None:
+                    result_arguments = {"torrent-duplicate": existing}
+                else:
+                    server.tr_next_id += 1
+                    entry = {
+                        "id": server.tr_next_id,
+                        "hashString": info_hash,
+                        "name": name,
+                        "status": 0 if arguments.get("paused") else 4,
+                        "percentDone": 0.25,
+                        "rateDownload": 1024,
+                        "rateUpload": 128,
+                        "eta": 60,
+                        "totalSize": 2048,
+                        "downloadDir": arguments.get("download-dir") or "/downloads",
+                        "labels": arguments.get("labels") or [],
+                        "uploadRatio": 0.5,
+                        "error": 0,
+                        "errorString": "",
+                        "addedDate": 1_700_000_000,
+                        "doneDate": 0,
+                        "downloadLimit": 0,
+                        "uploadLimit": 0,
+                        "downloadLimited": False,
+                        "uploadLimited": False,
+                        "peersSendingToUs": 2,
+                        "peersGettingFromUs": 1,
+                        "isFinished": False,
+                    }
+                    server.tr_torrents[server.tr_next_id] = entry
+                    result_arguments = {"torrent-added": entry}
+            elif method == "torrent-get":
+                result_arguments = {"torrents": list(server.tr_torrents.values())}
+            elif method in ("torrent-stop", "torrent-start"):
+                ids = arguments.get("ids") or []
+                for torrent_id in ids:
+                    torrent = server.tr_torrents.get(torrent_id)
+                    if torrent is not None:
+                        torrent["status"] = 0 if method == "torrent-stop" else 4
+            elif method == "torrent-remove":
+                for torrent_id in arguments.get("ids") or []:
+                    server.tr_torrents.pop(torrent_id, None)
+            elif method == "torrent-set":
+                for torrent_id in arguments.get("ids") or []:
+                    torrent = server.tr_torrents.get(torrent_id)
+                    if torrent is None:
+                        continue
+                    if "downloadLimited" in arguments:
+                        torrent["downloadLimited"] = bool(arguments["downloadLimited"])
+                    if "downloadLimit" in arguments:
+                        torrent["downloadLimit"] = int(arguments["downloadLimit"])
+                    if "uploadLimited" in arguments:
+                        torrent["uploadLimited"] = bool(arguments["uploadLimited"])
+                    if "uploadLimit" in arguments:
+                        torrent["uploadLimit"] = int(arguments["uploadLimit"])
+                    if "labels" in arguments:
+                        torrent["labels"] = list(arguments["labels"])
+                    if "seedRatioLimit" in arguments:
+                        torrent["uploadRatio"] = float(arguments["seedRatioLimit"])
+            elif method == "torrent-set-location":
+                for torrent_id in arguments.get("ids") or []:
+                    torrent = server.tr_torrents.get(torrent_id)
+                    if torrent is not None:
+                        torrent["downloadDir"] = arguments.get("location") or "/downloads"
+        response = json.dumps({"result": "success", "arguments": result_arguments}).encode()
+        self._send(200, "application/json", response)
+
+    def do_POST(self) -> None:
+        body = self._read_body()
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/api/v2/auth/login":
+            if b"password=bench-pass" in body:
+                self._send(
+                    200,
+                    "text/plain",
+                    b"Ok.",
+                    {"Set-Cookie": "SID=bench-sid; HttpOnly; Path=/"},
+                )
+            else:
+                self._send(403, "text/plain", b"Fails.")
+            return
+        if path == "/transmission/rpc":
+            self._transmission(body)
+            return
+        if path.startswith("/api/v2/"):
+            if not self._qb_authorized():
+                self._send(403, "text/plain", b"Forbidden")
+                return
+            if path == "/api/v2/torrents/add":
+                self._qb_add(body)
+                return
+            self._qb_action(path, body)
+            return
+        self._send(404, "text/plain", b"Not Found")
+
+
+class DownloaderMockServer:
+    def __init__(self) -> None:
+        self.server = MockHttpServer(("127.0.0.1", 0), DownloaderMockHandler)
+        self.server.lock = threading.Lock()  # type: ignore[attr-defined]
+        self.server.qb_torrents = {}  # type: ignore[attr-defined]
+        self.server.tr_torrents = {}  # type: ignore[attr-defined]
+        self.server.tr_next_id = 0  # type: ignore[attr-defined]
+        self.port = int(self.server.server_address[1])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def shutdown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+
 def request(
     method: str,
     url: str,
@@ -390,8 +688,8 @@ def main() -> int:
     parser.add_argument("--binary", default="target/release/omnipilot")
     parser.add_argument("--warmup-rounds", type=int, default=2)
     parser.add_argument("--rounds", type=int, default=6)
-    parser.add_argument("--max-rss-kb", type=int, default=25 * 1024)
-    parser.add_argument("--max-peak-rss-kb", type=int, default=28 * 1024)
+    parser.add_argument("--max-rss-kb", type=int, default=26 * 1024)
+    parser.add_argument("--max-peak-rss-kb", type=int, default=29 * 1024)
     parser.add_argument("--max-growth-kb", type=int, default=2 * 1024)
     args = parser.parse_args()
 
@@ -401,6 +699,7 @@ def main() -> int:
         return 2
 
     mock = MockServer()
+    downloader_mock = DownloaderMockServer()
     data_dir = Path(tempfile.mkdtemp(prefix="omnipilot-route-a-rss-"))
     port = free_port()
     env = os.environ.copy()
@@ -562,6 +861,36 @@ def main() -> int:
             site_id = int(created["id"])
             site_ids.append(site_id)
             site_id_by_domain[domain] = site_id
+        qb_downloader = api(
+            "POST",
+            "/api/v1/downloaders",
+            {
+                "name": "Bench qBittorrent",
+                "kind": "qbittorrent",
+                "base_url": f"http://127.0.0.1:{downloader_mock.port}",
+                "username": "admin",
+                "password": "bench-pass",
+                "is_default": True,
+                "timeout_secs": 5,
+            },
+            expected=(201,),
+        )
+        tr_downloader = api(
+            "POST",
+            "/api/v1/downloaders",
+            {
+                "name": "Bench Transmission",
+                "kind": "transmission",
+                "base_url": f"http://127.0.0.1:{downloader_mock.port}",
+                "username": "admin",
+                "password": "bench-pass",
+                "is_default": False,
+                "timeout_secs": 5,
+            },
+            expected=(201,),
+        )
+        qb_downloader_id = int(qb_downloader["id"])
+        tr_downloader_id = int(tr_downloader["id"])
         listed = api("GET", "/api/v1/sites?page=1&page_size=50")
         listed_items = page_items(listed)
         if len(listed_items) != 3:
@@ -821,6 +1150,88 @@ def main() -> int:
                 f"after {CACHE_REFILL_ATTEMPTS} searches"
             )
 
+        def downloader_round(round_index: int) -> None:
+            created: list[tuple[int, str]] = []
+            for index in range(4):
+                hash_hex = f"{round_index & 0xFFFF:04x}{index:04x}" + "ab" * 16
+                magnet = (
+                    f"magnet:?xt=urn:btih:{hash_hex}&dn="
+                    f"Bench%20Torrent%20{round_index}-{index}"
+                )
+                downloader_id = (
+                    qb_downloader_id if index % 2 == 0 else tr_downloader_id
+                )
+                payload = api(
+                    "POST",
+                    "/api/v1/downloads",
+                    {
+                        "enclosure": magnet,
+                        "downloader_id": downloader_id,
+                        "media_type": "movie",
+                        "title": f"Bench Torrent {round_index}-{index}",
+                        "tags": ["bench"],
+                    },
+                    expected=(201,),
+                )
+                if payload["info_hash"] != hash_hex:
+                    raise RuntimeError(
+                        f"download hash mismatch: {payload['info_hash']} != {hash_hex}"
+                    )
+                created.append((downloader_id, hash_hex))
+            live = api("GET", "/api/v1/downloads?page=1&page_size=50")
+            if int(live["total"]) < 4:
+                raise RuntimeError(f"live downloads total too small: {live['total']}")
+            if live.get("warnings"):
+                raise RuntimeError(f"unexpected downloader warnings: {live['warnings']}")
+            listed_hashes = {item["info_hash"] for item in live["items"]}
+            for _, hash_hex in created:
+                if hash_hex not in listed_hashes:
+                    raise RuntimeError(f"live downloads missing {hash_hex}")
+            qb_hash = created[0][1]
+            api(
+                "POST",
+                f"/api/v1/downloads/{qb_downloader_id}/{qb_hash}/pause",
+                expected=(204,),
+            )
+            paused = api(
+                "GET",
+                f"/api/v1/downloads?downloader_id={qb_downloader_id}&status=paused",
+            )
+            if int(paused["total"]) < 1:
+                raise RuntimeError("paused filter returned no paused torrent")
+            api(
+                "POST",
+                f"/api/v1/downloads/{qb_downloader_id}/{qb_hash}/resume",
+                expected=(204,),
+            )
+            api(
+                "PATCH",
+                f"/api/v1/downloads/{qb_downloader_id}/{qb_hash}",
+                {
+                    "download_limit": 1024,
+                    "upload_limit": 0,
+                    "tags": ["bench", "hd"],
+                    "category": "bench",
+                    "save_path": "/downloads/bench",
+                },
+                expected=(200,),
+            )
+            for downloader_id, hash_hex in created:
+                api(
+                    "DELETE",
+                    f"/api/v1/downloads/{downloader_id}/{hash_hex}?delete_files=false",
+                    expected=(204,),
+                )
+            remaining = api("GET", "/api/v1/downloads?page=1&page_size=50")
+            if int(remaining["total"]) != 0:
+                raise RuntimeError(
+                    f"deleted downloads still live: {remaining['total']}"
+                )
+            print(
+                f"  downloader round {round_index}: pushed=4 live=4 paused=1 "
+                f"updated=1 deleted=4"
+            )
+
         def round_work(round_index: int) -> int:
             keywords = [
                 f"Show-r{round_index}-{index}" for index in range(SEARCHES_PER_ROUND)
@@ -860,6 +1271,7 @@ def main() -> int:
                 expected=(204,),
             )
             api("DELETE", f"/api/v1/sites/{temp_id}", expected=(204,))
+            downloader_round(round_index)
             return cache_count
 
         def malicious_round(round_index: int) -> int:
@@ -900,6 +1312,7 @@ def main() -> int:
                 f"malicious round: total={payload['total']} nested-HTML rows parsed "
                 f"via {html_site_name!r} resources; cache entries {cache_count}"
             )
+            downloader_round(round_index)
             return cache_count
 
         for warmup_index in range(args.warmup_rounds):
@@ -1003,6 +1416,7 @@ def main() -> int:
                     print("server stderr tail:\n" + "\n".join(stderr_tail), file=sys.stderr)
             finally:
                 mock.shutdown()
+                downloader_mock.shutdown()
                 shutil.rmtree(data_dir, ignore_errors=True)
 
 

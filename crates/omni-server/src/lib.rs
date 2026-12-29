@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::middleware;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use omni_core::AppConfig;
 use tokio::net::TcpListener;
 
@@ -122,6 +122,42 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             &path("/search/last/context"),
             get(api::search::search_last_context),
+        )
+        // 下载器管理
+        .route(
+            &path("/downloaders"),
+            get(api::downloader::list_downloaders).post(api::downloader::create_downloader),
+        )
+        .route(
+            &path("/downloaders/{id}"),
+            get(api::downloader::get_downloader)
+                .patch(api::downloader::patch_downloader)
+                .delete(api::downloader::delete_downloader),
+        )
+        .route(
+            &path("/downloaders/{id}/test"),
+            post(api::downloader::test_downloader),
+        )
+        // 下载任务与 P0 闭环
+        .route(
+            &path("/downloads"),
+            get(api::download::list_downloads).post(api::download::create_download),
+        )
+        .route(
+            &path("/downloads/history"),
+            get(api::download::list_download_history),
+        )
+        .route(
+            &path("/downloads/{downloader_id}/{hash}"),
+            patch(api::download::update_download).delete(api::download::delete_download),
+        )
+        .route(
+            &path("/downloads/{downloader_id}/{hash}/pause"),
+            post(api::download::pause_download),
+        )
+        .route(
+            &path("/downloads/{downloader_id}/{hash}/resume"),
+            post(api::download::resume_download),
         )
         // 种子缓存
         .route(

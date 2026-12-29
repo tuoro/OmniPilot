@@ -35,6 +35,8 @@ pub enum ProviderKind {
     Douban,
     /// 站点（站点 GET 请求共用同一并发信号量）。
     Site,
+    /// 下载器（qBittorrent / Transmission RPC 共用同一并发信号量）。
+    Downloader,
 }
 
 impl ProviderKind {
@@ -45,6 +47,7 @@ impl ProviderKind {
             Self::Tmdb => "tmdb",
             Self::Douban => "douban",
             Self::Site => "site",
+            Self::Downloader => "downloader",
         }
     }
 
@@ -53,6 +56,7 @@ impl ProviderKind {
             Self::Tmdb => 0,
             Self::Douban => 1,
             Self::Site => 2,
+            Self::Downloader => 3,
         }
     }
 }
@@ -60,6 +64,11 @@ impl ProviderKind {
 /// 校验 `base_url`：必须是绝对 `http`/`https` URL，带主机名，且不含 userinfo、
 /// query 或 fragment。失败时返回 [`ClientError::Config`]，错误信息不回显原始 URL。
 pub fn validate_base_url(raw: &str) -> Result<(), ClientError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ClientError::Config(
+            "base_url must not contain control characters".to_owned(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ClientError::Config("base_url must not be empty".to_owned()));
@@ -130,8 +139,9 @@ pub struct HttpClient {
 struct HttpClientInner {
     client: Client,
     global: Arc<Semaphore>,
-    per_source: [Arc<Semaphore>; 3],
+    per_source: [Arc<Semaphore>; 4],
     controls: Arc<SiteControlRegistry>,
+    downloader_controls: Arc<crate::downloader::DownloaderControlRegistry>,
     max_response_bytes: usize,
 }
 
@@ -221,6 +231,100 @@ impl fmt::Debug for SiteHttpResponse {
     }
 }
 
+/// 下载器 HTTP 请求方法（只支持 GET / POST）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    /// GET。
+    Get,
+    /// POST。
+    Post,
+}
+
+/// 下载器 RPC 请求。
+///
+/// `Debug` 只输出方法、下载器 ID、请求头名称与请求体长度；URL、请求头值与
+/// 请求体（可能含 password/凭据表单）一律不输出。
+pub struct DownloaderHttpRequest<'a> {
+    /// 下载器主键（隔离并发、熔断与会话缓存）。
+    pub downloader_id: i64,
+    /// 请求方法。
+    pub method: HttpMethod,
+    /// 目标 URL（同源重定向由共享客户端强制）。
+    pub url: &'a Url,
+    /// 请求头（`Cookie` / `Authorization` 等敏感值会自动纳入错误脱敏）。
+    pub headers: &'a [(&'a str, &'a str)],
+    /// 请求体原始字节。
+    pub body: Option<&'a [u8]>,
+    /// 本次请求的总超时预算（含单下载器/数据源/全局信号量等待）。
+    pub timeout: Duration,
+    /// 额外需要脱敏的凭据（password、会话 ID、认证头等）。
+    pub secrets: &'a [&'a str],
+}
+
+impl fmt::Debug for DownloaderHttpRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.headers.iter().map(|(name, _)| *name).collect();
+        f.debug_struct("DownloaderHttpRequest")
+            .field("downloader_id", &self.downloader_id)
+            .field("method", &self.method)
+            .field("url", &"[REDACTED]")
+            .field("header_names", &header_names)
+            .field("body_len", &self.body.map_or(0, <[u8]>::len))
+            .field("timeout", &self.timeout)
+            .field("secret_count", &self.secrets.len())
+            .finish()
+    }
+}
+
+/// 下载器 HTTP 响应（任意 HTTP 状态码都会返回，传输层失败才是 `Err`）。
+#[derive(Clone)]
+pub struct DownloaderHttpResponse {
+    /// HTTP 状态码。
+    pub status: u16,
+    /// 仅保留白名单响应头（`set-cookie` / `x-transmission-session-id` /
+    /// `content-type`），数量与长度均有上限。
+    headers: Vec<(String, String)>,
+    /// 响应体（受 4 MiB 流式上限约束）。
+    pub body: Vec<u8>,
+}
+
+impl fmt::Debug for DownloaderHttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DownloaderHttpResponse")
+            .field("status", &self.status)
+            .field("header_names", &self.header_names())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl DownloaderHttpResponse {
+    /// 返回首个匹配（大小写不敏感）的响应头值。
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// 返回全部匹配（大小写不敏感）的响应头值。
+    #[must_use]
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    /// 仅返回响应头名称，供 Debug/诊断使用。
+    #[must_use]
+    pub fn header_names(&self) -> Vec<&str> {
+        self.headers.iter().map(|(name, _)| name.as_str()).collect()
+    }
+}
+
 impl HttpClient {
     /// 创建共享传输层；并发上限至少按 1 生效。
     pub fn new(
@@ -260,10 +364,114 @@ impl HttpClient {
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
                 ],
                 controls: Arc::new(SiteControlRegistry::new()),
+                downloader_controls: Arc::new(crate::downloader::DownloaderControlRegistry::new()),
                 max_response_bytes: MAX_RESPONSE_BYTES,
             }),
+        })
+    }
+
+    /// 下载器控制状态注册表（按 `downloader_id` 隔离熔断、并发与会话缓存）。
+    #[must_use]
+    pub fn downloader_controls(&self) -> Arc<crate::downloader::DownloaderControlRegistry> {
+        Arc::clone(&self.inner.downloader_controls)
+    }
+
+    /// 淘汰单个下载器的熔断/并发/认证会话缓存（下载器配置变更或删除后调用）。
+    pub fn evict_downloader(&self, downloader_id: i64) {
+        self.inner.downloader_controls.evict(downloader_id);
+    }
+
+    /// 下载器 RPC 请求：单下载器并发（4）→ 下载器数据源并发 → 全局并发，
+    /// 沿用共享客户端的同源重定向与 4 MiB 流式响应上限。
+    ///
+    /// 任意 HTTP 状态码都会以 [`DownloaderHttpResponse`] 返回，供驱动处理
+    /// 401/403/409 等协议握手；传输层错误、超时与响应超限返回 `Err`。所有
+    /// 错误文本都会用 `request.secrets` 与敏感请求头的值做精确脱敏。
+    pub async fn downloader_request(
+        &self,
+        request: DownloaderHttpRequest<'_>,
+    ) -> Result<DownloaderHttpResponse, ClientError> {
+        let state = self.inner.downloader_controls.state(request.downloader_id);
+        let Some(permit) = state.breaker.try_acquire() else {
+            return Err(ClientError::CircuitOpen(format!(
+                "downloader:{}",
+                request.downloader_id
+            )));
+        };
+        let secrets = collect_downloader_secrets(&request);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let deadline = Instant::now() + request.timeout;
+        let outcome = self
+            .downloader_request_inner(&state, &request, deadline)
+            .await;
+        match &outcome {
+            Ok(response) if (200..500).contains(&response.status) => permit.record_success(),
+            Ok(_) => permit.record_failure(),
+            Err(error) if error.counts_as_provider_failure() => permit.record_failure(),
+            Err(_) => {}
+        }
+        outcome.map_err(|error| error.redact_secrets(&secret_refs))
+    }
+
+    async fn downloader_request_inner(
+        &self,
+        state: &crate::downloader::DownloaderControlState,
+        request: &DownloaderHttpRequest<'_>,
+        deadline: Instant,
+    ) -> Result<DownloaderHttpResponse, ClientError> {
+        let downloader_permit =
+            acquire_owned_until(&state.semaphore, deadline, "downloader concurrency").await?;
+        let source_permit = acquire_owned_until(
+            &self.inner.per_source[ProviderKind::Downloader.index()],
+            deadline,
+            "downloader provider concurrency",
+        )
+        .await?;
+        let global_permit =
+            acquire_owned_until(&self.inner.global, deadline, "global http concurrency").await?;
+        let _permits = SitePermits {
+            _global: global_permit,
+            _source: source_permit,
+            _site: downloader_permit,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "downloader request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
+        let builder = match request.method {
+            HttpMethod::Get => self.inner.client.get(request.url.clone()),
+            HttpMethod::Post => self.inner.client.post(request.url.clone()),
+        };
+        let mut builder = builder.timeout(remaining);
+        for (name, value) in request.headers {
+            builder = builder.header(*name, *value);
+        }
+        if let Some(body) = request.body {
+            builder = builder.body(body.to_vec());
+        }
+        let response = builder.send().await.map_err(ClientError::from_reqwest)?;
+        let status = response.status().as_u16();
+        let headers = collect_response_headers(response.headers());
+        let limit = self.inner.max_response_bytes;
+        let body = if status < 400 {
+            if let Some(length) = response.content_length() {
+                if length > limit as u64 {
+                    return Err(ClientError::ResponseTooLarge { limit });
+                }
+            }
+            read_limited(response, limit).await?
+        } else {
+            read_limited(response, limit).await.unwrap_or_default()
+        };
+        Ok(DownloaderHttpResponse {
+            status,
+            headers,
+            body,
         })
     }
 
@@ -543,6 +751,42 @@ impl HttpClient {
             _source: Some(source_permit),
         })
     }
+}
+
+fn collect_response_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    const ALLOWED: &[&str] = &["set-cookie", "x-transmission-session-id", "content-type"];
+    const MAX_HEADERS: usize = 32;
+    const MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
+    let mut collected = Vec::new();
+    for (name, value) in headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if !ALLOWED.contains(&lower.as_str()) || collected.len() >= MAX_HEADERS {
+            continue;
+        }
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let truncated: String = text.chars().take(MAX_HEADER_VALUE_BYTES).collect();
+        collected.push((lower, truncated));
+    }
+    collected
+}
+
+fn collect_downloader_secrets(request: &DownloaderHttpRequest<'_>) -> Vec<String> {
+    let mut secrets: Vec<String> = request
+        .secrets
+        .iter()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| (*value).to_owned())
+        .collect();
+    for (name, value) in request.headers {
+        if (is_sensitive_header(name) || name.eq_ignore_ascii_case("x-transmission-session-id"))
+            && !value.trim().is_empty()
+        {
+            secrets.push((*value).to_owned());
+        }
+    }
+    secrets
 }
 
 async fn acquire_owned_until(

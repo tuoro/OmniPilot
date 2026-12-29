@@ -943,6 +943,28 @@ impl TorrentCache {
         stored.then_some(hash)
     }
 
+    /// 按缓存哈希精确取回单条种子（不截断描述）；不存在或已过期返回 `None`。
+    #[must_use]
+    pub fn get_by_hash(&self, hash: &str) -> Option<TorrentCacheItem> {
+        let hash = hash.trim();
+        if hash.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let snapshot: Option<((String, String), Arc<str>)> = {
+            let mut inner = self.lock();
+            inner.purge_expired(now);
+            inner
+                .entries
+                .iter()
+                .find(|((_, key_hash), _)| key_hash == hash)
+                .map(|(key, slot)| (key.clone(), Arc::clone(&slot.payload)))
+        };
+        let ((domain, key_hash), payload) = snapshot?;
+        let entry: TorrentCacheEntry = serde_json::from_str(&payload).ok()?;
+        Some(item_from_entry(&domain, &key_hash, &entry, false))
+    }
+
     /// 查询种子缓存。
     ///
     /// - `title`：标题不区分大小写包含匹配；

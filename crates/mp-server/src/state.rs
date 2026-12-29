@@ -3,8 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use mp_clients::{MediaScraper, ScraperConfig};
 use mp_core::{AppConfig, Error as CoreError, EventBus};
-use mp_storage::{BoundedCache, Database, StorageError, SystemConfigRepo, UserRepo};
+use mp_storage::{
+    BoundedCache, Database, MetadataCacheRepo, StorageError, SystemConfigRepo, UserRepo,
+};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore};
@@ -27,6 +30,9 @@ pub enum ServerError {
     /// 阻塞任务执行失败。
     #[error("blocking task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// 外部媒体客户端初始化失败。
+    #[error("media client error: {0}")]
+    Client(String),
 }
 
 /// 运行期安全与路由配置。
@@ -75,6 +81,12 @@ pub struct AppState {
     pub users: UserRepo,
     /// 系统配置仓储。
     pub system_config: SystemConfigRepo,
+    /// 持久化元数据缓存仓储（L2）。
+    pub metadata_cache: MetadataCacheRepo,
+    /// 多源元数据刮削编排器（L1/L2 + SingleFlight + 熔断）。
+    pub scraper: MediaScraper,
+    /// 串行化 scraper 配置“写库 + 失效缓存 + 原子重载”。
+    pub(crate) scraper_config_lock: Arc<Mutex<()>>,
     /// 有界异步事件总线。
     pub events: EventBus,
     /// 安全与路由配置。
@@ -173,7 +185,10 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let db = Database::init(&database_url, 2).await?;
     let pool = db.pool().clone();
     let users = UserRepo::new(pool.clone());
-    let system_config = SystemConfigRepo::new(pool);
+    let system_config = SystemConfigRepo::new(pool.clone());
+    let metadata_cache = MetadataCacheRepo::new(pool);
+    let scraper = MediaScraper::new(ScraperConfig::default(), metadata_cache.clone())
+        .map_err(|error| ServerError::Client(error.to_string()))?;
     let secret_key = config.secret_key.clone().ok_or_else(|| {
         CoreError::Config("secret_key was not resolved by ensure_secrets".to_owned())
     })?;
@@ -202,10 +217,13 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     })
     .await??;
 
-    Ok(AppState {
+    let state = AppState {
         db,
         users,
         system_config,
+        metadata_cache,
+        scraper,
+        scraper_config_lock: Arc::new(Mutex::new(())),
         events: EventBus::default(),
         security,
         cache,
@@ -214,7 +232,9 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         initialization_lock: Arc::new(Mutex::new(())),
         login_throttle: Arc::new(LoginThrottle::new()),
         dummy_password_hash: Arc::new(dummy_password_hash),
-    })
+    };
+    crate::scraper_config::reload_scraper_config(&state).await;
+    Ok(state)
 }
 
 #[cfg(test)]

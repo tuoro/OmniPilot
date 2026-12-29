@@ -27,4 +27,12 @@ pub enum StorageError {
     /// 密码哈希生成失败。
     #[error("password hashing failed: {0}")]
     PasswordHash(String),
+    /// 缓存负载超过允许的最大字节数。
+    #[error("cache payload too large: {actual} bytes exceeds limit of {limit} bytes")]
+    PayloadTooLarge {
+        /// 允许的最大字节数。
+        limit: usize,
+        /// 实际字节数。
+        actual: usize,
+    },
 }

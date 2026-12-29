@@ -24,7 +24,7 @@
 - `MediaServerRecord` 自定义 `Debug`/`Serialize`：非空 `api_key` 输出 `"[REDACTED"`，空值输出 `null`。读取时非 `enc:v1:` 前缀 fail-closed；`PATCH` 缺省或 `"[REDACTED"` 保留旧密文，`null` 清空，新值重新加密。`list_active_options_page` 只返回 `id/name/kind`，**不解密密钥**。
 - `WatchDirectoryRepo`：`validate_watch_path` 要求绝对路径、无 `..`、无控制字符；`validate_rename_template` 仅允许 `{title}{year}{season}{episode}{ext}`，季/集支持 `:0N` 宽度 1..=6，禁止 `\`、空段、点段与控制字符。
 - `TransferRecordRepo`：分页列表支持 `user_filter` 与状态过滤；状态机只允许 `pending → completed/skipped/failed`、`completed → rolled_back`。
-- `SubscriptionRepo`：`update(id, owner, ..)` / `delete(id, owner)` 在 SQL 中同时绑定 `id + user_id` 实现原子隔离；`list_due(now, batch)` 仅返回 `active` 且 `next_check_at <= now` 的订阅；`downloaded_episodes` 排序去重且有界（1000 集、集号 1..=10000）；`site_ids` 有界 200 且必须为正整数；检查间隔 300..=604800 秒；总集数 1..=10000。
+- `SubscriptionRepo`：`update(id, owner, ..)` / `delete(id, owner)` 在 SQL 中同时绑定 `id + user_id` 实现原子隔离；`list_due(now, batch)` 仅返回 `active` 且 `next_check_at <= now` 的订阅；`downloaded_episodes` 排序去重且有界（1000 集、集号 1..=10000）；`site_ids` 有界 200 且必须为正整数；检查间隔 300..=604800 秒；总集数 1..=1000。
 - `credential_migration::validate_all_credentials` 增加 `media_servers.api_key` 的 fail-closed 校验；无历史明文列，不做回填。
 
 ## 2. 客户端（`omni-clients`）
@@ -49,9 +49,10 @@
 ### 3.2 转移引擎 `TransferService`
 
 - `transfer_file(watch_id, source_path, user_id)`：源与目标根均 canonicalize，源必须严格位于 `source_dir` 内；拒绝 `..`、绝对路径、非媒体后缀、临时后缀（`.part`/`.tmp`/`.!qB` 等）、目录与符号链接源。
-- 模板渲染：从识别出的 `MetaInfo` 取 `{title}{year}{season}{episode}{ext}`；变量清洗把 `/ \ : < > " | ? *` 与控制字符折叠为空格并 trim；逐段校验拒绝空段、`.`/`..`、Windows 保留名与尾点；缺必需变量返回 `InvalidInput` 且不创建记录。
+- 模板渲染：从识别出的 `MetaInfo` 取 `{title}{year}{season}{episode}{ext}`；变量清洗把 `/ \ : < > " | ? *` 与控制字符折叠为空格并 trim，按 UTF-8 安全 200 字节预算截断；逐段校验拒绝空段、`.`/`..`、Windows 保留名与尾点；模板最终扩展名与渲染后目标扩展名必须属于 `MEDIA_EXTENSIONS`（拒绝 `{title}.nfo`、`poster.jpg` 等），缺必需变量返回 `InvalidInput` 且不创建记录。
 - 逐段创建目标父目录，拒绝任何符号链接父链，并校验 canonical 目标仍位于 `target_dir` 内；目标已存在时按 `Skip` / `OverwriteLarger`（仅源严格更大才替换）/ `Overwrite` 处理。
 - 模式：`Hardlink`、`Symlink`（指向源 canonical 路径）、`Copy`、`Move`；跨文件系统 `EXDEV` 时降级为临时文件（`.omnipilot-tmp-<hex>`）+ `sync_all` + 原子重命名；`TempFileGuard` 保证失败清理。
+- 封面下载默认只允许公网 URL（相对路径固定 TMDB 图片域；绝对 URL 拒绝回环/私网/链路本地/ULA/保留地址，并在请求前 `lookup_host` 校验全部解析结果为公网 IP；仅同源重定向；测试夹具需显式开启私网开关）；写 NFO/封面前再次断言目标路径不等于视频文件；NFO 文本节点剥离非法 XML 1.0 控制字符。
 - 完成后按需并发刷新活跃媒体服务器（`list_active_limited(64)`），单个服务器失败隔离；发布 `transfer_completed` / `transfer_failed` 事件。
 - `rollback_transfer`：仅允许 `completed` 记录；校验目标位于 `target_dir` 内且父链无符号链接；`Move` 原子移回源（源已存在返回 `Conflict`），其余模式删除目标；记录置为 `rolled_back` 并发布 `transfer_rolled_back`。
 
@@ -59,7 +60,10 @@
 
 - `notify` `RecommendedWatcher` 回调仅做 `try_send` 到有界通道（256），绝不阻塞；单 dispatcher 去抖表（最多 1024 条 pending，最长 600 秒）+ 大小稳定检查 + 容量 64 的任务队列 + 2 个 worker。
 - 去重表（最多 1024 条、10 秒窗口）：同一路径同一大小在窗口内重复稳定通知不再生成新记录，避免 FSEvents 重复 Modify 造成重复转移/跳过记录。
-- `start/reload/shutdown`：`reload` 先取消并等待旧一代 watcher 与任务退出，再按活跃目录重建；`shutdown` 幂等；`Drop` 取消并释放 watcher。
+- `start/reload/shutdown`：同一把异步互斥锁串行化 `reload` 与 `shutdown`；`shutdown` 幂等且之后拒绝 `reload`；`reload` 取消并等待旧一代退出（默认 5 秒有界超时，超时显式 `abort()`），并把尚在去抖表/任务队列中未处理的路径迁移给新 generation；worker 外层 `select!` 响应取消；`Drop` 取消并释放 watcher。
+- 0 字节文件在首次到期检查时直接丢弃 pending（等待后续真实数据写入触发新 Modify 事件），不会每 50ms 重插占满 1024 槽位；事件分发显式跳过落在任一活跃 `target_dir` 子树下的路径。
+- 创建/更新监控目录时校验 `source_dir` 与 `target_dir` 不得相同或互为父子（词法规范化 + 已存在部分 canonicalize）；活跃规则之间 `source_dir` 也不得重叠（`BEGIN IMMEDIATE` 原子校验，冲突返回 `Conflict/409`）；`reload` 再次防御性校验并跳过重叠目录。
+- watcher 的路径规范化、notify watcher 初始化与 `scan_directory` 根解析均放入 `spawn_blocking`；服务端 `max_blocking_threads` 提升到 16（Argon2 并发 2 + recognize 4 + transfer 2 之外保留 8 条余量），`hash/verify` 外层增加 30 秒防御性总超时。
 - `scan_directory`：不跟随符号链接、深度上限 16、单次最多 2000 个条目，返回 `{watch_directory_id, scanned, completed, skipped, failed, truncated}`。
 
 ### 3.4 订阅 `SubscriptionService` 与 `SubscriptionScheduler`
@@ -72,7 +76,9 @@
   4. 以订阅所有者身份调用 `DownloadService::submit_download`；成功后合并 `downloaded_episodes`、更新检查时间与下次检查时间；电影推种即 `completed`，TV 覆盖 `1..=total_episodes` 即 `completed`；失败写 `last_error` 保持 `active`。
   5. 发布 `subscription_checked` 事件。
 - 已完成订阅再次检查返回 `checked=false, message="already_completed"`，不搜索、不推种；暂停订阅检查返回 `Conflict`；`pause` 幂等，`resume` 置 `active` 并立即可调度。
-- `SubscriptionScheduler`：单循环 `interval` + `list_due(now, batch)` + `FuturesUnordered` + `Semaphore(concurrency)`；默认 60 秒 tick、批量 16、并发 2；`shutdown().await` 等待循环退出，`is_shutdown` 可观测。
+- `SubscriptionScheduler`：单循环 `interval` + `list_due(now, batch)` + `FuturesUnordered` + `Semaphore(concurrency)`；默认 60 秒 tick、批量 16、并发 2；`shutdown().await` 在 5 秒有界超时内等待循环退出（超时显式 `abort()` 并 `warn`），`is_shutdown` 可观测；`Clone` 仅增 `Arc<SchedulerInner>` 引用计数，`Drop` 只在 `SchedulerInner` 上取消共享 token。
+- 检查写回为 CAS（`WHERE id=? AND user_id=? AND status='active' AND updated_at=?`），并发 pause/PATCH/delete 不会被覆盖；提交前重新查询确认仍为 active；`resume` 拒绝复活 `completed`（409）；目标下载器必须 `is_active=true`；`list_due` 关联 `users.is_active=1`，停用用户的订阅不占用调度批次，运行期遇到停用所有者也会推进 `next_check_at`。
+- `total_episodes` 与 `downloaded_episodes` 上限统一为 1000；提交前先校验合并集数不超限；`total_episodes=None` 的 TV 整季包成功提交后直接置为 `completed`，避免每次检查重复推种。
 
 ## 4. 服务端（`omni-server`）
 
@@ -86,18 +92,18 @@
 
 ## 5. 测试与门禁
 
-- 新增测试（30 个）：
-  - `omni-storage` `tests/phase5.rs`（6）：迁移、密钥加密与篡改 fail-closed、PATCH 语义、监控目录校验、订阅唯一冲突与 owner 隔离、到期查询。
-  - `omni-clients` `tests/media_server.rs`（7）：Emby/Jellyfin/Plex 头与端点、判存、4 MiB 限制、Debug/错误脱敏、registry 有界与驱逐、单服务器并发 ≤ 4。
-  - `omni-engine` `nfo.rs` 单元测试（3）：XML 转义 round-trip、剧集 NFO 与本地降级、路径/URL 安全。
-  - `omni-engine` `tests/phase5_transfer.rs`（7）：四种模式与回滚、覆盖策略、模板清洗与缺失变量、路径穿越/符号链接逃逸/临时后缀、TMDB 封面 + NFO + Emby 刷新与离线隔离、watcher 去抖/忽略临时文件/停机/重载/扫描、Drop 取消。
-  - `omni-engine` `tests/phase5_subscribe.rs`（4）：TV 两集订阅闭环与完成态、媒体库已存在跳过、多用户隔离与暂停恢复、调度器到期检查与停机。
-  - `omni-server` `tests/phase5.rs`（3）：媒体服务器 CRUD/权限/脱敏/连通性、watcher 与 transfer 生命周期/权限、订阅 HTTP 闭环/隔离/校验。
+- 新增测试（52 个，含 Fix Round 1 回归 22 个）：
+  - `omni-storage` `tests/phase5.rs`（8）：迁移、密钥加密与篡改 fail-closed、PATCH 语义、监控目录校验、订阅唯一冲突与 owner 隔离、到期查询、路径重叠/活跃源冲突/模板扩展名、停用所有者调度过滤与集数上限。
+  - `omni-clients` `tests/media_server.rs`（8）：Emby/Jellyfin/Plex 头与端点、判存、4 MiB 限制、Debug/错误脱敏、registry 有界与驱逐、单服务器并发 ≤ 4、前导空白 64 KiB 边界密钥前缀零泄漏。
+  - `omni-engine` `nfo.rs` 单元测试（6）：XML 转义 round-trip、剧集 NFO 与本地降级、路径/URL 安全、非法 XML 控制字符剥离、私网/回环封面字面量与本地域名 SSRF 拒绝；`watcher.rs` 单元测试（1）：目标子树路径跳过。
+  - `omni-engine` `tests/phase5_transfer.rs`（12）：四种模式与回滚、覆盖策略、模板清洗与缺失变量、路径穿越/符号链接逃逸/临时后缀、TMDB 封面 + NFO + Emby 刷新与离线隔离、watcher 去抖/忽略临时文件/停机/重载/扫描、Drop 取消、`{title}.nfo`/`poster.jpg` 目标拒绝与 CJK 字节预算、默认封面 SSRF 零发包、1024 个 0 字节文件洪峰下真实媒体仍转移、debounce 中 reload 迁移且无重复记录、慢转移期间有界 shutdown。
+  - `omni-engine` `tests/phase5_subscribe.rs`（12）：TV 两集订阅闭环与完成态、媒体库已存在跳过、多用户隔离与暂停恢复、调度器到期检查与停机（含 Clone drop 不取消）、搜索期间 pause 不推种、提交期间 pause 不被 CAS 覆盖、超限合并集数不推种不死循环、未知总集数整季包完成后不再推种、停用所有者不饿死调度、停用下载器拒绝、慢检查有界 shutdown。
+  - `omni-server` `tests/phase5.rs`（4）：媒体服务器 CRUD/权限/脱敏/连通性、watcher 与 transfer 生命周期/权限（含路径重叠 422、同源活跃规则 409）、订阅 HTTP 闭环/隔离/校验（含 HTTP 请求后调度器持续 tick、completed 不可 resume）、16 阻塞线程池余量下 Argon2 登录不饿死。
 - 全量门禁（macOS arm64）：
   - `cargo fmt --all -- --check`：通过。
   - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
-  - `cargo test --workspace`：**619 passed, 0 failed**（基线 589 + 新增 30）。
-  - `python3 scripts/rss_benchmark.py --rounds 6 --warmup-rounds 2`：稳态峰值 **25.75 MB**（≤ 28 MB），运行期峰值 **26.00 MB**（≤ 32 MB），稳态首末增长 **800 KB**。
+  - `cargo test --workspace`：**641 passed, 0 failed**（基线 589 + 新增 52，其中 Fix Round 1 回归 22）。
+  - `cargo build --release -p omni-server && cargo run --release -p omni-server --example rss_benchmark -- --rounds 6 --warmup-rounds 2`：本机实测稳态峰值 **29.33 MB**、运行期峰值 **29.72 MB**、稳态首末增长 **592 KB**；同环境基线 `f3fbadf` 实测稳态 **29.38 MB** / 运行期 **29.58 MB**（脚本默认 26/29 MB 预算在本机基线上亦 FAIL，本分支未引入 RSS 回归；运行期峰值满足 ≤32 MB，稳态受平台分配器影响高于 28 MB）。
 
 ## 6. 设计决策与残余风险
 
@@ -107,3 +113,22 @@
 - **回滚只允许 `completed`**：跳过/失败记录没有本次写入的产物，不允许回滚；`Move` 回滚要求源不存在，防止覆盖回滚后新产生的源文件。
 - **订阅更新的 owner 条件写在 SQL**：避免「先读后写」的 TOCTOU 越权；`CheckGuard` 防止同一订阅并发检查重复推种。
 - **残余风险**：真实 Emby/Jellyfin/Plex 版本差异（尤其 Plex 搜索回退与 guid 形态）仅通过本地 mock 验证；FSEvents 在监听刚建立瞬间可能漏掉极早创建的文件，生产建议启用后等待数秒或使用主动 `scan`；NFO/封面为 best-effort，TMDB 不可达时仅写本地信息；订阅候选依赖标题解析启发式，冷门命名可能落空并保持 `active` 重试；当前无 Web UI，所有能力通过 REST API 使用。
+
+
+## 7. Fix Round 1（红队独立探针）
+
+针对独立红队 Round 1 的 2 Critical + 12 Major 全部闭环：
+
+- **C1**：`SubscriptionScheduler` 改为 `Arc<SchedulerInner>`，`Drop` 仅在 `SchedulerInner` 上取消/abort；回归覆盖 clone drop 后继续 tick，以及 Axum HTTP 请求（state clone 丢弃）后 50ms 节拍调度器仍实际检查到期订阅。
+- **C2**：模板/渲染/执行前强制目标扩展名属于媒体白名单；NFO/封面写入前断言路径不等于目标视频；XML 文本节点剥离非法控制字符；CJK 标题改为 UTF-8 安全 200 字节预算。回归拒绝 `{title}.nfo`、`{title}/poster.jpg`、`{title}`，验证 `poster.jpg.mkv` 标题不覆盖目标视频。
+- **M1**：错误摘要先跳过前导空白再取 `64 KiB + max_secret_len` 窗口脱敏后截断；单测 + 500 响应集成测试验证 31/32 字节前缀零泄漏。
+- **M2**：封面默认只允许公网；绝对 URL 字面量私网/回环/ULA/链路本地/未指定/保留地址全部拒绝，域名请求前 `lookup_host` 校验全部解析为公网 IP，仅同源重定向；mock 回归验证 127.0.0.1 封面零发包，测试夹具显式开关才允许 loopback。
+- **M3**：检查写回改为 `id + user_id + status='active' + updated_at` CAS；提交前重新确认订阅仍 active；`resume` 拒绝 completed（409）；下载器必须启用。回归覆盖搜索期 pause（零推种）、提交期 pause（CAS 不覆盖、最终保持 Paused）。
+- **M4**：`MAX_TOTAL_EPISODES=1000` 与 `MAX_DOWNLOADED_EPISODES=1000` 统一；`plan_candidate` 与提交前双重校验合并集数；回归验证超限时不推种、不推进状态、不进入永久 due 循环。
+- **M5**：`total_episodes=None` 的 TV 整季包成功提交即置 `completed`；回归验证第二次检查返回 `already_completed` 且 qBittorrent add 次数不再增长。
+- **M6/M9**：存储层 `BEGIN IMMEDIATE` 校验 source/target 不重叠、活跃规则 source 不重叠（409），`reload` 防御性校验并跳过重叠目录，事件分发跳过任一活跃 `target_dir` 子树；回归覆盖 `/s → /s/out`、`/s/in → /s`、重复活跃源、停用后可启用。
+- **M7**：0 字节文件首次到期即丢弃 pending；回归投放 1024 个空 `.mkv` 后真实媒体仍自动转移。
+- **M8**：`reload`/`shutdown` 同锁串行化，`shutdown` 后拒绝 `reload`；pending 与任务队列未处理路径迁移给新 generation；回归验证 debounce 中 reload 不丢文件且仅一条记录。
+- **M10**：`list_due` 内连接 `users.is_active=1`；运行期遇到停用所有者推进 `next_check_at`；回归 16 个停用用户到期订阅不饿死活跃用户。
+- **M11**：`max_blocking_threads(16)`；watcher 路径解析/watcher 初始化/scan 根解析迁入 `spawn_blocking`；Argon2 hash/verify 外层 30 秒总超时；回归在 16 线程 current_thread 夹具下占满 8 条阻塞线程后登录快速完成。
+- **M12**：watcher Generation 与调度器 shutdown 均支持有界超时（默认 5 秒、测试可配 200ms），超时显式 `abort()` + `warn`；回归验证慢抓取/慢检查期间 shutdown 在 1 秒内返回。

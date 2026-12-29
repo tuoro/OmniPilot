@@ -25,7 +25,7 @@ const MAX_MEDIA_ID_BYTES: usize = 128;
 const MAX_FILTER_CHARS: usize = 128;
 const MAX_SITE_IDS: usize = 200;
 const MAX_SAVE_PATH_BYTES: usize = 1_024;
-const MAX_TOTAL_EPISODES: i64 = 10_000;
+const MAX_TOTAL_EPISODES: i64 = 1_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

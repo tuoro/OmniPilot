@@ -15,7 +15,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use omni_storage::{StorageError, WatchDirectoryRepo};
+use omni_storage::{StorageError, WatchDirectoryRepo, watch_paths_overlap};
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
@@ -84,20 +84,38 @@ pub struct ScanResult {
 struct WatchedDir {
     id: i64,
     root: PathBuf,
+    target_root: PathBuf,
 }
+
+type PendingState = Arc<Mutex<HashMap<PathBuf, PendingFile>>>;
+
+/// watcher 默认停机/重载等待上限（5 秒）。
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Generation {
     token: CancellationToken,
     watcher: Option<RecommendedWatcher>,
     handles: Vec<JoinHandle<()>>,
+    pending: PendingState,
 }
 
 impl Generation {
-    async fn shutdown(self) {
+    async fn shutdown(self, timeout: Duration) {
         self.token.cancel();
         drop(self.watcher);
-        for handle in self.handles {
-            let _ = handle.await;
+        let deadline = Instant::now() + timeout;
+        for mut handle in self.handles {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!("watcher shutdown timed out; aborting remaining task");
+                handle.abort();
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut handle).await.is_err() {
+                tracing::warn!("watcher shutdown timed out; aborting remaining task");
+                handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+            }
         }
     }
 }
@@ -106,6 +124,7 @@ struct WatcherInner {
     watch_directories: WatchDirectoryRepo,
     transfer: TransferService,
     debounce: Duration,
+    shutdown_timeout: Duration,
     reload_lock: AsyncMutex<()>,
     generation: Mutex<Option<Generation>>,
     shutdown: CancellationToken,
@@ -135,11 +154,28 @@ impl DirectoryWatcher {
         transfer: TransferService,
         debounce: Duration,
     ) -> Self {
+        Self::new_with_shutdown_timeout(
+            watch_directories,
+            transfer,
+            debounce,
+            DEFAULT_SHUTDOWN_TIMEOUT,
+        )
+    }
+
+    /// 创建监控句柄并自定义停机/重载等待上限（用于测试/特殊部署）。
+    #[must_use]
+    pub fn new_with_shutdown_timeout(
+        watch_directories: WatchDirectoryRepo,
+        transfer: TransferService,
+        debounce: Duration,
+        shutdown_timeout: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(WatcherInner {
                 watch_directories,
                 transfer,
                 debounce: debounce.max(Duration::from_millis(1)),
+                shutdown_timeout: shutdown_timeout.max(Duration::from_millis(10)),
                 reload_lock: AsyncMutex::new(()),
                 generation: Mutex::new(None),
                 shutdown: CancellationToken::new(),
@@ -152,10 +188,13 @@ impl DirectoryWatcher {
         self.reload().await
     }
 
-    /// 重新加载活跃监控目录：取消并回收旧一代 watcher 与后台任务，再按当前
-    /// `watch_directories` 建立新监控。
+    /// 重新加载活跃监控目录：串行化并取消旧一代 watcher/后台任务，迁移尚在去抖
+    /// 表中的路径后按当前 `watch_directories` 建立新监控。
     pub async fn reload(&self) -> Result<(), WatcherError> {
         let _reload = self.inner.reload_lock.lock().await;
+        if self.inner.shutdown.is_cancelled() {
+            return Err(WatcherError::Internal("watcher is shut down".to_owned()));
+        }
         let previous = {
             let mut guard = self
                 .inner
@@ -164,104 +203,173 @@ impl DirectoryWatcher {
                 .unwrap_or_else(PoisonError::into_inner);
             guard.take()
         };
-        if let Some(previous) = previous {
-            previous.shutdown().await;
-        }
+        let previous_pending = if let Some(previous) = previous {
+            let pending = Arc::clone(&previous.pending);
+            previous.shutdown(self.inner.shutdown_timeout).await;
+            pending
+        } else {
+            Arc::new(Mutex::new(HashMap::new()))
+        };
         let watch_dirs = self.inner.watch_directories.list_active().await?;
         let mut watched: Vec<WatchedDir> = Vec::with_capacity(watch_dirs.len());
         for record in watch_dirs {
-            match std::fs::canonicalize(&record.source_dir) {
-                Ok(root) if root.is_dir() => watched.push(WatchedDir {
-                    id: record.id,
-                    root,
-                }),
-                Ok(_) => {
-                    tracing::warn!(
-                        watch_directory_id = record.id,
-                        "watch source_dir is not a directory; skipped"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        watch_directory_id = record.id,
-                        "watch source_dir is not accessible ({}); skipped",
-                        error.kind()
-                    );
-                }
+            let source = record.source_dir.clone();
+            let target = record.target_dir.clone();
+            let resolved =
+                tokio::task::spawn_blocking(move || resolve_watched_paths(&source, &target))
+                    .await
+                    .map_err(|error| {
+                        WatcherError::Internal(format!("watcher path resolution failed: {error}"))
+                    })?;
+            let Some((root, target_root)) = resolved else {
+                continue;
+            };
+            let root_text = root.to_string_lossy().into_owned();
+            if watched.iter().any(|dir| {
+                let existing = dir.root.to_string_lossy();
+                watch_paths_overlap(&root_text, &existing)
+            }) {
+                tracing::warn!(
+                    watch_directory_id = record.id,
+                    "watch source_dir overlaps another active watch; skipped"
+                );
+                continue;
             }
+            watched.push(WatchedDir {
+                id: record.id,
+                root,
+                target_root,
+            });
         }
         if watched.is_empty() {
             return Ok(());
         }
         let (raw_tx, mut raw_rx) = mpsc::channel::<PathBuf>(MAX_WATCH_QUEUE);
-        let mut watcher =
-            notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-                let Ok(event) = result else {
-                    return;
-                };
-                if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
-                    return;
+        let roots: Vec<PathBuf> = watched.iter().map(|dir| dir.root.clone()).collect();
+        let (watcher, active_indices) = tokio::task::spawn_blocking(
+            move || -> Result<(RecommendedWatcher, Vec<usize>), String> {
+                let mut watcher =
+                    notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+                        let Ok(event) = result else {
+                            return;
+                        };
+                        if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+                            return;
+                        }
+                        for path in event.paths {
+                            // 有界通道：洪峰时丢弃，绝不阻塞 notify 回调或无限积压。
+                            let _ = raw_tx.try_send(path);
+                        }
+                    })
+                    .map_err(|error| format!("notify watcher init failed: {error}"))?;
+                let mut active = Vec::new();
+                for (index, root) in roots.iter().enumerate() {
+                    match watcher.watch(root, RecursiveMode::Recursive) {
+                        Ok(()) => active.push(index),
+                        Err(error) => {
+                            tracing::warn!(
+                                root = %root.display(),
+                                "notify watch failed: {error}"
+                            );
+                        }
+                    }
                 }
-                for path in event.paths {
-                    // 有界通道：洪峰时丢弃，绝不阻塞 notify 回调或无限积压。
-                    let _ = raw_tx.try_send(path);
-                }
-            })
-            .map_err(|error| {
-                WatcherError::Internal(format!("notify watcher init failed: {error}"))
-            })?;
-        let mut active: Vec<WatchedDir> = Vec::with_capacity(watched.len());
-        for dir in watched {
-            match watcher.watch(&dir.root, RecursiveMode::Recursive) {
-                Ok(()) => active.push(dir),
-                Err(error) => {
-                    tracing::warn!(watch_directory_id = dir.id, "notify watch failed: {error}");
-                }
-            }
-        }
+                Ok((watcher, active))
+            },
+        )
+        .await
+        .map_err(|error| WatcherError::Internal(format!("watcher init task failed: {error}")))?
+        .map_err(WatcherError::Internal)?;
+        let active: Vec<WatchedDir> = active_indices
+            .into_iter()
+            .filter_map(|index| watched.get(index).cloned())
+            .collect();
         if active.is_empty() {
             return Ok(());
         }
-        let token = self.inner.shutdown.child_token();
+        let now = Instant::now();
+        let debounce = self.inner.debounce;
+        let pending: PendingState = Arc::new(Mutex::new({
+            let mut map = previous_pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            map.drain()
+                .filter(|(path, entry)| {
+                    now.duration_since(entry.first_seen) <= MAX_PENDING_AGE
+                        && active.iter().any(|dir| {
+                            dir.id == entry.watch_dir_id
+                                && path.starts_with(&dir.root)
+                                && !path.starts_with(&dir.target_root)
+                        })
+                })
+                .map(|(path, mut entry)| {
+                    entry.deadline = now + debounce;
+                    (path, entry)
+                })
+                .collect::<HashMap<_, _>>()
+        }));
+        let token = CancellationToken::new();
         let (job_tx, job_rx) = mpsc::channel::<TransferJob>(MAX_TRANSFER_QUEUE);
         let job_rx = Arc::new(AsyncMutex::new(job_rx));
-        let mut handles = Vec::with_capacity(TRANSFER_WORKERS + 1);
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(TRANSFER_WORKERS + 1);
         for _ in 0..TRANSFER_WORKERS {
             let rx = Arc::clone(&job_rx);
             let transfer = self.inner.transfer.clone();
             let worker_token = token.clone();
+            let worker_pending = Arc::clone(&pending);
             handles.push(tokio::spawn(async move {
                 loop {
-                    let job = tokio::select! {
-                        biased;
-                        _ = worker_token.cancelled() => break,
-                        job = next_job(&rx) => job,
+                    let job = {
+                        let mut guard = rx.lock().await;
+                        tokio::select! {
+                            biased;
+                            _ = worker_token.cancelled() => {
+                                requeue_buffered(&mut guard, &worker_pending, debounce);
+                                break;
+                            }
+                            job = guard.recv() => job,
+                        }
                     };
                     let Some(job) = job else {
                         break;
                     };
                     let path = job.path.to_string_lossy().into_owned();
-                    if let Err(error) = transfer.transfer_file(job.watch_dir_id, &path, None).await
-                    {
-                        tracing::debug!("watched transfer skipped: {error}");
+                    tokio::select! {
+                        biased;
+                        _ = worker_token.cancelled() => {
+                            requeue_job(&worker_pending, &job, Instant::now() + debounce);
+                            let mut guard = rx.lock().await;
+                            requeue_buffered(&mut guard, &worker_pending, debounce);
+                            break;
+                        }
+                        result = transfer.transfer_file(job.watch_dir_id, &path, None) => {
+                            if let Err(error) = result {
+                                tracing::debug!("watched transfer skipped: {error}");
+                            }
+                        }
                     }
                 }
             }));
         }
-        let debounce = self.inner.debounce;
         let dispatcher_token = token.clone();
         let dispatcher_dirs = active.clone();
+        let dispatcher_pending = Arc::clone(&pending);
         handles.push(tokio::spawn(async move {
-            let mut pending: HashMap<PathBuf, PendingFile> = HashMap::new();
             let mut recent: HashMap<PathBuf, (Instant, u64)> = HashMap::new();
             loop {
-                let now = Instant::now();
-                let next_deadline = pending.values().map(|entry| entry.deadline).min();
-                let sleep_for = next_deadline
-                    .map(|deadline| deadline.saturating_duration_since(now))
-                    .unwrap_or(IDLE_TICK)
-                    .min(IDLE_TICK)
-                    .max(Duration::from_millis(1));
+                let sleep_for = {
+                    let map = dispatcher_pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    map.values()
+                        .map(|entry| entry.deadline)
+                        .min()
+                        .map_or(IDLE_TICK, |deadline| {
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(IDLE_TICK)
+                        })
+                };
                 tokio::select! {
                     biased;
                     _ = dispatcher_token.cancelled() => break,
@@ -269,21 +377,19 @@ impl DirectoryWatcher {
                         let Some(path) = raw else {
                             break;
                         };
-                        handle_raw_event(
-                            &mut pending,
-                            &dispatcher_dirs,
-                            path,
-                            debounce,
-                            Instant::now(),
-                        );
+                        let mut map = dispatcher_pending
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        handle_raw_event(&mut map, &dispatcher_dirs, path, debounce, Instant::now());
                     }
                     _ = tokio::time::sleep(sleep_for) => {
                         process_due(
-                            &mut pending,
+                            &dispatcher_pending,
                             &mut recent,
                             &job_tx,
                             &dispatcher_token,
                             Instant::now(),
+                            debounce,
                         )
                         .await;
                     }
@@ -299,12 +405,15 @@ impl DirectoryWatcher {
             token,
             watcher: Some(watcher),
             handles,
+            pending,
         });
         Ok(())
     }
 
-    /// 显式优雅停机：取消全部后台任务、释放 watcher 并等待任务退出。
+    /// 显式优雅停机：与 `reload` 串行化、取消全部后台任务、释放 watcher，并在有界
+    /// 超时内等待任务退出（超时则显式 abort）。停机后拒绝再 `reload`。
     pub async fn shutdown(&self) {
+        let _reload = self.inner.reload_lock.lock().await;
         self.inner.shutdown.cancel();
         let generation = {
             let mut guard = self
@@ -315,7 +424,7 @@ impl DirectoryWatcher {
             guard.take()
         };
         if let Some(generation) = generation {
-            generation.shutdown().await;
+            generation.shutdown(self.inner.shutdown_timeout).await;
         }
     }
 
@@ -333,17 +442,28 @@ impl DirectoryWatcher {
             .get_by_id(watch_dir_id)
             .await?
             .ok_or_else(|| WatcherError::NotFound("watch directory not found".to_owned()))?;
-        let root = std::fs::canonicalize(&record.source_dir).map_err(|error| {
-            WatcherError::InvalidDirectory(format!(
-                "source_dir is not accessible: {}",
-                error.kind()
-            ))
-        })?;
-        if !root.is_dir() {
+        if watch_paths_overlap(&record.source_dir, &record.target_dir) {
             return Err(WatcherError::InvalidDirectory(
-                "source_dir is not a directory".to_owned(),
+                "source_dir and target_dir must not overlap".to_owned(),
             ));
         }
+        let source_dir = record.source_dir.clone();
+        let root = tokio::task::spawn_blocking(move || -> Result<PathBuf, WatcherError> {
+            let root = std::fs::canonicalize(&source_dir).map_err(|error| {
+                WatcherError::InvalidDirectory(format!(
+                    "source_dir is not accessible: {}",
+                    error.kind()
+                ))
+            })?;
+            if !root.is_dir() {
+                return Err(WatcherError::InvalidDirectory(
+                    "source_dir is not a directory".to_owned(),
+                ));
+            }
+            Ok(root)
+        })
+        .await
+        .map_err(|error| WatcherError::Internal(format!("scan root task failed: {error}")))??;
         let (files, truncated) = collect_media_files(&root).await;
         let mut result = ScanResult {
             watch_directory_id: watch_dir_id,
@@ -413,9 +533,55 @@ struct PendingFile {
     first_seen: Instant,
 }
 
-async fn next_job(rx: &Arc<AsyncMutex<mpsc::Receiver<TransferJob>>>) -> Option<TransferJob> {
-    let mut guard = rx.lock().await;
-    guard.recv().await
+fn resolve_watched_paths(source: &str, target: &str) -> Option<(PathBuf, PathBuf)> {
+    if watch_paths_overlap(source, target) {
+        tracing::warn!("watch source_dir and target_dir overlap; skipped");
+        return None;
+    }
+    let root = match std::fs::canonicalize(source) {
+        Ok(root) if root.is_dir() => root,
+        Ok(_) => {
+            tracing::warn!("watch source_dir is not a directory; skipped");
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(
+                "watch source_dir is not accessible ({}); skipped",
+                error.kind()
+            );
+            return None;
+        }
+    };
+    let target_root = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+    if root.starts_with(&target_root) || target_root.starts_with(&root) {
+        tracing::warn!("watch source_dir and target_dir overlap after canonicalize; skipped");
+        return None;
+    }
+    Some((root, target_root))
+}
+
+fn requeue_job(pending: &PendingState, job: &TransferJob, deadline: Instant) {
+    let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
+    if map.len() >= MAX_PENDING_PATHS {
+        return;
+    }
+    map.entry(job.path.clone()).or_insert_with(|| PendingFile {
+        watch_dir_id: job.watch_dir_id,
+        deadline,
+        size: None,
+        first_seen: Instant::now(),
+    });
+}
+
+fn requeue_buffered(
+    rx: &mut mpsc::Receiver<TransferJob>,
+    pending: &PendingState,
+    debounce: Duration,
+) {
+    let deadline = Instant::now() + debounce;
+    while let Ok(job) = rx.try_recv() {
+        requeue_job(pending, &job, deadline);
+    }
 }
 
 fn handle_raw_event(
@@ -455,6 +621,10 @@ fn handle_raw_event(
 fn match_dir<'a>(dirs: &'a [WatchedDir], path: &Path) -> Option<&'a WatchedDir> {
     let mut best: Option<&WatchedDir> = None;
     for dir in dirs {
+        // 纵深防御：落在任一活跃 target_dir 子树下的路径绝不回环触发转移。
+        if path.starts_with(&dir.target_root) {
+            continue;
+        }
         if path.starts_with(&dir.root)
             && best
                 .is_none_or(|current| dir.root.as_os_str().len() > current.root.as_os_str().len())
@@ -466,28 +636,36 @@ fn match_dir<'a>(dirs: &'a [WatchedDir], path: &Path) -> Option<&'a WatchedDir> 
 }
 
 async fn process_due(
-    pending: &mut HashMap<PathBuf, PendingFile>,
+    pending: &PendingState,
     recent: &mut HashMap<PathBuf, (Instant, u64)>,
     job_tx: &mpsc::Sender<TransferJob>,
     token: &CancellationToken,
     now: Instant,
+    debounce: Duration,
 ) {
     // 过期去重表项先清理，保证表有界。
     recent.retain(|_, (seen_at, _)| now.duration_since(*seen_at) < RECENT_DEDUPE_WINDOW);
-    let due: Vec<PathBuf> = pending
-        .iter()
-        .filter(|(_, entry)| {
-            entry.deadline <= now || now.duration_since(entry.first_seen) > MAX_PENDING_AGE
-        })
-        .map(|(path, _)| path.clone())
-        .collect();
-    for path in due {
+    let due: Vec<(PathBuf, PendingFile)> = {
+        let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: Vec<PathBuf> = map
+            .iter()
+            .filter(|(_, entry)| {
+                entry.deadline <= now || now.duration_since(entry.first_seen) > MAX_PENDING_AGE
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|path| map.remove(&path).map(|entry| (path, entry)))
+            .collect()
+    };
+    for (path, mut entry) in due {
         if token.is_cancelled() {
-            return;
-        }
-        let Some(mut entry) = pending.remove(&path) else {
+            let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.len() < MAX_PENDING_PATHS {
+                map.insert(path, entry);
+            }
             continue;
-        };
+        }
         if now.duration_since(entry.first_seen) > MAX_PENDING_AGE {
             continue;
         }
@@ -500,9 +678,8 @@ async fn process_due(
         }
         let size = metadata.len();
         if size == 0 {
-            entry.size = Some(0);
-            entry.deadline = now + IDLE_TICK;
-            pending.insert(path, entry);
+            // 0 字节文件直接丢弃本次 pending，等待后续真实数据写入触发新的 Modify
+            // 事件后再进入去抖；避免空文件每 50ms 重插占满队列致盲监控。
             continue;
         }
         match entry.size {
@@ -533,12 +710,22 @@ async fn process_due(
                         recent.remove(&oldest);
                     }
                     recent.insert(path, (now, size));
+                } else {
+                    // 任务队列满：保留下次再试，不静默丢失。
+                    entry.deadline = now + debounce;
+                    let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    if map.len() < MAX_PENDING_PATHS {
+                        map.insert(path, entry);
+                    }
                 }
             }
             _ => {
                 entry.size = Some(size);
                 entry.deadline = now + IDLE_TICK;
-                pending.insert(path, entry);
+                let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                if map.len() < MAX_PENDING_PATHS {
+                    map.insert(path, entry);
+                }
             }
         }
     }
@@ -603,4 +790,31 @@ async fn collect_media_files(root: &Path) -> (Vec<PathBuf>, bool) {
     }
     files.sort();
     (files, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WatchedDir, match_dir};
+    use std::path::Path;
+
+    #[test]
+    fn match_dir_skips_paths_inside_any_target_subtree() {
+        let dirs = vec![
+            WatchedDir {
+                id: 1,
+                root: Path::new("/media/source").to_path_buf(),
+                target_root: Path::new("/media/source/out").to_path_buf(),
+            },
+            WatchedDir {
+                id: 2,
+                root: Path::new("/media/other").to_path_buf(),
+                target_root: Path::new("/media/other-target").to_path_buf(),
+            },
+        ];
+        assert!(match_dir(&dirs, Path::new("/media/source/movie.mkv")).is_some());
+        assert!(match_dir(&dirs, Path::new("/media/source/out/movie.mkv")).is_none());
+        assert!(match_dir(&dirs, Path::new("/media/source/out")).is_none());
+        assert!(match_dir(&dirs, Path::new("/media/other/show.mkv")).is_some());
+        assert!(match_dir(&dirs, Path::new("/media/other-target/show.mkv")).is_none());
+    }
 }

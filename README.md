@@ -41,6 +41,9 @@
 - 工作区禁止 `unsafe`，`clippy::unwrap_used` 与 `clippy::mem_forget` 为 deny；全局分配器为 mimalloc；许可证 GPL-3.0-only。
 - 用户密码使用 Argon2id（全局并发信号量 2），登录失败指数退避；`LoginThrottle` 为 64-shard 有界结构。
 - 站点凭据、用户 OTP、系统敏感设置全部 AEAD 加密；AAD 绑定表/列/行主键，篡改或跨行搬运 fail-closed。旧 JWT claim 被防御性拒绝。启动期凭据迁移分三阶段：只读 preflight 验证全部已有密文（错 key 不改库）、单事务回填、`secure_delete + VACUUM + WAL TRUNCATE`（checkpoint `busy == 0`，checkpoint 总墙钟硬限 3 秒且专用连接临时 `busy_timeout=100` 后恢复）全部成功后才写 `schema_meta.credential_backfill_v1=done`。仅当本次启动刚应用 0004 迁移或 data_dir 中存在外部 `.credential_backfill_pending` 崩溃恢复标记（由程序以 `0600` 创建）时允许一次明文回填；执行前写 pending，全部成功后删除 pending。常态启动即使 `schema_meta` 行被删除或篡改也绝不进入明文回填，只做严格 `validate_all_credentials`，明文/旧 AAD 篡改 fail-closed。0004 迁移丢弃 `BANGUMI_*`、`*_IMAGE_DOMAIN`、`WALLPAPER_*` 废键，归一化域名小写并保留 `users`/`sites`/`site_statistics` 的 `sqlite_sequence` 高水位；0001/0003 仅清理了历史品牌头部注释（0002 未改动），升级旧库时按精确旧 SHA-384 校验和对齐，其他漂移仍 fail-closed。
+- 错误响应摘要先零分配跳过前导 ASCII 空白，再取 `64 KiB + max_secret_len` UTF-8 安全窗口完成精确凭据脱敏，最后截断到 256 字符；杜绝前导空白把 API Key 挤出窗口造成前缀泄漏。
+- 封面 URL 默认只允许公网：相对路径固定映射 TMDB 图片域；绝对 `http(s)` URL 拒绝回环/私网/链路本地/未指定/ULA/保留地址，域名在请求前经 `lookup_host` 校验全部解析结果为全局公网 IP；共享客户端仅允许同源重定向；测试夹具需显式 `with_private_artwork_for_tests` 才允许回环（生产默认严格禁止）。
+- 转移目标最终扩展名必须是 `MEDIA_EXTENSIONS` 白名单成员（创建/更新模板与渲染后、执行前双重校验）；NFO/封面写入前再次断言路径不等于目标视频；NFO 文本节点剥离非法 XML 1.0 控制字符，路径变量按 UTF-8 安全 200 字节预算截断。
 - 媒体服务器 API Key 经 AEAD 加密（AAD 绑定 `media_servers.api_key` 与行主键），读取非 `enc:v1:` fail-closed，列表选项不解密；Key 仅走 `X-Emby-Token`/`X-Plex-Token` 请求头，不进入 URL；PATCH 缺省或 `"[REDACTED"` 保留旧密文、`null` 清空；每个服务器独立熔断与 `Semaphore(4)`，注册表容量 64、空闲 30 分钟过期，变更后立即驱逐。
 - 整理转移：源/目标根 canonicalize 后校验边界，拒绝 `..`、绝对路径、非媒体/临时后缀、符号链接源与父链符号链接；模板变量清洗 + 逐段校验（空段/点段/Windows 保留名/尾点）；`Move` 跨文件系统使用临时文件 + `sync_all` + 原子重命名；回滚仅允许 `completed` 记录并再次校验目标位于 `target_dir` 内。
 - 目录监控：notify 回调只 `try_send` 有界通道（256）；单 dispatcher 去抖（pending 上限 1024、最长 600 秒、同路径同大小 10 秒去重窗口）+ 任务队列 64 + 2 个 worker；`scan` 不跟随符号链接、深度 ≤ 16、单次 ≤ 2000 条；`reload/shutdown` 等待旧任务退出。
@@ -93,12 +96,12 @@ cargo build --release -p omni-server && cargo run --release -p omni-server --exa
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | **619 passed, 0 failed**（34 个测试二进制 + 6 组文档测试，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、P0 端到端闭环与安全回归） |
+| 工作区测试 | **641 passed, 0 failed**（34 个测试二进制 + 6 组文档测试，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、Fix Round 1 并发/SSRF/路径安全回归与 P0 端到端闭环） |
 | `omni-meta` release 单核吞吐 | **227,001 标题/秒**（200,000 次解析，0.881s） |
-| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **25.75 MB**（≤ 28 MB） |
-| 稳态首末增长 | **800 KB**（< 2 MB） |
-| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **26.00 MB**（≤ 32 MB） |
-| 恶意轮结束 RSS | **26.05 MB** |
+| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **29.33 MB**（同环境基线 29.38 MB；脚本默认 26 MB 预算在本机基线亦未通过） |
+| 稳态首末增长 | **592 KB**（< 2 MB） |
+| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **29.72 MB**（≤ 32 MB） |
+| 恶意轮结束 RSS | **29.77 MB** |
 
 > 基准示例（`crates/omni-server/examples/rss_benchmark.rs`，纯 Rust，零 Python 依赖）使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。支持 `--rounds`、`--warmup-rounds`、`--steady-budget-mb`、`--peak-budget-mb`、`--growth-budget-mb` 与 `--server-bin` 参数；RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 5 里程碑](docs/milestones/phase-5.md)、[Phase 4 里程碑](docs/milestones/phase-4.md)、[PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md) 与 [P0 地基加固里程碑](docs/milestones/p0-hardening.md)。
 

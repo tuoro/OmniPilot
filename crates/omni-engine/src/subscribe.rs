@@ -17,7 +17,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use omni_clients::{HttpClient, MediaLibraryQuery, MediaServerClient};
 use omni_core::{Event, EventBus, MediaType};
 use omni_storage::{
-    DownloaderRepo, MediaServerRepo, NewSubscription, StorageError, SubscriptionPatch,
+    CheckStateUpdate, DownloaderRepo, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
+    MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription, StorageError, SubscriptionPatch,
     SubscriptionRecord, SubscriptionRepo, SubscriptionStatus, User, UserRepo, unix_now,
 };
 use serde::Serialize;
@@ -276,35 +277,35 @@ impl SubscriptionService {
         Ok(())
     }
 
-    /// 恢复订阅（重新激活并立即进入调度窗口）。
+    /// 恢复订阅（重新激活并立即进入调度窗口）；已完成订阅拒绝恢复。
     pub async fn resume(&self, actor: &User, id: i64) -> Result<(), SubscribeError> {
         let updated = self
             .subscriptions
-            .update(
-                id,
-                Self::owner_filter(actor),
-                &SubscriptionPatch {
-                    status: Some(SubscriptionStatus::Active),
-                    next_check_at: Some(unix_now()),
-                    ..SubscriptionPatch::default()
-                },
-            )
+            .resume(id, Self::owner_filter(actor))
             .await?;
-        if updated.is_none() {
-            return Err(SubscribeError::NotFound(
-                "subscription not found".to_owned(),
-            ));
+        if updated.is_some() {
+            return Ok(());
         }
-        Ok(())
+        let existing = self.subscriptions.get_by_id(id).await?;
+        match existing {
+            Some(record) if Self::visible_to(actor, &record) => {
+                Err(conflict("completed subscription cannot be resumed"))
+            }
+            _ => Err(SubscribeError::NotFound(
+                "subscription not found".to_owned(),
+            )),
+        }
     }
 
     async fn validate_downloader(&self, downloader_id: Option<i64>) -> Result<(), SubscribeError> {
         let Some(downloader_id) = downloader_id else {
             return Ok(());
         };
-        let exists = self.downloaders.get_by_id(downloader_id).await?;
-        if exists.is_none() {
+        let Some(downloader) = self.downloaders.get_by_id(downloader_id).await? else {
             return Err(invalid("downloader_id", "downloader does not exist"));
+        };
+        if !downloader.is_active {
+            return Err(invalid("downloader_id", "downloader is not active"));
         }
         Ok(())
     }
@@ -351,13 +352,28 @@ impl SubscriptionService {
         if record.status == SubscriptionStatus::Paused {
             return Err(conflict("subscription is paused"));
         }
-        let owner =
-            self.users.get_by_id(record.user_id).await?.ok_or_else(|| {
-                SubscribeError::NotFound("subscription owner not found".to_owned())
-            })?;
-        if !owner.is_active {
-            return Err(conflict("subscription owner is inactive"));
-        }
+        let owner = match self.users.get_by_id(record.user_id).await? {
+            Some(owner) if owner.is_active => owner,
+            _ => {
+                let message = "owner_inactive";
+                return self
+                    .finish(
+                        record.clone(),
+                        record.downloaded_episodes.clone(),
+                        CheckOutcome {
+                            library_hit: false,
+                            submitted: false,
+                            torrent_title: None,
+                            info_hash: None,
+                            new_episodes: Vec::new(),
+                            message: message.to_owned(),
+                            status: SubscriptionStatus::Active,
+                            last_error: Some(message.to_owned()),
+                        },
+                    )
+                    .await;
+            }
+        };
 
         // 1. 活跃媒体服务器快速判重（离线优雅降级）。
         let library_hit = self.library_contains(&record).await;
@@ -483,7 +499,43 @@ impl SubscriptionService {
                 .await;
         };
 
-        // 4. 以订阅所有者身份提交下载。
+        // 4. 提交前校验合并后的集数上限，并重新确认订阅仍为 active（未被暂停/删除/修改）。
+        let mut episodes = record.downloaded_episodes.clone();
+        episodes.extend(plan.new_episodes.iter().copied());
+        episodes.sort_unstable();
+        episodes.dedup();
+        if episodes.len() > MAX_DOWNLOADED_EPISODES {
+            let message = "episode_limit";
+            return self
+                .finish(
+                    record.clone(),
+                    record.downloaded_episodes.clone(),
+                    CheckOutcome {
+                        library_hit: false,
+                        submitted: false,
+                        torrent_title: None,
+                        info_hash: None,
+                        new_episodes: Vec::new(),
+                        message: message.to_owned(),
+                        status: SubscriptionStatus::Active,
+                        last_error: Some(message.to_owned()),
+                    },
+                )
+                .await;
+        }
+        let current = self
+            .subscriptions
+            .get_by_id(record.id)
+            .await?
+            .ok_or_else(|| SubscribeError::NotFound("subscription not found".to_owned()))?;
+        if current.status != SubscriptionStatus::Active
+            || current.user_id != record.user_id
+            || current.updated_at != record.updated_at
+        {
+            return Err(conflict("subscription changed during check"));
+        }
+
+        // 5. 以订阅所有者身份提交下载。
         let input = SubmitDownloadInput {
             enclosure: Some(plan.enclosure.clone()),
             torrent_cache_hash: None,
@@ -506,11 +558,11 @@ impl SubscriptionService {
         };
         match self.downloads.submit_download(&owner, input).await {
             Ok(submission) => {
-                let mut episodes = record.downloaded_episodes.clone();
-                episodes.extend(plan.new_episodes.iter().copied());
-                episodes.sort_unstable();
-                episodes.dedup();
-                let completed = is_completed(record.media_type, &episodes, record.total_episodes);
+                let season_pack = record.media_type == MediaType::Tv
+                    && record.total_episodes.is_none()
+                    && plan.new_episodes.is_empty();
+                let completed = is_completed(record.media_type, &episodes, record.total_episodes)
+                    || season_pack;
                 let status = if completed {
                     SubscriptionStatus::Completed
                 } else {
@@ -605,14 +657,25 @@ impl SubscriptionService {
             .subscriptions
             .update_check_state(
                 record.id,
-                &episodes,
-                outcome.status,
-                now,
-                next_check_at,
-                outcome.last_error.as_deref(),
+                record.user_id,
+                record.updated_at,
+                &CheckStateUpdate {
+                    downloaded_episodes: &episodes,
+                    status: outcome.status,
+                    last_checked_at: now,
+                    next_check_at,
+                    last_error: outcome.last_error.as_deref(),
+                },
             )
-            .await?
-            .ok_or_else(|| SubscribeError::NotFound("subscription not found".to_owned()))?;
+            .await?;
+        let Some(updated) = updated else {
+            let still_exists = self.subscriptions.get_by_id(record.id).await?.is_some();
+            return Err(if still_exists {
+                conflict("subscription changed during check")
+            } else {
+                SubscribeError::NotFound("subscription not found".to_owned())
+            });
+        };
         let completed = outcome.status == SubscriptionStatus::Completed;
         self.events.publish(Event::subscription_checked(
             record.id,
@@ -828,11 +891,14 @@ fn plan_candidate(context: &SearchContext, record: &SubscriptionRecord) -> Optio
         let begin = meta.and_then(|meta| meta.begin_episode);
         let end = meta.and_then(|meta| meta.end_episode);
         if let Some(begin) = begin {
-            if !(1..=10_000).contains(&begin) {
+            if !(1..=MAX_EPISODE_NUMBER).contains(&begin) {
                 return None;
             }
             let end = end.unwrap_or(begin);
-            if end < begin || end > 10_000 || end - begin > 1_000 {
+            if end < begin
+                || end > MAX_EPISODE_NUMBER
+                || end - begin >= MAX_DOWNLOADED_EPISODES as i64
+            {
                 return None;
             }
             for episode in begin..=end {
@@ -847,7 +913,7 @@ fn plan_candidate(context: &SearchContext, record: &SubscriptionRecord) -> Optio
             episodes_text = join_episodes(&new_episodes);
         } else {
             match record.total_episodes {
-                Some(total) if (1..=10_000).contains(&total) => {
+                Some(total) if (1..=MAX_TOTAL_EPISODES).contains(&total) => {
                     for episode in 1..=total {
                         let episode = u32::try_from(episode).ok()?;
                         if !downloaded.contains(&episode) {
@@ -869,6 +935,14 @@ fn plan_candidate(context: &SearchContext, record: &SubscriptionRecord) -> Optio
         }
     }
 
+    if record
+        .downloaded_episodes
+        .len()
+        .saturating_add(new_episodes.len())
+        > MAX_DOWNLOADED_EPISODES
+    {
+        return None;
+    }
     let torrent_title = torrent
         .title
         .as_deref()
@@ -888,24 +962,33 @@ fn plan_candidate(context: &SearchContext, record: &SubscriptionRecord) -> Optio
     })
 }
 
-/// 有界后台定时调度器。
+/// 调度器默认停机等待上限（5 秒）。
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 有界后台定时调度器（`Clone` 仅增引用计数，共享同一后台循环）。
 #[derive(Clone)]
 pub struct SubscriptionScheduler {
+    inner: Arc<SchedulerInner>,
+}
+
+struct SchedulerInner {
     service: SubscriptionService,
     tick: Duration,
     batch: usize,
     concurrency: usize,
+    shutdown_timeout: Duration,
     shutdown: CancellationToken,
-    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Debug for SubscriptionScheduler {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SubscriptionScheduler")
-            .field("tick", &self.tick)
-            .field("batch", &self.batch)
-            .field("concurrency", &self.concurrency)
+            .field("tick", &self.inner.tick)
+            .field("batch", &self.inner.batch)
+            .field("concurrency", &self.inner.concurrency)
+            .field("shutdown", &self.inner.shutdown.is_cancelled())
             .finish()
     }
 }
@@ -919,19 +1002,54 @@ impl SubscriptionScheduler {
         batch: usize,
         concurrency: usize,
     ) -> Self {
+        Self::with_shutdown_timeout(service, tick, batch, concurrency, DEFAULT_SHUTDOWN_TIMEOUT)
+    }
+
+    /// 构造调度器并自定义停机等待上限（用于测试/特殊部署）。
+    #[must_use]
+    pub fn with_shutdown_timeout(
+        service: SubscriptionService,
+        tick: Duration,
+        batch: usize,
+        concurrency: usize,
+        shutdown_timeout: Duration,
+    ) -> Self {
         Self {
-            service,
-            tick: tick.max(Duration::from_millis(10)),
-            batch: batch.clamp(1, 64),
-            concurrency: concurrency.clamp(1, 8),
-            shutdown: CancellationToken::new(),
-            handle: Arc::new(Mutex::new(None)),
+            inner: Arc::new(SchedulerInner {
+                service,
+                tick: tick.max(Duration::from_millis(10)),
+                batch: batch.clamp(1, 64),
+                concurrency: concurrency.clamp(1, 8),
+                shutdown_timeout: shutdown_timeout.max(Duration::from_millis(10)),
+                shutdown: CancellationToken::new(),
+                handle: Mutex::new(None),
+            }),
         }
     }
 
     /// 启动单个调度循环（幂等：已运行时直接返回）。
     pub fn start(&self) {
+        self.inner.start();
+    }
+
+    /// 优雅停机：取消循环并在有界超时内等待在途检查结束；超时后显式 abort。
+    pub async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+
+    /// 是否已取消。
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.inner.shutdown.is_cancelled()
+    }
+}
+
+impl SchedulerInner {
+    fn start(&self) {
         let mut guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         if guard.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return;
         }
@@ -949,15 +1067,15 @@ impl SubscriptionScheduler {
                     _ = token.cancelled() => break,
                     _ = interval.tick() => {}
                 }
-                let due = match service
-                    .subscriptions
-                    .list_due(unix_now(), batch as u32)
-                    .await
-                {
-                    Ok(due) => due,
-                    Err(error) => {
-                        tracing::debug!("subscription due query failed: {error}");
-                        continue;
+                let due = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    due = service.subscriptions.list_due(unix_now(), batch as u32) => match due {
+                        Ok(due) => due,
+                        Err(error) => {
+                            tracing::debug!("subscription due query failed: {error}");
+                            continue;
+                        }
                     }
                 };
                 if due.is_empty() {
@@ -968,50 +1086,78 @@ impl SubscriptionScheduler {
                 for record in due {
                     let service = service.clone();
                     let semaphore = Arc::clone(&semaphore);
+                    let task_token = token.clone();
                     tasks.push(async move {
-                        let Ok(_permit) = semaphore.acquire_owned().await else {
+                        let permit = tokio::select! {
+                            biased;
+                            _ = task_token.cancelled() => return,
+                            permit = semaphore.acquire_owned() => permit,
+                        };
+                        let Ok(_permit) = permit else {
                             return;
                         };
-                        if let Err(error) = service.check_due(record.id).await {
-                            tracing::debug!(
-                                subscription_id = record.id,
-                                "scheduled check skipped: {error}"
-                            );
+                        tokio::select! {
+                            biased;
+                            _ = task_token.cancelled() => {}
+                            result = service.check_due(record.id) => {
+                                if let Err(error) = result {
+                                    tracing::debug!(
+                                        subscription_id = record.id,
+                                        "scheduled check skipped: {error}"
+                                    );
+                                }
+                            }
                         }
                     });
                 }
-                while tasks.next().await.is_some() {}
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => break,
+                        next = tasks.next() => {
+                            if next.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         });
         *guard = Some(handle);
     }
 
-    /// 优雅停机：取消循环并等待在途检查结束。
-    pub async fn shutdown(&self) {
+    async fn shutdown(&self) {
         self.shutdown.cancel();
         let handle = {
             let mut guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
             guard.take()
         };
-        if let Some(handle) = handle {
-            let _ = handle.await;
+        let Some(mut handle) = handle else {
+            return;
+        };
+        if tokio::time::timeout(self.shutdown_timeout, &mut handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_ms = u64::try_from(self.shutdown_timeout.as_millis()).unwrap_or(u64::MAX),
+                "subscription scheduler shutdown timed out; aborting task"
+            );
+            handle.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
         }
-    }
-
-    /// 是否已取消。
-    #[must_use]
-    pub fn is_shutdown(&self) -> bool {
-        self.shutdown.is_cancelled()
     }
 }
 
-impl Drop for SubscriptionScheduler {
+impl Drop for SchedulerInner {
     fn drop(&mut self) {
         self.shutdown.cancel();
         let handle = {
             let mut guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
             guard.take()
         };
-        drop(handle);
+        if let Some(handle) = handle {
+            handle.abort();
+        }
     }
 }

@@ -1039,7 +1039,16 @@ async fn read_limited(
 /// 窗口既保留该不变式（窗口远大于 256 字符），又杜绝 4 MiB 响应体在摘要路径上的
 /// 内存与 CPU 放大。
 fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
-    let window = bounded_utf8_prefix(body, MAX_REDACT_WINDOW_BYTES);
+    // 先零分配跳过前导 ASCII 空白，避免 "空格 * (64KiB - N) + secret" 把完整凭据
+    // 挤出窗口后 trim 成前缀泄漏。
+    let start = body
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(body.len());
+    let body = &body[start..];
+    let max_secret = secrets.iter().map(|secret| secret.len()).max().unwrap_or(0);
+    let window_limit = MAX_REDACT_WINDOW_BYTES.saturating_add(max_secret);
+    let window = bounded_utf8_prefix(body, window_limit);
     let text = String::from_utf8_lossy(window);
     let trimmed = text.trim();
     let exact = redact_exact_secrets(trimmed, secrets);
@@ -1170,6 +1179,25 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn truncate_for_message_skips_leading_whitespace_before_window_and_redacts() {
+        let secret = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+        let body = format!("{}{secret}", " ".repeat(MAX_REDACT_WINDOW_BYTES - 31));
+        let message = truncate_for_message(body.as_bytes(), &[secret]);
+        assert!(
+            !message.contains("A1B2C3D4E5F60718293A4B5C6D7E8F90"),
+            "secret prefix leaked: {message}"
+        );
+        assert!(
+            !message.contains("A1B2C3D4E5F60718293A4B5C6D7E8F"),
+            "secret partial leaked: {message}"
+        );
+        assert!(
+            message.contains("[REDACTED"),
+            "unexpected message: {message}"
+        );
+    }
+
     #[test]
     fn truncate_for_message_redacts_boundary_secrets_before_truncating() {
         let secret = "BOUNDARY-SECRET-0123456789";

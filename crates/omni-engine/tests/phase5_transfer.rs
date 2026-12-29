@@ -18,7 +18,7 @@ use axum::routing::{get, post};
 use common::{Harness, spawn_router};
 use omni_clients::{ScraperConfig, TmdbConfig};
 use omni_core::MediaType;
-use omni_engine::TransferError;
+use omni_engine::{TransferError, TransferService};
 use omni_storage::{MediaServerKind, NewMediaServer, OverwriteMode, TransferMode, TransferStatus};
 use serde_json::{Value, json};
 
@@ -27,6 +27,20 @@ fn write_file(path: &Path, content: &[u8]) {
         std::fs::create_dir_all(parent).expect("parent creates");
     }
     std::fs::write(path, content).expect("file writes");
+}
+
+async fn deactivate_watch(harness: &Harness, id: i64) {
+    harness
+        .watch
+        .update(
+            id,
+            &omni_storage::WatchDirectoryPatch {
+                is_active: Some(false),
+                ..omni_storage::WatchDirectoryPatch::default()
+            },
+        )
+        .await
+        .expect("watch deactivates");
 }
 
 #[tokio::test]
@@ -142,6 +156,7 @@ async fn hardlink_copy_move_symlink_and_rollback_are_atomic_and_safe() {
             .await
             .expect_err("double rollback must conflict");
         assert!(matches!(error, TransferError::Conflict(_)));
+        deactivate_watch(&harness, watch.id).await;
     }
     // 级联：删除监控目录后记录保留且 watch_directory_id 置空，无法再回滚。
     let _ = harness.watch.list_all().await.expect("list");
@@ -181,6 +196,7 @@ async fn overwrite_policies_skip_replace_only_when_larger_and_overwrite() {
         .expect("skip");
     assert_eq!(skipped.status, TransferStatus::Skipped);
     assert_eq!(std::fs::read(&target).expect("target"), b"old");
+    deactivate_watch(&harness, watch.id).await;
 
     // overwrite_larger：源严格更大时替换。
     let watch_larger = harness
@@ -215,6 +231,7 @@ async fn overwrite_policies_skip_replace_only_when_larger_and_overwrite() {
         .expect("larger skip");
     assert_eq!(skipped.status, TransferStatus::Skipped);
     assert!(std::fs::read(&target).expect("target").len() > 16);
+    deactivate_watch(&harness, watch_larger.id).await;
 
     // overwrite：无论大小都替换。
     let watch_over = harness
@@ -275,6 +292,7 @@ async fn template_rendering_sanitizes_segments_and_rejects_missing_variables() {
     let target = dst.join("Show/Season 02/Show S02E03.mkv");
     assert!(target.exists(), "expected {target:?}");
     assert_eq!(std::fs::read(&target).expect("target"), b"episode");
+    deactivate_watch(&harness, tv_watch.id).await;
 
     let movie_watch = harness
         .add_watch(
@@ -301,6 +319,7 @@ async fn template_rendering_sanitizes_segments_and_rejects_missing_variables() {
     let target_path = record.target_path.clone();
     assert!(target_path.contains("Movie Part 1 (2020)"), "{target_path}");
     assert!(!target_path.contains(':'));
+    deactivate_watch(&harness, movie_watch.id).await;
 
     // 缺失 {year} 的模板在创建记录前失败。
     write_file(&src.join("No Year.mkv"), b"no year");
@@ -442,6 +461,7 @@ async fn rejects_traversal_symlink_escape_and_unsafe_targets() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&outside, dst_symlink.join("sub")).expect("symlink creates");
+        deactivate_watch(&harness, watch.id).await;
         let linked_watch = harness
             .add_watch(
                 "linked-target",
@@ -467,6 +487,18 @@ async fn rejects_traversal_symlink_escape_and_unsafe_targets() {
             "unexpected message: {message}"
         );
         assert!(!outside.join("Good Movie (2020).mkv").exists());
+        deactivate_watch(&harness, linked_watch.id).await;
+        harness
+            .watch
+            .update(
+                watch.id,
+                &omni_storage::WatchDirectoryPatch {
+                    is_active: Some(true),
+                    ..omni_storage::WatchDirectoryPatch::default()
+                },
+            )
+            .await
+            .expect("watch reactivates");
     }
     // 正常文件仍可转移。
     let ok = harness
@@ -850,4 +882,398 @@ async fn drop_cancels_watcher_without_transferring_afterwards() {
         .await
         .expect("records");
     assert_eq!(total, 0, "dropped watcher must not spawn transfers");
+}
+
+async fn add_raw_watch(
+    harness: &Harness,
+    name: &str,
+    source: &Path,
+    target: &Path,
+    template: Option<&str>,
+) -> Result<omni_storage::WatchDirectoryRecord, omni_storage::StorageError> {
+    harness
+        .watch
+        .create(&omni_storage::NewWatchDirectory {
+            name: name.to_owned(),
+            source_dir: source.to_string_lossy().into_owned(),
+            target_dir: target.to_string_lossy().into_owned(),
+            transfer_mode: TransferMode::Copy,
+            media_type: None,
+            rename_template: template.map(str::to_owned),
+            overwrite_mode: OverwriteMode::Skip,
+            scrape_nfo: true,
+            download_artwork: false,
+            auto_refresh_media_servers: false,
+            is_active: true,
+        })
+        .await
+}
+
+#[tokio::test]
+async fn template_rejects_nfo_poster_targets_and_truncates_cjk_safely() {
+    let harness = Harness::new("c2-target", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    for (index, bad_template) in [
+        "{title}.nfo",
+        "{title}/poster.jpg",
+        "{title}",
+        "{title}.jpg",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = add_raw_watch(
+            &harness,
+            &format!("bad-{index}"),
+            &src,
+            &dst,
+            Some(bad_template),
+        )
+        .await
+        .expect_err("non-media target template must be rejected");
+        assert!(
+            matches!(error, omni_storage::StorageError::InvalidData(_)),
+            "{bad_template}: {error}"
+        );
+    }
+
+    // 标题为 poster.jpg：目标仍是媒体扩展名，NFO/封面绝不覆盖目标视频。
+    write_file(&src.join("poster.jpg.mkv"), b"poster movie bytes");
+    let poster_watch = harness
+        .add_watch(
+            "poster-title",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            Some("{title}{ext}"),
+            true,
+            false,
+            false,
+        )
+        .await;
+    let record = harness
+        .transfers
+        .transfer_file(poster_watch.id, "poster.jpg.mkv", None)
+        .await
+        .expect("poster title transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    let target = std::path::PathBuf::from(&record.target_path);
+    assert_eq!(target.extension().and_then(|ext| ext.to_str()), Some("mkv"));
+    assert_eq!(
+        std::fs::read(&target).expect("target readable"),
+        b"poster movie bytes"
+    );
+    assert!(record.nfo_written);
+    let nfo_path = target.with_extension("nfo");
+    assert_ne!(nfo_path, target);
+    assert!(nfo_path.exists(), "expected nfo at {nfo_path:?}");
+    assert!(!dst.join("poster.jpg").exists());
+    deactivate_watch(&harness, poster_watch.id).await;
+
+    // CJK 标题按 UTF-8 字节预算截断，模板附加后缀后仍不超过 255 字节段上限。
+    let long_title = "中".repeat(80);
+    let source_name = format!("{long_title}.mkv");
+    write_file(&src.join(&source_name), b"cjk movie bytes");
+    let cjk_watch = harness
+        .add_watch(
+            "cjk-title",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            Some("{title} - 1080p WEB-DL{ext}"),
+            false,
+            false,
+            false,
+        )
+        .await;
+    let record = harness
+        .transfers
+        .transfer_file(cjk_watch.id, &source_name, None)
+        .await
+        .expect("cjk transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    let target = std::path::PathBuf::from(&record.target_path);
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf8 target name");
+    assert!(
+        file_name.len() <= 255,
+        "target segment exceeds 255 bytes: {}",
+        file_name.len()
+    );
+    assert!(file_name.ends_with(" - 1080p WEB-DL.mkv"));
+    assert_eq!(
+        std::fs::read(&target).expect("target readable"),
+        b"cjk movie bytes"
+    );
+}
+
+#[tokio::test]
+async fn artwork_ssrf_is_rejected_by_default_without_any_request() {
+    let (tmdb_addr, tmdb_mock) = spawn_tmdb_mock().await;
+    let config = ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: format!("http://{tmdb_addr}"),
+            api_key: Some("tmdb-test-key".to_owned()),
+            bearer_token: None,
+            language: "en-US".to_owned(),
+            timeout: Duration::from_secs(5),
+        }),
+        ..ScraperConfig::default()
+    };
+    let harness = Harness::new("artwork-ssrf", config).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(
+        &src.join("Artwork Movie (2020).mkv"),
+        b"artwork movie bytes",
+    );
+    // 生产默认构造：不允许回环/私网封面 URL（TMDB mock 返回 127.0.0.1 封面地址）。
+    let strict = TransferService::new(
+        harness.watch.clone(),
+        harness.records.clone(),
+        harness.servers.clone(),
+        harness.scraper.clone(),
+        harness.http.clone(),
+        harness.events.clone(),
+    );
+    let watch = harness
+        .add_watch(
+            "strict-artwork",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            true,
+            true,
+            false,
+        )
+        .await;
+    let record = strict
+        .transfer_file(watch.id, "Artwork Movie (2020).mkv", None)
+        .await
+        .expect("strict transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    assert!(record.nfo_written);
+    assert!(!record.artwork_written, "loopback artwork must be rejected");
+    assert!(!dst.join("poster.jpg").exists());
+    assert!(!dst.join("fanart.jpg").exists());
+    assert_eq!(
+        tmdb_mock.poster_hits.load(Ordering::SeqCst),
+        0,
+        "rejected artwork URL must not receive any request"
+    );
+    assert_eq!(tmdb_mock.backdrop_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn watcher_ignores_zero_byte_files_and_still_transfers_real_media() {
+    let harness = Harness::new("zero-byte", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    harness
+        .add_watch(
+            "zero-byte",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+    let watcher = harness.watcher(50);
+    watcher.start().await.expect("watcher starts");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for index in 0..1024 {
+        let path = src.join(format!("empty-{index:04}.mkv"));
+        std::fs::write(&path, b"").expect("empty file writes");
+        if index % 32 == 31 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+    // 等待零字节条目被丢弃（旧实现会每 50ms 重插占满 1024 槽位）。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write_file(&src.join("Real Movie (2020).mkv"), b"real movie bytes");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let target = dst.join("Real Movie (2020).mkv");
+    let mut transferred = false;
+    while Instant::now() < deadline {
+        if target.exists() {
+            transferred = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        transferred,
+        "real media starved by zero-byte pending entries"
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("target readable"),
+        b"real movie bytes"
+    );
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn watcher_reload_migrates_pending_files_without_duplicates() {
+    let harness = Harness::new("reload-pending", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    let watch = harness
+        .add_watch(
+            "reload-pending",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+    let watcher = harness.watcher(400);
+    watcher.start().await.expect("watcher starts");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    write_file(
+        &src.join("Pending Movie (2020).mkv"),
+        b"pending movie bytes",
+    );
+    // 尚在去抖窗口内立即 reload。
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    watcher.reload().await.expect("reload succeeds");
+    let target = dst.join("Pending Movie (2020).mkv");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut transferred = false;
+    while Instant::now() < deadline {
+        if target.exists() {
+            transferred = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(transferred, "pending file lost during reload");
+    // 留出时间检查是否产生重复记录。
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let (records, total) = harness
+        .records
+        .list_page(None, None, 1, 50)
+        .await
+        .expect("records");
+    assert_eq!(
+        total, 1,
+        "reload must not duplicate transfer records: {records:?}"
+    );
+    assert_eq!(records[0].status, TransferStatus::Completed);
+    assert_eq!(
+        std::fs::read(&target).expect("target readable"),
+        b"pending movie bytes"
+    );
+    watcher.shutdown().await;
+    assert!(
+        watcher.reload().await.is_err(),
+        "reload after shutdown must be rejected"
+    );
+    let _ = watch;
+}
+
+#[derive(Clone)]
+struct SlowTmdbMock {
+    hits: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Notify>,
+}
+
+async fn slow_tmdb_search(State(mock): State<SlowTmdbMock>) -> Json<Value> {
+    mock.hits.fetch_add(1, Ordering::SeqCst);
+    mock.gate.notified().await;
+    Json(json!({
+        "page": 1,
+        "total_pages": 1,
+        "total_results": 0,
+        "results": []
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_shutdown_is_bounded_during_slow_transfer() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mock = SlowTmdbMock {
+        hits: Arc::new(AtomicUsize::new(0)),
+        gate: Arc::clone(&gate),
+    };
+    let router = Router::new()
+        .route("/search/movie", get(slow_tmdb_search))
+        .with_state(mock.clone());
+    let tmdb_addr = spawn_router(router).await;
+    let config = ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: format!("http://{tmdb_addr}"),
+            api_key: Some("tmdb-test-key".to_owned()),
+            bearer_token: None,
+            language: "en-US".to_owned(),
+            timeout: Duration::from_secs(30),
+        }),
+        ..ScraperConfig::default()
+    };
+    let harness = Harness::new("slow-shutdown", config).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    harness
+        .add_watch(
+            "slow-shutdown",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            true,
+            false,
+            false,
+        )
+        .await;
+    let watcher = harness.watcher_with_shutdown_timeout(50, 200);
+    watcher.start().await.expect("watcher starts");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    write_file(&src.join("Slow Movie (2020).mkv"), b"slow movie bytes");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mock.hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        mock.hits.load(Ordering::SeqCst) >= 1,
+        "transfer did not reach slow scraper"
+    );
+    let started = Instant::now();
+    watcher.shutdown().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "watcher shutdown hung for {elapsed:?}"
+    );
+    assert!(watcher.is_shutdown());
+    gate.notify_waiters();
 }

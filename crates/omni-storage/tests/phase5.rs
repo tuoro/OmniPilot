@@ -333,7 +333,7 @@ async fn watch_directory_crud_validation_and_transfer_cascade() {
         repo.create(&bad).await,
         Err(StorageError::InvalidData(_))
     ));
-    bad.rename_template = Some("{title}".to_owned());
+    bad.rename_template = Some("{title}{ext}".to_owned());
     bad.media_type = Some(MediaType::Music);
     assert!(matches!(
         repo.create(&bad).await,
@@ -672,33 +672,76 @@ async fn subscription_due_query_and_check_state_round_trip() {
     let updated = repo
         .update_check_state(
             due_a.id,
-            &[5, 2, 5],
-            SubscriptionStatus::Completed,
-            1_000,
-            4_600,
-            Some("  some error\n"),
+            user.id,
+            due_a.updated_at,
+            &omni_storage::CheckStateUpdate {
+                downloaded_episodes: &[5, 2, 5],
+                status: SubscriptionStatus::Active,
+                last_checked_at: 1_000,
+                next_check_at: 4_600,
+                last_error: Some("  some error\n"),
+            },
         )
         .await
         .expect("update state")
         .expect("exists");
     assert_eq!(updated.downloaded_episodes, vec![2, 5]);
-    assert_eq!(updated.status, SubscriptionStatus::Completed);
+    assert_eq!(updated.status, SubscriptionStatus::Active);
     assert_eq!(updated.last_checked_at, Some(1_000));
     assert_eq!(updated.next_check_at, 4_600);
     assert_eq!(updated.last_error.as_deref(), Some("some error"));
+    // 旧 updated_at 的 CAS 必须失败（不覆盖新状态）。
+    let stale = repo
+        .update_check_state(
+            due_a.id,
+            user.id,
+            due_a.updated_at,
+            &omni_storage::CheckStateUpdate {
+                downloaded_episodes: &[9],
+                status: SubscriptionStatus::Completed,
+                last_checked_at: 1_100,
+                next_check_at: 4_700,
+                last_error: None,
+            },
+        )
+        .await
+        .expect("stale update");
+    assert!(stale.is_none());
     let cleared = repo
         .update_check_state(
             due_a.id,
-            &[2, 5],
-            SubscriptionStatus::Completed,
-            1_000,
-            4_600,
-            None,
+            user.id,
+            updated.updated_at,
+            &omni_storage::CheckStateUpdate {
+                downloaded_episodes: &[2, 5],
+                status: SubscriptionStatus::Completed,
+                last_checked_at: 1_000,
+                next_check_at: 4_600,
+                last_error: None,
+            },
         )
         .await
         .expect("clear error")
         .expect("exists");
     assert_eq!(cleared.last_error, None);
+    assert_eq!(cleared.status, SubscriptionStatus::Completed);
+    // 已完成的订阅不再被 CAS 覆盖。
+    let after_complete = repo
+        .update_check_state(
+            due_a.id,
+            user.id,
+            cleared.updated_at,
+            &omni_storage::CheckStateUpdate {
+                downloaded_episodes: &[2, 5, 6],
+                status: SubscriptionStatus::Active,
+                last_checked_at: 1_200,
+                next_check_at: 4_800,
+                last_error: None,
+            },
+        )
+        .await
+        .expect("completed update");
+    assert!(after_complete.is_none());
 
     // 级联：删除用户后列表为空。
     let users = UserRepo::new(db.pool().clone(), vault.clone());
@@ -706,4 +749,243 @@ async fn subscription_due_query_and_check_state_round_trip() {
     let (items, total) = repo.list_page(None, None, None, 1, 50).await.expect("list");
     assert!(items.is_empty());
     assert_eq!(total, 0);
+}
+
+#[tokio::test]
+async fn watch_overlap_active_source_conflict_and_template_extension_validation() {
+    let (db, _vault, _dir) = test_db("watch-overlap").await;
+    let repo = WatchDirectoryRepo::new(db.pool().clone());
+    let root = TempDir::new("watch-overlap-root");
+    let source = root.path.join("s");
+    let nested = source.join("in");
+    let source_out = source.join("out");
+    let target = root.path.join("target");
+    let target_two = root.path.join("target-two");
+    std::fs::create_dir_all(&nested).expect("nested");
+    std::fs::create_dir_all(&target).expect("target");
+    std::fs::create_dir_all(&target_two).expect("target two");
+
+    let make = |name: &str,
+                source_dir: &std::path::Path,
+                target_dir: &std::path::Path,
+                template: Option<&str>,
+                is_active: bool| NewWatchDirectory {
+        name: name.to_owned(),
+        source_dir: source_dir.to_string_lossy().into_owned(),
+        target_dir: target_dir.to_string_lossy().into_owned(),
+        transfer_mode: TransferMode::Copy,
+        media_type: None,
+        rename_template: template.map(str::to_owned),
+        overwrite_mode: OverwriteMode::Skip,
+        scrape_nfo: false,
+        download_artwork: false,
+        auto_refresh_media_servers: false,
+        is_active,
+    };
+
+    // source=/s, target=/s/out 与 source=/s/in, target=/s 均必须拒绝。
+    assert!(matches!(
+        repo.create(&make("child-target", &source, &source_out, None, true))
+            .await,
+        Err(StorageError::InvalidData(_))
+    ));
+    assert!(matches!(
+        repo.create(&make("parent-target", &nested, &source, None, true))
+            .await,
+        Err(StorageError::InvalidData(_))
+    ));
+    // 模板最终扩展名必须属于媒体白名单：{title}.nfo / poster.jpg / 无扩展名均拒绝。
+    for bad_template in [
+        "{title}.nfo",
+        "{title}/poster.jpg",
+        "{title}",
+        "{title}.{season}",
+    ] {
+        assert!(
+            omni_storage::validate_rename_template(Some(bad_template)).is_err(),
+            "template should be rejected: {bad_template}"
+        );
+    }
+    assert!(omni_storage::validate_rename_template(Some("{title} ({year})/{title}{ext}")).is_ok());
+    assert!(omni_storage::validate_rename_template(Some("{title}.mkv")).is_ok());
+    assert!(matches!(
+        repo.create(&make(
+            "nfo-target",
+            &nested,
+            &target,
+            Some("{title}.nfo"),
+            true
+        ))
+        .await,
+        Err(StorageError::InvalidData(_))
+    ));
+
+    let first = repo
+        .create(&make("first", &nested, &target, Some("{title}{ext}"), true))
+        .await
+        .expect("first watch creates");
+    // 两条活跃规则共用同一（或重叠）source_dir：Conflict。
+    assert!(matches!(
+        repo.create(&make("second-active", &nested, &target_two, None, true))
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let second = repo
+        .create(&make("second-inactive", &nested, &target_two, None, false))
+        .await
+        .expect("inactive duplicate source allowed");
+    // 启用第二条（第一条仍活跃）必须冲突。
+    assert!(matches!(
+        repo.update(
+            second.id,
+            &WatchDirectoryPatch {
+                is_active: Some(true),
+                ..WatchDirectoryPatch::default()
+            },
+        )
+        .await,
+        Err(StorageError::Conflict(_))
+    ));
+    // 停用第一条后可启用第二条。
+    repo.update(
+        first.id,
+        &WatchDirectoryPatch {
+            is_active: Some(false),
+            ..WatchDirectoryPatch::default()
+        },
+    )
+    .await
+    .expect("first deactivates");
+    let enabled = repo
+        .update(
+            second.id,
+            &WatchDirectoryPatch {
+                is_active: Some(true),
+                ..WatchDirectoryPatch::default()
+            },
+        )
+        .await
+        .expect("second enables")
+        .expect("exists");
+    assert!(enabled.is_active);
+}
+
+#[tokio::test]
+async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
+    let (db, vault, _dir) = test_db("due-owner").await;
+    let users = UserRepo::new(db.pool().clone(), vault.clone());
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let mut inactive_ids = Vec::new();
+    for index in 0..16 {
+        let user = users
+            .create(&NewUser {
+                name: format!("inactive-{index}"),
+                email: None,
+                hashed_password: None,
+                is_active: false,
+                is_superuser: false,
+                avatar: None,
+                is_otp: false,
+                otp_secret: None,
+            })
+            .await
+            .expect("inactive user");
+        inactive_ids.push(user.id);
+        repo.create(&NewSubscription {
+            user_id: user.id,
+            title: "Inactive Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: format!("inactive-{index}"),
+            year: Some(2024),
+            season: Some(1),
+            total_episodes: Some(1),
+            downloaded_episodes: Vec::new(),
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            next_check_at: Some(1),
+        })
+        .await
+        .expect("inactive subscription");
+    }
+    let active_user = create_user(&db, &vault, "active-owner").await;
+    let active = repo
+        .create(&NewSubscription {
+            user_id: active_user.id,
+            title: "Active Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: "active".to_owned(),
+            year: Some(2024),
+            season: Some(1),
+            total_episodes: Some(1),
+            downloaded_episodes: Vec::new(),
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            next_check_at: Some(100),
+        })
+        .await
+        .expect("active subscription");
+    let due = repo.list_due(200, 16).await.expect("due");
+    assert_eq!(due.len(), 1, "inactive owners must not fill the due batch");
+    assert_eq!(due[0].id, active.id);
+    assert!(inactive_ids.len() == 16);
+
+    // total_episodes 上限与 downloaded 上限统一为 1000。
+    assert!(matches!(
+        repo.create(&NewSubscription {
+            user_id: active_user.id,
+            title: "Too Long Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: "too-long".to_owned(),
+            year: Some(2024),
+            season: Some(1),
+            total_episodes: Some(1001),
+            downloaded_episodes: Vec::new(),
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            next_check_at: None,
+        })
+        .await,
+        Err(StorageError::InvalidData(_))
+    ));
+    let max = repo
+        .create(&NewSubscription {
+            user_id: active_user.id,
+            title: "Max Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: "max-show".to_owned(),
+            year: Some(2024),
+            season: Some(1),
+            total_episodes: Some(1000),
+            downloaded_episodes: (1..=1000).collect(),
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            next_check_at: None,
+        })
+        .await
+        .expect("1000 episodes accepted");
+    assert_eq!(max.downloaded_episodes.len(), 1000);
 }

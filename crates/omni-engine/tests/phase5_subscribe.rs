@@ -22,7 +22,7 @@ use omni_core::{Event, MediaType};
 use omni_engine::{SubscribeError, SubscriptionScheduler};
 use omni_storage::{
     DownloaderKind, MediaServerKind, NewDownloader, NewMediaServer, NewSite, NewSubscription,
-    SubscriptionPatch, SubscriptionStatus,
+    SubscriptionPatch, SubscriptionStatus, UserPatch,
 };
 use serde_json::{Value, json};
 
@@ -122,6 +122,31 @@ async fn spawn_feed(items: Vec<FeedItem>) -> SocketAddr {
     spawn_router(router).await
 }
 
+async fn spawn_feed_gated(
+    items: Vec<FeedItem>,
+    hits: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Notify>,
+) -> SocketAddr {
+    let feed = feed_xml(&items);
+    let router = Router::new().route(
+        "/feed.xml",
+        get(move || {
+            let feed = feed.clone();
+            let hits = Arc::clone(&hits);
+            let gate = Arc::clone(&gate);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                gate.notified().await;
+                (
+                    [("content-type", "application/rss+xml; charset=utf-8")],
+                    feed,
+                )
+            }
+        }),
+    );
+    spawn_router(router).await
+}
+
 async fn add_site(harness: &Harness, name: &str, addr: SocketAddr) -> i64 {
     let url = format!("http://{addr}");
     harness
@@ -156,6 +181,8 @@ async fn add_site(harness: &Harness, name: &str, addr: SocketAddr) -> i64 {
 #[derive(Clone)]
 struct QbMock {
     inner: Arc<Mutex<QbInner>>,
+    add_gate: Option<Arc<tokio::sync::Notify>>,
+    add_started: Arc<AtomicUsize>,
 }
 
 struct QbInner {
@@ -174,7 +201,19 @@ impl QbMock {
                 torrents: Vec::new(),
                 added: Vec::new(),
             })),
+            add_gate: None,
+            add_started: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn with_gate(gate: Arc<tokio::sync::Notify>) -> Self {
+        let mut mock = Self::new();
+        mock.add_gate = Some(gate);
+        mock
+    }
+
+    fn add_started(&self) -> usize {
+        self.add_started.load(Ordering::SeqCst)
     }
 
     fn authorized(&self, headers: &HeaderMap) -> bool {
@@ -219,7 +258,14 @@ fn qb_torrent(hash: &str, name: &str) -> Value {
 }
 
 async fn spawn_qb_mock() -> (SocketAddr, QbMock) {
-    let mock = QbMock::new();
+    spawn_qb_mock_with(QbMock::new()).await
+}
+
+async fn spawn_qb_mock_with_gate(gate: Arc<tokio::sync::Notify>) -> (SocketAddr, QbMock) {
+    spawn_qb_mock_with(QbMock::with_gate(gate)).await
+}
+
+async fn spawn_qb_mock_with(mock: QbMock) -> (SocketAddr, QbMock) {
     let router = Router::new()
         .route("/api/v2/auth/login", post(qb_login))
         .route("/api/v2/app/version", get(qb_version))
@@ -257,6 +303,10 @@ async fn qb_version(State(mock): State<QbMock>, headers: HeaderMap) -> Response 
 async fn qb_add(State(mock): State<QbMock>, headers: HeaderMap, body: Bytes) -> Response {
     if !mock.authorized(&headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    }
+    mock.add_started.fetch_add(1, Ordering::SeqCst);
+    if let Some(gate) = &mock.add_gate {
+        gate.notified().await;
     }
     let content_type = headers
         .get(CONTENT_TYPE)
@@ -784,8 +834,13 @@ async fn scheduler_checks_due_subscriptions_and_stops_after_shutdown() {
         16,
         2,
     );
-    assert!(!scheduler.is_shutdown());
+    let cloned = scheduler.clone();
+    drop(cloned);
+    assert!(!scheduler.is_shutdown(), "dropping a clone must not cancel");
     scheduler.start();
+    let cloned = scheduler.clone();
+    drop(cloned);
+    assert!(!scheduler.is_shutdown(), "dropping a clone must not cancel");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut checked = false;
     while Instant::now() < deadline {
@@ -821,11 +876,15 @@ async fn scheduler_checks_due_subscriptions_and_stops_after_shutdown() {
         .subscriptions
         .update_check_state(
             record.id,
-            &after.downloaded_episodes,
-            after.status,
-            last_checked.unwrap_or_default(),
-            omni_storage::unix_now() - 10,
-            None,
+            admin.id,
+            after.updated_at,
+            &omni_storage::CheckStateUpdate {
+                downloaded_episodes: &after.downloaded_episodes,
+                status: after.status,
+                last_checked_at: last_checked.unwrap_or_default(),
+                next_check_at: omni_storage::unix_now() - 10,
+                last_error: None,
+            },
         )
         .await
         .expect("reset due");
@@ -839,4 +898,394 @@ async fn scheduler_checks_due_subscriptions_and_stops_after_shutdown() {
     assert_eq!(final_state.last_checked_at, last_checked);
     assert_eq!(final_state.downloaded_episodes, vec![1]);
     assert_eq!(qb.add_requests(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_during_search_prevents_submission() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let feed_addr = spawn_feed_gated(feed_items(), Arc::clone(&hits), Arc::clone(&gate)).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("pause-search", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "PauseSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let record = harness
+        .subscription_service
+        .create(&admin, tv_subscription(admin.id, downloader_id, site_id))
+        .await
+        .expect("subscription creates");
+    let service = harness.subscription_service.clone();
+    let actor = admin.clone();
+    let id = record.id;
+    let task = tokio::spawn(async move { service.check_subscription(&actor, id).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hits.load(Ordering::SeqCst) >= 1, "search did not start");
+    harness
+        .subscription_service
+        .pause(&admin, record.id)
+        .await
+        .expect("pause during search");
+    gate.notify_waiters();
+    let result = task.await.expect("check task joins");
+    assert!(
+        matches!(result, Err(SubscribeError::Conflict(_))),
+        "expected conflict, got {result:?}"
+    );
+    assert_eq!(
+        qb.add_requests(),
+        0,
+        "must not submit after concurrent pause"
+    );
+    let final_record = harness
+        .subscriptions
+        .get_by_id(record.id)
+        .await
+        .expect("read")
+        .expect("exists");
+    assert_eq!(final_record.status, SubscriptionStatus::Paused);
+    assert!(final_record.downloaded_episodes.is_empty());
+    assert!(final_record.last_checked_at.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_during_submit_is_not_overwritten_by_cas_writeback() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let feed_addr = spawn_feed(feed_items()).await;
+    let (qb_addr, qb) = spawn_qb_mock_with_gate(Arc::clone(&gate)).await;
+    let harness = Harness::new("pause-submit", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "SubmitSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let record = harness
+        .subscription_service
+        .create(&admin, tv_subscription(admin.id, downloader_id, site_id))
+        .await
+        .expect("subscription creates");
+    let service = harness.subscription_service.clone();
+    let actor = admin.clone();
+    let id = record.id;
+    let task = tokio::spawn(async move { service.check_subscription(&actor, id).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while qb.add_started() == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(qb.add_started() >= 1, "submit did not start");
+    harness
+        .subscription_service
+        .pause(&admin, record.id)
+        .await
+        .expect("pause during submit");
+    gate.notify_one();
+    let result = task.await.expect("check task joins");
+    assert!(
+        matches!(result, Err(SubscribeError::Conflict(_))),
+        "expected conflict, got {result:?}"
+    );
+    assert_eq!(qb.add_requests(), 1, "submit had already started");
+    let final_record = harness
+        .subscriptions
+        .get_by_id(record.id)
+        .await
+        .expect("read")
+        .expect("exists");
+    assert_eq!(final_record.status, SubscriptionStatus::Paused);
+    assert!(
+        final_record.downloaded_episodes.is_empty(),
+        "CAS failure must not write downloaded episodes"
+    );
+    assert!(final_record.last_checked_at.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_merged_episode_set_never_submits_or_loops() {
+    let feed_addr = spawn_feed(vec![FeedItem {
+        title: "Show Name S02E01 1080p WEB-DL",
+        hash: HASH_E1_1080,
+        seeders: 100,
+        size: 2_000_000_000,
+    }])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("episode-limit", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "LimitSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.total_episodes = Some(1000);
+    input.downloaded_episodes = (1001..=2000).collect();
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+    for _ in 0..2 {
+        let result = harness
+            .subscription_service
+            .check_subscription(&admin, record.id)
+            .await
+            .expect("check");
+        assert!(result.checked, "{result:?}");
+        assert!(!result.submitted, "merged episodes exceed the hard limit");
+        assert_eq!(result.message, "no_candidates");
+        assert_eq!(qb.add_requests(), 0, "must never submit before validating");
+        let stored = harness
+            .subscriptions
+            .get_by_id(record.id)
+            .await
+            .expect("read")
+            .expect("exists");
+        assert_eq!(stored.status, SubscriptionStatus::Active);
+        assert_eq!(stored.downloaded_episodes.len(), 1000);
+        assert!(stored.next_check_at > 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tv_season_pack_without_total_completes_after_submission() {
+    let feed_addr = spawn_feed(vec![FeedItem {
+        title: "Show Name S02 Complete 1080p WEB-DL",
+        hash: HASH_E1_1080,
+        seeders: 50,
+        size: 8_000_000_000,
+    }])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("season-pack", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "PackSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.total_episodes = None;
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+    let first = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("first check");
+    assert!(first.checked && first.submitted, "{first:?}");
+    assert!(first.new_episodes.is_empty());
+    assert!(
+        first.completed,
+        "season pack must complete unknown-total TV"
+    );
+    assert_eq!(first.subscription.status, SubscriptionStatus::Completed);
+    assert_eq!(qb.add_requests(), 1);
+    let second = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("second check");
+    assert!(!second.checked, "{second:?}");
+    assert_eq!(second.message, "already_completed");
+    assert_eq!(
+        qb.add_requests(),
+        1,
+        "season pack must not be submitted twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_skips_inactive_owner_subscriptions() {
+    let feed_addr = spawn_feed(vec![FeedItem {
+        title: "Show Name S02E01 1080p WEB-DL",
+        hash: HASH_E1_1080,
+        seeders: 100,
+        size: 2_000_000_000,
+    }])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("inactive-owner", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "OwnerSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    for index in 0..16 {
+        let inactive = harness.inactive_user(&format!("inactive-{index}")).await;
+        harness
+            .subscriptions
+            .create(&NewSubscription {
+                user_id: inactive.id,
+                title: "Inactive Show".to_owned(),
+                media_type: MediaType::Tv,
+                media_source: "tmdb".to_owned(),
+                media_id: format!("inactive-{index}"),
+                year: Some(2024),
+                season: Some(2),
+                total_episodes: Some(1),
+                downloaded_episodes: Vec::new(),
+                quality_filter: None,
+                resolution_filter: None,
+                site_ids: vec![site_id],
+                downloader_id: Some(downloader_id),
+                save_path: None,
+                status: SubscriptionStatus::Active,
+                check_interval_secs: 300,
+                next_check_at: Some(omni_storage::unix_now() - 100),
+            })
+            .await
+            .expect("inactive subscription creates");
+    }
+    let record = harness
+        .subscription_service
+        .create(&admin, tv_subscription(admin.id, downloader_id, site_id))
+        .await
+        .expect("active subscription creates");
+    let scheduler = SubscriptionScheduler::new(
+        harness.subscription_service.clone(),
+        Duration::from_millis(50),
+        16,
+        2,
+    );
+    scheduler.start();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut checked = false;
+    while Instant::now() < deadline {
+        let current = harness
+            .subscriptions
+            .get_by_id(record.id)
+            .await
+            .expect("read")
+            .expect("exists");
+        if !current.downloaded_episodes.is_empty() {
+            checked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(checked, "active owner starved by inactive owners");
+    assert_eq!(qb.add_requests(), 1);
+    scheduler.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_shutdown_is_bounded_during_slow_check() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let feed_addr = spawn_feed_gated(feed_items(), Arc::clone(&hits), Arc::clone(&gate)).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("slow-scheduler", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "SlowSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let _record = harness
+        .subscription_service
+        .create(&admin, tv_subscription(admin.id, downloader_id, site_id))
+        .await
+        .expect("subscription creates");
+    let scheduler = SubscriptionScheduler::with_shutdown_timeout(
+        harness.subscription_service.clone(),
+        Duration::from_millis(50),
+        16,
+        2,
+        Duration::from_millis(200),
+    );
+    scheduler.start();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "scheduled check did not start"
+    );
+    let started = Instant::now();
+    scheduler.shutdown().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "scheduler shutdown hung for {elapsed:?}"
+    );
+    assert!(scheduler.is_shutdown());
+    assert_eq!(qb.add_requests(), 0);
+    gate.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inactive_owner_check_advances_next_check_without_submitting() {
+    let feed_addr = spawn_feed(feed_items()).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("inactive-owner-check", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let owner = harness.user("owner").await;
+    let site_id = add_site(&harness, "OwnerCheckSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let record = harness
+        .subscriptions
+        .create(&tv_subscription(owner.id, downloader_id, site_id))
+        .await
+        .expect("subscription creates");
+    let before = record.next_check_at;
+    harness
+        .users
+        .update(
+            owner.id,
+            &UserPatch {
+                is_active: Some(false),
+                ..UserPatch::default()
+            },
+        )
+        .await
+        .expect("owner deactivates");
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("check");
+    assert!(result.checked, "{result:?}");
+    assert!(!result.submitted);
+    assert_eq!(result.message, "owner_inactive");
+    assert_eq!(result.subscription.status, SubscriptionStatus::Active);
+    assert!(
+        result.subscription.next_check_at > before,
+        "inactive owner must advance next_check_at"
+    );
+    assert_eq!(qb.add_requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inactive_downloader_is_rejected_on_create_and_update() {
+    let harness = Harness::new("inactive-downloader", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let inactive_id = harness
+        .downloaders
+        .create(&NewDownloader {
+            name: "inactive-qb".to_owned(),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            username: Some("admin".to_owned()),
+            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
+            default_save_path: Some("/downloads".to_owned()),
+            default_category: None,
+            default_tags: Vec::new(),
+            is_default: false,
+            is_active: false,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("inactive downloader creates")
+        .id;
+    let mut input = tv_subscription(admin.id, inactive_id, 0);
+    input.site_ids = Vec::new();
+    let error = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect_err("inactive downloader must be rejected");
+    assert!(
+        matches!(
+            error,
+            SubscribeError::InvalidInput {
+                field: "downloader_id",
+                ..
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
 }

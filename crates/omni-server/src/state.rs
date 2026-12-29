@@ -245,19 +245,24 @@ async fn acquire_bounded_semaphore(
     }
 }
 
+/// 单次 Argon2 阻塞任务的防御性总超时。
+const PASSWORD_HASH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 在 Argon2 并发许可下异步计算密码哈希。
 pub(crate) async fn hash_password_bounded(
     state: &AppState,
     password: String,
 ) -> Result<String, ApiError> {
     let permit = acquire_argon2_permit(state).await?;
-    tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         omni_storage::hash_password(&password)
-    })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::internal)
+    });
+    tokio::time::timeout(PASSWORD_HASH_TIMEOUT, task)
+        .await
+        .map_err(|_| ApiError::internal("argon2 hash timed out"))?
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)
 }
 
 /// 在 Argon2 并发许可下异步校验密码。
@@ -267,12 +272,14 @@ pub(crate) async fn verify_password_bounded(
     encoded_hash: String,
 ) -> Result<bool, ApiError> {
     let permit = acquire_argon2_permit(state).await?;
-    tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         omni_storage::verify_password(&password, &encoded_hash)
-    })
-    .await
-    .map_err(ApiError::internal)
+    });
+    tokio::time::timeout(PASSWORD_HASH_TIMEOUT, task)
+        .await
+        .map_err(|_| ApiError::internal("argon2 verification timed out"))?
+        .map_err(ApiError::internal)
 }
 
 /// 每用户 SSE 并发槽位守卫；Drop 时归还计数，计数归零即删除条目。

@@ -1,7 +1,7 @@
 //! 监控目录配置仓储：源目录、目标目录、转移模式、重命名模板与覆写策略。
 
 use std::fmt;
-use std::path::Component;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use omni_core::MediaType;
@@ -18,6 +18,11 @@ const WATCH_COLUMNS: &str = "id, name, source_dir, target_dir, transfer_mode, me
 const MAX_NAME_CHARS: usize = 128;
 const MAX_PATH_BYTES: usize = 4_096;
 const MAX_TEMPLATE_BYTES: usize = 1_024;
+
+/// 允许作为最终目标文件扩展名的媒体白名单（小写）。
+pub const MEDIA_EXTENSIONS: [&str; 10] = [
+    "mkv", "mp4", "avi", "mov", "ts", "m2ts", "iso", "wmv", "flv", "webm",
+];
 
 /// 文件转移方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -286,7 +291,77 @@ pub fn validate_rename_template(raw: Option<&str>) -> Result<Option<String>, Sto
         }
         validate_template_segment(segment)?;
     }
+    let last_segment = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if !template_has_media_extension(last_segment) {
+        return Err(StorageError::InvalidData(
+            "rename_template target file extension must be a media extension".to_owned(),
+        ));
+    }
     Ok(Some(trimmed.to_owned()))
+}
+
+/// 模板最后一段是否保证生成媒体扩展名：以 `{ext}` 结尾（扩展名取自源文件白名单），
+/// 或字面量扩展名属于 [`MEDIA_EXTENSIONS`]。`{title}.nfo` / `poster.jpg` 等被拒绝。
+fn template_has_media_extension(segment: &str) -> bool {
+    if segment.ends_with("{ext}") {
+        return true;
+    }
+    let Some(dot) = segment.rfind('.') else {
+        return false;
+    };
+    let extension = &segment[dot + 1..];
+    if extension.is_empty() || extension.contains('{') || extension.contains('}') {
+        return false;
+    }
+    MEDIA_EXTENSIONS
+        .iter()
+        .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+}
+
+/// 词法规范化绝对路径（去除 `.` 与重复分隔符）。
+fn normalize_watch_path(path: &str) -> PathBuf {
+    let mut output = PathBuf::new();
+    for component in Path::new(path).components() {
+        if component != Component::CurDir {
+            output.push(component.as_os_str());
+        }
+    }
+    output
+}
+
+/// 已存在部分 canonicalize、未创建尾部保留词法组件的路径（用于重叠判断）。
+fn resolved_watch_path(path: &str) -> PathBuf {
+    let normalized = normalize_watch_path(path);
+    if let Ok(canonical) = std::fs::canonicalize(&normalized) {
+        return canonical;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = normalized.as_path();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            let mut result = canonical;
+            for part in suffix.iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        let Some(parent) = current.parent() else {
+            return normalized;
+        };
+        let Some(name) = current.file_name() else {
+            return normalized;
+        };
+        suffix.push(name.to_os_string());
+        current = parent;
+    }
+}
+
+/// 判断两个路径是否相同或互为父子目录（词法 + 已存在部分 canonicalize）。
+#[must_use]
+pub fn watch_paths_overlap(first: &str, second: &str) -> bool {
+    let first = resolved_watch_path(first);
+    let second = resolved_watch_path(second);
+    first.starts_with(&second) || second.starts_with(&first)
 }
 
 fn validate_template_segment(segment: &str) -> Result<(), StorageError> {
@@ -482,6 +557,28 @@ impl WatchDirectoryRepo {
                 "watch directory name already exists: {name}"
             )));
         }
+        if watch_paths_overlap(&source_dir, &target_dir) {
+            transaction.rollback().await?;
+            return Err(StorageError::InvalidData(
+                "source_dir and target_dir must not overlap".to_owned(),
+            ));
+        }
+        if watch.is_active {
+            let others: Vec<String> =
+                sqlx::query_scalar("SELECT source_dir FROM watch_directories WHERE is_active = 1")
+                    .fetch_all(&mut *transaction)
+                    .await?;
+            if others
+                .iter()
+                .any(|other| watch_paths_overlap(&source_dir, other))
+            {
+                transaction.rollback().await?;
+                return Err(StorageError::Conflict(
+                    "an active watch directory already monitors an overlapping source_dir"
+                        .to_owned(),
+                ));
+            }
+        }
         let result = sqlx::query(
             "INSERT INTO watch_directories (name, source_dir, target_dir, transfer_mode, media_type, \
              rename_template, overwrite_mode, scrape_nfo, download_artwork, auto_refresh_media_servers, \
@@ -553,6 +650,39 @@ impl WatchDirectoryRepo {
         if exists == 0 {
             transaction.rollback().await?;
             return Ok(None);
+        }
+        let existing_sql = format!("SELECT {WATCH_COLUMNS} FROM watch_directories WHERE id = ?");
+        let existing_row = sqlx::query(&existing_sql)
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let existing = watch_directory_from_row(&existing_row)?;
+        let effective_source = source_dir.as_deref().unwrap_or(&existing.source_dir);
+        let effective_target = target_dir.as_deref().unwrap_or(&existing.target_dir);
+        let effective_active = patch.is_active.unwrap_or(existing.is_active);
+        if watch_paths_overlap(effective_source, effective_target) {
+            transaction.rollback().await?;
+            return Err(StorageError::InvalidData(
+                "source_dir and target_dir must not overlap".to_owned(),
+            ));
+        }
+        if effective_active {
+            let others: Vec<String> = sqlx::query_scalar(
+                "SELECT source_dir FROM watch_directories WHERE is_active = 1 AND id <> ?",
+            )
+            .bind(id)
+            .fetch_all(&mut *transaction)
+            .await?;
+            if others
+                .iter()
+                .any(|other| watch_paths_overlap(effective_source, other))
+            {
+                transaction.rollback().await?;
+                return Err(StorageError::Conflict(
+                    "an active watch directory already monitors an overlapping source_dir"
+                        .to_owned(),
+                ));
+            }
         }
         if let Some(name) = name.as_deref() {
             let duplicate: i64 = sqlx::query_scalar(

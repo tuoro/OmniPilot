@@ -113,7 +113,8 @@ impl Harness {
             scraper.clone(),
             http.clone(),
             events.clone(),
-        );
+        )
+        .with_private_artwork_for_tests();
         let subscription_service = SubscriptionService::new(
             subscriptions.clone(),
             users.clone(),
@@ -184,6 +185,22 @@ impl Harness {
             .expect("user creates")
     }
 
+    pub async fn inactive_user(&self, name: &str) -> User {
+        self.users
+            .create(&NewUser {
+                name: name.to_owned(),
+                email: None,
+                hashed_password: None,
+                is_active: false,
+                is_superuser: false,
+                avatar: None,
+                is_otp: false,
+                otp_secret: None,
+            })
+            .await
+            .expect("user creates")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn add_watch(
         &self,
@@ -220,6 +237,19 @@ impl Harness {
             self.watch.clone(),
             self.transfers.clone(),
             std::time::Duration::from_millis(debounce_ms),
+        )
+    }
+
+    pub fn watcher_with_shutdown_timeout(
+        &self,
+        debounce_ms: u64,
+        shutdown_timeout_ms: u64,
+    ) -> DirectoryWatcher {
+        DirectoryWatcher::new_with_shutdown_timeout(
+            self.watch.clone(),
+            self.transfers.clone(),
+            std::time::Duration::from_millis(debounce_ms),
+            std::time::Duration::from_millis(shutdown_timeout_ms),
         )
     }
 }

@@ -42,14 +42,14 @@ const MAX_ROLLBACK_IN_FLIGHT: usize = 64;
 const MAX_TEMPLATE_SEGMENTS: usize = 8;
 /// 单个路径段最大字节数。
 const MAX_SEGMENT_BYTES: usize = 255;
-/// 允许自动/手动转移的媒体扩展名白名单。
-pub const MEDIA_EXTENSIONS: [&str; 10] = [
-    "mkv", "mp4", "avi", "mov", "ts", "m2ts", "iso", "wmv", "flv", "webm",
-];
+/// 允许自动/手动转移的媒体扩展名白名单（与存储层模板校验共用同一份定义）。
+pub use omni_storage::MEDIA_EXTENSIONS;
 /// 封面下载单请求超时。
 const ARTWORK_TIMEOUT: Duration = Duration::from_secs(15);
 /// 封面下载响应上限（4 MiB，与共享客户端一致）。
 const ARTWORK_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// 清洗后单个路径段的最大字节预算（UTF-8 安全，留出模板其余变量的余量）。
+const MAX_SANITIZED_COMPONENT_BYTES: usize = 200;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -96,6 +96,7 @@ pub struct TransferService {
     events: EventBus,
     concurrency: Arc<Semaphore>,
     in_flight: Arc<Mutex<HashSet<i64>>>,
+    artwork_allow_private: bool,
 }
 
 impl Debug for TransferService {
@@ -127,7 +128,16 @@ impl TransferService {
             events,
             concurrency: Arc::new(Semaphore::new(MAX_TRANSFER_CONCURRENCY)),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            artwork_allow_private: false,
         }
+    }
+
+    /// 仅测试夹具使用：允许封面 URL 指向回环/私网地址（生产默认严格禁止）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_private_artwork_for_tests(mut self) -> Self {
+        self.artwork_allow_private = true;
+        self
     }
 
     /// 执行一次单文件转移。
@@ -191,6 +201,17 @@ impl TransferService {
             return Err(invalid(
                 "target_path",
                 "target resolves to the source file itself",
+            ));
+        }
+        let target_extension = target_abs
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !MEDIA_EXTENSIONS.contains(&target_extension.as_str()) {
+            return Err(invalid(
+                "rename_template",
+                "target file extension must be a media extension",
             ));
         }
         let parent_rel = Path::new(&relative_target)
@@ -388,6 +409,10 @@ impl TransferService {
             }
         };
         let path = nfo::nfo_path_for(target);
+        if path == target {
+            tracing::warn!("refusing to overwrite the transferred media file with NFO");
+            return false;
+        }
         let result = self.run_blocking(move || write_atomic(&path, &bytes)).await;
         match result {
             Ok(Ok(())) => true,
@@ -422,9 +447,19 @@ impl TransferService {
             (media.poster_path.as_deref(), poster_dest),
             (media.backdrop_path.as_deref(), fanart_dest),
         ] {
-            let Some(url) = raw.and_then(nfo::artwork_url) else {
+            if destination == target {
+                tracing::warn!("refusing to overwrite the transferred media file with artwork");
+                continue;
+            }
+            let Some(url) =
+                raw.and_then(|raw| nfo::artwork_url_with_policy(raw, self.artwork_allow_private))
+            else {
                 continue;
             };
+            if !self.artwork_allow_private && !nfo::artwork_url_is_public(&url).await {
+                tracing::warn!("artwork url rejected by public-host policy");
+                continue;
+            }
             match self
                 .http
                 .get_bytes(ProviderKind::Tmdb, &url, &[], ARTWORK_TIMEOUT, &[])
@@ -567,6 +602,12 @@ fn resolve_source(
     }
     if !target_root.is_dir() {
         return Err(invalid("target_dir", "target directory is not a directory"));
+    }
+    if source_root.starts_with(&target_root) || target_root.starts_with(&source_root) {
+        return Err(invalid(
+            "target_dir",
+            "source_dir and target_dir must not overlap",
+        ));
     }
     let trimmed = source_path.trim();
     if trimmed.is_empty() {
@@ -841,8 +882,8 @@ fn sanitize_component(raw: &str) -> String {
     if is_windows_reserved_name(&cleaned) {
         cleaned.push('_');
     }
-    if cleaned.chars().count() > 120 {
-        let truncated: String = cleaned.chars().take(120).collect();
+    if cleaned.len() > MAX_SANITIZED_COMPONENT_BYTES {
+        let truncated = truncate_utf8_bytes(&cleaned, MAX_SANITIZED_COMPONENT_BYTES).to_owned();
         cleaned = trim_component(&truncated);
         if cleaned.is_empty() {
             cleaned = "Unknown".to_owned();
@@ -852,6 +893,17 @@ fn sanitize_component(raw: &str) -> String {
         }
     }
     cleaned
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }
 
 fn trim_component(value: &str) -> String {
@@ -949,6 +1001,15 @@ fn io_error(action: &str, error: &io::Error) -> String {
 }
 
 fn perform_transfer(op: &FileOp) -> Result<FileOutcome, String> {
+    let target_extension = op
+        .target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !MEDIA_EXTENSIONS.contains(&target_extension.as_str()) {
+        return Err("target file extension is not in the media whitelist".to_owned());
+    }
     ensure_safe_parent(&op.target_root, &op.parent_rel)?;
     let target_meta = match fs::symlink_metadata(&op.target) {
         Ok(metadata) => Some(metadata),

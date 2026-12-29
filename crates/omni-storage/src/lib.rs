@@ -48,7 +48,7 @@ pub use password::{hash_password, verify_password};
 pub use site::{NewSite, SitePatch, SiteRecord, SiteRepo, normalize_domain};
 pub use site_statistic::{MAX_STAT_SAMPLES, SiteStatisticRecord, SiteStatisticRepo};
 pub use subscription::{
-    MAX_CHECK_INTERVAL_SECS, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
+    CheckStateUpdate, MAX_CHECK_INTERVAL_SECS, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
     MAX_SUBSCRIPTION_SITE_IDS, MAX_TOTAL_EPISODES, MIN_CHECK_INTERVAL_SECS, NewSubscription,
     SubscriptionPatch, SubscriptionRecord, SubscriptionRepo, SubscriptionStatus,
 };
@@ -62,6 +62,7 @@ pub use transfer_record::{
 pub use user::{InitializationOutcome, NewUser, User, UserList, UserPatch, UserRepo};
 pub use vault::CredentialVault;
 pub use watch_directory::{
-    NewWatchDirectory, OverwriteMode, TransferMode, WatchDirectoryPatch, WatchDirectoryRecord,
-    WatchDirectoryRepo, validate_rename_template, validate_watch_path,
+    MEDIA_EXTENSIONS, NewWatchDirectory, OverwriteMode, TransferMode, WatchDirectoryPatch,
+    WatchDirectoryRecord, WatchDirectoryRepo, validate_rename_template, validate_watch_path,
+    watch_paths_overlap,
 };

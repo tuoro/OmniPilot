@@ -29,7 +29,7 @@ pub const MIN_CHECK_INTERVAL_SECS: i64 = 300;
 /// 订阅检查间隔上限（秒）。
 pub const MAX_CHECK_INTERVAL_SECS: i64 = 604_800;
 /// 总集数上限。
-pub const MAX_TOTAL_EPISODES: i64 = 10_000;
+pub const MAX_TOTAL_EPISODES: i64 = 1_000;
 /// 单集集号上限。
 pub const MAX_EPISODE_NUMBER: i64 = 10_000;
 /// 标题最大字符数。
@@ -733,18 +733,19 @@ impl SubscriptionRepo {
     }
 
     /// 返回最多 `limit`（钳制 1..=64）条到期的活跃订阅，按 `next_check_at` 升序。
+    ///
+    /// 只返回所有者仍处于启用状态的订阅：停用用户的订阅不占用调度批次。
     pub async fn list_due(
         &self,
         now: i64,
         limit: u32,
     ) -> Result<Vec<SubscriptionRecord>, StorageError> {
         let limit = i64::from(limit.clamp(1, 64));
-        let sql = format!(
-            "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions \
-             WHERE status = 'active' AND next_check_at <= ? \
-             ORDER BY next_check_at ASC, id ASC LIMIT ?"
-        );
-        let rows = sqlx::query(&sql)
+        let sql = "SELECT s.* FROM subscriptions s \
+             INNER JOIN users u ON u.id = s.user_id \
+             WHERE s.status = 'active' AND u.is_active = 1 AND s.next_check_at <= ? \
+             ORDER BY s.next_check_at ASC, s.id ASC LIMIT ?";
+        let rows = sqlx::query(sql)
             .bind(now)
             .bind(limit)
             .fetch_all(&self.pool)
@@ -752,31 +753,71 @@ impl SubscriptionRepo {
         rows.iter().map(subscription_from_row).collect()
     }
 
-    /// 原子更新一次检查的结果状态。
+    /// 原子更新一次检查的结果状态（CAS）。
+    ///
+    /// 仅当订阅仍存在、所有者匹配、状态仍为 `active` 且 `updated_at` 未被其它
+    /// 操作改变时才写入；否则返回 `Ok(None)`，调用方不得覆盖用户的 pause/PATCH/delete。
     pub async fn update_check_state(
         &self,
         id: i64,
-        downloaded_episodes: &[u32],
-        status: SubscriptionStatus,
-        last_checked_at: i64,
-        next_check_at: i64,
-        last_error: Option<&str>,
+        user_id: i64,
+        expected_updated_at: i64,
+        update: &CheckStateUpdate<'_>,
     ) -> Result<Option<SubscriptionRecord>, StorageError> {
-        let episodes = validate_episodes(downloaded_episodes)?;
+        let episodes = validate_episodes(update.downloaded_episodes)?;
         let episodes_json = encode_episodes(&episodes)?;
-        let error = sanitize_error(last_error);
-        let now = unix_now();
+        let error = sanitize_error(update.last_error);
+        let now = unix_now().max(expected_updated_at.saturating_add(1));
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE subscriptions SET downloaded_episodes_json = ?, status = ?, last_checked_at = ?, \
-             next_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+             next_check_at = ?, last_error = ?, updated_at = ? \
+             WHERE id = ? AND user_id = ? AND status = 'active' AND updated_at = ?",
         )
         .bind(&episodes_json)
-        .bind(status.as_str())
-        .bind(last_checked_at)
-        .bind(next_check_at)
+        .bind(update.status.as_str())
+        .bind(update.last_checked_at)
+        .bind(update.next_check_at)
         .bind(error.as_deref())
         .bind(now)
         .bind(id)
+        .bind(user_id)
+        .bind(expected_updated_at)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => subscription_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
+    /// 恢复已暂停的订阅并立即进入调度窗口；已完成订阅不可恢复（返回 `Ok(None)`）。
+    pub async fn resume(
+        &self,
+        id: i64,
+        owner: Option<i64>,
+    ) -> Result<Option<SubscriptionRecord>, StorageError> {
+        let now = unix_now();
+        let result = sqlx::query(
+            "UPDATE subscriptions SET status = 'active', next_check_at = ?, updated_at = ? \
+             WHERE id = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(id)
+        .bind(owner)
+        .bind(owner)
         .execute(&self.pool)
         .await?;
         if result.rows_affected() == 0 {
@@ -784,6 +825,21 @@ impl SubscriptionRepo {
         }
         self.get_by_id(id).await
     }
+}
+
+/// 一次检查结果的 CAS 更新内容。
+#[derive(Debug, Clone, Copy)]
+pub struct CheckStateUpdate<'a> {
+    /// 新的已下载集数。
+    pub downloaded_episodes: &'a [u32],
+    /// 新状态。
+    pub status: SubscriptionStatus,
+    /// 本次检查时间。
+    pub last_checked_at: i64,
+    /// 下次检查时间。
+    pub next_check_at: i64,
+    /// 安全错误摘要。
+    pub last_error: Option<&'a str>,
 }
 
 fn merge_patch(
@@ -843,6 +899,11 @@ fn merge_patch(
         None => existing.save_path,
     };
     let status = patch.status.unwrap_or(existing.status);
+    if existing.status == SubscriptionStatus::Completed && status == SubscriptionStatus::Active {
+        return Err(StorageError::Conflict(
+            "completed subscription cannot be reactivated".to_owned(),
+        ));
+    }
     let check_interval_secs = match patch.check_interval_secs {
         Some(value) => validate_interval(value)?,
         None => existing.check_interval_secs,

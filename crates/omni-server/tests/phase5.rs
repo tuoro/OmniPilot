@@ -17,6 +17,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use common::{Auth, TestApp, spawn_router};
+use omni_engine::SubscriptionScheduler;
+use omni_server::build_app;
 use serde_json::{Value, json};
 
 const ALICE_PASSWORD: &str = "alice-pass-123";
@@ -602,6 +604,25 @@ async fn watchers_and_transfers_lifecycle_and_permissions() {
         unknown.text()
     );
 
+    let overlap = app
+        .request(
+            Method::POST,
+            "/api/v1/watchers",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "Overlap",
+                "source_dir": src.to_string_lossy(),
+                "target_dir": src.join("out").to_string_lossy()
+            })),
+        )
+        .await;
+    assert_eq!(
+        overlap.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        overlap.text()
+    );
+
     // 先以停用状态创建，验证 scan 与手动转移；再启用验证实时监听。
     let created = app
         .request(
@@ -829,6 +850,25 @@ async fn watchers_and_transfers_lifecycle_and_permissions() {
     assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.text());
     assert_eq!(enabled.json()["is_active"], true);
     assert_eq!(enabled.json()["name"], "Main Watch Live");
+    let duplicate_source = app
+        .request(
+            Method::POST,
+            "/api/v1/watchers",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "Duplicate Source",
+                "source_dir": src.to_string_lossy(),
+                "target_dir": dst.to_string_lossy(),
+                "is_active": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        duplicate_source.status,
+        StatusCode::CONFLICT,
+        "{}",
+        duplicate_source.text()
+    );
     // 等待 FSEvents 监听流稳定建立，避免新建文件与监听启动竞态。
     tokio::time::sleep(Duration::from_millis(800)).await;
     write_file(&src.join("Realtime Movie (2022).mkv"), b"realtime bytes");
@@ -1156,7 +1196,7 @@ async fn qb_info(State(mock): State<QbMock>, headers: HeaderMap, uri: Uri) -> Re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscriptions_http_isolation_and_end_to_end_check() {
-    let app = TestApp::new("p5-subs").await;
+    let mut app = TestApp::new("p5-subs").await;
     let (admin, _api_key) = app.bootstrap_admin("p5subs").await;
     let _alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
     let _bob_id = create_user(&app, &admin.access_token, "bob", BOB_PASSWORD).await;
@@ -1431,6 +1471,20 @@ async fn subscriptions_http_isolation_and_end_to_end_check() {
     assert_eq!(third["checked"], false, "{third}");
     assert_eq!(third["message"], "already_completed");
     assert_eq!(qb.inner.lock().expect("qb lock").added.len(), 2);
+    let resume_completed = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/subscriptions/{sub_id}/resume"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        resume_completed.status,
+        StatusCode::CONFLICT,
+        "{}",
+        resume_completed.text()
+    );
 
     // 第二个订阅：暂停/恢复/校验/删除。
     let movie = app
@@ -1560,8 +1614,155 @@ async fn subscriptions_http_isolation_and_end_to_end_check() {
         )
         .await;
     assert_eq!(admin_get.status, StatusCode::OK, "{}", admin_get.text());
+    assert!(
+        !app.state.subscription_scheduler.is_shutdown(),
+        "HTTP requests must not cancel the shared scheduler"
+    );
+    let after_request = app
+        .request(
+            Method::GET,
+            "/api/v1/subscriptions?page=1&page_size=20",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        after_request.status,
+        StatusCode::OK,
+        "{}",
+        after_request.text()
+    );
+    assert!(
+        !app.state.subscription_scheduler.is_shutdown(),
+        "dropping cloned state after a request must not cancel the scheduler"
+    );
+
+    // 替换为 50ms 节拍调度器并重建路由：验证经过 Axum HTTP 请求（state clone 被丢弃）
+    // 后调度器仍持续 tick 并实际检查到期订阅。
+    app.state.subscription_scheduler.shutdown().await;
+    let replacement = SubscriptionScheduler::new(
+        app.state.subscription_service.clone(),
+        Duration::from_millis(50),
+        16,
+        2,
+    );
+    replacement.start();
+    app.state.subscription_scheduler = replacement;
+    app.app = build_app(app.state.clone());
+    let scheduled = app
+        .request(
+            Method::POST,
+            "/api/v1/subscriptions",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({
+                "title": "Show Name",
+                "media_type": "tv",
+                "media_source": "tmdb",
+                "media_id": "999",
+                "year": 2024,
+                "season": 2,
+                "total_episodes": 2,
+                "site_ids": [site_id],
+                "downloader_id": downloader_id,
+                "save_path": "/downloads",
+                "check_interval_secs": 300
+            })),
+        )
+        .await;
+    assert_eq!(
+        scheduled.status,
+        StatusCode::CREATED,
+        "{}",
+        scheduled.text()
+    );
+    let scheduled_id = scheduled.json()["id"].as_i64().expect("scheduled id");
+    // 一次普通 HTTP 请求会克隆并丢弃 AppState（旧缺陷会在此取消共享 token）。
+    let unrelated = app
+        .request(
+            Method::GET,
+            "/api/v1/subscriptions?page=1&page_size=20",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(unrelated.status, StatusCode::OK, "{}", unrelated.text());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ticked = false;
+    while Instant::now() < deadline {
+        let current = app
+            .request(
+                Method::GET,
+                &format!("/api/v1/subscriptions/{scheduled_id}"),
+                Auth::Bearer(&alice.access_token),
+                None,
+            )
+            .await;
+        let downloaded = current.json()["downloaded_episodes"].clone();
+        if downloaded != json!([]) {
+            ticked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ticked, "scheduler stopped ticking after an HTTP request");
+    assert!(!app.state.subscription_scheduler.is_shutdown());
 }
 
 fn alice_token(session: &common::Session) -> String {
     session.access_token.clone()
+}
+
+#[test]
+fn blocking_pool_headroom_keeps_argon2_login_responsive() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(16)
+        .build()
+        .expect("runtime builds");
+    runtime.block_on(async {
+        let app = TestApp::new("p5-blocking").await;
+        let _ = app.bootstrap_admin("blocking").await;
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        // 占满 recognize(4) + transfer(2) + SQLite/fs/DNS 余量(2) = 8 条阻塞线程。
+        for _ in 0..8 {
+            let release = Arc::clone(&release);
+            let started = Arc::clone(&started);
+            handles.push(tokio::task::spawn_blocking(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let (lock, cvar) = &*release;
+                let guard = lock.lock().expect("blocking lock");
+                let _guard = cvar
+                    .wait_while(guard, |released| !*released)
+                    .expect("blocking wait");
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < 8 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 8);
+        let login_started = Instant::now();
+        let login =
+            tokio::time::timeout(Duration::from_secs(5), app.login("admin", "AdminPass123!")).await;
+        assert!(
+            login.is_ok(),
+            "Argon2 login starved by occupied blocking pool"
+        );
+        assert!(
+            login_started.elapsed() < Duration::from_secs(3),
+            "Argon2 login took too long: {:?}",
+            login_started.elapsed()
+        );
+        {
+            let (lock, cvar) = &*release;
+            let mut released = lock.lock().expect("blocking lock");
+            *released = true;
+            cvar.notify_all();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    });
 }

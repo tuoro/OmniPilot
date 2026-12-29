@@ -4,13 +4,15 @@
 //! 转义，绝不通过字符串拼接注入 XML。识别结果（`omni-meta`）是必需输入；刮削
 //! 结果（[`MediaInfo`]）可选，未配置上游时优雅降级仅用本地识别信息。
 
+use std::borrow::Cow;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use omni_clients::MediaInfo;
 use omni_meta::MetaInfo;
 use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use url::Url;
+use url::{Host, Url};
 
 /// NFO 生成错误。
 #[derive(Debug, thiserror::Error)]
@@ -84,13 +86,35 @@ fn resolved_year(meta: &MetaInfo, media: Option<&MediaInfo>) -> Option<String> {
         })
 }
 
+/// XML 1.0 文本节点非法控制字符（C0 除制表/换行/回车外，以及 U+FFFE/U+FFFF）。
+fn is_illegal_xml_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0}'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}'
+    )
+}
+
+fn sanitize_xml_text(value: &str) -> Cow<'_, str> {
+    if value.chars().any(is_illegal_xml_char) {
+        Cow::Owned(
+            value
+                .chars()
+                .filter(|ch| !is_illegal_xml_char(*ch))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
 fn write_text(writer: &mut Writer<Vec<u8>>, tag: &str, value: &str) -> Result<(), std::io::Error> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
+    let sanitized = sanitize_xml_text(trimmed);
+    if sanitized.trim().is_empty() {
         return Ok(());
     }
     writer.write_event(Event::Start(BytesStart::new(tag)))?;
-    writer.write_event(Event::Text(BytesText::new(trimmed)))?;
+    writer.write_event(Event::Text(BytesText::new(sanitized.as_ref())))?;
     writer.write_event(Event::End(BytesEnd::new(tag)))?;
     Ok(())
 }
@@ -100,8 +124,9 @@ fn write_text_raw(
     tag: &str,
     value: &str,
 ) -> Result<(), std::io::Error> {
+    let sanitized = sanitize_xml_text(value);
     writer.write_event(Event::Start(BytesStart::new(tag)))?;
-    writer.write_event(Event::Text(BytesText::new(value)))?;
+    writer.write_event(Event::Text(BytesText::new(sanitized.as_ref())))?;
     writer.write_event(Event::End(BytesEnd::new(tag)))?;
     Ok(())
 }
@@ -391,19 +416,181 @@ pub fn artwork_paths(directory: &Path) -> (PathBuf, PathBuf) {
 /// 带 userinfo/query/fragment 或控制字符的输入。
 #[must_use]
 pub fn artwork_url(raw: &str) -> Option<Url> {
+    artwork_url_with_policy(raw, false)
+}
+
+/// 与 [`artwork_url`] 相同，但可显式允许回环/私网字面量主机（仅供测试夹具使用）。
+#[doc(hidden)]
+#[must_use]
+pub fn artwork_url_with_policy(raw: &str, allow_private: bool) -> Option<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    let candidate = if trimmed.starts_with('/') {
-        format!("https://image.tmdb.org/t/p/w780{trimmed}")
-    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_owned()
-    } else {
+    if trimmed.starts_with('/') {
+        if trimmed.starts_with("//") {
+            return None;
+        }
+        let candidate = format!("https://image.tmdb.org/t/p/w780{trimmed}");
+        omni_clients::validate_base_url(&candidate).ok()?;
+        return Url::parse(&candidate).ok();
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return None;
-    };
-    omni_clients::validate_base_url(&candidate).ok()?;
-    Url::parse(&candidate).ok()
+    }
+    omni_clients::validate_base_url(trimmed).ok()?;
+    let url = Url::parse(trimmed).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    if !allow_private && !host_literal_is_public(&url) {
+        return None;
+    }
+    Some(url)
+}
+
+/// 封面 URL 是否允许发起网络请求：字面量主机必须是公网 IP/非本地域名，域名必须
+/// 通过 `lookup_host` 且全部解析结果均为全局公网 IP（防止 DNS 指向回环/内网）。
+pub async fn artwork_url_is_public(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => is_public_ipv4(ip),
+        Some(Host::Ipv6(ip)) => is_public_ipv6(ip),
+        Some(Host::Domain(domain)) => {
+            if is_local_domain(domain) {
+                return false;
+            }
+            let port = url.port_or_known_default().unwrap_or(443);
+            let Ok(addresses) = tokio::net::lookup_host((domain, port)).await else {
+                return false;
+            };
+            let mut found = false;
+            for address in addresses {
+                found = true;
+                if !is_public_ip(address.ip()) {
+                    return false;
+                }
+            }
+            found
+        }
+        None => false,
+    }
+}
+
+fn host_literal_is_public(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => is_public_ipv4(ip),
+        Some(Host::Ipv6(ip)) => is_public_ipv6(ip),
+        Some(Host::Domain(domain)) => !is_local_domain(domain),
+        None => false,
+    }
+}
+
+fn is_local_domain(domain: &str) -> bool {
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".lan")
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => is_public_ipv6(ip),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [first, second, third, _] = ip.octets();
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+    {
+        return false;
+    }
+    if first == 0 || first >= 240 {
+        return false;
+    }
+    // 100.64.0.0/10 CGNAT、192.0.0.0/24 与 192.0.2.0/24、198.18.0.0/15、198.51.100.0/24、203.0.113.0/24。
+    if first == 100 && (second & 0xc0) == 64 {
+        return false;
+    }
+    if first == 192 && second == 0 && (third == 0 || third == 2) {
+        return false;
+    }
+    if first == 198 && (second == 18 || second == 19) {
+        return false;
+    }
+    if first == 198 && second == 51 && third == 100 {
+        return false;
+    }
+    if first == 203 && second == 0 && third == 113 {
+        return false;
+    }
+    true
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let segments = ip.segments();
+    if segments[0..6].iter().all(|segment| *segment == 0) {
+        let compatible = Ipv4Addr::new(
+            u8::try_from(segments[6] >> 8).unwrap_or(0),
+            u8::try_from(segments[6] & 0xff).unwrap_or(0),
+            u8::try_from(segments[7] >> 8).unwrap_or(0),
+            u8::try_from(segments[7] & 0xff).unwrap_or(0),
+        );
+        return is_public_ipv4(compatible);
+    }
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+    {
+        return false;
+    }
+    // fec0::/10 站点本地（已废弃）。
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // 64:ff9b::/96 NAT64：按内嵌 IPv4 判断。
+    if segments[0] == 0x64
+        && segments[1] == 0xff9b
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0
+    {
+        let mapped = Ipv4Addr::new(
+            u8::try_from(segments[6] >> 8).unwrap_or(0),
+            u8::try_from(segments[6] & 0xff).unwrap_or(0),
+            u8::try_from(segments[7] >> 8).unwrap_or(0),
+            u8::try_from(segments[7] & 0xff).unwrap_or(0),
+        );
+        return is_public_ipv4(mapped);
+    }
+    // 2001:db8::/32 文档地址与 100::/64 丢弃前缀。
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return false;
+    }
+    if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -414,7 +601,11 @@ mod tests {
     use quick_xml::Reader;
     use quick_xml::events::Event;
 
-    use super::{artwork_paths, artwork_url, build_nfo_xml, nfo_path_for};
+    use super::{
+        artwork_paths, artwork_url, artwork_url_is_public, artwork_url_with_policy, build_nfo_xml,
+        nfo_path_for,
+    };
+    use url::Url;
 
     fn meta(media_type: MediaType, title: &str) -> MetaInfo {
         MetaInfo {
@@ -601,6 +792,68 @@ mod tests {
         ] {
             assert!(artwork_url(bad).is_none(), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn nfo_strips_illegal_xml_control_characters() {
+        let mut meta = meta(MediaType::Movie, "Bad\u{0}\u{8}\u{B}\u{C}\u{E}\u{1F}Title");
+        meta.title = "Bad\u{0}\u{8}\u{B}\u{C}\u{E}\u{1F}Title".to_owned();
+        let xml = String::from_utf8(build_nfo_xml(&meta, None, None, None).expect("nfo builds"))
+            .expect("utf8");
+        assert!(xml.contains("<title>BadTitle</title>"), "xml was: {xml}");
+        for ch in ['\u{0}', '\u{8}', '\u{B}', '\u{C}', '\u{E}', '\u{1F}'] {
+            assert!(!xml.contains(ch), "illegal control char survived: {ch:?}");
+        }
+        let texts = parse_texts(&xml);
+        let title = texts
+            .iter()
+            .find(|(tag, _)| tag == "title")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(title, Some("BadTitle"));
+    }
+
+    #[test]
+    fn artwork_url_rejects_private_and_loopback_literals_by_default() {
+        for bad in [
+            "http://127.0.0.1:8080/poster.jpg",
+            "http://127.1.2.3/poster.jpg",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8080/poster.jpg",
+            "http://10.0.0.1/poster.jpg",
+            "http://172.16.0.1/poster.jpg",
+            "http://192.168.1.1/poster.jpg",
+            "http://0.0.0.0/poster.jpg",
+            "http://[fc00::1]/poster.jpg",
+            "http://[fe80::1]/poster.jpg",
+            "http://[::ffff:127.0.0.1]/poster.jpg",
+            "http://localhost/poster.jpg",
+            "http://foo.localhost/poster.jpg",
+            "http://printer.local/poster.jpg",
+            "http://metadata.internal/poster.jpg",
+        ] {
+            assert!(artwork_url(bad).is_none(), "should reject {bad}");
+            assert!(
+                artwork_url_with_policy(bad, true).is_some(),
+                "test policy should allow {bad}"
+            );
+        }
+        assert!(artwork_url("https://img.example/poster.jpg").is_some());
+    }
+
+    #[tokio::test]
+    async fn artwork_url_is_public_rejects_local_hosts_without_network() {
+        for bad in [
+            "http://localhost/poster.jpg",
+            "http://127.0.0.1/poster.jpg",
+            "http://169.254.169.254/poster.jpg",
+            "http://[::1]/poster.jpg",
+            "http://10.0.0.1/poster.jpg",
+        ] {
+            let url = Url::parse(bad).expect("url parses");
+            assert!(!artwork_url_is_public(&url).await, "should reject {bad}");
+        }
+        let url = Url::parse("https://img.example/poster.jpg").expect("url parses");
+        assert!(!artwork_url_is_public(&url).await);
     }
 
     fn assert_eq_path(actual: &std::path::Path, expected: &str) {

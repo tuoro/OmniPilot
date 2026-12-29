@@ -415,3 +415,33 @@ async fn per_server_concurrency_is_capped_at_four() {
     assert!(peak <= 4, "per-server concurrency exceeded 4: {peak}");
     assert!(peak >= 2, "requests should still run concurrently: {peak}");
 }
+
+#[tokio::test]
+async fn server_error_with_leading_spaces_never_leaks_key_prefix() {
+    let key = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+    let body = format!("{}{key}", " ".repeat(65_536 - 31));
+    let server =
+        MockServer::start(move |_| MockResponse::new(500).body(body.clone().into_bytes())).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let mut media_record = record(MediaServerKind::Emby, &server.base_url());
+    media_record.api_key = Some(key.to_owned());
+    let media = MediaServerClient::from_record(http, &media_record).expect("media client");
+    let error = media.test_connection().await.expect_err("500 must fail");
+    let display = format!("{error}");
+    let debug = format!("{error:?}");
+    for text in [&display, &debug] {
+        assert!(!text.contains(key), "full key leaked: {text}");
+        assert!(
+            !text.contains("A1B2C3D4E5F60718293A4B5C6D7E8F"),
+            "key prefix leaked: {text}"
+        );
+        assert!(
+            !text.contains("A1B2C3D4E5F60718293A4B5C6D7E8"),
+            "short key prefix leaked: {text}"
+        );
+    }
+    assert!(
+        display.contains("[REDACTED"),
+        "unexpected message: {display}"
+    );
+}

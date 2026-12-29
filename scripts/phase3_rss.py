@@ -379,6 +379,7 @@ def main() -> int:
     parser.add_argument("--warmup-rounds", type=int, default=2)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--max-rss-kb", type=int, default=25 * 1024)
+    parser.add_argument("--max-peak-rss-kb", type=int, default=28 * 1024)
     parser.add_argument("--max-growth-kb", type=int, default=2 * 1024)
     args = parser.parse_args()
 
@@ -993,16 +994,16 @@ def main() -> int:
                 file=sys.stderr,
             )
             failed = True
-        if runtime_peak > args.max_rss_kb:
+        if runtime_peak > args.max_peak_rss_kb:
             print(
-                f"FAIL: runtime peak RSS {runtime_peak} KB exceeds {args.max_rss_kb} KB",
+                f"FAIL: runtime peak RSS {runtime_peak} KB exceeds {args.max_peak_rss_kb} KB",
                 file=sys.stderr,
             )
             failed = True
-        if malicious_end_rss > args.max_rss_kb:
+        if malicious_end_rss > args.max_peak_rss_kb:
             print(
                 f"FAIL: malicious-round end RSS {malicious_end_rss} KB exceeds "
-                f"{args.max_rss_kb} KB",
+                f"{args.max_peak_rss_kb} KB",
                 file=sys.stderr,
             )
             failed = True

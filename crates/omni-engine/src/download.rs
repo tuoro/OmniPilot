@@ -303,13 +303,12 @@ fn expand_hash_candidate(candidates: &mut Vec<String>, hash: &str) {
     }
 }
 
-fn is_truncated_hash_pair(first: &str, second: &str) -> bool {
-    (first.len() == 40 && second.len() == 64 && second.starts_with(first))
-        || (second.len() == 40 && first.len() == 64 && first.starts_with(second))
-}
-
-fn hash_alias_matches(left: &str, right: &str) -> bool {
-    left == right || is_truncated_hash_pair(left, right)
+fn remote_attests_hash(outcome: &DownloaderAddOutcome, hash: &str) -> bool {
+    let matches_v1 = outcome.info_hash_v1.as_deref().is_some_and(|v1| v1 == hash);
+    let matches_v2 = outcome.info_hash_v2.as_deref().is_some_and(|v2| {
+        v2 == hash || (hash.len() == 40 && v2.len() == 64 && v2.starts_with(hash))
+    });
+    matches_v1 || matches_v2
 }
 
 fn trusted_same_torrent_migration(
@@ -317,14 +316,9 @@ fn trusted_same_torrent_migration(
     canonical_hash: &str,
     outcome: &DownloaderAddOutcome,
 ) -> bool {
-    is_truncated_hash_pair(previous_hash, canonical_hash)
-        || [
-            outcome.info_hash_v1.as_deref(),
-            outcome.info_hash_v2.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|remote| hash_alias_matches(previous_hash, remote))
+    previous_hash != canonical_hash
+        && remote_attests_hash(outcome, previous_hash)
+        && remote_attests_hash(outcome, canonical_hash)
 }
 
 struct ResolvedSource {
@@ -984,27 +978,18 @@ impl DownloadService {
                         }
                         let mut task = task_map.get(&(downloader_id, torrent.info_hash.clone()));
                         if task.is_none() {
-                            for alias in [
-                                torrent.info_hash_v1.as_deref(),
-                                torrent.info_hash_v2.as_deref(),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            {
-                                task = task_map.get(&(downloader_id, alias.to_owned()));
-                                if task.is_none() && alias.len() == 64 {
-                                    if let Some(prefix) = alias.get(..40) {
+                            if let Some(v1) = torrent.info_hash_v1.as_deref() {
+                                task = task_map.get(&(downloader_id, v1.to_owned()));
+                            }
+                        }
+                        if task.is_none() {
+                            if let Some(v2) = torrent.info_hash_v2.as_deref() {
+                                task = task_map.get(&(downloader_id, v2.to_owned()));
+                                if task.is_none() && v2.len() == 64 {
+                                    if let Some(prefix) = v2.get(..40) {
                                         task = task_map.get(&(downloader_id, prefix.to_owned()));
                                     }
                                 }
-                                if task.is_some() {
-                                    break;
-                                }
-                            }
-                        }
-                        if task.is_none() && torrent.info_hash.len() == 64 {
-                            if let Some(prefix) = torrent.info_hash.get(..40) {
-                                task = task_map.get(&(downloader_id, prefix.to_owned()));
                             }
                         }
                         let mut clear_task = false;

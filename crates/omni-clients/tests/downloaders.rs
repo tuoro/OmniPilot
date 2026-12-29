@@ -549,17 +549,19 @@ async fn qbittorrent_preflight_falls_back_to_truncated_v2_hash() {
     let prefix40 = "ab".repeat(20);
     let v2 = format!("{prefix40}{}", "cd".repeat(12));
     assert_eq!(v2.len(), 64);
+    let mut existing = qb_torrent(
+        &prefix40.to_ascii_uppercase(),
+        "Native.V2",
+        "/native",
+        "native-cat",
+        "native-tag",
+    );
+    existing["infohash_v2"] = json!(v2);
     let state = Arc::new(Mutex::new(QbState {
         password: QB_PASSWORD.to_owned(),
         sid: "sid-1".to_owned(),
         always_ok_add: true,
-        torrents: vec![qb_torrent(
-            &prefix40.to_ascii_uppercase(),
-            "Native.V2",
-            "/native",
-            "native-cat",
-            "native-tag",
-        )],
+        torrents: vec![existing],
         ..QbState::default()
     }));
     let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
@@ -772,6 +774,8 @@ async fn qbittorrent_preflight_detects_btih_only_hybrid_magnet_via_infohash_fiel
         .expect("btih-only hybrid magnet preflight");
     assert!(outcome.duplicate);
     assert_eq!(outcome.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    assert_eq!(outcome.info_hash_v1.as_deref(), Some(v1.as_str()));
+    assert_eq!(outcome.info_hash_v2.as_deref(), Some(v2.as_str()));
     assert_eq!(outcome.name.as_deref(), Some("Native.Hybrid"));
     let requests = server.requests();
     assert!(
@@ -812,6 +816,8 @@ async fn qbittorrent_accepted_add_uses_qb_torrent_id_as_canonical_hash() {
     let outcome = client.add_torrent(&request).await.expect("v2 add");
     assert!(!outcome.duplicate);
     assert_eq!(outcome.info_hash.as_deref(), Some(truncated.as_str()));
+    assert_eq!(outcome.info_hash_v1, None);
+    assert_eq!(outcome.info_hash_v2.as_deref(), Some(v2.as_str()));
     assert_eq!(outcome.name.as_deref(), Some("Magnet Title"));
 
     state.lock().expect("state").always_ok_add = true;
@@ -910,6 +916,8 @@ async fn qbittorrent_btih_only_hybrid_metadata_migration_returns_current_torrent
         .expect("post-metadata duplicate");
     assert!(second.duplicate);
     assert_eq!(second.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    assert_eq!(second.info_hash_v1.as_deref(), Some(v1.as_str()));
+    assert_eq!(second.info_hash_v2.as_deref(), Some(v2.as_str()));
     assert_eq!(
         client
             .resolve_info_hash(&v2)

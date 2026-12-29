@@ -464,7 +464,7 @@ impl QBittorrentClient {
             return Ok(None);
         };
         if let Some(existing) = self
-            .query_torrents_by_hashes(std::slice::from_ref(first))
+            .query_torrents_by_hashes(std::slice::from_ref(first), &normalized)
             .await?
         {
             return Ok(Some(existing));
@@ -486,7 +486,7 @@ impl QBittorrentClient {
             }
         }
         if !extra.is_empty() {
-            if let Some(existing) = self.query_torrents_by_hashes(&extra).await? {
+            if let Some(existing) = self.query_torrents_by_hashes(&extra, &normalized).await? {
                 return Ok(Some(existing));
             }
         }
@@ -507,14 +507,15 @@ impl QBittorrentClient {
 
     async fn query_torrents_by_hashes(
         &self,
-        hashes: &[String],
+        query_hashes: &[String],
+        match_hashes: &[String],
     ) -> Result<Option<QbTorrentIdentity>, ClientError> {
-        let joined = hashes.join("|");
+        let joined = query_hashes.join("|");
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("hashes", &joined)
             .finish();
         let path = format!("/api/v2/torrents/info?{query}");
-        self.scan_torrents_at(&path, hashes).await
+        self.scan_torrents_at(&path, match_hashes).await
     }
 
     /// 解析远端当前 TorrentID。
@@ -913,15 +914,6 @@ fn build_multipart(
     }
 }
 
-/// qBittorrent 返回的 hash 大小写不敏感；v2/hybrid 场景兼容 40 位与 64 位前缀匹配。
-fn hashes_match(left: &str, right: &str) -> bool {
-    let left = left.to_ascii_lowercase();
-    let right = right.to_ascii_lowercase();
-    left == right
-        || (left.len() == 64 && right.len() == 40 && left.starts_with(&right))
-        || (right.len() == 64 && left.len() == 40 && right.starts_with(&left))
-}
-
 struct QbTorrentIdentity {
     info_hash: String,
     info_hash_v1: Option<String>,
@@ -966,14 +958,18 @@ impl<'de> Visitor<'de> for QbTorrentScan<'_> {
 }
 
 fn probe_matches_hashes(probe: &QbTorrentProbe, hashes: &[String]) -> bool {
-    [
-        probe.hash.as_str(),
-        probe.infohash_v1.as_str(),
-        probe.infohash_v2.as_str(),
-    ]
-    .into_iter()
-    .filter_map(normalize_hash)
-    .any(|existing| hashes.iter().any(|hash| hashes_match(hash, &existing)))
+    let hash = normalize_hash(&probe.hash);
+    let v1 = normalize_hash(&probe.infohash_v1);
+    let v2 = normalize_hash(&probe.infohash_v2);
+    hashes.iter().any(|candidate| {
+        hash.as_deref() == Some(candidate.as_str())
+            || v1.as_deref() == Some(candidate.as_str())
+            || v2.as_deref() == Some(candidate.as_str())
+            || (candidate.len() == 40
+                && v2.as_deref().is_some_and(|value| {
+                    value.len() == 64 && value.starts_with(candidate.as_str())
+                }))
+    })
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1007,24 +1003,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hashes_match_exact_case_insensitive_and_v2_prefix() {
+    fn probe_matches_exact_fields_and_only_v2_prefix() {
         let v1 = "0123456789abcdef0123456789abcdef01234567";
         let v2 = format!("{v1}abcdef0123456789abcdef01");
         assert_eq!(v2.len(), 64);
-        assert!(hashes_match(v1, &v1.to_ascii_uppercase()));
-        assert!(hashes_match(&v2, &v2.to_ascii_uppercase()));
-        assert!(hashes_match(&v2, v1));
-        assert!(hashes_match(v1, &v2));
-        assert!(!hashes_match(
-            v1,
-            "fedcba9876543210fedcba9876543210fedcba98"
+        let crafted = format!("{v1}{}", "b".repeat(24));
+        let probe = QbTorrentProbe {
+            hash: v1.to_ascii_uppercase(),
+            infohash_v1: v1.to_ascii_uppercase(),
+            infohash_v2: String::new(),
+            name: String::new(),
+        };
+        assert!(probe_matches_hashes(&probe, &[v1.to_owned()]));
+        assert!(!probe_matches_hashes(
+            &probe,
+            std::slice::from_ref(&crafted)
         ));
-        assert!(!hashes_match(
-            v1,
-            "0123456789abcdef0123456789abcdef01234568"
+        assert!(!probe_matches_hashes(
+            &probe,
+            &["fedcba9876543210fedcba9876543210fedcba98".to_owned()]
         ));
-        let wrong_prefix = format!("fedcba9876543210fedcba9876543210{}", "a".repeat(24));
-        assert!(!hashes_match(v1, &wrong_prefix));
+        let v2_probe = QbTorrentProbe {
+            hash: v1.to_owned(),
+            infohash_v1: v1.to_owned(),
+            infohash_v2: v2.clone(),
+            name: String::new(),
+        };
+        assert!(probe_matches_hashes(&v2_probe, std::slice::from_ref(&v2)));
+        assert!(probe_matches_hashes(&v2_probe, &[v1.to_owned()]));
+        assert!(!probe_matches_hashes(&v2_probe, &[crafted]));
     }
 
     #[test]

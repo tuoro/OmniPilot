@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use omni_clients::{
-    AddTorrentRequest, ClientError, DownloaderDriver, DownloaderTaskUpdate, HttpClient,
-    ProviderKind, SiteHttpRequest, SiteRateLimits, TorrentSource, normalize_info_hash,
-    parse_magnet_infohashes, parse_torrent, resolve_site_url,
+    AddTorrentRequest, ClientError, DownloaderAddOutcome, DownloaderDriver, DownloaderTaskUpdate,
+    HttpClient, ProviderKind, SiteHttpRequest, SiteRateLimits, TorrentSource, normalize_info_hash,
+    parse_magnet_infohashes_checked, parse_torrent, resolve_site_url,
 };
 use omni_core::{Event, EventBus, MediaType};
 use omni_storage::{
@@ -303,6 +303,30 @@ fn expand_hash_candidate(candidates: &mut Vec<String>, hash: &str) {
     }
 }
 
+fn is_truncated_hash_pair(first: &str, second: &str) -> bool {
+    (first.len() == 40 && second.len() == 64 && second.starts_with(first))
+        || (second.len() == 40 && first.len() == 64 && first.starts_with(second))
+}
+
+fn hash_alias_matches(left: &str, right: &str) -> bool {
+    left == right || is_truncated_hash_pair(left, right)
+}
+
+fn trusted_same_torrent_migration(
+    previous_hash: &str,
+    canonical_hash: &str,
+    outcome: &DownloaderAddOutcome,
+) -> bool {
+    is_truncated_hash_pair(previous_hash, canonical_hash)
+        || [
+            outcome.info_hash_v1.as_deref(),
+            outcome.info_hash_v2.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|remote| hash_alias_matches(previous_hash, remote))
+}
+
 struct ResolvedSource {
     source: TorrentSource,
     info_hash: String,
@@ -395,7 +419,7 @@ impl DownloadService {
         for candidate in &candidate_hashes {
             if let Some(record) = self
                 .tasks
-                .get_by_key(downloader.id, candidate)
+                .get_by_key_or_alias(downloader.id, candidate)
                 .await
                 .map_err(DownloadError::Storage)?
             {
@@ -503,17 +527,18 @@ impl DownloadService {
             .info_hash
             .clone()
             .unwrap_or_else(|| info_hash.clone());
-        let canonical_existing = if canonical_hash == info_hash {
-            existing
-        } else {
-            let by_canonical = self
-                .tasks
-                .get_by_key(downloader.id, &canonical_hash)
-                .await
-                .map_err(DownloadError::Storage)?;
-            if by_canonical.is_none() {
-                if let Some(legacy) = existing.as_ref() {
-                    if !actor.is_superuser && legacy.user_id != actor.id {
+        let canonical_existing = self
+            .tasks
+            .get_by_key_or_alias(downloader.id, &canonical_hash)
+            .await
+            .map_err(DownloadError::Storage)?;
+        let canonical_existing = if canonical_existing.is_none() {
+            if let Some(previous) = existing
+                .as_ref()
+                .filter(|record| record.info_hash != canonical_hash)
+            {
+                if trusted_same_torrent_migration(&previous.info_hash, &canonical_hash, &outcome) {
+                    if !actor.is_superuser && previous.user_id != actor.id {
                         return Err(DownloadError::Conflict(
                             "download_task_exists",
                             "该下载任务已被其他用户提交".to_owned(),
@@ -523,10 +548,10 @@ impl DownloadService {
                         .tasks
                         .migrate_info_hash(
                             downloader.id,
-                            &legacy.info_hash,
+                            &previous.info_hash,
                             &canonical_hash,
-                            legacy.user_id,
-                            legacy.id,
+                            previous.user_id,
+                            previous.id,
                         )
                         .await
                         .map_err(|error| match error {
@@ -544,8 +569,10 @@ impl DownloadService {
                     None
                 }
             } else {
-                by_canonical
+                None
             }
+        } else {
+            canonical_existing
         };
         if !actor.is_superuser {
             if let Some(record) = canonical_existing.as_ref() {
@@ -741,7 +768,12 @@ impl DownloadService {
         let site_name = site.as_ref().map(|record| record.name.clone());
         let lower = enclosure.to_ascii_lowercase();
         if lower.starts_with("magnet:") {
-            let magnet_hashes = parse_magnet_infohashes(enclosure);
+            let magnet_hashes = parse_magnet_infohashes_checked(enclosure).map_err(|message| {
+                DownloadError::InvalidInput {
+                    field: "enclosure",
+                    message,
+                }
+            })?;
             let info_hash =
                 magnet_hashes
                     .first()
@@ -975,9 +1007,12 @@ impl DownloadService {
                                 task = task_map.get(&(downloader_id, prefix.to_owned()));
                             }
                         }
+                        let mut clear_task = false;
                         if let Some(record) = task {
-                            if record.info_hash != torrent.info_hash {
-                                let _ = self
+                            let already_aliased = record.alternate_hash.as_deref()
+                                == Some(torrent.info_hash.as_str());
+                            if record.info_hash != torrent.info_hash && !already_aliased {
+                                match self
                                     .tasks
                                     .migrate_info_hash(
                                         downloader_id,
@@ -986,8 +1021,41 @@ impl DownloadService {
                                         record.user_id,
                                         record.id,
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => {
+                                        tracing::warn!(
+                                            downloader_id,
+                                            old_hash = %record.info_hash,
+                                            new_hash = %torrent.info_hash,
+                                            "download task disappeared during live hash migration"
+                                        );
+                                        clear_task = true;
+                                    }
+                                    Err(StorageError::Conflict(_)) => {
+                                        tracing::warn!(
+                                            downloader_id,
+                                            old_hash = %record.info_hash,
+                                            new_hash = %torrent.info_hash,
+                                            "download task hash migration conflict; hiding stale owner"
+                                        );
+                                        clear_task = true;
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            downloader_id,
+                                            old_hash = %record.info_hash,
+                                            new_hash = %torrent.info_hash,
+                                            error = %error,
+                                            "download task hash migration failed"
+                                        );
+                                    }
+                                }
                             }
+                        }
+                        if clear_task {
+                            task = None;
                         }
                         if !actor.is_superuser
                             && !task.is_some_and(|record| record.user_id == actor.id)
@@ -1117,7 +1185,7 @@ impl DownloadService {
     ) -> Result<DownloadTaskRecord, DownloadError> {
         let task = self
             .tasks
-            .get_by_key(downloader_id, info_hash)
+            .get_by_key_or_alias(downloader_id, info_hash)
             .await
             .map_err(DownloadError::Storage)?
             .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;

@@ -28,6 +28,7 @@ CREATE TABLE download_tasks (
     downloader_id INTEGER NOT NULL REFERENCES downloaders(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     info_hash TEXT NOT NULL,
+    alternate_hash TEXT,
     title TEXT NOT NULL,
     site_id INTEGER REFERENCES sites(id) ON DELETE SET NULL,
     site_name TEXT,
@@ -46,4 +47,7 @@ CREATE TABLE download_tasks (
 );
 
 CREATE UNIQUE INDEX ux_download_tasks_downloader_hash ON download_tasks(downloader_id, info_hash);
+CREATE UNIQUE INDEX idx_download_tasks_alternate_hash
+    ON download_tasks(downloader_id, alternate_hash)
+    WHERE alternate_hash IS NOT NULL;
 CREATE INDEX ix_download_tasks_user_created ON download_tasks(user_id, created_at DESC);

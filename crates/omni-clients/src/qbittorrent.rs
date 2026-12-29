@@ -14,7 +14,7 @@ use serde::Deserializer as _;
 use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use url::Url;
 
-use crate::bencode::{parse_magnet_infohashes, parse_torrent};
+use crate::bencode::{parse_magnet_infohashes_checked, parse_torrent};
 use crate::downloader::{
     AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
     DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, TorrentSource, endpoint_url, is_success,
@@ -327,7 +327,7 @@ impl QBittorrentClient {
         let expected_hashes: Vec<String> = match source {
             TorrentSource::Link(link) => {
                 fields.push(("urls".to_owned(), link.clone()));
-                parse_magnet_infohashes(link)
+                parse_magnet_infohashes_checked(link).map_err(ClientError::Config)?
             }
             TorrentSource::Torrent { bytes, .. } => parse_torrent(bytes)
                 .ok()
@@ -349,6 +349,8 @@ impl QBittorrentClient {
                     info_hash: Some(existing.info_hash),
                     duplicate: true,
                     name: Some(existing.name),
+                    info_hash_v1: existing.info_hash_v1,
+                    info_hash_v2: existing.info_hash_v2,
                 });
             }
         }
@@ -393,6 +395,8 @@ impl QBittorrentClient {
                         info_hash: Some(added.info_hash),
                         duplicate: false,
                         name: Some(added.name),
+                        info_hash_v1: added.info_hash_v1,
+                        info_hash_v2: added.info_hash_v2,
                     });
                 }
             }
@@ -400,6 +404,8 @@ impl QBittorrentClient {
                 info_hash: expected_hash,
                 duplicate: false,
                 name: None,
+                info_hash_v1: None,
+                info_hash_v2: None,
             });
         }
         if matches!(response.status, 401 | 403) {
@@ -416,6 +422,8 @@ impl QBittorrentClient {
                     info_hash: Some(existing.info_hash),
                     duplicate: true,
                     name: Some(existing.name),
+                    info_hash_v1: existing.info_hash_v1,
+                    info_hash_v2: existing.info_hash_v2,
                 });
             }
         }
@@ -566,6 +574,8 @@ impl QBittorrentClient {
         };
         Ok(Some(QbTorrentIdentity {
             info_hash,
+            info_hash_v1: normalize_hash(&probe.infohash_v1),
+            info_hash_v2: normalize_hash(&probe.infohash_v2),
             name: sanitize_output(&probe.name, &secrets, 512),
         }))
     }
@@ -914,6 +924,8 @@ fn hashes_match(left: &str, right: &str) -> bool {
 
 struct QbTorrentIdentity {
     info_hash: String,
+    info_hash_v1: Option<String>,
+    info_hash_v2: Option<String>,
     name: String,
 }
 

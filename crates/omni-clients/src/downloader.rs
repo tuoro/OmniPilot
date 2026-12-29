@@ -355,6 +355,10 @@ pub struct DownloaderAddOutcome {
     pub duplicate: bool,
     /// 种子名称（若可得）。
     pub name: Option<String>,
+    /// 远端 qBittorrent 提供的 v1 info hash（若可得）。
+    pub info_hash_v1: Option<String>,
+    /// 远端 qBittorrent 提供的 v2 info hash（若可得）。
+    pub info_hash_v2: Option<String>,
 }
 
 /// 统一下载器驱动枚举。

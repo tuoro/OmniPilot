@@ -183,6 +183,7 @@ async fn migration_0005_creates_downloader_schema_and_records_version() {
             "downloader_id",
             "user_id",
             "info_hash",
+            "alternate_hash",
             "title",
             "site_id",
             "site_name",
@@ -212,11 +213,23 @@ async fn migration_0005_creates_downloader_schema_and_records_version() {
     assert_eq!(
         indexes,
         [
+            "idx_download_tasks_alternate_hash",
             "ix_download_tasks_user_created",
             "ux_download_tasks_downloader_hash",
             "ux_downloaders_default",
             "ux_downloaders_name_nocase",
         ]
+    );
+    let alternate_index_sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master \
+         WHERE type = 'index' AND name = 'idx_download_tasks_alternate_hash'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("alternate hash index sql");
+    assert!(
+        alternate_index_sql.contains("WHERE alternate_hash IS NOT NULL"),
+        "alternate hash index must be partial: {alternate_index_sql}"
     );
 
     let default_index_sql: String = sqlx::query_scalar(
@@ -1704,6 +1717,7 @@ async fn download_task_migrate_info_hash_is_atomic_and_preserves_identity() {
     assert_eq!(migrated.id, created.id);
     assert_eq!(migrated.user_id, alice);
     assert_eq!(migrated.info_hash, new_hash);
+    assert_eq!(migrated.alternate_hash.as_deref(), Some(old_hash.as_str()));
     assert_eq!(migrated.created_at, 123, "created_at must be preserved");
     assert!(migrated.updated_at > 123);
     assert!(
@@ -1722,6 +1736,32 @@ async fn download_task_migrate_info_hash_is_atomic_and_preserves_identity() {
             .id,
         created.id
     );
+    assert_eq!(
+        tasks
+            .get_by_key_or_alias(downloader.id, &old_hash)
+            .await
+            .expect("read old alias")
+            .expect("alias row")
+            .id,
+        created.id
+    );
+    let idempotent = tasks
+        .migrate_info_hash(downloader.id, &old_hash, &new_hash, alice, created.id)
+        .await
+        .expect("idempotent migrate")
+        .expect("already migrated row");
+    assert_eq!(idempotent.id, created.id);
+    assert_eq!(idempotent.info_hash, new_hash);
+    assert_eq!(
+        idempotent.alternate_hash.as_deref(),
+        Some(old_hash.as_str())
+    );
+    assert!(matches!(
+        tasks
+            .migrate_info_hash(downloader.id, &new_hash, &new_hash, alice, created.id)
+            .await,
+        Err(StorageError::InvalidData(_))
+    ));
 
     let other_old = info_hash('c');
     let other = tasks
@@ -1771,6 +1811,57 @@ async fn download_task_migrate_info_hash_is_atomic_and_preserves_identity() {
             .id,
         second.id
     );
+
+    let alias_old = info_hash('e');
+    let alias_task = tasks
+        .upsert(&new_task(downloader.id, bob, &alias_old))
+        .await
+        .expect("alias owner task");
+    let conflict = tasks
+        .migrate_info_hash(downloader.id, &alias_old, &old_hash, bob, alias_task.id)
+        .await
+        .expect_err("target occupied by another task alternate_hash must conflict");
+    assert!(matches!(conflict, StorageError::Conflict(_)));
+    assert_eq!(
+        tasks
+            .get_by_key(downloader.id, &alias_old)
+            .await
+            .expect("read alias source")
+            .expect("alias source remains")
+            .id,
+        alias_task.id
+    );
+    assert_eq!(
+        tasks
+            .get_by_key_or_alias(downloader.id, &old_hash)
+            .await
+            .expect("read target alias")
+            .expect("target alias remains")
+            .id,
+        created.id
+    );
+
+    let mut update_via_alias = new_task(downloader.id, alice, &old_hash);
+    update_via_alias.title = "Updated.Via.Alias".to_owned();
+    let upserted = tasks
+        .upsert_owned(&update_via_alias, false)
+        .await
+        .expect("upsert via alias");
+    assert_eq!(
+        upserted.id, created.id,
+        "alias upsert must not insert a row"
+    );
+    assert_eq!(upserted.info_hash, new_hash);
+    assert_eq!(upserted.alternate_hash.as_deref(), Some(old_hash.as_str()));
+    assert_eq!(upserted.title, "Updated.Via.Alias");
+    assert_eq!(upserted.created_at, 123);
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM download_tasks WHERE downloader_id = ?")
+            .bind(downloader.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("task count");
+    assert_eq!(count, 4);
     database.close().await;
 }
 

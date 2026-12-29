@@ -291,6 +291,8 @@ impl TransmissionClient {
             info_hash: Some(info_hash),
             duplicate,
             name,
+            info_hash_v1: None,
+            info_hash_v2: None,
         })
     }
 

@@ -19,6 +19,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::{Auth, HttpResponse, TestApp, spawn_router};
 use omni_clients::{parse_magnet_infohash, parse_torrent};
+use omni_core::MediaType;
+use omni_storage::{DownloadStatus, NewDownloadTask};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -3522,5 +3524,461 @@ async fn qbittorrent_preflight_beyond_2000_blocks_claim_before_add() {
     assert_eq!(
         history["total"], 0,
         "denied claim must not create a task row"
+    );
+}
+
+#[tokio::test]
+async fn qbittorrent_multi_btih_magnet_smuggling_is_rejected_before_add() {
+    let app = TestApp::new("p4-qb-multi-btih").await;
+    let (admin, _) = app.bootstrap_admin("p4-qb-multi-btih").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let h1 = "11".repeat(20);
+    let h2 = "22".repeat(20);
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents.push(qb_torrent(
+            &h1,
+            "Native.H1",
+            "/native",
+            "",
+            "",
+            "downloading",
+        ));
+    }
+    let h2_magnet = format!("magnet:?xt=urn:btih:{h2}");
+    let owned = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({"enclosure": h2_magnet, "title": "Alice.H2"})),
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::CREATED, "{}", owned.text());
+    assert_eq!(owned.json()["info_hash"], h2);
+    assert_eq!(qb.add_requests(), 1);
+    for magnet in [
+        format!("magnet:?xt=urn:btih:{h1}&xt=urn:btih:{h2}"),
+        format!("magnet:?xt=urn:btih:{h2}&xt=urn:btih:{h1}"),
+    ] {
+        let denied = app
+            .request(
+                Method::POST,
+                "/api/v1/downloads",
+                Auth::Bearer(&alice.access_token),
+                Some(&json!({"enclosure": magnet, "title": "Smuggled.H1"})),
+            )
+            .await;
+        assert_eq!(
+            denied.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            denied.text()
+        );
+        let body = denied.json();
+        assert_eq!(body["code"], "validation_error");
+        assert_eq!(
+            body["details"][0]["message"],
+            "磁力链包含多个冲突的 info hash"
+        );
+    }
+    assert_eq!(qb.add_requests(), 1, "rejected magnets must not POST add");
+    assert!(
+        app.state
+            .download_tasks
+            .get_by_key_or_alias(qb_id, &h1)
+            .await
+            .expect("H1 lookup")
+            .is_none(),
+        "H1 must not be claimed"
+    );
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["info_hash"], h2);
+    assert_eq!(history["items"][0]["user_id"], alice_id);
+}
+
+#[tokio::test]
+async fn qbittorrent_forged_btih_btmh_cannot_claim_native_v1_task() {
+    let app = TestApp::new("p4-qb-forged-hybrid").await;
+    let (admin, _) = app.bootstrap_admin("p4-qb-forged-hybrid").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let h1_v1 = "aa".repeat(20);
+    let h2_v2 = "bb".repeat(32);
+    let owned = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btmh:1220{h2_v2}"),
+                "title": "Alice.V2",
+                "save_path": "/alice-v2",
+                "category": "alice-v2",
+                "tags": ["alice-v2"]
+            })),
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::CREATED, "{}", owned.text());
+    assert_eq!(owned.json()["info_hash"], h2_v2);
+    assert_eq!(qb.add_requests(), 1);
+    let original = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &h2_v2)
+        .await
+        .expect("Alice task lookup")
+        .expect("Alice v2 task");
+    assert_eq!(original.alternate_hash, None);
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        let mut native = qb_torrent(&h1_v1, "Native.H1", "/native", "", "", "downloading");
+        native["infohash_v1"] = json!(h1_v1);
+        inner.torrents = vec![native];
+    }
+    for magnet in [
+        format!("magnet:?xt=urn:btih:{h1_v1}&xt=urn:btmh:1220{h2_v2}"),
+        format!("magnet:?xt=urn:btmh:1220{h2_v2}&xt=urn:btih:{h1_v1}"),
+    ] {
+        let denied = app
+            .request(
+                Method::POST,
+                "/api/v1/downloads",
+                Auth::Bearer(&alice.access_token),
+                Some(&json!({"enclosure": magnet, "title": "Forged.Claim"})),
+            )
+            .await;
+        assert_eq!(denied.status, StatusCode::CONFLICT, "{}", denied.text());
+        assert_eq!(denied.json()["code"], "torrent_already_exists");
+    }
+    assert_eq!(qb.add_requests(), 1, "forged claims must not POST add");
+    assert_eq!(qb.torrents().len(), 1);
+    let after = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &h2_v2)
+        .await
+        .expect("Alice task lookup after")
+        .expect("Alice v2 task after");
+    assert_eq!(after, original, "Alice task must not be mutated");
+    assert!(
+        app.state
+            .download_tasks
+            .get_by_key_or_alias(qb_id, &h1_v1)
+            .await
+            .expect("H1 lookup")
+            .is_none(),
+        "native H1 must not be claimed locally"
+    );
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["info_hash"], h2_v2);
+    assert_eq!(history["items"][0]["user_id"], alice_id);
+}
+
+#[tokio::test]
+async fn qbittorrent_alternate_hash_blocks_claim_after_remote_deletion() {
+    let app = TestApp::new("p4-qb-alias-deleted").await;
+    let (admin, _) = app.bootstrap_admin("p4-qb-alias-deleted").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let _bob_id = create_user(&app, &admin.access_token, "bob", BOB_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let bob = app.login("bob", BOB_PASSWORD).await;
+    let bytes = hybrid_torrent_bytes("Hybrid.Alias");
+    let meta = parse_torrent(&bytes).expect("hybrid parse");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2 hash");
+    let truncated_v2 = v2[..40].to_owned();
+    let magnet = format!("magnet:?xt=urn:btih:{v1}&dn=Hybrid.Alias");
+    let first = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({"enclosure": magnet, "title": "Alice.Hybrid"})),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    assert_eq!(first.json()["info_hash"], v1);
+    let original = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &v1)
+        .await
+        .expect("task lookup")
+        .expect("task row");
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents[0]["hash"] = json!(truncated_v2);
+        inner.torrents[0]["infohash_v1"] = json!(v1);
+        inner.torrents[0]["infohash_v2"] = json!(v2);
+    }
+    let live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.text());
+    assert_eq!(live.json()["total"], 1);
+    let migrated = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &truncated_v2)
+        .await
+        .expect("migrated lookup")
+        .expect("migrated row");
+    assert_eq!(migrated.id, original.id);
+    assert_eq!(migrated.created_at, original.created_at);
+    assert_eq!(migrated.alternate_hash.as_deref(), Some(v1.as_str()));
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents.clear();
+    }
+    let denied = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&bob.access_token),
+            Some(&json!({"enclosure": magnet, "title": "Bob.Hijack"})),
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::CONFLICT, "{}", denied.text());
+    assert_eq!(denied.json()["code"], "download_task_exists");
+    assert_eq!(qb.add_requests(), 1, "Bob must not POST add");
+    assert!(qb.torrents().is_empty());
+    let alias = app
+        .state
+        .download_tasks
+        .get_by_key_or_alias(qb_id, &v1)
+        .await
+        .expect("alias lookup")
+        .expect("Alice row via alternate hash");
+    assert_eq!(alias.id, original.id);
+    assert_eq!(alias.info_hash, truncated_v2);
+    let pause = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{qb_id}/{v1}/pause"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(pause.status, StatusCode::NO_CONTENT, "{}", pause.text());
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1, "alias migration must keep one row");
+    assert_eq!(history["items"][0]["info_hash"], truncated_v2);
+    assert_eq!(history["items"][0]["user_id"], alice_id);
+    assert_eq!(history["items"][0]["status"], "paused");
+}
+
+#[tokio::test]
+async fn qbittorrent_live_list_does_not_render_conflicting_alias_task() {
+    let app = TestApp::new("p4-qb-live-conflict").await;
+    let (admin, _) = app.bootstrap_admin("p4-qb-live-conflict").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let _alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let bob_id = create_user(&app, &admin.access_token, "bob", BOB_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let bytes = hybrid_torrent_bytes("Hybrid.Conflict");
+    let meta = parse_torrent(&bytes).expect("hybrid parse");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2 hash");
+    let truncated_v2 = v2[..40].to_owned();
+    let magnet = format!("magnet:?xt=urn:btih:{v1}&dn=Hybrid.Conflict");
+    let first = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({"enclosure": magnet, "title": "Alice.Conflict"})),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    let alice_original = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &v1)
+        .await
+        .expect("Alice task lookup")
+        .expect("Alice task");
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents[0]["hash"] = json!(truncated_v2);
+        inner.torrents[0]["infohash_v1"] = json!(v1);
+        inner.torrents[0]["infohash_v2"] = json!(v2);
+    }
+    let bob_task = app
+        .state
+        .download_tasks
+        .upsert(&NewDownloadTask {
+            downloader_id: qb_id,
+            user_id: bob_id,
+            info_hash: truncated_v2.clone(),
+            title: "Bob.Target".to_owned(),
+            site_id: None,
+            site_name: None,
+            media_type: MediaType::Unknown,
+            media_source: None,
+            media_id: None,
+            season: None,
+            episodes: None,
+            save_path: Some("/bob".to_owned()),
+            category: Some("bob".to_owned()),
+            tags: vec!["bob".to_owned()],
+            size_bytes: 0,
+            status: DownloadStatus::Queued,
+        })
+        .await
+        .expect("Bob task");
+    let bob_hash = "dd".repeat(20);
+    let migrated = app
+        .state
+        .download_tasks
+        .migrate_info_hash(qb_id, &truncated_v2, &bob_hash, bob_id, bob_task.id)
+        .await
+        .expect("Bob migrate")
+        .expect("Bob migrated row");
+    assert_eq!(
+        migrated.alternate_hash.as_deref(),
+        Some(truncated_v2.as_str())
+    );
+    let admin_live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(admin_live.status, StatusCode::OK, "{}", admin_live.text());
+    let admin_live = admin_live.json();
+    assert_eq!(admin_live["total"], 1);
+    assert_eq!(admin_live["items"][0]["info_hash"], truncated_v2);
+    assert!(
+        admin_live["items"][0]["user_id"].is_null(),
+        "conflicting old task must not be rendered as new hash owner: {admin_live}"
+    );
+    assert!(admin_live["items"][0]["task_id"].is_null());
+    let alice_live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(alice_live.status, StatusCode::OK, "{}", alice_live.text());
+    assert_eq!(
+        alice_live.json()["total"],
+        0,
+        "conflicting old task must not be visible as Alice's new-hash task"
+    );
+    let alice_after = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &v1)
+        .await
+        .expect("Alice task lookup after")
+        .expect("Alice task after");
+    assert_eq!(alice_after, alice_original);
+    assert_eq!(alice_after.alternate_hash, None);
+    let bob_after = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &bob_hash)
+        .await
+        .expect("Bob task lookup after")
+        .expect("Bob task after");
+    assert_eq!(
+        bob_after.alternate_hash.as_deref(),
+        Some(truncated_v2.as_str())
     );
 }

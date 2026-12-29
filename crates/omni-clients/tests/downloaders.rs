@@ -830,7 +830,7 @@ async fn qbittorrent_accepted_add_uses_qb_torrent_id_as_canonical_hash() {
 }
 
 #[tokio::test]
-async fn qbittorrent_accepted_multi_xt_uses_last_valid_hash() {
+async fn qbittorrent_rejects_multiple_btih_xt_before_add() {
     let first = MAGNET_A_HASH;
     let last = "fedcba9876543210fedcba9876543210fedcba98";
     let state = Arc::new(Mutex::new(QbState {
@@ -851,10 +851,22 @@ async fn qbittorrent_accepted_multi_xt_uses_last_valid_hash() {
         ))),
         ..AddTorrentRequest::default()
     };
-    let outcome = client.add_torrent(&request).await.expect("multi-xt add");
-    assert!(!outcome.duplicate);
-    assert_eq!(outcome.info_hash.as_deref(), Some(last));
-    assert_ne!(outcome.info_hash.as_deref(), Some(first));
+    let error = client
+        .add_torrent(&request)
+        .await
+        .expect_err("multi-btih magnet must be rejected");
+    assert!(
+        matches!(
+            error,
+            omni_clients::ClientError::Config(ref message)
+                if message == "磁力链包含多个冲突的 info hash"
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "rejected magnet must not reach qBittorrent"
+    );
 }
 
 #[tokio::test]

@@ -15,8 +15,8 @@ use crate::clock::unix_now;
 use crate::downloader::encode_tags;
 use crate::error::StorageError;
 
-const TASK_COLUMNS: &str = "id, downloader_id, user_id, info_hash, title, site_id, site_name, \
-    media_type, media_source, media_id, season, episodes, save_path, category, tags, \
+const TASK_COLUMNS: &str = "id, downloader_id, user_id, info_hash, alternate_hash, title, site_id, \
+    site_name, media_type, media_source, media_id, season, episodes, save_path, category, tags, \
     size_bytes, status, created_at, updated_at";
 
 /// 下载任务状态。
@@ -95,6 +95,9 @@ pub struct DownloadTaskRecord {
     pub user_id: i64,
     /// 规范小写 40/64 位十六进制 info hash。
     pub info_hash: String,
+    /// 迁移前旧 info hash（内部别名，不对外序列化）。
+    #[serde(skip_serializing)]
+    pub alternate_hash: Option<String>,
     /// 种子标题。
     pub title: String,
     /// 来源站点主键；站点删除后置空。
@@ -233,14 +236,18 @@ impl DownloadTaskRepo {
         let now = unix_now();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let select_sql = format!(
-            "SELECT {TASK_COLUMNS} FROM download_tasks WHERE downloader_id = ? AND info_hash = ?"
+            "SELECT {TASK_COLUMNS} FROM download_tasks \
+             WHERE downloader_id = ? AND (info_hash = ? OR alternate_hash = ?) \
+             ORDER BY CASE WHEN info_hash = ? THEN 0 ELSE 1 END, id ASC LIMIT 1"
         );
         let existing = sqlx::query(&select_sql)
             .bind(task.downloader_id)
             .bind(&task.info_hash)
+            .bind(&task.info_hash)
+            .bind(&task.info_hash)
             .fetch_optional(&mut *transaction)
             .await?;
-        if let Some(row) = existing.as_ref() {
+        let task_id = if let Some(row) = existing.as_ref() {
             let existing_record = task_from_row(row)?;
             if existing_record.user_id != task.user_id && !allow_takeover {
                 transaction.rollback().await?;
@@ -272,8 +279,9 @@ impl DownloadTaskRepo {
             .bind(existing_record.id)
             .execute(&mut *transaction)
             .await?;
+            existing_record.id
         } else {
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO download_tasks (downloader_id, user_id, info_hash, title, site_id, \
                  site_name, media_type, media_source, media_id, season, episodes, save_path, \
                  category, tags, size_bytes, status, created_at, updated_at) \
@@ -299,10 +307,11 @@ impl DownloadTaskRepo {
             .bind(now)
             .execute(&mut *transaction)
             .await?;
-        }
-        let row = sqlx::query(&select_sql)
-            .bind(task.downloader_id)
-            .bind(&task.info_hash)
+            inserted.last_insert_rowid()
+        };
+        let select_by_id = format!("SELECT {TASK_COLUMNS} FROM download_tasks WHERE id = ?");
+        let row = sqlx::query(&select_by_id)
+            .bind(task_id)
             .fetch_one(&mut *transaction)
             .await?;
         let record = task_from_row(&row)?;
@@ -321,6 +330,30 @@ impl DownloadTaskRepo {
         );
         let row = sqlx::query(&sql)
             .bind(downloader_id)
+            .bind(info_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row.as_ref() {
+            Some(row) => task_from_row(row).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// 按 `(downloader_id, info_hash)` 或已迁移旧别名查询任务（优先精确 info_hash）。
+    pub async fn get_by_key_or_alias(
+        &self,
+        downloader_id: i64,
+        info_hash: &str,
+    ) -> Result<Option<DownloadTaskRecord>, StorageError> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM download_tasks \
+             WHERE downloader_id = ? AND (info_hash = ? OR alternate_hash = ?) \
+             ORDER BY CASE WHEN info_hash = ? THEN 0 ELSE 1 END, id ASC LIMIT 1"
+        );
+        let row = sqlx::query(&sql)
+            .bind(downloader_id)
+            .bind(info_hash)
+            .bind(info_hash)
             .bind(info_hash)
             .fetch_optional(&self.pool)
             .await?;
@@ -564,10 +597,10 @@ impl DownloadTaskRepo {
         Ok(updated)
     }
 
-    /// 原子迁移任务的 info_hash 键（保留 id / created_at）。
+    /// 原子迁移任务的 info_hash 键（保留 id / created_at），并将旧 hash 存入 alternate_hash。
     ///
-    /// 目标键已被其他任务占用时返回 `Conflict`；源键、所有者或任务 id
-    /// 不匹配时返回 `Ok(None)` 且不写入。
+    /// 目标键在 `info_hash` 或 `alternate_hash` 上被其他任务占用时返回 `Conflict`；
+    /// 源键、所有者或任务 id 不匹配时返回 `Ok(None)` 且不写入。
     pub async fn migrate_info_hash(
         &self,
         downloader_id: i64,
@@ -578,22 +611,33 @@ impl DownloadTaskRepo {
     ) -> Result<Option<DownloadTaskRecord>, StorageError> {
         validate_info_hash(old_hash)?;
         validate_info_hash(new_hash)?;
+        if old_hash == new_hash {
+            return Err(StorageError::InvalidData(
+                "old and new info_hash must differ".to_owned(),
+            ));
+        }
         let now = unix_now();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let select_sql = format!(
+        let select_or_alias = format!(
             "SELECT {TASK_COLUMNS} FROM download_tasks \
-             WHERE downloader_id = ? AND info_hash = ?"
+             WHERE downloader_id = ? AND (info_hash = ? OR alternate_hash = ?)"
         );
-        let target_row = sqlx::query(&select_sql)
+        let target_rows = sqlx::query(&select_or_alias)
             .bind(downloader_id)
             .bind(new_hash)
-            .fetch_optional(&mut *transaction)
+            .bind(new_hash)
+            .fetch_all(&mut *transaction)
             .await?;
-        if let Some(row) = target_row.as_ref() {
-            let existing = task_from_row(row)?;
-            if existing.id == task_id && existing.user_id == user_id {
-                transaction.commit().await?;
-                return Ok(Some(existing));
+        if !target_rows.is_empty() {
+            if target_rows.len() == 1 {
+                let existing = task_from_row(&target_rows[0])?;
+                if existing.id == task_id
+                    && existing.user_id == user_id
+                    && existing.info_hash == new_hash
+                {
+                    transaction.commit().await?;
+                    return Ok(Some(existing));
+                }
             }
             transaction.rollback().await?;
             return Err(StorageError::Conflict(
@@ -601,10 +645,11 @@ impl DownloadTaskRepo {
             ));
         }
         let result = sqlx::query(
-            "UPDATE download_tasks SET info_hash = ?, updated_at = ? \
-             WHERE id = ? AND downloader_id = ? AND info_hash = ? AND user_id = ?",
+            "UPDATE download_tasks SET info_hash = ?, alternate_hash = COALESCE(alternate_hash, ?), \
+             updated_at = ? WHERE id = ? AND downloader_id = ? AND info_hash = ? AND user_id = ?",
         )
         .bind(new_hash)
+        .bind(old_hash)
         .bind(now)
         .bind(task_id)
         .bind(downloader_id)
@@ -616,9 +661,9 @@ impl DownloadTaskRepo {
             transaction.rollback().await?;
             return Ok(None);
         }
-        let updated_row = sqlx::query(&select_sql)
-            .bind(downloader_id)
-            .bind(new_hash)
+        let select_by_id = format!("SELECT {TASK_COLUMNS} FROM download_tasks WHERE id = ?");
+        let updated_row = sqlx::query(&select_by_id)
+            .bind(task_id)
             .fetch_optional(&mut *transaction)
             .await?;
         let updated = match updated_row.as_ref() {
@@ -689,6 +734,7 @@ fn task_from_row(row: &SqliteRow) -> Result<DownloadTaskRecord, StorageError> {
         downloader_id: row.try_get("downloader_id")?,
         user_id: row.try_get("user_id")?,
         info_hash: row.try_get("info_hash")?,
+        alternate_hash: row.try_get("alternate_hash")?,
         title: row.try_get("title")?,
         site_id: row.try_get("site_id")?,
         site_name: row.try_get("site_name")?,

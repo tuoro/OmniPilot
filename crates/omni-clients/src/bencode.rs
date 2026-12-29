@@ -502,6 +502,20 @@ pub fn parse_magnet_infohash(uri: &str) -> Option<String> {
     parse_magnet_infohashes(uri).into_iter().next()
 }
 
+/// 解析 magnet 链接并拒绝多个冲突的 `btih` / `btmh`。
+///
+/// BEP-9 / BEP-52 合法单种磁力链最多包含一个去重后的 `btih`（40 位）与一个
+/// 去重后的 `btmh`（64 位）；出现两个及以上不同的同类 hash 时返回错误。
+pub fn parse_magnet_infohashes_checked(uri: &str) -> Result<Vec<String>, String> {
+    let hashes = parse_magnet_infohashes(uri);
+    let btih_count = hashes.iter().filter(|hash| hash.len() == 40).count();
+    let btmh_count = hashes.iter().filter(|hash| hash.len() == 64).count();
+    if btih_count > 1 || btmh_count > 1 {
+        return Err("磁力链包含多个冲突的 info hash".to_owned());
+    }
+    Ok(hashes)
+}
+
 /// 从 magnet 链接中按出现顺序提取**所有**合法 info-hash（小写、去重）。
 ///
 /// 多个 `xt`（例如同时带 `urn:btih:` 与 `urn:btmh:` 的 hybrid 链接）全部保留，
@@ -543,7 +557,8 @@ pub fn is_valid_info_hash(raw: &str) -> bool {
 mod tests {
     use super::{
         MAX_BENCODE_BYTES, MAX_BENCODE_DEPTH, hex_lower, is_valid_info_hash, normalize_info_hash,
-        parse_magnet_infohash, parse_magnet_infohashes, parse_torrent,
+        parse_magnet_infohash, parse_magnet_infohashes, parse_magnet_infohashes_checked,
+        parse_torrent,
     };
     use sha1::{Digest, Sha1};
     use sha2::Sha256;
@@ -1028,6 +1043,35 @@ mod tests {
         assert_eq!(
             parse_magnet_infohash(&first_wins).as_deref(),
             Some(OTHER_HEX)
+        );
+    }
+
+    #[test]
+    fn magnet_checked_rejects_multiple_distinct_btih_or_btmh() {
+        let two_btih = format!("magnet:?xt=urn:btih:{HASH_HEX}&xt=urn:btih:{OTHER_HEX}");
+        assert_eq!(
+            parse_magnet_infohashes_checked(&two_btih).expect_err("two btih"),
+            "磁力链包含多个冲突的 info hash"
+        );
+        let v2_a = "cd".repeat(32);
+        let v2_b = "ef".repeat(32);
+        let two_btmh = format!("magnet:?xt=urn:btmh:{v2_a}&xt=urn:btmh:{v2_b}");
+        assert_eq!(
+            parse_magnet_infohashes_checked(&two_btmh).expect_err("two btmh"),
+            "磁力链包含多个冲突的 info hash"
+        );
+        let duplicate_btih = format!(
+            "magnet:?xt=urn:btih:{HASH_HEX}&xt=urn:btih:{}",
+            HASH_HEX.to_ascii_uppercase()
+        );
+        assert_eq!(
+            parse_magnet_infohashes_checked(&duplicate_btih).expect("same btih dedup"),
+            vec![HASH_HEX.to_owned()]
+        );
+        let hybrid = format!("magnet:?xt=urn:btih:{HASH_HEX}&xt=urn:btmh:{v2_a}");
+        assert_eq!(
+            parse_magnet_infohashes_checked(&hybrid).expect("one btih + one btmh"),
+            vec![HASH_HEX.to_owned(), v2_a]
         );
     }
 

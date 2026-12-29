@@ -2256,10 +2256,27 @@ fn prescan_html(html: &str) -> Result<(), ClientError> {
         .map_err(|message| ClientError::InvalidResponse(message.to_owned()))
 }
 
+/// HTML5 raw-text / RCDATA 元素：进入后忽略内部伪标签、引号与注释起始，
+/// 直到匹配到对应结束标签（ASCII 大小写不敏感，后接空白、`>` 或 `/`）。
+const HTML_RAW_TEXT_TAGS: [&[u8]; 9] = [
+    b"script",
+    b"style",
+    b"textarea",
+    b"title",
+    b"xmp",
+    b"iframe",
+    b"noembed",
+    b"noframes",
+    b"noscript",
+];
+
 /// 在调用 html5ever 之前做线性、引号感知的原始字节属性预扫描。
 ///
-/// 只统计标签内的属性数量：单标签超过 64 或整页超过 100,000 立即拒绝，
-/// 避免海量属性在树构建阶段产生超线性开销。
+/// 只统计真实标签内的属性数量：单标签超过 64 或整页超过 100,000 立即拒绝，
+/// 避免海量属性在树构建阶段产生超线性开销。状态机同时识别 HTML5 注释的
+/// `<!-->` / `<!--->` / `-->` / `--!>` 关闭形态，并跳过 raw-text / RCDATA
+/// 元素（script/style/textarea/title/xmp/iframe/noembed/noframes/noscript）
+/// 的内容，防止把脚本或样式里的伪标签误计为属性。
 fn prescan_html_attributes(html: &str) -> Result<(), ClientError> {
     let bytes = html.as_bytes();
     let mut index = 0_usize;
@@ -2270,13 +2287,10 @@ fn prescan_html_attributes(html: &str) -> Result<(), ClientError> {
             continue;
         }
         if bytes[index..].starts_with(b"<!--") {
-            index += 4;
-            while index < bytes.len() && !bytes[index..].starts_with(b"-->") {
-                index += 1;
-            }
-            if index < bytes.len() {
-                index += 3;
-            }
+            let Some(end) = find_html_comment_end(bytes, index + 4) else {
+                break;
+            };
+            index = end;
             continue;
         }
         if index + 1 >= bytes.len() {
@@ -2297,13 +2311,16 @@ fn prescan_html_attributes(html: &str) -> Result<(), ClientError> {
             index += 1;
             continue;
         }
-        index += 2;
-        while index < bytes.len()
-            && !bytes[index].is_ascii_whitespace()
-            && !matches!(bytes[index], b'>' | b'/')
+        let name_start = index + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && !bytes[name_end].is_ascii_whitespace()
+            && !matches!(bytes[name_end], b'>' | b'/')
         {
-            index += 1;
+            name_end += 1;
         }
+        let tag_name = &bytes[name_start..name_end];
+        index = name_end;
         let mut tag_attributes = 0_usize;
         loop {
             while index < bytes.len() && bytes[index].is_ascii_whitespace() {
@@ -2323,14 +2340,14 @@ fn prescan_html_attributes(html: &str) -> Result<(), ClientError> {
                 }
                 _ => {}
             }
-            let name_start = index;
+            let attribute_start = index;
             while index < bytes.len()
                 && !bytes[index].is_ascii_whitespace()
                 && !matches!(bytes[index], b'=' | b'>' | b'/')
             {
                 index += 1;
             }
-            if index == name_start {
+            if index == attribute_start {
                 index += 1;
                 continue;
             }
@@ -2373,8 +2390,64 @@ fn prescan_html_attributes(html: &str) -> Result<(), ClientError> {
                 }
             }
         }
+        if HTML_RAW_TEXT_TAGS
+            .iter()
+            .any(|candidate| tag_name.eq_ignore_ascii_case(candidate))
+        {
+            let Some(end) = find_html_raw_text_end(bytes, index, tag_name) else {
+                break;
+            };
+            index = end;
+        }
     }
     Ok(())
+}
+
+/// 查找 HTML5 注释结束位置（返回结束后的下标）。
+fn find_html_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start < bytes.len() && bytes[start] == b'>' {
+        return Some(start + 1);
+    }
+    if start + 1 < bytes.len() && bytes[start] == b'-' && bytes[start + 1] == b'>' {
+        return Some(start + 2);
+    }
+    let mut index = start;
+    while index + 2 < bytes.len() {
+        if bytes[index] == b'-' && bytes[index + 1] == b'-' {
+            if bytes[index + 2] == b'>' {
+                return Some(index + 3);
+            }
+            if bytes[index + 2] == b'!' && index + 3 < bytes.len() && bytes[index + 3] == b'>' {
+                return Some(index + 4);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// 查找 raw-text / RCDATA 元素对应的结束标签（返回结束标签后的下标）。
+fn find_html_raw_text_end(bytes: &[u8], mut index: usize, tag_name: &[u8]) -> Option<usize> {
+    while index + 2 + tag_name.len() <= bytes.len() {
+        if bytes[index] == b'<'
+            && bytes[index + 1] == b'/'
+            && bytes[index + 2..index + 2 + tag_name.len()].eq_ignore_ascii_case(tag_name)
+        {
+            let after = index + 2 + tag_name.len();
+            if after >= bytes.len()
+                || bytes[after].is_ascii_whitespace()
+                || matches!(bytes[after], b'>' | b'/')
+            {
+                let mut end = after;
+                while end < bytes.len() && bytes[end] != b'>' {
+                    end += 1;
+                }
+                return Some(if end < bytes.len() { end + 1 } else { end });
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 /// 解析 NexusPHP 风格 `torrents.php` 页面（`table.torrents` 行）。
@@ -4541,5 +4614,94 @@ mod tests {
             matches!(error, ClientError::InvalidResponse(_)),
             "unexpected error: {error:?}"
         );
+    }
+
+    fn html_with_many_attributes(count: usize) -> String {
+        let mut html = String::from("<div");
+        for index in 0..count {
+            html.push_str(&format!(" a{index}"));
+        }
+        html.push('>');
+        html
+    }
+
+    fn assert_fast_attribute_rejection(html: &str, label: &str) {
+        let started = std::time::Instant::now();
+        let error = prescan_html(html).expect_err(label);
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "{label}: unexpected error {error:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "{label}: prescan took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn html_prescan_rejects_script_comment_breakout_bypass() {
+        let html = format!(
+            "<script>var x=\"<!--\";</script>{}",
+            html_with_many_attributes(8000)
+        );
+        assert_fast_attribute_rejection(&html, "script comment breakout");
+    }
+
+    #[test]
+    fn html_prescan_rejects_style_comment_breakout_bypass() {
+        let html = format!(
+            "<style>/* <!-- */</style>{}",
+            html_with_many_attributes(8000)
+        );
+        assert_fast_attribute_rejection(&html, "style comment breakout");
+    }
+
+    #[test]
+    fn html_prescan_rejects_abrupt_comment_close_bypass() {
+        let html = format!("<!-->{}", html_with_many_attributes(8000));
+        assert_fast_attribute_rejection(&html, "abrupt <!--> comment close");
+    }
+
+    #[test]
+    fn html_prescan_rejects_abrupt_comment_dash_close_bypass() {
+        let html = format!("<!--->{}", html_with_many_attributes(8000));
+        assert_fast_attribute_rejection(&html, "abrupt <!---> comment close");
+    }
+
+    #[test]
+    fn html_prescan_rejects_comment_bang_close_bypass() {
+        let html = format!("<!-- x --!>{}", html_with_many_attributes(8000));
+        assert_fast_attribute_rejection(&html, "--!> comment close");
+    }
+
+    fn pseudo_attributes(count: usize) -> String {
+        let mut html = String::from("<div");
+        for index in 0..count {
+            html.push_str(&format!(" a{index}"));
+        }
+        html.push('>');
+        html
+    }
+
+    #[test]
+    fn html_prescan_allows_script_pseudo_attributes() {
+        let html = format!("<script>const tpl = '{}';</script>", pseudo_attributes(99));
+        prescan_html(&html).expect("script raw text must not count pseudo tags");
+    }
+
+    #[test]
+    fn html_prescan_allows_style_pseudo_attributes() {
+        let html = format!(
+            "<style>.x {{ content: '{}'; }}</style>",
+            pseudo_attributes(99)
+        );
+        prescan_html(&html).expect("style raw text must not count pseudo tags");
+    }
+
+    #[test]
+    fn html_prescan_allows_textarea_pseudo_attributes() {
+        let html = format!("<textarea>{}</textarea>", pseudo_attributes(99));
+        prescan_html(&html).expect("textarea RCDATA must not count pseudo tags");
     }
 }

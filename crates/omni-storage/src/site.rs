@@ -81,17 +81,12 @@ pub struct SiteRecord {
 
 impl SiteRecord {
     /// 是否配置了非空（去除空白后）的 RSS 地址。
+    #[cfg(test)]
     #[must_use]
     pub fn is_rss(&self) -> bool {
         self.rss
             .as_deref()
             .is_some_and(|rss| !rss.trim().is_empty())
-    }
-
-    /// 返回站点附加信息 JSON。
-    #[must_use]
-    pub fn note_json(&self) -> Option<&Value> {
-        self.note.as_ref()
     }
 }
 
@@ -488,6 +483,7 @@ impl SiteRepo {
     }
 
     /// 返回全部 RSS 地址非空白的站点（不论是否启用），按 `priority, id` 升序。
+    #[cfg(test)]
     pub async fn list_rss(&self) -> Result<Vec<SiteRecord>, StorageError> {
         let sql =
             format!("SELECT {SITE_COLUMNS} FROM sites WHERE rss IS NOT NULL ORDER BY priority, id");
@@ -797,12 +793,13 @@ impl SiteRepo {
     }
 
     /// 清空全部站点并返回删除条数。
+    #[cfg(test)]
     pub async fn clear_all(&self) -> Result<u64, StorageError> {
         let result = sqlx::query("DELETE FROM sites").execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
 
-    /// 在单个事务内按归一化域名批量写入 Cookie，返回实际更新的站点条数。
+    /// 在单个事务内按归一化域名批量写入 Cookie，返回实际更新的站点 ID。
     pub async fn sync_cookies_by_domain(
         &self,
         cookies: &HashMap<String, String>,

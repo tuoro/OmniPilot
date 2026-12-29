@@ -138,6 +138,13 @@ WHERE s.id = (
     WHERE lower(trim(s2.domain)) = lower(trim(s.domain))
 ) AND EXISTS (SELECT 1 FROM sites WHERE sites.domain = lower(trim(s.domain)));
 
+UPDATE sqlite_sequence
+SET seq = MAX(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'sitestatistic'), 0))
+WHERE name = 'site_statistics' AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'sitestatistic');
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'site_statistics', seq FROM sqlite_sequence
+WHERE name = 'sitestatistic' AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'site_statistics');
+
 DROP TABLE sitestatistic;
 CREATE UNIQUE INDEX ux_site_statistics_domain ON site_statistics (domain);
 

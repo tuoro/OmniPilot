@@ -78,6 +78,7 @@ impl MetadataCacheRepo {
     }
 
     /// 读取原始行（不判断是否过期，也不删除），供测试与诊断使用。
+    #[cfg(test)]
     pub async fn get_raw(&self, cache_key: &str) -> Result<Option<CacheEntry>, StorageError> {
         let entry = sqlx::query_as::<_, CacheEntry>(
             "SELECT cache_key, payload, expires_at, updated_at \

@@ -22,7 +22,7 @@ use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::api::validation::{
-    EmptyQuery, PageQuery, field_error, normalize_media_source, parse_boolish_query,
+    EmptyQuery, MAX_PAGE, PageQuery, field_error, normalize_media_source, parse_boolish_query,
     parse_media_type_input, parse_pagination, parse_query_text, parse_site_ids, path_rejection,
     query_rejection,
 };
@@ -115,7 +115,21 @@ pub(crate) struct MediaStreamParams {
 }
 
 fn parse_source_page(raw: Option<u32>) -> Result<u32, ApiError> {
-    let (page, _) = parse_pagination(raw, None)?;
+    let page = raw.unwrap_or(1);
+    if page == 0 {
+        return Err(field_error(
+            "query",
+            "source_page",
+            "source_page 必须大于等于 1",
+        ));
+    }
+    if page > MAX_PAGE {
+        return Err(field_error(
+            "query",
+            "source_page",
+            format!("source_page 不能超过 {MAX_PAGE}"),
+        ));
+    }
     Ok(page)
 }
 

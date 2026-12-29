@@ -421,6 +421,19 @@ fn meta_info_estimate(meta: &MetaInfo) -> u64 {
             .iter()
             .map(|word| string_bytes(word))
             .sum::<u64>()
+        + meta.trace.as_ref().map_or(0, |trace| {
+            std::mem::size_of_val(trace) as u64
+                + trace
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        std::mem::size_of_val(entry) as u64
+                            + string_bytes(&entry.rule)
+                            + string_bytes(&entry.token)
+                            + string_bytes(&entry.field)
+                    })
+                    .sum::<u64>()
+        })
 }
 
 fn media_info_estimate(info: &MediaInfo) -> u64 {
@@ -459,6 +472,7 @@ fn media_info_estimate(info: &MediaInfo) -> u64 {
                                 + optional_string_bytes(&episode.overview)
                                 + optional_string_bytes(&episode.still_path)
                                 + optional_string_bytes(&episode.air_date)
+                                + optional_string_bytes(&episode.episode_type)
                         })
                         .sum::<u64>()
             })
@@ -783,6 +797,7 @@ impl TorrentCacheInner {
         weight: u64,
         now: Instant,
         update_only: bool,
+        expected_generation: Option<u64>,
     ) -> bool {
         self.purge_expired(now);
         if weight > self.max_bytes {
@@ -791,6 +806,15 @@ impl TorrentCacheInner {
         let existing = self.entries.contains_key(&key);
         if update_only && !existing {
             return false;
+        }
+        if let Some(expected) = expected_generation {
+            if self
+                .entries
+                .get(&key)
+                .is_none_or(|slot| slot.generation != expected)
+            {
+                return false;
+            }
         }
         if existing {
             // 更新已存在 key 绝不淘汰无关条目：新权重超预算时直接拒绝更新并
@@ -914,6 +938,7 @@ impl TorrentCache {
             weight,
             Instant::now(),
             false,
+            None,
         );
         stored.then_some(hash)
     }
@@ -1041,75 +1066,95 @@ impl TorrentCache {
         meta_info: Option<MetaInfo>,
     ) -> Option<TorrentReidentifyData> {
         let key = (domain.to_owned(), hash.to_owned());
-        let payload = {
-            let now = Instant::now();
-            let mut inner = self.lock();
-            inner.purge_expired(now);
-            inner
-                .entries
-                .get(&key)
-                .map(|slot| Arc::clone(&slot.payload))?
-        };
-        let mut entry: TorrentCacheEntry = serde_json::from_str(&payload).ok()?;
         let source = media_source.trim();
         let id = media_id.trim();
         let recognized = !source.is_empty() && !id.is_empty();
-
-        if let Some(meta) = meta_info {
-            if let Some(name) = non_empty(&Some(meta.name.clone()))
-                .or_else(|| non_empty(&Some(meta.cn_name.clone())))
-                .or_else(|| non_empty(&Some(meta.en_name.clone())))
-            {
-                entry.media_name = Some(name);
-            }
-            if let Some(year) = non_empty(&Some(meta.year.clone())) {
-                entry.media_year = Some(year);
-            }
-            if meta.media_type != MediaType::Unknown {
-                entry.media_type = Some(meta.media_type);
-            }
-            if let Some(season_episode) = non_empty(&Some(meta.season_episode.clone())) {
-                entry.season_episode = Some(season_episode);
-            }
-            let resource_term = non_empty(&Some(meta.resource_type.clone()));
-            if resource_term.is_some() {
-                entry.resource_term = resource_term;
-            }
-        }
-        match media_info {
-            Some(info) => {
-                if let Some(name) = non_empty(&Some(info.title.clone())) {
+        // 快照 → 锁外反序列化/修改/序列化 → 带 generation 的 CAS 写回。
+        // 最多尝试 3 次；删除/清空/过期导致 key 消失时立即返回 None，绝不复活。
+        for _ in 0..3 {
+            let (payload, expected_generation) = {
+                let now = Instant::now();
+                let mut inner = self.lock();
+                inner.purge_expired(now);
+                let slot = inner.entries.get(&key)?;
+                (Arc::clone(&slot.payload), slot.generation)
+            };
+            let mut entry: TorrentCacheEntry = serde_json::from_str(&payload).ok()?;
+            if let Some(meta) = meta_info.as_ref() {
+                if let Some(name) = non_empty(&Some(meta.name.clone()))
+                    .or_else(|| non_empty(&Some(meta.cn_name.clone())))
+                    .or_else(|| non_empty(&Some(meta.en_name.clone())))
+                {
                     entry.media_name = Some(name);
                 }
-                if let Some(year) = non_empty(&info.year) {
+                if let Some(year) = non_empty(&Some(meta.year.clone())) {
                     entry.media_year = Some(year);
                 }
-                if info.media_type != MediaType::Unknown {
-                    entry.media_type = Some(info.media_type);
+                if meta.media_type != MediaType::Unknown {
+                    entry.media_type = Some(meta.media_type);
                 }
-                entry.poster_path = info.poster_path.clone();
-                entry.backdrop_path = info.backdrop_path.clone();
+                if let Some(season_episode) = non_empty(&Some(meta.season_episode.clone())) {
+                    entry.season_episode = Some(season_episode);
+                }
+                let resource_term = non_empty(&Some(meta.resource_type.clone()));
+                if resource_term.is_some() {
+                    entry.resource_term = resource_term;
+                }
             }
-            None => {
-                entry.poster_path = None;
-                entry.backdrop_path = None;
+            match media_info.as_ref() {
+                Some(info) => {
+                    if let Some(name) = non_empty(&Some(info.title.clone())) {
+                        entry.media_name = Some(name);
+                    }
+                    if let Some(year) = non_empty(&info.year) {
+                        entry.media_year = Some(year);
+                    }
+                    if info.media_type != MediaType::Unknown {
+                        entry.media_type = Some(info.media_type);
+                    }
+                    entry.poster_path = info.poster_path.clone();
+                    entry.backdrop_path = info.backdrop_path.clone();
+                }
+                None => {
+                    entry.poster_path = None;
+                    entry.backdrop_path = None;
+                }
+            }
+            if recognized {
+                entry.media_source = Some(source.to_owned());
+                entry.media_id = Some(id.to_owned());
+            } else {
+                entry.media_source = None;
+                entry.media_id = None;
+            }
+            let data = reidentify_data(&entry);
+            let payload = serde_json::to_string(&entry).ok()?;
+            let weight = torrent_cache_weight(payload.len());
+            let now = Instant::now();
+            let mut inner = self.lock();
+            inner.purge_expired(now);
+            if inner.put(
+                key.clone(),
+                Arc::from(payload.as_str()),
+                weight,
+                now,
+                true,
+                Some(expected_generation),
+            ) {
+                return Some(data);
+            }
+            // CAS 失败：key 已消失说明被删除/清空/过期，绝不重试复活；
+            // 仍存在且 generation 已变化说明被并发覆盖，继续有限重试。
+            let retry = inner
+                .entries
+                .get(&key)
+                .is_some_and(|slot| slot.generation != expected_generation);
+            drop(inner);
+            if !retry {
+                return None;
             }
         }
-        if recognized {
-            entry.media_source = Some(source.to_owned());
-            entry.media_id = Some(id.to_owned());
-        } else {
-            entry.media_source = None;
-            entry.media_id = None;
-        }
-        let data = reidentify_data(&entry);
-        let payload = serde_json::to_string(&entry).ok()?;
-        let weight = torrent_cache_weight(payload.len());
-        let now = Instant::now();
-        let mut inner = self.lock();
-        inner.purge_expired(now);
-        let stored = inner.put(key, Arc::from(payload.as_str()), weight, now, true);
-        stored.then_some(data)
+        None
     }
 
     /// 读取条目的标题与描述（引擎重新识别时使用）。
@@ -1791,5 +1836,131 @@ mod tests {
                 .map(|(title, _)| title),
             Some("Small 2024 1080p".to_owned())
         );
+    }
+
+    #[test]
+    fn result_cache_weight_includes_episode_type_and_trace() {
+        let base_context =
+            context_with("Weight Show 2024 1080p", "desc", "https://s.example/1", 100);
+        let weight_of = |context: SearchContext| {
+            last_context_weight(&SearchLastContext {
+                results: vec![context],
+                ..SearchLastContext::default()
+            })
+        };
+        let base_weight = weight_of(base_context.clone());
+
+        let mut episode_context = base_context.clone();
+        let mut media = MediaInfo {
+            title: "Weight Show".to_owned(),
+            ..MediaInfo::default()
+        };
+        media.seasons = vec![omni_clients::SeasonInfo {
+            episodes: vec![omni_clients::EpisodeInfo {
+                episode_type: Some("finale-".repeat(200)),
+                ..omni_clients::EpisodeInfo::default()
+            }],
+            ..omni_clients::SeasonInfo::default()
+        }];
+        episode_context.media_info = Some(std::sync::Arc::new(media));
+        assert!(
+            weight_of(episode_context) > base_weight,
+            "episode_type bytes must contribute to the cache weight estimate"
+        );
+
+        let mut trace_context = base_context.clone();
+        let mut meta = (**trace_context.meta_info.as_ref().expect("meta")).clone();
+        meta.trace = Some(omni_meta::RecognitionTrace {
+            entries: vec![omni_meta::TraceEntry {
+                rule: "rule-".repeat(100),
+                token: "token-".repeat(100),
+                field: "field-".repeat(100),
+                confidence: 1.0,
+            }],
+        });
+        trace_context.meta_info = Some(Box::new(meta));
+        assert!(
+            weight_of(trace_context) > base_weight,
+            "trace bytes must contribute to the cache weight estimate"
+        );
+    }
+
+    #[test]
+    fn torrent_cache_update_identity_does_not_resurrect_after_delete() {
+        let cache = TorrentCache::new();
+        let description = "d".repeat(256 * 1024);
+        for attempt in 0..8u64 {
+            let context = context_with(
+                "Concurrent Show 2024 1080p",
+                &description,
+                &format!("https://site-a.example/dl/{attempt}.torrent"),
+                1024,
+            );
+            let hash = cache
+                .insert_for_site("site-a.example", &context)
+                .expect("insert succeeds");
+            let updater_hash = hash.clone();
+            let deleted = std::thread::scope(|scope| {
+                let updater = scope.spawn(|| {
+                    cache.update_identity(
+                        "site-a.example",
+                        &updater_hash,
+                        "tmdb",
+                        "550",
+                        None,
+                        None,
+                    )
+                });
+                std::thread::sleep(Duration::from_micros(200));
+                let deleted = cache.delete("site-a.example", &updater_hash);
+                let updated = updater.join().expect("updater thread joins");
+                (deleted, updated)
+            });
+            let _ = deleted;
+            assert_eq!(
+                cache.len(),
+                0,
+                "delete must not be undone by concurrent update_identity"
+            );
+        }
+    }
+
+    #[test]
+    fn torrent_cache_update_identity_does_not_resurrect_after_clear() {
+        let cache = TorrentCache::new();
+        let description = "c".repeat(256 * 1024);
+        for attempt in 0..8u64 {
+            let context = context_with(
+                "Concurrent Show 2024 1080p",
+                &description,
+                &format!("https://site-a.example/dl/clear-{attempt}.torrent"),
+                1024,
+            );
+            let hash = cache
+                .insert_for_site("site-a.example", &context)
+                .expect("insert succeeds");
+            let updater_hash = hash.clone();
+            let updated = std::thread::scope(|scope| {
+                let updater = scope.spawn(|| {
+                    cache.update_identity(
+                        "site-a.example",
+                        &updater_hash,
+                        "tmdb",
+                        "551",
+                        None,
+                        None,
+                    )
+                });
+                std::thread::sleep(Duration::from_micros(200));
+                cache.clear();
+                updater.join().expect("updater thread joins")
+            });
+            let _ = updated;
+            assert_eq!(
+                cache.len(),
+                0,
+                "clear must not be undone by concurrent update_identity"
+            );
+        }
     }
 }

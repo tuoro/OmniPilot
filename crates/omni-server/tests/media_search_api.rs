@@ -984,6 +984,12 @@ async fn search_pagination_is_local_and_source_page_maps_upstream() {
         )
         .await;
     assert_eq!(invalid_source_page.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let invalid_body = invalid_source_page.json();
+    assert_eq!(
+        invalid_body["details"][0]["location"],
+        json!(["query", "source_page"]),
+        "source_page validation must name source_page, not page"
+    );
 
     let media = app
         .request(
@@ -1040,6 +1046,11 @@ async fn search_pagination_is_local_and_source_page_maps_upstream() {
     assert_eq!(
         invalid_media_source.status,
         StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let invalid_media_body = invalid_media_source.json();
+    assert_eq!(
+        invalid_media_body["details"][0]["location"],
+        json!(["query", "source_page"])
     );
 
     let resources = app

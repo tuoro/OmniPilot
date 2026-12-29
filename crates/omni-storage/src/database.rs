@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sqlx::sqlite::{
@@ -16,6 +18,8 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: SqlitePool,
+    database_path: Option<PathBuf>,
+    credential_backfill_allowance: Arc<AtomicBool>,
 }
 
 impl Database {
@@ -42,8 +46,21 @@ impl Database {
             .connect_with(options)
             .await?;
 
-        let database = Self { pool };
-        database.run_migrations().await?;
+        let database_path = if filename == Path::new(":memory:") || filename.as_os_str().is_empty()
+        {
+            None
+        } else {
+            Some(filename.clone())
+        };
+        let database = Self {
+            pool,
+            database_path,
+            credential_backfill_allowance: Arc::new(AtomicBool::new(false)),
+        };
+        let just_applied_0004 = database.run_migrations().await?;
+        database
+            .credential_backfill_allowance
+            .store(just_applied_0004, Ordering::SeqCst);
         tighten_sqlite_permissions(&filename)?;
         Ok(database)
     }
@@ -62,7 +79,13 @@ impl Database {
 
     /// 回填旧明文/旧 AAD 凭据并清理旧页与 WAL；幂等，可在每次启动时调用。
     pub async fn migrate_credentials(&self, vault: &CredentialVault) -> Result<(), StorageError> {
-        crate::credential_migration::run(&self.pool, vault).await
+        crate::credential_migration::run(
+            &self.pool,
+            vault,
+            self.database_path.as_deref(),
+            self.credential_backfill_allowance.as_ref(),
+        )
+        .await
     }
 
     /// 关闭连接池并等待所有连接释放。
@@ -70,12 +93,38 @@ impl Database {
         self.pool.close().await;
     }
 
-    async fn run_migrations(&self) -> Result<(), StorageError> {
+    async fn run_migrations(&self) -> Result<bool, StorageError> {
         let migrator = sqlx::migrate!("./migrations");
+        let version_4_before = migration_version_applied(&self.pool, 4).await?;
+        let legacy_tables_before = sqlite_table_exists(&self.pool, "user").await?
+            || sqlite_table_exists(&self.pool, "site").await?;
         reconcile_legacy_migration_checksums(&self.pool, &migrator).await?;
         migrator.run(&self.pool).await?;
-        Ok(())
+        let version_4_after = migration_version_applied(&self.pool, 4).await?;
+        Ok(version_4_after && (!version_4_before || legacy_tables_before))
     }
+}
+
+async fn sqlite_table_exists(pool: &SqlitePool, name: &str) -> Result<bool, StorageError> {
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists != 0)
+}
+
+async fn migration_version_applied(pool: &SqlitePool, version: i64) -> Result<bool, StorageError> {
+    if !sqlite_table_exists(pool, "_sqlx_migrations").await? {
+        return Ok(false);
+    }
+    let exists: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
+            .bind(version)
+            .fetch_one(pool)
+            .await?;
+    Ok(exists != 0)
 }
 
 const LEGACY_CHECKSUMS: &[(i64, &[u8])] = &[
@@ -942,11 +991,25 @@ mod tests {
         assert!(!contains(&read_sidecars(&db_path), "otp-wal-plaintext"));
         assert!(!contains(&read_sidecars(&db_path), "cookie-wal-plaintext"));
 
-        // 模拟提交后、写 done 前崩溃：完成标记缺失，重启必须重新回填并 scrub。
+        // 模拟提交后、写 done 前崩溃：完成标记缺失但外部 pending 仍在，重启必须重新回填并 scrub。
         sqlx::query("DELETE FROM schema_meta WHERE key = 'credential_backfill_v1'")
             .execute(database.pool())
             .await
             .expect("remove marker");
+        let pending = crate::credential_migration::pending_marker_path(&db_path);
+        crate::credential_migration::write_pending_marker(&pending)
+            .expect("write crash recovery pending marker");
+        assert!(crate::credential_migration::pending_marker_exists(&pending).expect("pending"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&pending)
+                .expect("pending metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "pending marker must be 0600");
+        }
         sqlx::query("INSERT INTO system_settings (key, value) VALUES ('custom.restart', ?)")
             .bind(json!(restart_secret).to_string())
             .execute(database.pool())
@@ -970,6 +1033,10 @@ mod tests {
         .await
         .expect("marker");
         assert_eq!(marker.as_deref(), Some("done"));
+        assert!(
+            !crate::credential_migration::pending_marker_exists(&pending).expect("pending"),
+            "pending marker must be removed after successful scrub and done write"
+        );
         let raw = read_sidecars(&db_path);
         for secret in [first_secret, restart_secret, restart_cookie] {
             assert!(
@@ -1146,11 +1213,16 @@ mod tests {
             sqlx::query(
                 "INSERT INTO sitestatistic (id, domain, success, fail, seconds, lst_state, lst_mod_date) VALUES \
                  (5, ' Example.COM ', 1, 0, 1, 0, '2024-01-02 03:04:05'), \
-                 (6, 'example.com', 2, 0, 2, 0, '2024-01-02 03:04:05')",
+                 (6, 'example.com', 2, 0, 2, 0, '2024-01-02 03:04:05'), \
+                 (9, 'deleted.example.com', 1, 0, 1, 0, '2024-01-02 03:04:05')",
             )
             .execute(&pool)
             .await
             .expect("legacy statistics");
+            sqlx::query("DELETE FROM sitestatistic WHERE id = 9")
+                .execute(&pool)
+                .await
+                .expect("delete high water statistic");
             pool.close().await;
         }
         let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
@@ -1184,8 +1256,17 @@ mod tests {
                 .fetch_one(database.pool())
                 .await
                 .expect("sites sequence");
+        let statistic_seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'site_statistics'")
+                .fetch_one(database.pool())
+                .await
+                .expect("site_statistics sequence");
         assert!(user_seq >= 9, "users high-water lost: {user_seq}");
         assert!(site_seq >= 11, "sites high-water lost: {site_seq}");
+        assert!(
+            statistic_seq >= 9,
+            "site_statistics high-water lost: {statistic_seq}"
+        );
         let new_user = sqlx::query("INSERT INTO users (name) VALUES ('after-migration')")
             .execute(database.pool())
             .await
@@ -1199,6 +1280,78 @@ mod tests {
         .await
         .expect("new site");
         assert!(new_site.last_insert_rowid() > 11);
+        let new_statistic = sqlx::query(
+            "INSERT INTO site_statistics (domain, updated_at) VALUES ('after.example.com', 1)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("new statistic");
+        assert!(new_statistic.last_insert_rowid() > 9);
         database.close().await;
+    }
+
+    #[tokio::test]
+    async fn completed_backfill_marker_deletion_does_not_wash_plaintext_tamper() {
+        let dir = temp_dir("backfill-marker-delete");
+        let db_path = dir.path().join("omnipilot.db");
+        let vault = CredentialVault::from_master_key(&[11_u8; 32]).expect("vault");
+        let tampered_value = json!("tampered-plaintext-after-marker-delete").to_string();
+        {
+            let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
+                .await
+                .expect("fresh database");
+            sqlx::query("INSERT INTO system_settings (key, value) VALUES ('custom.secret', ?)")
+                .bind(json!("original-plaintext").to_string())
+                .execute(database.pool())
+                .await
+                .expect("plaintext setting");
+            database
+                .migrate_credentials(&vault)
+                .await
+                .expect("completed backfill");
+            let pending = crate::credential_migration::pending_marker_path(&db_path);
+            assert!(
+                !crate::credential_migration::pending_marker_exists(&pending).expect("pending")
+            );
+            sqlx::query("UPDATE system_settings SET value = ? WHERE key = 'custom.secret'")
+                .bind(&tampered_value)
+                .execute(database.pool())
+                .await
+                .expect("tamper setting");
+            sqlx::query("DELETE FROM schema_meta WHERE key = 'credential_backfill_v1'")
+                .execute(database.pool())
+                .await
+                .expect("delete completion marker");
+            database.close().await;
+        }
+        // 重启：0004 早已应用且无外部 pending 文件，删掉 schema_meta 行也不能重新进入明文回填。
+        let restarted = Database::init(&format!("sqlite://{}", db_path.display()), 2)
+            .await
+            .expect("restart database");
+        let result = restarted.migrate_credentials(&vault).await;
+        assert!(
+            matches!(result, Err(crate::StorageError::Encryption(_))),
+            "plaintext tamper with deleted marker must fail closed: {result:?}"
+        );
+        let raw: String =
+            sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'custom.secret'")
+                .fetch_one(restarted.pool())
+                .await
+                .expect("raw setting");
+        assert_eq!(
+            raw, tampered_value,
+            "tampered plaintext must not be washed into ciphertext"
+        );
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM schema_meta WHERE key = 'credential_backfill_v1'",
+        )
+        .fetch_optional(restarted.pool())
+        .await
+        .expect("marker");
+        assert!(
+            marker.is_none(),
+            "failed strict validation must not write done marker"
+        );
+        restarted.close().await;
     }
 }

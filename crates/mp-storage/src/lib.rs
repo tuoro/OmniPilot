@@ -15,6 +15,7 @@ mod system_config;
 #[cfg(test)]
 mod test_support;
 mod user;
+pub mod vault;
 
 pub use cache::BoundedCache;
 pub use database::Database;
@@ -28,3 +29,4 @@ pub use site::{NewSite, SitePatch, SiteRecord, SiteRepo, normalize_domain};
 pub use site_statistic::{MAX_STAT_SAMPLES, SiteStatisticRecord, SiteStatisticRepo};
 pub use system_config::SystemConfigRepo;
 pub use user::{InitializationOutcome, NewUser, User, UserList, UserPatch, UserRepo};
+pub use vault::CredentialVault;

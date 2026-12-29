@@ -7,8 +7,8 @@ use mp_clients::{HttpClient, MediaScraper, ScraperConfig};
 use mp_core::{AppConfig, Error as CoreError, EventBus};
 use mp_engine::SearchEngine;
 use mp_storage::{
-    BoundedCache, Database, MetadataCacheRepo, SiteRepo, SiteStatisticRepo, StorageError,
-    SystemConfigRepo, UserRepo,
+    BoundedCache, CredentialVault, Database, MetadataCacheRepo, SiteRepo, SiteStatisticRepo,
+    StorageError, SystemConfigRepo, UserRepo,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -201,7 +201,11 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let pool = db.pool().clone();
     let users = UserRepo::new(pool.clone());
     let system_config = SystemConfigRepo::new(pool.clone());
-    let sites = SiteRepo::new(pool.clone());
+    let vault_key = config.vault_key.clone().ok_or_else(|| {
+        CoreError::Config("vault_key was not resolved by ensure_secrets".to_owned())
+    })?;
+    let vault = CredentialVault::from_master_key(vault_key.as_bytes())?;
+    let sites = SiteRepo::new(pool.clone(), vault);
     let site_stats = SiteStatisticRepo::new(pool.clone());
     let metadata_cache = MetadataCacheRepo::new(pool);
     let scraper = MediaScraper::new(ScraperConfig::default(), metadata_cache.clone())

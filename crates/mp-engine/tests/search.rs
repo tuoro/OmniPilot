@@ -14,7 +14,8 @@ use axum::response::Response;
 use mp_clients::{HttpClient, MediaScraper, ScraperConfig, TmdbConfig};
 use mp_engine::{MediaSearchQuery, SearchEngine, SearchError, SearchQuery, SearchStreamEvent};
 use mp_storage::{
-    Database, MetadataCacheRepo, NewSite, SitePatch, SiteRecord, SiteRepo, SiteStatisticRepo,
+    CredentialVault, Database, MetadataCacheRepo, NewSite, SitePatch, SiteRecord, SiteRepo,
+    SiteStatisticRepo,
 };
 use serde_json::json;
 use tokio::io::AsyncReadExt;
@@ -56,7 +57,8 @@ async fn test_env_with(config: ScraperConfig) -> TestEnv {
         .await
         .expect("test database initializes");
     let pool = db.pool().clone();
-    let sites = SiteRepo::new(pool.clone());
+    let vault = CredentialVault::from_master_key(&[0x5A; 32]).expect("test vault builds");
+    let sites = SiteRepo::new(pool.clone(), vault);
     let stats = SiteStatisticRepo::new(pool.clone());
     let scraper = MediaScraper::new(config, MetadataCacheRepo::new(pool)).expect("scraper builds");
     let http = HttpClient::new(8, 4).expect("http client builds");

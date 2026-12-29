@@ -80,10 +80,12 @@
     总权重 4 MiB、单条 256 KiB、硬条目上限 64、TTL 15 分钟、按 `user_id`
     隔离，保守估算结构体/`Vec`/嵌套 String/JSON 堆开销 ×2 且单条最低 1024 B；
     结果超过 256 条时在克隆/序列化前直接跳过并失效旧条目。`TorrentCache`
-    4 MiB、硬条目上限 2000、TTL 1 小时，键为与 v3 一致的
-    `(domain, md5_hex(title + description))`；真实条目采用载荷字节 +
-    131072 B 保守常驻开销计重（基准中稳定约 31 条），小条目仍可达到 2000
-    条硬上限；更新已存在 key 绝不淘汰无关条目，超预算则拒绝并保留旧值。
+    4 MiB、硬条目上限 2000、TTL 1 小时，键为
+    `(domain, SHA-256(len(title):title|len(description):description|len(enclosure):enclosure))`
+    的小写十六进制（路线 A：独立现代 API，不再兼容 MoviePilot v3 的 MD5 拼接
+    怪癖；长度前缀消除字段拼接碰撞）；真实条目采用载荷字节 + 131072 B 保守
+    常驻开销计重（基准中稳定约 31 条），小条目仍可达到 2000 条硬上限；更新
+    已存在 key 绝不淘汰无关条目，超预算则拒绝并保留旧值。
   - [engine.rs](../crates/mp-engine/src/search/engine.rs)：`SearchEngine` 使用
     `FuturesUnordered` 并发扇出（单次搜索 `Semaphore(8)`、站点超时
     `clamp(3, 60)s`），无生产代码 `tokio::spawn`；慢站/超时/熔断/限流/HTTP 500/
@@ -130,7 +132,7 @@
 | 有界并发 | 站点信号量(4) → 全局 `ProviderKind::Site`(8) 顺序；单次搜索 `Semaphore(8)`；全局 SSE `Semaphore(16)` | clients 并发峰值≤4 测试；server SSE 16 permit 饱和返回 429 测试 |
 | 流式优先与硬上限 | reqwest `bytes_stream` 4 MiB；quick-xml 事件流；解析器 500 条 + 字段裁剪；`SearchContext` Box 化；缓存紧凑 JSON 载荷 | `MAX_RESPONSE_BYTES` 超限测试；XML/HTML/JSON 500 条上限测试；`SearchContext` 144 B |
 | 生命周期受控 | 生产新增路径无 `tokio::spawn`；引擎用 `FuturesUnordered`；SSE body 直接驱动 `SearchStream`；无持锁 `.await` | engine drop 取消慢站 TCP EOF 测试；server 断开后慢站 active 归零 + permit 恢复测试 |
-| 稳态 RSS | `scripts/phase3_rss.py` 对 release 二进制执行 6 轮多站并发搜索 + SSE + 种子缓存淘汰 + 站点 CRUD | 见下表：稳态峰值 24,256 KB（23.69 MB），运行期峰值 24,736 KB（24.16 MB），round1→round6 增长 608 KB |
+| 稳态 RSS | `scripts/phase3_rss.py` 对 release 二进制执行 6 轮多站并发搜索 + SSE + 种子缓存淘汰 + 站点 CRUD | 见下表：稳态峰值 24,448 KB（23.88 MB），运行期峰值 24,768 KB（24.19 MB），round1→round6 增长 448 KB |
 
 ### 6 轮稳态 RSS 实测（macOS arm64 release，`mimalloc`，thin LTO，`panic=abort`）
 
@@ -140,21 +142,23 @@
 
 | 轮次 | 轮末 RSS (KB) | RSS (MB) | 种子缓存条目 |
 |---|---:|---:|---:|
-| 1 | 23,648 | 23.09 | 31 |
-| 2 | 23,984 | 23.42 | 31 |
-| 3 | 24,016 | 23.45 | 31 |
-| 4 | 24,240 | 23.67 | 31 |
-| 5 | 24,256 | 23.69 | 31 |
-| 6 | 24,256 | 23.69 | 31 |
+| 1 | 24,000 | 23.44 | 31 |
+| 2 | 24,016 | 23.45 | 31 |
+| 3 | 24,080 | 23.52 | 31 |
+| 4 | 24,080 | 23.52 | 31 |
+| 5 | 24,080 | 23.52 | 31 |
+| 6 | 24,448 | 23.88 | 31 |
 
-- 稳态峰值：**24,256 KB ≈ 23.69 MB**（门禁 ≤ 25 MB = 25,600 KB）。
-- 运行期高频采样峰值：**24,736 KB ≈ 24.16 MB**（30 个样本，15 ms 间隔）。
+- 稳态峰值：**24,448 KB ≈ 23.88 MB**（门禁 ≤ 25 MB = 25,600 KB）。
+- 运行期高频采样峰值：**24,768 KB ≈ 24.19 MB**（31 个样本，15 ms 间隔）。
 - 恶意轮（2000 层嵌套 `<div class="promo">` + 500 行 HTML，`/site/resource`
-  浏览解析）：轮末 **24,736 KB ≈ 24.16 MB**，500 条结果全部返回且 HTML 站点命中。
-- round1→round6 增长：**608 KB**（门禁 < 2 MB）。
-- 前两次复跑同样通过：轮末峰值 24,448 KB（23.88 MB）/ 24,640 KB（24.06 MB），
-  运行期峰值 24,512 KB（23.94 MB）/ 24,816 KB（24.23 MB），恶意轮末 24,816 KB /
-  25,120 KB，增长 688 KB / 736 KB。
+  浏览解析）：轮末 **24,768 KB ≈ 24.19 MB**，500 条结果全部返回且 HTML 站点命中。
+- round1→round6 增长：**448 KB**（门禁 < 2 MB）。
+- 同配置多次复跑（含 in-place 解密前后）均 PASS：运行期/恶意轮末峰值区间
+  24,096–25,408 KB（23.53–24.81 MB），最坏一次 25,408 KB 仍低于 25,600 KB
+  门禁；round1→last 增长 320–1,440 KB，均低于 2 MB。
+- 基准已启用 `AppConfig::ensure_secrets` 生成的 `.vault_key` 与全库凭据
+  XChaCha20-Poly1305 加解密，站点 CRUD/搜索/缓存路径均走加密仓储。
 - 每轮普通负载：12 个并发多站聚合搜索（3 个协议站点 × 60 条，断言 3 站点全部
   命中）、3 个并发 SSE 流（默认 `data:` 帧，`start → site/result ×3 → done`，
   覆盖 3 站点）、种子缓存非空 + 删除后按单站重新搜索重填校验、站点 CRUD。
@@ -192,21 +196,84 @@
 - **SSE 并发上限**：同一测试直接占满 16 个 permit，下一路 SSE 请求返回 429，
   并带 `Retry-After`。
 
+## 凭据静态加密与种子哈希升级（路线 A）
+
+### 1. 独立主密钥与 `AppConfig`
+
+- 新增 `AppConfig::vault_key`（`OMNIPILOT_VAULT_KEY`，`Debug` 输出
+  `vault_key: "[REDACTED]"`）；未显式配置时由 `AppConfig::ensure_secrets`
+  使用 32 字节 CSPRNG 生成，复用现有原子密钥文件流程持久化到
+  `{data_dir}/.vault_key`（Unix `0600`，临时文件 + 同目录硬链接发布，拒绝
+  符号链接/非普通文件），重启后保持同一密钥。
+- 显式值要求至少 32 字节（`OMNIPILOT_VAULT_KEY must be at least 32 bytes`），
+  且必须与显式 `OMNIPILOT_SECRET_KEY` / `OMNIPILOT_RESOURCE_SECRET_KEY` 不同；
+  显式值不写入文件，且与 JWT `secret_key` / 资源 Cookie `resource_secret_key`
+  使用完全独立的配置项与文件。轮换 JWT 密钥不会改变 vault 主密钥。
+- 生成的密钥字符串采用现有密钥文件的 base64url(32 字节随机值) 表示，再经
+  HKDF-SHA256 扩展为固定 32 字节 AEAD 密钥；密钥域通过 HKDF 固定 salt/info
+  与 JWT/资源签名完全隔离。
+
+### 2. `mp-storage::vault::CredentialVault`
+
+- 公共原语：`pub mod vault` + `pub use CredentialVault`，Phase 4/5/6 可直接复用；
+  提供 `from_master_key` / `new` / `generate`、`encrypt` / `decrypt` 以及
+  `encrypt_field` / `decrypt_field`（表、列、`row_id` 绑定）。
+- 算法：纯 Rust `XChaCha20-Poly1305`（192-bit/24 字节 CSPRNG 随机 Nonce），
+  HKDF-SHA256 派生 32 字节密钥；密钥以 `zeroize::Zeroizing<[u8; 32]>` 持有，
+  Drop 时清零，不缓存明文/密文（0 额外无界状态）；自定义 `Debug` 仅输出
+  `[REDACTED]`。
+- 密文格式：`enc:v1:<base64url_nopad(nonce || ciphertext_with_tag)>`（版本化
+  前缀，便于未来平滑轮换算法/密钥）。
+- AAD：`omnipilot:v1:{table}:{column}:{row_id}`。`SiteRepo` 固定表 `site`，
+  列 `rss`/`cookie`/`apikey`/`token`，`row_id` 为自增主键；跨表/跨列/跨行
+  替换密文都会导致认证失败。
+- 写入语义：`create` 先以 NULL 凭据插入行取得自增 `id`，在同一
+  `BEGIN IMMEDIATE` 事务内按 `row_id` 加密四个字段并回写，再读取解密结果；
+  明文从不写入 SQLite/WAL。`update` 按 `id` 加密变更值，保留/清空语义不变；
+  `set_cookie` 与 `sync_cookies_by_domain`（精确域名优先、父域回退）同样按
+  每行 `row_id` 加密。
+- 读取语义：`SiteRepo` 全链路透明解密；非 NULL 凭据必须带 `enc:v1:` 前缀，
+  篡改、错密钥、跨行/跨列挪用、明文注入均返回
+  `StorageError::Encryption`（fail-closed），绝不把未解密内容当明文返回。
+  旧库明文行不做静默回退（fail-closed）；本轮未提供自动明文迁移，升级前需
+  先用原生 SQL 导出旧值，再通过 `NewSite`/`SiteRepo::create` 重建或直接加密
+  UPDATE，并对旧明文做安全删除/VACUUM。按需求本轮只加密 `rss`/`cookie`/
+  `apikey`/`token` 四列；`url`/`note` 仍作为配置字段（输出已脱敏），其中
+  `note.search_path` 若包含 query 凭据，需在后续范围扩展中纳入静态加密。
+
+### 3. 路线 A：TorrentCache 哈希
+
+- `TorrentCache` 键哈希从 `MD5(title + description)` 升级为
+  `SHA-256(len(title):title | len(description):description | len(enclosure):enclosure)`
+  的小写十六进制（长度按 UTF-8 字节十进制计数，字段以 `|` 分隔），复用
+  workspace `sha2`；`mp-engine` 移除 `md-5` 直接依赖，`mp-clients` 的
+  CookieCloud 协议 MD5 保留。
+- 新测试证明 `("ab","c","d")` 与 `("a","bc","d")` 哈希不同、64 位小写
+  hex、仅 enclosure 不同也会改变哈希；缓存更新已有 key 仍不淘汰无关条目。
+
+### 4. 新增直接依赖
+
+- `mp-storage`：`chacha20poly1305 0.11`（启用 `zeroize` feature）、
+  `hkdf 0.12`、`zeroize 1`（均已在 workspace 管理），并直接声明
+  `base64 0.22` / `sha2 0.10`。
+- `mp-engine`：新增 `sha2.workspace`，移除 `md-5` 直接依赖；
+  `Cargo.lock` 仍保留 `mp-clients` 使用的 `md-5`。
+
 ## 验收门禁
 
 | 门禁 | 结果 |
 |---|---|
 | `cargo fmt --all -- --check` | 零差异 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 零警告 |
-| `cargo test --workspace` | **463 passed, 0 failed**（37 个测试二进制/文档测试套件） |
+| `cargo test --workspace` | **475 passed, 0 failed**（37 个测试二进制/文档测试套件） |
 | `python3 -m py_compile scripts/phase3_rss.py` | 通过；`uvx ruff check`、`uvx black --check`、`uvx mypy` 全部通过 |
-| `python3 scripts/phase3_rss.py`（release） | 6 轮稳态峰值 24,256 KB、运行期峰值 24,736 KB、恶意轮末 24,736 KB，增长 608 KB，PASS |
-| 提交者 | `tuoro`（基线提交 `c02d315`；修复提交见最终交付回复；本文件不写邮箱） |
+| `python3 scripts/phase3_rss.py`（release，开启全库凭据加密） | 6 轮稳态峰值 24,448 KB、运行期峰值 24,768 KB、恶意轮末 24,768 KB，增长 448 KB，PASS |
+| 提交者 | `tuoro`（基线 `c02d315`；红队修复 `d6f35c2`；本轮升级提交见最终交付回复；本文件不写邮箱） |
 | 个人路径/邮箱残留 | `git grep` 检查无个人本地路径与个人邮箱；仓库文件未写入本地路径 |
 
-测试分布（全仓，含 Phase 0/1/2 既有测试）：`mp-core 27`、`mp-meta 44`（黄金
-识别测试 100% 通过）、`mp-storage 52`、`mp-clients 196`、`mp-engine 76`、
-`mp-server 68`、其余 0；合计 **463**。
+测试分布（全仓，含 Phase 0/1/2 既有测试）：`mp-core 31`、`mp-meta 44`（黄金
+识别测试 100% 通过）、`mp-storage 59`、`mp-clients 196`、`mp-engine 77`、
+`mp-server 68`、其余 0；合计 **475**。
 
 Phase 3 新增重点测试：
 - `mp-clients/tests/site_parsers.rs` 42 项：NexusPHP/Torznab/Atom/Unit3D/Gazelle/
@@ -219,10 +286,19 @@ Phase 3 新增重点测试：
   Debug 脱敏。
 - `mp-clients/tests/cookiecloud.rs` 14 项：OpenSSL 固定向量、往返、错密、畸形
   base64/前缀/长度/填充、过期/黑名单/Cloudflare 过滤、Debug 脱敏、远端 fetch。
-- `mp-engine/tests/search.rs` 23 项 + 53 项单元：慢站不阻塞快站首包、超时/500/
+- `mp-storage` 59 项（含 5 项 `vault` 单元 + 2 项加密集成）：XChaCha20-Poly1305
+  版本前缀/随机 Nonce、篡改/错密钥/跨行/跨列/明文注入 fail-closed、Debug 脱敏、
+  短主密钥拒绝、空明文往返；`SiteRepo` 创建/更新/`set_cookie`/CookieCloud
+  同步全部落盘 `enc:v1:`，原生 SQL 与 SQLite 主/WAL/SHM 文件扫描零明文子串，
+  PUT 保留/显式清空语义由 server 测试覆盖。
+- `mp-core` 31 项：`vault_key` 默认/环境变量/显式值保留、32 字节最小长度、
+  `.vault_key` 与 `.secret_key`/`.resource_secret_key` 互异、持久化权限 0600、
+  重启复用、显式值不落盘、短文件/符号链接拒绝、已有文件权限收紧到 0600、
+  JWT 轮换不影响 vault key、Debug 四处 `[REDACTED]`。
+- `mp-engine/tests/search.rs` 23 项 + 54 项单元：慢站不阻塞快站首包、超时/500/
   非法 XML 隔离、drop 取消、评分确定性、去重、媒体标题/年份/季/IMDb 匹配、
   分页、缓存 TTL/字节/硬上限、brief 截断不改哈希、站点过滤非法正则告警、
-  重新识别。
+  重新识别、长度前缀 SHA-256 哈希防碰撞（`("ab","c","d")` vs `("a","bc","d")`）。
 - `mp-server/tests/site_search_api.rs` 7 项：站点 CRUD/422 矩阵、非超管投影、
   凭据保留、域名归一化、优先级、Cookie 设置、统计、连通性测试、资源浏览、
   CookieCloud 同步与缺配置、标题/媒体搜索、last/context、SSE 认证/事件/隔离/
@@ -237,6 +313,8 @@ Phase 3 新增重点测试：
 | 站点协议 | 本地 HTTP mock（HTML/RSS/JSON），部分测试显式 `search_path` | 真实私站 HTTPS、Cloudflare、登录态、分页差异未覆盖；默认 URL 嗅探由 parser 单测覆盖 |
 | HTTP/限流 | 本地 loopback；16 全局/8 单源/4 单站；窗口上限 1024 | 真实网络 MTU/代理/TLS 证书、真实时钟漂移、长时窗口未验证 |
 | CookieCloud | 本地 mock + OpenSSL 固定向量；固定 30s 超时 | 真实 CookieCloud 服务、HTTPS 证书与大规模 Cookie 数据未验证 |
+| 凭据静态加密 | XChaCha20-Poly1305（24 B 随机 Nonce）+ HKDF-SHA256；`enc:v1:` 密文；AAD 绑定 `omnipilot:v1:site:{column}:{row_id}`；`.vault_key` 0600 独立持久化 | 旧库明文行 fail-closed（无静默回退）；密钥轮换流程未提供 |
+| 种子哈希 | 长度前缀 SHA-256（title/description/enclosure），64 位小写 hex；mp-engine 无直接 md-5 | 历史 MD5 缓存键不兼容（路线 A 预期行为） |
 | 搜索缓存 | 默认 4 MiB/256 KiB/64 条/15min 与 4 MiB/2000 条/1h；真实条目 131072 B 保守开销（基准约 31 条）；小条目仍达 2000 条硬上限 | 多用户长时 TTL 淘汰、真实条目满载 2000 条的实际内存未覆盖 |
 | 搜索并发 | 单次 `Semaphore(8)`、站点超时 clamp 3–60s；基准 12 并发搜索 + 3 SSE | 真实高延迟站点组合、跨站队头阻塞的长稳压测未覆盖 |
 | SSE | 15s KeepAlive；16 permit；绝对 120s 超时、引擎总预算 90s；测试直接占满 permit 并验证 15s 慢站断开取消 | 17 路真实并发连接、反向代理缓冲、HTTP/2 断开语义未验证 |
@@ -268,7 +346,7 @@ Phase 3 新增重点测试：
 | M9 | `matched` 仅完全相等或 IMDb 精确；Contains 整词边界/Similar 高相似度（Dice≥0.8）降级 `candidate`；It/Up/Her 反例 |
 | M10 | 媒体目标去重多关键词（本地化/英文/原名，TV 加 Sxx，最多 3 次请求）；按 `site.note.language` 排序，空结果/普通 4xx 回退下一关键词；中英文站点测试 |
 | M11 | 显式 reidentify 调 `detail(..., None)` 不传标题推导 type_hint；`update_identity` 覆盖/清空 poster/backdrop/music_type |
-| M12 | 种子缓存哈希改 v3 兼容 `MD5(title + description)`；DELETE 不存在返回 404 |
+| M12 | 种子缓存哈希当时改 v3 兼容 `MD5(title + description)`；本轮路线 A 已升级为长度前缀 SHA-256（含 enclosure），DELETE 不存在返回 404 |
 | M13 | `SearchResultCache` 改有界 Mutex 结构：64 条硬上限、4 MiB、保守 ×2 权重（最低 1024 B）；写入前估算，超大跳过并失效旧条目；10,000 次写入压力测试 |
 | M14 | `TorrentCache` 改 `Mutex<Inner>`：HashMap + VecDeque 代际 O(1) 淘汰、精确字节计数、TTL 清理；并发绝对 ≤2000 条/≤4 MiB；更新已有 key 不淘汰无关条目；16 线程×500 压测 |
 | M15 | XML 深度≤64、captures≤64、属性≤64、增量 `text_len`、满 500 即停；JSON 流式 Visitor 早停 500 项并跳过剩余元素，深度/对象 key 受限，禁止全量 `Value` 树 |

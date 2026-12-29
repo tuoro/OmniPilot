@@ -2293,7 +2293,11 @@ mod tests {
         let pool = database.pool().clone();
         let engine = SearchEngine::new(
             HttpClient::new(8, 4).expect("http client"),
-            SiteRepo::new(pool.clone()),
+            SiteRepo::new(
+                pool.clone(),
+                mp_storage::CredentialVault::from_master_key(&[0x5A; 32])
+                    .expect("test vault builds"),
+            ),
             SiteStatisticRepo::new(pool.clone()),
             MediaScraper::new(ScraperConfig::default(), MetadataCacheRepo::new(pool))
                 .expect("scraper"),

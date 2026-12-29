@@ -2103,7 +2103,7 @@ async fn torrent_cache_list_delete_clear_and_reidentify() {
     let first = &items[0];
     let domain = first["domain"].as_str().expect("cache domain").to_owned();
     assert!(!domain.is_empty());
-    assert!(first["hash"].as_str().is_some_and(|hash| hash.len() == 32));
+    assert!(first["hash"].as_str().is_some_and(|hash| hash.len() == 64));
     assert!(
         first["title"]
             .as_str()

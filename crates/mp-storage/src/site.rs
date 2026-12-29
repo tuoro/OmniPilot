@@ -9,6 +9,7 @@ use sqlx::sqlite::{SqlitePool, SqliteRow};
 
 use crate::clock::utc_now_text;
 use crate::error::StorageError;
+use crate::vault::CredentialVault;
 
 const SITE_COLUMNS: &str = "id, name, domain, url, pri, rss, cookie, ua, apikey, token, proxy, \"filter\", render, \"public\", note, limit_interval, limit_count, limit_seconds, timeout, is_active, lst_mod_date, downloader";
 
@@ -491,40 +492,60 @@ fn redact_note_value(value: &Value) -> Value {
 }
 
 /// 站点仓储，对应 `site` 表。
+///
+/// 凭据列 `rss` / `cookie` / `apikey` / `token` 在写入前由 [`CredentialVault`]
+/// 透明加密（AAD 绑定 `site` 表、列名与自增 `row_id`），读取时透明解密；
+/// 解密失败一律返回 [`StorageError::Encryption`]，不回退为明文。
 #[derive(Debug, Clone)]
 pub struct SiteRepo {
     pool: SqlitePool,
+    vault: CredentialVault,
 }
 
 impl SiteRepo {
-    /// 使用现有连接池构造仓储。
+    /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
+        Self { pool, vault }
+    }
+
+    /// [`Self::new`] 的别名，便于按“带 vault 构造”语义调用。
+    #[must_use]
+    pub fn with_vault(pool: SqlitePool, vault: CredentialVault) -> Self {
+        Self::new(pool, vault)
     }
 
     /// 返回全部站点，按 `pri, id` 升序。
     pub async fn list_all(&self) -> Result<Vec<SiteRecord>, StorageError> {
         let sql = format!("SELECT {SITE_COLUMNS} FROM site ORDER BY pri, id");
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
-        rows.iter().map(site_from_row).collect()
+        rows.iter()
+            .map(|row| site_from_row(row, &self.vault))
+            .collect()
     }
 
     /// 返回全部启用站点，按 `pri, id` 升序。
     pub async fn list_active(&self) -> Result<Vec<SiteRecord>, StorageError> {
         let sql = format!("SELECT {SITE_COLUMNS} FROM site WHERE is_active = 1 ORDER BY pri, id");
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
-        rows.iter().map(site_from_row).collect()
+        rows.iter()
+            .map(|row| site_from_row(row, &self.vault))
+            .collect()
     }
 
     /// 返回全部 RSS 地址非空白的站点（不论是否启用），按 `pri, id` 升序。
     pub async fn list_rss(&self) -> Result<Vec<SiteRecord>, StorageError> {
-        let sql = format!(
-            "SELECT {SITE_COLUMNS} FROM site \
-             WHERE rss IS NOT NULL AND TRIM(rss) <> '' ORDER BY pri, id"
-        );
+        // `rss` 落盘为密文，不能再用 SQL `TRIM(rss)` 判断空白；先解密再按明文过滤。
+        let sql = format!("SELECT {SITE_COLUMNS} FROM site WHERE rss IS NOT NULL ORDER BY pri, id");
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
-        rows.iter().map(site_from_row).collect()
+        let mut sites = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let site = site_from_row(row, &self.vault)?;
+            if site.is_rss() {
+                sites.push(site);
+            }
+        }
+        Ok(sites)
     }
 
     /// 按主键查询站点。
@@ -534,7 +555,10 @@ impl SiteRepo {
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
-        row.as_ref().map(site_from_row).transpose()
+        match row.as_ref() {
+            Some(row) => site_from_row(row, &self.vault).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// 按域名查询站点；入参会先归一化为小写域名键。
@@ -545,7 +569,10 @@ impl SiteRepo {
             .bind(&normalized)
             .fetch_optional(&self.pool)
             .await?;
-        row.as_ref().map(site_from_row).transpose()
+        match row.as_ref() {
+            Some(row) => site_from_row(row, &self.vault).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// 创建站点：域名归一化、附加 JSON 序列化并写入当前 UTC 时间。
@@ -576,11 +603,11 @@ impl SiteRepo {
         .bind(&domain)
         .bind(&site.url)
         .bind(site.pri)
-        .bind(&site.rss)
-        .bind(&site.cookie)
+        .bind(None::<&str>)
+        .bind(None::<&str>)
         .bind(&site.ua)
-        .bind(&site.apikey)
-        .bind(&site.token)
+        .bind(None::<&str>)
+        .bind(None::<&str>)
         .bind(site.proxy)
         .bind(&site.filter)
         .bind(site.render)
@@ -596,12 +623,25 @@ impl SiteRepo {
         .execute(&mut *transaction)
         .await
         .map_err(|error| map_site_write_error(error, &domain))?;
+        let row_id = result.last_insert_rowid();
+        let rss = encrypt_optional(&self.vault, "rss", row_id, &site.rss)?;
+        let cookie = encrypt_optional(&self.vault, "cookie", row_id, &site.cookie)?;
+        let apikey = encrypt_optional(&self.vault, "apikey", row_id, &site.apikey)?;
+        let token = encrypt_optional(&self.vault, "token", row_id, &site.token)?;
+        sqlx::query("UPDATE site SET rss = ?, cookie = ?, apikey = ?, token = ? WHERE id = ?")
+            .bind(rss.as_deref())
+            .bind(cookie.as_deref())
+            .bind(apikey.as_deref())
+            .bind(token.as_deref())
+            .bind(row_id)
+            .execute(&mut *transaction)
+            .await?;
         let sql = format!("SELECT {SITE_COLUMNS} FROM site WHERE id = ?");
         let row = sqlx::query(&sql)
-            .bind(result.last_insert_rowid())
+            .bind(row_id)
             .fetch_one(&mut *transaction)
             .await?;
-        let created = site_from_row(&row)?;
+        let created = site_from_row(&row, &self.vault)?;
         transaction.commit().await?;
         Ok(created)
     }
@@ -625,11 +665,11 @@ impl SiteRepo {
                 StorageError::InvalidData(format!("invalid note JSON: {error}"))
             })?)),
         };
-        let rss_value = patch.rss.as_ref().and_then(|value| value.as_deref());
-        let cookie_value = patch.cookie.as_ref().and_then(|value| value.as_deref());
+        let rss_value = encrypt_patch_optional(&self.vault, "rss", id, &patch.rss)?;
+        let cookie_value = encrypt_patch_optional(&self.vault, "cookie", id, &patch.cookie)?;
         let ua_value = patch.ua.as_ref().and_then(|value| value.as_deref());
-        let apikey_value = patch.apikey.as_ref().and_then(|value| value.as_deref());
-        let token_value = patch.token.as_ref().and_then(|value| value.as_deref());
+        let apikey_value = encrypt_patch_optional(&self.vault, "apikey", id, &patch.apikey)?;
+        let token_value = encrypt_patch_optional(&self.vault, "token", id, &patch.token)?;
         let filter_value = patch.filter.as_ref().and_then(|value| value.as_deref());
         let note_value = note.as_ref().and_then(|value| value.as_deref());
         let limit_interval_value = patch.limit_interval.flatten();
@@ -665,15 +705,15 @@ impl SiteRepo {
             .bind(patch.url.as_deref())
             .bind(patch.pri)
             .bind(patch.rss.is_some())
-            .bind(rss_value)
+            .bind(rss_value.as_deref())
             .bind(patch.cookie.is_some())
-            .bind(cookie_value)
+            .bind(cookie_value.as_deref())
             .bind(patch.ua.is_some())
             .bind(ua_value)
             .bind(patch.apikey.is_some())
-            .bind(apikey_value)
+            .bind(apikey_value.as_deref())
             .bind(patch.token.is_some())
-            .bind(token_value)
+            .bind(token_value.as_deref())
             .bind(patch.proxy)
             .bind(patch.filter.is_some())
             .bind(filter_value)
@@ -709,7 +749,10 @@ impl SiteRepo {
             .bind(id)
             .fetch_optional(&mut *transaction)
             .await?;
-        let updated = row.as_ref().map(site_from_row).transpose()?;
+        let updated = match row.as_ref() {
+            Some(row) => site_from_row(row, &self.vault).map(Some),
+            None => Ok(None),
+        }?;
         transaction.commit().await?;
         Ok(updated)
     }
@@ -738,8 +781,9 @@ impl SiteRepo {
         cookie: &str,
         ua: Option<&str>,
     ) -> Result<bool, StorageError> {
+        let encrypted_cookie = self.vault.encrypt_field("site", "cookie", id, cookie)?;
         let result = sqlx::query("UPDATE site SET cookie = ?, ua = COALESCE(?, ua) WHERE id = ?")
-            .bind(cookie)
+            .bind(&encrypted_cookie)
             .bind(ua)
             .bind(id)
             .execute(&self.pool)
@@ -772,7 +816,7 @@ impl SiteRepo {
         &self,
         cookies: &HashMap<String, String>,
     ) -> Result<u64, StorageError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut updated = 0_u64;
         for (domain, cookie) in cookies {
             let normalized = normalize_domain(domain);
@@ -780,9 +824,19 @@ impl SiteRepo {
                 continue;
             }
             for candidate in domain_candidates(&normalized) {
-                let result = sqlx::query("UPDATE site SET cookie = ? WHERE domain = ?")
-                    .bind(cookie)
-                    .bind(candidate)
+                let row_id: Option<i64> =
+                    sqlx::query_scalar("SELECT id FROM site WHERE domain = ?")
+                        .bind(candidate)
+                        .fetch_optional(&mut *transaction)
+                        .await?;
+                let Some(row_id) = row_id else {
+                    continue;
+                };
+                let encrypted_cookie =
+                    self.vault.encrypt_field("site", "cookie", row_id, cookie)?;
+                let result = sqlx::query("UPDATE site SET cookie = ? WHERE id = ?")
+                    .bind(&encrypted_cookie)
+                    .bind(row_id)
                     .execute(&mut *transaction)
                     .await?;
                 if result.rows_affected() > 0 {
@@ -796,19 +850,62 @@ impl SiteRepo {
     }
 }
 
-fn site_from_row(row: &SqliteRow) -> Result<SiteRecord, StorageError> {
+fn encrypt_optional(
+    vault: &CredentialVault,
+    column: &str,
+    row_id: i64,
+    value: &Option<String>,
+) -> Result<Option<String>, StorageError> {
+    match value {
+        Some(plaintext) => vault
+            .encrypt_field("site", column, row_id, plaintext)
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+fn encrypt_patch_optional(
+    vault: &CredentialVault,
+    column: &str,
+    row_id: i64,
+    value: &Option<Option<String>>,
+) -> Result<Option<String>, StorageError> {
+    match value {
+        Some(Some(plaintext)) => vault
+            .encrypt_field("site", column, row_id, plaintext)
+            .map(Some),
+        Some(None) | None => Ok(None),
+    }
+}
+
+fn decrypt_optional(
+    vault: &CredentialVault,
+    column: &str,
+    row_id: i64,
+    raw: Option<String>,
+) -> Result<Option<String>, StorageError> {
+    match raw {
+        Some(ciphertext) => vault
+            .decrypt_field("site", column, row_id, &ciphertext)
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+fn site_from_row(row: &SqliteRow, vault: &CredentialVault) -> Result<SiteRecord, StorageError> {
     let note_raw: Option<String> = row.try_get("note")?;
+    let id: i64 = row.try_get("id")?;
     Ok(SiteRecord {
-        id: row.try_get("id")?,
+        id,
         name: row.try_get("name")?,
         domain: row.try_get("domain")?,
         url: row.try_get("url")?,
         pri: row.try_get("pri")?,
-        rss: row.try_get("rss")?,
-        cookie: row.try_get("cookie")?,
+        rss: decrypt_optional(vault, "rss", id, row.try_get("rss")?)?,
+        cookie: decrypt_optional(vault, "cookie", id, row.try_get("cookie")?)?,
         ua: row.try_get("ua")?,
-        apikey: row.try_get("apikey")?,
-        token: row.try_get("token")?,
+        apikey: decrypt_optional(vault, "apikey", id, row.try_get("apikey")?)?,
+        token: decrypt_optional(vault, "token", id, row.try_get("token")?)?,
         proxy: row.try_get("proxy")?,
         filter: row.try_get("filter")?,
         render: row.try_get("render")?,
@@ -885,11 +982,16 @@ mod tests {
     use crate::database::Database;
     use crate::error::StorageError;
     use crate::test_support::{temp_dir, test_database};
+    use crate::vault::CredentialVault;
 
     const RSS_URL: &str = "https://rss-secret.example.com/feed.xml";
     const COOKIE_VALUE: &str = "session=site-cookie-secret";
     const APIKEY_VALUE: &str = "site-apikey-secret";
     const TOKEN_VALUE: &str = "site-token-secret";
+
+    fn test_vault() -> CredentialVault {
+        CredentialVault::from_master_key(&[0x5A; 32]).expect("test vault builds")
+    }
 
     fn new_site(name: &str, domain: &str) -> NewSite {
         NewSite {
@@ -938,7 +1040,7 @@ mod tests {
     #[tokio::test]
     async fn create_get_list_update_delete_and_clear_round_trip() {
         let (database, _dir) = test_database("site-crud").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         assert!(repo.list_all().await.expect("list works").is_empty());
         assert!(repo.list_active().await.expect("list works").is_empty());
         assert!(repo.list_rss().await.expect("list works").is_empty());
@@ -1040,7 +1142,7 @@ mod tests {
     #[tokio::test]
     async fn update_keeps_clears_and_sets_credentials_atomically() {
         let (database, _dir) = test_database("site-update").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let created = repo
             .create(&new_site("alpha", "alpha.example.com"))
             .await
@@ -1179,7 +1281,7 @@ mod tests {
         let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
             .await
             .expect("database initializes");
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let created = repo
             .create(&new_site("alpha", "alpha.example.com"))
             .await
@@ -1227,7 +1329,7 @@ mod tests {
     #[tokio::test]
     async fn update_priorities_reorders_sites_and_ignores_unknown_ids() {
         let (database, _dir) = test_database("site-priorities").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let first = repo
             .create(&new_site("first", "first.example.com"))
             .await
@@ -1285,7 +1387,7 @@ mod tests {
     #[tokio::test]
     async fn list_rss_returns_only_sites_with_non_blank_rss() {
         let (database, _dir) = test_database("site-rss").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let with_rss = repo
             .create(&new_site("with-rss", "with-rss.example.com"))
             .await
@@ -1311,7 +1413,7 @@ mod tests {
     #[tokio::test]
     async fn set_cookie_updates_ua_only_when_provided_and_sync_normalizes_domains() {
         let (database, _dir) = test_database("site-cookie").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let created = repo
             .create(&new_site("alpha", "alpha.example.com"))
             .await
@@ -1384,7 +1486,7 @@ mod tests {
     #[tokio::test]
     async fn debug_and_serialize_redact_credentials_without_leaking_raw_values() {
         let (database, _dir) = test_database("site-redaction").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let created = repo
             .create(&new_site("alpha", "alpha.example.com"))
             .await
@@ -1462,7 +1564,7 @@ mod tests {
     #[tokio::test]
     async fn create_rejects_duplicate_normalized_domains() {
         let (database, _dir) = test_database("site-domain-unique-create").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let created = repo
             .create(&new_site("alpha", "alpha.example.com"))
             .await
@@ -1496,7 +1598,7 @@ mod tests {
         let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
             .await
             .expect("database initializes");
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let first_repo = repo.clone();
         let second_repo = repo.clone();
         let first = new_site("first", "race.example.com");
@@ -1518,7 +1620,7 @@ mod tests {
     #[tokio::test]
     async fn update_rejects_domain_owned_by_another_site() {
         let (database, _dir) = test_database("site-domain-unique-update").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let first = repo
             .create(&new_site("first", "first.example.com"))
             .await
@@ -1584,7 +1686,7 @@ mod tests {
     #[tokio::test]
     async fn url_and_note_query_credentials_are_redacted_in_debug_and_serialize() {
         let (database, _dir) = test_database("site-query-redaction").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let mut site = new_site("alpha", "alpha.example.com");
         site.url = "https://x.example/rss?passkey=abc&a=1".to_owned();
         site.note = Some(json!({
@@ -1713,7 +1815,7 @@ mod tests {
     #[tokio::test]
     async fn sync_cookies_prefers_exact_domain_and_falls_back_to_parent_domains() {
         let (database, _dir) = test_database("site-cookie-parent").await;
-        let repo = SiteRepo::new(database.pool().clone());
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let mut exact_new = new_site("exact", "alpha.example.com");
         exact_new.cookie = Some("initial-exact".to_owned());
         let exact = repo.create(&exact_new).await.expect("site is created");
@@ -1822,5 +1924,367 @@ mod tests {
         );
         assert_eq!(domain_candidates("example.com"), vec!["example.com"]);
         assert_eq!(domain_candidates("localhost"), vec!["localhost"]);
+    }
+
+    #[tokio::test]
+    async fn site_credentials_are_encrypted_at_rest_and_round_trip() {
+        use std::fs;
+
+        use sqlx::Row as _;
+
+        let (database, dir) = test_database("site-vault-at-rest").await;
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
+        let rss_one = "rss-raw-secret-one";
+        let cookie_one = "cookie-raw-secret-one";
+        let apikey_one = "apikey-raw-secret-one";
+        let token_one = "token-raw-secret-one";
+        let mut site = new_site("vaulted", "vaulted.example.com");
+        site.rss = Some(rss_one.to_owned());
+        site.cookie = Some(cookie_one.to_owned());
+        site.apikey = Some(apikey_one.to_owned());
+        site.token = Some(token_one.to_owned());
+        let created = repo.create(&site).await.expect("site is created");
+        assert_eq!(created.cookie.as_deref(), Some(cookie_one));
+        assert_eq!(created.apikey.as_deref(), Some(apikey_one));
+        assert_eq!(created.token.as_deref(), Some(token_one));
+        assert_eq!(created.rss.as_deref(), Some(rss_one));
+
+        let raw = sqlx::query("SELECT rss, cookie, apikey, token FROM site WHERE id = ?")
+            .bind(created.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw row is queryable");
+        let raw_rss: Option<String> = raw.try_get("rss").expect("raw rss");
+        let raw_cookie: Option<String> = raw.try_get("cookie").expect("raw cookie");
+        let raw_apikey: Option<String> = raw.try_get("apikey").expect("raw apikey");
+        let raw_token: Option<String> = raw.try_get("token").expect("raw token");
+        for (stored, plaintext) in [
+            (&raw_rss, rss_one),
+            (&raw_cookie, cookie_one),
+            (&raw_apikey, apikey_one),
+            (&raw_token, token_one),
+        ] {
+            let stored = stored.as_deref().expect("credential stored");
+            assert!(
+                stored.starts_with("enc:v1:"),
+                "must be versioned ciphertext: {stored}"
+            );
+            assert!(!stored.contains(plaintext), "plaintext must not be stored");
+            assert_ne!(stored, plaintext);
+        }
+        assert_ne!(raw_cookie.as_deref(), Some(cookie_one));
+        let raw_cookie_one = raw_cookie.expect("cookie stored");
+
+        let cookie_two = "cookie-raw-secret-two";
+        let apikey_two = "apikey-raw-secret-two";
+        let token_two = "token-raw-secret-two";
+        let rss_two = "rss-raw-secret-two";
+        let updated = repo
+            .update(
+                created.id,
+                &SitePatch {
+                    rss: Some(Some(rss_two.to_owned())),
+                    cookie: Some(Some(cookie_two.to_owned())),
+                    apikey: Some(Some(apikey_two.to_owned())),
+                    token: Some(Some(token_two.to_owned())),
+                    ..SitePatch::default()
+                },
+            )
+            .await
+            .expect("update works")
+            .expect("site exists");
+        assert_eq!(updated.cookie.as_deref(), Some(cookie_two));
+        let raw_cookie_two: Option<String> =
+            sqlx::query_scalar("SELECT cookie FROM site WHERE id = ?")
+                .bind(created.id)
+                .fetch_one(database.pool())
+                .await
+                .expect("raw cookie");
+        let raw_cookie_two = raw_cookie_two.expect("cookie stored");
+        assert!(raw_cookie_two.starts_with("enc:v1:"));
+        assert_ne!(raw_cookie_two, raw_cookie_one);
+        assert!(!raw_cookie_two.contains(cookie_two));
+
+        // 同一明文两次写入必须因随机 Nonce 产生不同密文。
+        repo.set_cookie(created.id, "cookie-same-plaintext", None)
+            .await
+            .expect("set_cookie works");
+        let raw_cookie_first: String = sqlx::query_scalar("SELECT cookie FROM site WHERE id = ?")
+            .bind(created.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw cookie");
+        repo.set_cookie(created.id, "cookie-same-plaintext", None)
+            .await
+            .expect("set_cookie works");
+        let raw_cookie_second: String = sqlx::query_scalar("SELECT cookie FROM site WHERE id = ?")
+            .bind(created.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw cookie");
+        assert_ne!(raw_cookie_first, raw_cookie_second);
+        let after_set = repo
+            .get_by_id(created.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(after_set.cookie.as_deref(), Some("cookie-same-plaintext"));
+
+        // CookieCloud 同步路径同样按 row_id 加密，读取透明解密。
+        let mut cookies = HashMap::new();
+        cookies.insert(
+            "vaulted.example.com".to_owned(),
+            "cookie-sync-plaintext".to_owned(),
+        );
+        assert_eq!(
+            repo.sync_cookies_by_domain(&cookies)
+                .await
+                .expect("sync works"),
+            1
+        );
+        let raw_sync_cookie: String = sqlx::query_scalar("SELECT cookie FROM site WHERE id = ?")
+            .bind(created.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw cookie");
+        assert!(raw_sync_cookie.starts_with("enc:v1:"));
+        assert!(!raw_sync_cookie.contains("cookie-sync-plaintext"));
+        assert_ne!(raw_sync_cookie, "cookie-sync-plaintext");
+        let after_sync = repo
+            .get_by_id(created.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(after_sync.cookie.as_deref(), Some("cookie-sync-plaintext"));
+
+        // 显式清空 -> SQL NULL，而不是空串/明文。
+        let cleared = repo
+            .update(
+                created.id,
+                &SitePatch {
+                    cookie: Some(None),
+                    apikey: Some(None),
+                    token: Some(None),
+                    rss: Some(None),
+                    ..SitePatch::default()
+                },
+            )
+            .await
+            .expect("clear works")
+            .expect("site exists");
+        assert_eq!(cleared.cookie, None);
+        let raw_cleared: Option<String> =
+            sqlx::query_scalar("SELECT cookie FROM site WHERE id = ?")
+                .bind(created.id)
+                .fetch_one(database.pool())
+                .await
+                .expect("raw cookie");
+        assert_eq!(raw_cleared, None);
+
+        // 关闭连接池后扫描 SQLite 主文件及 WAL/SHM，确认任何明文子串都未落盘。
+        let db_path = dir.path().join("omnipilot.db");
+        drop(repo);
+        database.close().await;
+        let mut bytes = fs::read(&db_path).expect("db file is readable");
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = dir.path().join(format!("omnipilot.db{suffix}"));
+            if let Ok(sidecar_bytes) = fs::read(&sidecar) {
+                bytes.extend_from_slice(&sidecar_bytes);
+            }
+        }
+        let haystack = String::from_utf8_lossy(&bytes);
+        for plaintext in [
+            rss_one,
+            cookie_one,
+            apikey_one,
+            token_one,
+            rss_two,
+            cookie_two,
+            apikey_two,
+            token_two,
+            "cookie-same-plaintext",
+            "cookie-sync-plaintext",
+        ] {
+            assert!(
+                !haystack.contains(plaintext),
+                "plaintext credential leaked to SQLite files: {plaintext}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn site_credentials_fail_closed_on_tamper_wrong_key_and_cross_row_swap() {
+        use sqlx::Row as _;
+
+        fn tamper_base64_char(ciphertext: &str) -> String {
+            let mut bytes = ciphertext.as_bytes().to_vec();
+            let last = bytes.len().saturating_sub(1);
+            bytes[last] = if bytes[last] == b'A' { b'B' } else { b'A' };
+            String::from_utf8(bytes).expect("base64 is ASCII")
+        }
+
+        let (database, _dir) = test_database("site-vault-tamper").await;
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
+        let mut first_site = new_site("first-vault", "first-vault.example.com");
+        first_site.rss = Some("rss-first-plaintext".to_owned());
+        first_site.cookie = Some("cookie-first-plaintext".to_owned());
+        first_site.apikey = Some("apikey-first-plaintext".to_owned());
+        first_site.token = Some("token-first-plaintext".to_owned());
+        let first = repo.create(&first_site).await.expect("first created");
+        let mut second_site = new_site("second-vault", "second-vault.example.com");
+        second_site.rss = Some("rss-second-plaintext".to_owned());
+        second_site.cookie = Some("cookie-second-plaintext".to_owned());
+        second_site.apikey = Some("apikey-second-plaintext".to_owned());
+        second_site.token = Some("token-second-plaintext".to_owned());
+        let second = repo.create(&second_site).await.expect("second created");
+
+        let raw_row = sqlx::query("SELECT rss, cookie, apikey, token FROM site WHERE id = ?")
+            .bind(first.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw row");
+        let first_values = [
+            (
+                "rss",
+                raw_row
+                    .try_get::<Option<String>, _>("rss")
+                    .expect("raw rss")
+                    .expect("rss stored"),
+            ),
+            (
+                "cookie",
+                raw_row
+                    .try_get::<Option<String>, _>("cookie")
+                    .expect("raw cookie")
+                    .expect("cookie stored"),
+            ),
+            (
+                "apikey",
+                raw_row
+                    .try_get::<Option<String>, _>("apikey")
+                    .expect("raw apikey")
+                    .expect("apikey stored"),
+            ),
+            (
+                "token",
+                raw_row
+                    .try_get::<Option<String>, _>("token")
+                    .expect("raw token")
+                    .expect("token stored"),
+            ),
+        ];
+        let first_cookie = first_values[1].1.clone();
+        let second_cookie: String = sqlx::query_scalar("SELECT cookie FROM site WHERE id = ?")
+            .bind(second.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw second cookie");
+        assert!(second_cookie.starts_with("enc:v1:"));
+
+        // 跨行挪用：row 1 的密文复制到 row 2 同一列必须失败。
+        sqlx::query("UPDATE site SET cookie = ? WHERE id = ?")
+            .bind(&first_cookie)
+            .bind(second.id)
+            .execute(database.pool())
+            .await
+            .expect("swap cookie");
+        assert!(matches!(
+            repo.get_by_id(second.id).await,
+            Err(StorageError::Encryption(_))
+        ));
+        sqlx::query("UPDATE site SET cookie = ? WHERE id = ?")
+            .bind(&second_cookie)
+            .bind(second.id)
+            .execute(database.pool())
+            .await
+            .expect("restore second cookie");
+        assert!(repo.get_by_id(second.id).await.expect("readable").is_some());
+
+        // 跨列挪用：cookie 密文放到同一行的 apikey 列必须失败。
+        let first_apikey = first_values[2].1.clone();
+        sqlx::query("UPDATE site SET apikey = ? WHERE id = ?")
+            .bind(&first_cookie)
+            .bind(first.id)
+            .execute(database.pool())
+            .await
+            .expect("swap column");
+        assert!(matches!(
+            repo.get_by_id(first.id).await,
+            Err(StorageError::Encryption(_))
+        ));
+        sqlx::query("UPDATE site SET apikey = ? WHERE id = ?")
+            .bind(&first_apikey)
+            .bind(first.id)
+            .execute(database.pool())
+            .await
+            .expect("restore apikey");
+        assert!(repo.get_by_id(first.id).await.expect("readable").is_some());
+
+        // 逐列篡改密文任一字节都必须 fail-closed。
+        for (column, original) in &first_values {
+            let tampered = tamper_base64_char(original);
+            let sql = format!("UPDATE site SET {column} = ? WHERE id = ?");
+            sqlx::query(&sql)
+                .bind(&tampered)
+                .bind(first.id)
+                .execute(database.pool())
+                .await
+                .expect("tamper write");
+            assert!(
+                matches!(
+                    repo.get_by_id(first.id).await,
+                    Err(StorageError::Encryption(_))
+                ),
+                "{column} tamper must fail"
+            );
+            let restore_sql = format!("UPDATE site SET {column} = ? WHERE id = ?");
+            sqlx::query(&restore_sql)
+                .bind(original)
+                .bind(first.id)
+                .execute(database.pool())
+                .await
+                .expect("restore tamper");
+            assert!(repo.get_by_id(first.id).await.expect("readable").is_some());
+        }
+
+        // 错密钥：所有读取路径都必须报错，不能回退为明文。
+        let wrong_vault =
+            CredentialVault::from_master_key(&[0x11; 32]).expect("wrong vault builds");
+        let wrong_repo = SiteRepo::new(database.pool().clone(), wrong_vault);
+        assert!(matches!(
+            wrong_repo.get_by_id(first.id).await,
+            Err(StorageError::Encryption(_))
+        ));
+        assert!(matches!(
+            wrong_repo.list_all().await,
+            Err(StorageError::Encryption(_))
+        ));
+        assert!(matches!(
+            wrong_repo.list_active().await,
+            Err(StorageError::Encryption(_))
+        ));
+        assert!(matches!(
+            wrong_repo.get_by_domain("first-vault.example.com").await,
+            Err(StorageError::Encryption(_))
+        ));
+
+        // 缺少版本前缀的明文注入必须报错，绝不静默当明文返回。
+        sqlx::query("UPDATE site SET cookie = ? WHERE id = ?")
+            .bind("plaintext-injected-cookie")
+            .bind(first.id)
+            .execute(database.pool())
+            .await
+            .expect("inject plaintext");
+        assert!(matches!(
+            repo.get_by_id(first.id).await,
+            Err(StorageError::Encryption(_))
+        ));
+        sqlx::query("UPDATE site SET cookie = ? WHERE id = ?")
+            .bind(&first_cookie)
+            .bind(first.id)
+            .execute(database.pool())
+            .await
+            .expect("restore cookie");
+        assert!(repo.get_by_id(first.id).await.expect("readable").is_some());
     }
 }

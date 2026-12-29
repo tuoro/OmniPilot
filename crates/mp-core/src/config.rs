@@ -18,6 +18,7 @@ const DEFAULT_RESOURCE_TOKEN_EXPIRE_SECONDS: u64 = 1_800;
 const DEFAULT_CACHE_MAX_CAPACITY: u64 = 2_048;
 const SECRET_FILE_NAME: &str = ".secret_key";
 const RESOURCE_SECRET_FILE_NAME: &str = ".resource_secret_key";
+const VAULT_KEY_FILE_NAME: &str = ".vault_key";
 const GENERATED_SECRET_MIN_LENGTH: usize = 32;
 const GENERATED_SECRET_BYTES: usize = 32;
 const EXPLICIT_SECRET_MIN_BYTES: usize = 32;
@@ -27,9 +28,9 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 应用运行所需的核心配置。
 ///
-/// 默认值与 `OMNIPILOT_*` 环境变量一一对应；`secret_key` 与
-/// `resource_secret_key` 未显式提供时由 [`AppConfig::ensure_secrets`] 使用 CSPRNG
-/// 生成并持久化到数据目录，重启后保持不变。
+/// 默认值与 `OMNIPILOT_*` 环境变量一一对应；`secret_key`、
+/// `resource_secret_key` 与数据库凭据加密主密钥 `vault_key` 未显式提供时由
+/// [`AppConfig::ensure_secrets`] 使用 CSPRNG 生成并持久化到数据目录，重启后保持不变。
 #[derive(Clone, PartialEq, Eq)]
 pub struct AppConfig {
     /// 监听地址，`OMNIPILOT_HOST`，默认 `0.0.0.0`。
@@ -46,6 +47,10 @@ pub struct AppConfig {
     pub secret_key: Option<String>,
     /// 资源 Cookie 签名密钥，`OMNIPILOT_RESOURCE_SECRET_KEY`；未提供时由 [`Self::ensure_secrets`] 生成。
     pub resource_secret_key: Option<String>,
+    /// 数据库凭据静态加密主密钥，`OMNIPILOT_VAULT_KEY`；未提供时由
+    /// [`Self::ensure_secrets`] 使用 32 字节 CSPRNG 生成并持久化到
+    /// `{data_dir}/.vault_key`（`0600`）。与 JWT `secret_key` 彻底隔离。
+    pub vault_key: Option<String>,
     /// 可选环境变量 API Token，`OMNIPILOT_API_TOKEN`。
     pub api_token: Option<String>,
     /// 访问令牌有效分钟数，`OMNIPILOT_ACCESS_TOKEN_EXPIRE_MINUTES`，默认 `11520`。
@@ -67,6 +72,7 @@ impl fmt::Debug for AppConfig {
             .field("db_url", &self.db_url)
             .field("secret_key", &"[REDACTED]")
             .field("resource_secret_key", &"[REDACTED]")
+            .field("vault_key", &"[REDACTED]")
             .field("api_token", &"[REDACTED]")
             .field(
                 "access_token_expire_minutes",
@@ -91,6 +97,7 @@ impl Default for AppConfig {
             db_url: None,
             secret_key: None,
             resource_secret_key: None,
+            vault_key: None,
             api_token: None,
             access_token_expire_minutes: DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES,
             resource_token_expire_seconds: DEFAULT_RESOURCE_TOKEN_EXPIRE_SECONDS,
@@ -149,6 +156,7 @@ impl AppConfig {
             db_url: value("OMNIPILOT_DB_URL"),
             secret_key: value("OMNIPILOT_SECRET_KEY"),
             resource_secret_key: value("OMNIPILOT_RESOURCE_SECRET_KEY"),
+            vault_key: value("OMNIPILOT_VAULT_KEY"),
             api_token: value("OMNIPILOT_API_TOKEN"),
             access_token_expire_minutes,
             resource_token_expire_seconds,
@@ -159,10 +167,12 @@ impl AppConfig {
         Ok(config)
     }
 
-    /// 确保 JWT 与资源 Cookie 签名密钥已就绪。
+    /// 确保 JWT、资源 Cookie 签名密钥与数据库凭据加密主密钥已就绪。
     ///
     /// 显式配置的密钥原样保留；缺失的密钥会从数据目录读取，不存在时使用
-    /// CSPRNG 生成 32 字节随机值并以 `0600` 权限原子写入文件，保证重启后不失效。
+    /// CSPRNG 生成 32 字节随机值（base64url 持久化）并以 `0600` 权限原子写入
+    /// 独立文件（`.secret_key` / `.resource_secret_key` / `.vault_key`），
+    /// 保证重启后不失效。
     pub fn ensure_secrets(&mut self) -> Result<()> {
         validate_explicit_credentials(self)?;
         if self.secret_key.is_none() {
@@ -173,6 +183,11 @@ impl AppConfig {
         if self.resource_secret_key.is_none() {
             self.resource_secret_key = Some(load_or_create_secret(
                 &self.data_dir.join(RESOURCE_SECRET_FILE_NAME),
+            )?);
+        }
+        if self.vault_key.is_none() {
+            self.vault_key = Some(load_or_create_secret(
+                &self.data_dir.join(VAULT_KEY_FILE_NAME),
             )?);
         }
         Ok(())
@@ -243,6 +258,23 @@ fn validate_explicit_credentials(config: &AppConfig) -> Result<()> {
             )));
         }
     }
+    if let Some(vault_key) = &config.vault_key {
+        if vault_key.len() < EXPLICIT_SECRET_MIN_BYTES {
+            return Err(Error::Config(format!(
+                "OMNIPILOT_VAULT_KEY must be at least {EXPLICIT_SECRET_MIN_BYTES} bytes"
+            )));
+        }
+        if config.secret_key.as_deref() == Some(vault_key.as_str()) {
+            return Err(Error::Config(
+                "OMNIPILOT_VAULT_KEY must differ from OMNIPILOT_SECRET_KEY".to_owned(),
+            ));
+        }
+        if config.resource_secret_key.as_deref() == Some(vault_key.as_str()) {
+            return Err(Error::Config(
+                "OMNIPILOT_VAULT_KEY must differ from OMNIPILOT_RESOURCE_SECRET_KEY".to_owned(),
+            ));
+        }
+    }
     if let (Some(secret), Some(resource)) = (&config.secret_key, &config.resource_secret_key) {
         if secret == resource {
             return Err(Error::Config(
@@ -280,6 +312,13 @@ fn read_existing_secret(path: &Path, metadata: &fs::Metadata) -> Result<String> 
             "secret path {} must be a regular file",
             path.display()
         )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
     }
     let text = fs::read_to_string(path)?;
     validate_persisted_secret(path, &text)
@@ -388,6 +427,7 @@ mod tests {
         assert_eq!(config.db_url, None);
         assert_eq!(config.secret_key, None);
         assert_eq!(config.resource_secret_key, None);
+        assert_eq!(config.vault_key, None);
         assert_eq!(config.api_token, None);
         assert_eq!(config.access_token_expire_minutes, 11_520);
         assert_eq!(config.resource_token_expire_seconds, 1_800);
@@ -410,6 +450,10 @@ mod tests {
             (
                 "OMNIPILOT_RESOURCE_SECRET_KEY",
                 "explicit-resource-key-0123456789abcdef",
+            ),
+            (
+                "OMNIPILOT_VAULT_KEY",
+                "vault-key-for-tests-0123456789abcdef",
             ),
             ("OMNIPILOT_API_TOKEN", "explicit-api-token-1234"),
             ("OMNIPILOT_ACCESS_TOKEN_EXPIRE_MINUTES", "60"),
@@ -436,6 +480,10 @@ mod tests {
             Some("explicit-resource-key-0123456789abcdef")
         );
         assert_eq!(config.api_token.as_deref(), Some("explicit-api-token-1234"));
+        assert_eq!(
+            config.vault_key.as_deref(),
+            Some("vault-key-for-tests-0123456789abcdef")
+        );
         assert_eq!(config.access_token_expire_minutes, 60);
         assert_eq!(config.resource_token_expire_seconds, 90);
         assert_eq!(config.cache_max_capacity, 16);
@@ -497,9 +545,13 @@ mod tests {
             .resource_secret_key
             .clone()
             .expect("resource secret key is present");
+        let vault_key = first.vault_key.clone().expect("vault key is present");
         assert_ne!(secret_key, resource_key);
+        assert_ne!(secret_key, vault_key);
+        assert_ne!(resource_key, vault_key);
         assert!(secret_key.len() >= 32);
         assert!(resource_key.len() >= 32);
+        assert!(vault_key.len() >= 32);
 
         let mut second = AppConfig {
             data_dir: dir.clone(),
@@ -511,6 +563,7 @@ mod tests {
             second.resource_secret_key.as_deref(),
             Some(resource_key.as_str())
         );
+        assert_eq!(second.vault_key.as_deref(), Some(vault_key.as_str()));
 
         let mut third = AppConfig {
             data_dir: dir.clone(),
@@ -521,11 +574,12 @@ mod tests {
             .expect("new config loads same secrets");
         assert_eq!(third.secret_key, first.secret_key);
         assert_eq!(third.resource_secret_key, first.resource_secret_key);
+        assert_eq!(third.vault_key, first.vault_key);
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for name in [".secret_key", ".resource_secret_key"] {
+            for name in [".secret_key", ".resource_secret_key", ".vault_key"] {
                 let mode = fs::metadata(dir.join(name))
                     .expect("secret file exists")
                     .permissions()
@@ -545,6 +599,7 @@ mod tests {
             data_dir: dir.clone(),
             secret_key: Some("explicit-secret-key-value-0123456789".to_owned()),
             resource_secret_key: Some("explicit-resource-key-value-0123456789".to_owned()),
+            vault_key: Some("vault-key-explicit-0123456789abcdef".to_owned()),
             ..AppConfig::default()
         };
         config.ensure_secrets().expect("explicit secrets are kept");
@@ -556,8 +611,13 @@ mod tests {
             config.resource_secret_key.as_deref(),
             Some("explicit-resource-key-value-0123456789")
         );
+        assert_eq!(
+            config.vault_key.as_deref(),
+            Some("vault-key-explicit-0123456789abcdef")
+        );
         assert!(!dir.join(".secret_key").exists());
         assert!(!dir.join(".resource_secret_key").exists());
+        assert!(!dir.join(".vault_key").exists());
         fs::remove_dir_all(&dir).expect("temp dir is removed");
     }
 
@@ -577,6 +637,7 @@ mod tests {
         let cases = [
             ("OMNIPILOT_SECRET_KEY", "too-short-secret-key"),
             ("OMNIPILOT_RESOURCE_SECRET_KEY", "too-short-resource-key"),
+            ("OMNIPILOT_VAULT_KEY", "too-short-vault-key"),
             ("OMNIPILOT_API_TOKEN", "short-token-123"),
         ];
         for (key, value) in cases {
@@ -597,6 +658,20 @@ mod tests {
             result.is_err(),
             "equal JWT and resource secrets must be rejected"
         );
+
+        let shared = "shared-vault-jwt-secret-key-0123456789";
+        for (jwt_env, vault_env) in [
+            ("OMNIPILOT_SECRET_KEY", "OMNIPILOT_VAULT_KEY"),
+            ("OMNIPILOT_RESOURCE_SECRET_KEY", "OMNIPILOT_VAULT_KEY"),
+        ] {
+            let values = HashMap::from([(jwt_env, shared), (vault_env, shared)]);
+            let result =
+                AppConfig::from_lookup(|name| values.get(name).map(|found| (*found).to_owned()));
+            assert!(
+                result.is_err(),
+                "vault key must differ from {jwt_env} when explicitly configured"
+            );
+        }
     }
 
     #[test]
@@ -604,6 +679,7 @@ mod tests {
         let config = AppConfig {
             secret_key: Some("secret-key-0123456789abcdef0123456789".to_owned()),
             resource_secret_key: Some("resource-key-0123456789abcdef0123456789".to_owned()),
+            vault_key: Some("vault-key-debug-0123456789abcdef".to_owned()),
             api_token: Some("api-token-0123456789".to_owned()),
             ..AppConfig::default()
         };
@@ -612,7 +688,8 @@ mod tests {
         assert!(!rendered.contains("secret-key-0123456789abcdef0123456789"));
         assert!(!rendered.contains("resource-key-0123456789abcdef0123456789"));
         assert!(!rendered.contains("api-token-0123456789"));
-        assert_eq!(rendered.matches("[REDACTED]").count(), 3);
+        assert!(!rendered.contains("vault-key-debug-0123456789abcdef"));
+        assert_eq!(rendered.matches("[REDACTED]").count(), 4);
     }
 
     #[cfg(unix)]
@@ -631,6 +708,89 @@ mod tests {
         };
         let result = config.ensure_secrets();
         assert!(result.is_err(), "symlink secret path must be rejected");
+        fs::remove_dir_all(&dir).expect("temp dir is removed");
+    }
+
+    #[test]
+    fn vault_key_is_independent_from_jwt_and_resource_keys() {
+        let dir = temp_dir("vault-independent");
+        let mut first = AppConfig {
+            data_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        first.ensure_secrets().expect("first secrets resolve");
+        let vault_key = first.vault_key.clone().expect("vault key generated");
+        let jwt_one = first.secret_key.clone().expect("jwt generated");
+
+        let mut rotated = AppConfig {
+            data_dir: dir.clone(),
+            secret_key: Some("rotated-jwt-secret-key-0123456789abcdef".to_owned()),
+            ..AppConfig::default()
+        };
+        rotated.ensure_secrets().expect("rotated config resolves");
+        assert_ne!(rotated.secret_key.as_deref(), Some(jwt_one.as_str()));
+        assert_eq!(
+            rotated.vault_key.as_deref(),
+            Some(vault_key.as_str()),
+            "rotating JWT secret must not change the persisted vault key"
+        );
+        fs::remove_dir_all(&dir).expect("temp dir is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_persisted_secret_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("tighten-vault");
+        let path = dir.join(".vault_key");
+        fs::write(&path, "vault-key-preexisting-0123456789abcdef").expect("vault key is written");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("loose mode is set");
+        let mut config = AppConfig {
+            data_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        config.ensure_secrets().expect("secrets resolve");
+        let mode = fs::metadata(&path)
+            .expect("vault metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "existing secret files must be tightened to 0600"
+        );
+        fs::remove_dir_all(&dir).expect("temp dir is removed");
+    }
+
+    #[test]
+    fn short_persisted_vault_key_is_rejected() {
+        let dir = temp_dir("short-vault");
+        fs::write(dir.join(".vault_key"), "short").expect("short vault key is written");
+        let mut config = AppConfig {
+            data_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        assert!(config.ensure_secrets().is_err());
+        fs::remove_dir_all(&dir).expect("temp dir is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_vault_key_path_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink-vault");
+        let target = dir.join("target-vault-key");
+        fs::write(&target, "vault-key-target-0123456789abcdef")
+            .expect("target vault key is written");
+        symlink(&target, dir.join(".vault_key")).expect("symlink is created");
+        let mut config = AppConfig {
+            data_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        let result = config.ensure_secrets();
+        assert!(result.is_err(), "symlink vault key path must be rejected");
         fs::remove_dir_all(&dir).expect("temp dir is removed");
     }
 }

@@ -8,10 +8,10 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use md5::{Digest, Md5};
 use mp_clients::MediaInfo;
 use mp_meta::MetaInfo;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::search::dedup::{hex_encode, torrent_domain};
 use crate::search::types::{SearchContext, SearchDiagnostics, TorrentInfo};
@@ -394,7 +394,7 @@ fn last_context_weight_parts(
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TorrentCacheItem {
-    /// 种子缓存的唯一摘要键（`md5(title + description)` 十六进制小写）。
+    /// 种子缓存的唯一摘要键（长度前缀 SHA-256 十六进制小写）。
     pub hash: String,
     /// 站点域名。
     pub domain: String,
@@ -657,7 +657,8 @@ impl TorrentCacheInner {
 
 /// 站点种子缓存。
 ///
-/// 键为 `(domain, md5_hex(title + description))`（与 v3 一致）；总量 4 MiB
+/// 键为 `(domain, sha256_len_prefix_hex(title, description, enclosure))`（路线 A：
+/// 独立现代 API，不再兼容 MoviePilot v3 的 MD5 拼接怪癖）；总量 4 MiB
 /// （按紧凑 JSON 载荷字节 + 固定常驻开销计重）、硬条目上限 2000、TTL 1 小时。
 /// 锁内完成过期清理 + 条目/字节淘汰 + 插入，保证并发下条目绝对不超过 2000、
 /// 字节权重绝对不超过 4 MiB。哈希始终基于完整原始描述，`list(brief=true)` 只
@@ -1010,11 +1011,28 @@ fn entry_from_context(context: &SearchContext, torrent: &TorrentInfo) -> Torrent
     }
 }
 
-/// 种子缓存哈希：`md5_hex(title + description)`（缺省为空串），与 v3 一致。
+/// 种子缓存哈希：`SHA-256(len(title):title | len(description):description | len(enclosure):enclosure)` 的小写十六进制。
+///
+/// 每个字段以 UTF-8 字节长度十进制 + `:` 前缀，字段间用 `|` 分隔，长度前缀
+/// 消除了字符串拼接歧义（例如 `("ab", "c", "d")` 与 `("a", "bc", "d")` 不碰撞）。
+/// 缺省字段按空串处理。
 pub(crate) fn torrent_hash(torrent: &TorrentInfo) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(torrent.title.as_deref().unwrap_or("").as_bytes());
-    hasher.update(torrent.description.as_deref().unwrap_or("").as_bytes());
+    let mut hasher = Sha256::new();
+    for (index, value) in [
+        torrent.title.as_deref().unwrap_or(""),
+        torrent.description.as_deref().unwrap_or(""),
+        torrent.enclosure.as_deref().unwrap_or(""),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if index > 0 {
+            hasher.update(b"|");
+        }
+        hasher.update(value.len().to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(value.as_bytes());
+    }
     hex_encode(&hasher.finalize())
 }
 
@@ -1119,8 +1137,8 @@ mod tests {
         }
     }
 
-    fn md5_hex(text: &str) -> String {
-        let mut hasher = Md5::new();
+    fn sha256_hex(text: &str) -> String {
+        let mut hasher = Sha256::new();
         hasher.update(text.as_bytes());
         hex_encode(&hasher.finalize())
     }
@@ -1254,6 +1272,35 @@ mod tests {
     }
 
     #[test]
+    fn torrent_cache_hash_is_length_prefixed_sha256_and_collision_free() {
+        let first = TorrentInfo {
+            title: Some("ab".to_owned()),
+            description: Some("c".to_owned()),
+            enclosure: Some("d".to_owned()),
+            ..TorrentInfo::default()
+        };
+        let second = TorrentInfo {
+            title: Some("a".to_owned()),
+            description: Some("bc".to_owned()),
+            enclosure: Some("d".to_owned()),
+            ..TorrentInfo::default()
+        };
+        let first_hash = torrent_hash(&first);
+        let second_hash = torrent_hash(&second);
+        assert_eq!(first_hash.len(), 64);
+        assert_eq!(second_hash.len(), 64);
+        assert_ne!(
+            first_hash, second_hash,
+            "length prefixes must prevent concatenation collisions"
+        );
+        let expected = sha256_hex("2:ab|1:c|1:d");
+        assert_eq!(first_hash, expected);
+        let mut different_enclosure = first.clone();
+        different_enclosure.enclosure = Some("e".to_owned());
+        assert_ne!(first_hash, torrent_hash(&different_enclosure));
+    }
+
+    #[test]
     fn torrent_cache_insert_hashes_full_description_and_brief_only_truncates() {
         let cache = TorrentCache::new();
         let long_description = "d".repeat(600);
@@ -1264,9 +1311,17 @@ mod tests {
             2048,
         );
         let hash = cache.insert(&context).expect("hash returned");
-        let expected = md5_hex(&format!("Show 2024 1080p{long_description}"));
+        let expected = sha256_hex(&format!(
+            "{}:{}|{}:{}|{}:{}",
+            "Show 2024 1080p".len(),
+            "Show 2024 1080p",
+            long_description.len(),
+            long_description,
+            "https://s.example/download?id=1".len(),
+            "https://s.example/download?id=1"
+        ));
         assert_eq!(hash, expected);
-        assert_eq!(hash.len(), 32);
+        assert_eq!(hash.len(), 64);
         assert_eq!(cache.len(), 1);
 
         let brief = cache.list(None, None, true);
@@ -1506,13 +1561,11 @@ mod tests {
             .expect("kept entry");
         assert!(keep.iter().any(|item| item.hash == keep_hash));
 
-        // 同一 title+description 仍映射同一 hash；只改 page_url 让 payload 变化。
-        let updated = context_with(
-            "Update 0 1080p",
-            "desc",
-            "https://s.example/0?updated=1",
-            100,
-        );
+        // 同一 title+description+enclosure 仍映射同一 hash；只改 page_url 让 payload 变化。
+        let mut updated = context_with("Update 0 1080p", "desc", "https://s.example/0", 100);
+        if let Some(info) = updated.torrent_info.as_mut() {
+            info.page_url = Some("https://site-a.example/details.php?id=7&updated=1".to_owned());
+        }
         let updated_hash = cache.insert(&updated).expect("hash");
         assert_eq!(updated_hash, hashes[0]);
         assert_eq!(

@@ -177,7 +177,7 @@ impl TestApp {
         self.execute(request).await
     }
 
-    async fn execute(&self, request: Request<Body>) -> HttpResponse {
+    pub async fn execute(&self, request: Request<Body>) -> HttpResponse {
         let response = self
             .app
             .clone()

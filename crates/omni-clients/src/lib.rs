@@ -24,6 +24,7 @@ mod media_server;
 mod model;
 mod qbittorrent;
 mod redact;
+pub use redact::redact_secrets_in_text;
 mod scraper;
 mod singleflight;
 mod site_control;
@@ -55,7 +56,8 @@ pub use error::ClientError;
 pub use http::{
     DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, DownloaderHttpRequest,
     DownloaderHttpResponse, HttpClient, HttpMethod, MAX_RESPONSE_BYTES, MediaServerHttpRequest,
-    ProviderKind, SiteHttpRequest, SiteHttpResponse, validate_base_url,
+    ProviderKind, SiteHttpRequest, SiteHttpResponse, is_public_ip, resolve_public_addrs,
+    validate_base_url, validate_external_url, validate_external_url_text,
 };
 pub use media_server::{
     MEDIA_SERVER_CONTROL_MAX_CAPACITY, MEDIA_SERVER_PER_CONCURRENCY, MediaLibraryQuery,

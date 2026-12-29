@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,7 +7,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::ClientError;
 use crate::redact::{redact_exact_secrets, redact_secrets_in_text};
@@ -42,6 +43,12 @@ pub enum ProviderKind {
     Downloader,
     /// 媒体服务器（Emby / Jellyfin / Plex 共用同一并发信号量）。
     MediaServer,
+    /// MusicBrainz（音乐刮削，独立并发信号量）。
+    MusicBrainz,
+    /// TheAudioDB（音乐刮削，独立并发信号量）。
+    AudioDb,
+    /// 外部 Webhook / 通知 / 字幕抓取（共享同一并发信号量）。
+    External,
 }
 
 impl ProviderKind {
@@ -54,6 +61,9 @@ impl ProviderKind {
             Self::Site => "site",
             Self::Downloader => "downloader",
             Self::MediaServer => "media_server",
+            Self::MusicBrainz => "musicbrainz",
+            Self::AudioDb => "audiodb",
+            Self::External => "external",
         }
     }
 
@@ -64,6 +74,9 @@ impl ProviderKind {
             Self::Site => 2,
             Self::Downloader => 3,
             Self::MediaServer => 4,
+            Self::MusicBrainz => 5,
+            Self::AudioDb => 6,
+            Self::External => 7,
         }
     }
 }
@@ -146,7 +159,7 @@ pub struct HttpClient {
 struct HttpClientInner {
     client: Client,
     global: Arc<Semaphore>,
-    per_source: [Arc<Semaphore>; 5],
+    per_source: [Arc<Semaphore>; 8],
     controls: Arc<SiteControlRegistry>,
     downloader_controls: Arc<crate::downloader::DownloaderControlRegistry>,
     media_server_controls: Arc<crate::media_server::MediaServerControlRegistry>,
@@ -407,6 +420,9 @@ impl HttpClient {
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
                 ],
                 controls: Arc::new(SiteControlRegistry::new()),
                 downloader_controls: Arc::new(crate::downloader::DownloaderControlRegistry::new()),
@@ -509,9 +525,11 @@ impl HttpClient {
                     return Err(ClientError::ResponseTooLarge { limit });
                 }
             }
-            read_limited(response, limit).await?
+            read_limited(response, limit, deadline).await?
         } else {
-            read_limited(response, limit).await.unwrap_or_default()
+            read_limited(response, limit, deadline)
+                .await
+                .unwrap_or_default()
         };
         Ok(DownloaderHttpResponse {
             status,
@@ -607,9 +625,11 @@ impl HttpClient {
                     return Err(ClientError::ResponseTooLarge { limit });
                 }
             }
-            read_limited(response, limit).await
+            read_limited(response, limit, deadline).await
         } else {
-            let body = read_limited(response, limit).await.unwrap_or_default();
+            let body = read_limited(response, limit, deadline)
+                .await
+                .unwrap_or_default();
             let message = truncate_for_message(&body, secrets);
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(ClientError::NotFound(format!(
@@ -652,8 +672,9 @@ impl HttpClient {
         timeout: Duration,
         secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
-        let permits = self.acquire(provider).await?;
-        self.send_get_bytes(provider.as_str(), permits, url, headers, timeout, secrets)
+        let deadline = Instant::now() + timeout;
+        let permits = self.acquire_until(provider, deadline).await?;
+        self.send_get_bytes(provider.as_str(), permits, url, headers, deadline, secrets)
             .await
     }
 
@@ -673,11 +694,18 @@ impl HttpClient {
         timeout: Duration,
         secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
-        let permits = self.acquire(provider).await?;
+        let deadline = Instant::now() + timeout;
+        let permits = self.acquire_until(provider, deadline).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "http request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
         let mut builder = Client::builder()
             .use_rustls_tls()
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
-            .timeout(timeout)
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(remaining))
+            .timeout(remaining)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .gzip(true)
@@ -692,10 +720,198 @@ impl HttpClient {
             &client,
             url,
             headers,
-            timeout,
+            deadline,
             secrets,
         )
         .await
+    }
+
+    /// 外部不可信 URL 的安全 GET：DNS 解析并固定到本次临时客户端、禁止代理、
+    /// 禁止任何重定向、校验目标地址为公网（测试可显式允许私网/环回），响应体
+    /// 上限 4 MiB，错误响应体在截断前先按 `secrets` 精确脱敏。
+    ///
+    /// `allow_private_network` 仅用于测试夹具；生产调用必须传 `false`。
+    pub async fn external_get(
+        &self,
+        label: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        secrets: &[&str],
+        allow_private_network: bool,
+    ) -> Result<Vec<u8>, ClientError> {
+        let (status, body) = self
+            .external_request_raw(
+                ProviderKind::External,
+                label,
+                HttpMethod::Get,
+                url,
+                headers,
+                None,
+                timeout,
+                secrets,
+                allow_private_network,
+            )
+            .await?;
+        map_external_status(label, status, &body, secrets)
+    }
+
+    /// 外部不可信 URL 的安全 POST；安全约束与 [`Self::external_get`] 完全一致。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn external_post(
+        &self,
+        label: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        timeout: Duration,
+        secrets: &[&str],
+        allow_private_network: bool,
+    ) -> Result<Vec<u8>, ClientError> {
+        let (status, response_body) = self
+            .external_request_raw(
+                ProviderKind::External,
+                label,
+                HttpMethod::Post,
+                url,
+                headers,
+                Some(body),
+                timeout,
+                secrets,
+                allow_private_network,
+            )
+            .await?;
+        map_external_status(label, status, &response_body, secrets)
+    }
+
+    /// 外部安全 POST，返回真实 HTTP 状态码与有界响应体；网络/配置错误仍返回 Err。
+    ///
+    /// 调用方不得把响应体直接回显给用户；Webhook 只需读取状态码判断是否重试。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn external_post_with_status(
+        &self,
+        label: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        timeout: Duration,
+        secrets: &[&str],
+        allow_private_network: bool,
+    ) -> Result<(u16, Vec<u8>), ClientError> {
+        let (status, response_body) = self
+            .external_request_raw(
+                ProviderKind::External,
+                label,
+                HttpMethod::Post,
+                url,
+                headers,
+                Some(body),
+                timeout,
+                secrets,
+                allow_private_network,
+            )
+            .await?;
+        if (200..300).contains(&status) {
+            Ok((status, response_body))
+        } else {
+            // 非 2xx 响应体不原样回传：先截断并脱敏，避免调用方误回显凭据。
+            let message = truncate_for_message(&response_body, secrets);
+            Ok((status, message.into_bytes()))
+        }
+    }
+
+    /// 指定数据源语义的外部安全 GET + JSON 解析（仍走公网地址固定与禁止重定向）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_json_external(
+        &self,
+        provider: ProviderKind,
+        label: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        secrets: &[&str],
+        allow_private_network: bool,
+    ) -> Result<Value, ClientError> {
+        let (status, body) = self
+            .external_request_raw(
+                provider,
+                label,
+                HttpMethod::Get,
+                url,
+                headers,
+                None,
+                timeout,
+                secrets,
+                allow_private_network,
+            )
+            .await?;
+        let body = map_external_status(label, status, &body, secrets)?;
+        serde_json::from_slice(&body).map_err(|error| {
+            ClientError::InvalidResponse(format!("{label} returned invalid json: {error}"))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn external_request_raw(
+        &self,
+        provider: ProviderKind,
+        _label: &str,
+        method: HttpMethod,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Duration,
+        secrets: &[&str],
+        allow_private_network: bool,
+    ) -> Result<(u16, Vec<u8>), ClientError> {
+        let deadline = Instant::now() + timeout;
+        validate_external_url(url)?;
+        let (host, addrs) =
+            resolve_public_addrs_until(url, allow_private_network, deadline).await?;
+        let _permits = self.acquire_until(provider, deadline).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "external request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
+        let mut builder = Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(remaining))
+            .timeout(remaining)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .gzip(true)
+            .brotli(true);
+        if let Some(host) = host.as_deref() {
+            builder = builder.resolve_to_addrs(host, &addrs);
+        }
+        let client = builder.build().map_err(ClientError::from_reqwest)?;
+        let mut request = match method {
+            HttpMethod::Get => client.get(url.clone()),
+            HttpMethod::Post => client.post(url.clone()),
+        };
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        if let Some(body) = body {
+            request = request.body(body.to_vec());
+        }
+        let response = request
+            .timeout(remaining)
+            .send()
+            .await
+            .map_err(ClientError::from_reqwest)?;
+        let status = response.status();
+        let limit = self.inner.max_response_bytes;
+        if let Some(length) = response.content_length() {
+            if length > limit as u64 {
+                return Err(ClientError::ResponseTooLarge { limit });
+            }
+        }
+        let response_body = read_limited(response, limit, deadline).await?;
+        let _ = secrets;
+        Ok((status.as_u16(), response_body))
     }
 
     /// 仅受全局并发信号量约束的 GET（供 CookieCloud 等非数据源调用复用同一传输层）。
@@ -707,10 +923,9 @@ impl HttpClient {
         timeout: Duration,
         secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
-        let global_permit = Arc::clone(&self.inner.global)
-            .acquire_owned()
-            .await
-            .map_err(|_| ClientError::Busy("global http semaphore is closed".to_owned()))?;
+        let deadline = Instant::now() + timeout;
+        let global_permit =
+            acquire_owned_until(&self.inner.global, deadline, "global http concurrency").await?;
         self.send_get_bytes(
             label,
             HttpPermits {
@@ -719,19 +934,20 @@ impl HttpClient {
             },
             url,
             headers,
-            timeout,
+            deadline,
             secrets,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_get_bytes(
         &self,
         provider_label: &str,
         permits: HttpPermits,
         url: &Url,
         headers: &[(&str, &str)],
-        timeout: Duration,
+        deadline: Instant,
         secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
         self.send_get_bytes_with_client(
@@ -740,7 +956,7 @@ impl HttpClient {
             &self.inner.client,
             url,
             headers,
-            timeout,
+            deadline,
             secrets,
         )
         .await
@@ -754,10 +970,16 @@ impl HttpClient {
         client: &Client,
         url: &Url,
         headers: &[(&str, &str)],
-        timeout: Duration,
+        deadline: Instant,
         secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
-        let mut request = client.get(url.clone()).timeout(timeout);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "http request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
+        let mut request = client.get(url.clone()).timeout(remaining);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -771,9 +993,11 @@ impl HttpClient {
                     return Err(ClientError::ResponseTooLarge { limit });
                 }
             }
-            read_limited(response, limit).await
+            read_limited(response, limit, deadline).await
         } else {
-            let body = read_limited(response, limit).await.unwrap_or_default();
+            let body = read_limited(response, limit, deadline)
+                .await
+                .unwrap_or_default();
             let message = truncate_for_message(&body, secrets);
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(ClientError::NotFound(format!(
@@ -864,6 +1088,126 @@ impl HttpClient {
         result.map_err(|error| error.redact_secrets(&secret_refs))
     }
 
+    /// 站点 POST 请求（表单或 JSON 原始字节），沿用站点熔断、限流、并发、同源
+    /// 重定向、4 MiB 响应体上限与截断前脱敏。
+    pub async fn site_post(
+        &self,
+        request: SiteHttpRequest<'_>,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<SiteHttpResponse, ClientError> {
+        let state = self
+            .inner
+            .controls
+            .state(request.site_id, request.limits.clone());
+        let Some(permit) = state.breaker.try_acquire() else {
+            return Err(ClientError::CircuitOpen(format!(
+                "site:{}",
+                request.site_id
+            )));
+        };
+        let secrets = collect_site_secrets(&request);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let deadline = Instant::now() + request.timeout;
+        let outcome = self
+            .site_post_inner(&state, &request, deadline, &secret_refs, body, content_type)
+            .await;
+        match &outcome {
+            Ok(_) => permit.record_success(),
+            Err(error) if error.counts_as_provider_failure() => permit.record_failure(),
+            Err(ClientError::Status { status, .. }) if (400..500).contains(status) => {
+                permit.record_success();
+            }
+            Err(_) => {}
+        }
+        outcome.map_err(|error| error.redact_secrets(&secret_refs))
+    }
+
+    async fn site_post_inner(
+        &self,
+        state: &SiteControlState,
+        request: &SiteHttpRequest<'_>,
+        deadline: Instant,
+        secrets: &[&str],
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<SiteHttpResponse, ClientError> {
+        let rate_reservation = state
+            .limiter
+            .acquire_reservation(&request.limits, deadline)
+            .await?;
+        let site_permit =
+            acquire_owned_until(&state.semaphore, deadline, "site concurrency").await?;
+        let source_permit = acquire_owned_until(
+            &self.inner.per_source[ProviderKind::Site.index()],
+            deadline,
+            "site provider concurrency",
+        )
+        .await?;
+        let global_permit =
+            acquire_owned_until(&self.inner.global, deadline, "global http concurrency").await?;
+        let _permits = SitePermits {
+            _global: global_permit,
+            _source: source_permit,
+            _site: site_permit,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "site request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
+        let mut builder = self
+            .inner
+            .client
+            .post(request.url.clone())
+            .timeout(remaining)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body.to_vec());
+        if let Some(cookie) = request.cookie {
+            builder = builder.header(reqwest::header::COOKIE, cookie);
+        }
+        if let Some(user_agent) = request.user_agent {
+            builder = builder.header(reqwest::header::USER_AGENT, user_agent);
+        }
+        if let Some(apikey) = request.apikey {
+            builder = builder.header("X-API-Key", apikey);
+        }
+        if let Some(token) = request.token {
+            builder = builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        for (name, value) in request.extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        rate_reservation.commit();
+        let response = builder.send().await.map_err(ClientError::from_reqwest)?;
+        let status = response.status();
+        let final_url = response.url().clone();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let limit = self.inner.max_response_bytes;
+        if status.is_success() {
+            let body = read_limited(response, limit, deadline).await?;
+            Ok(SiteHttpResponse {
+                status: status.as_u16(),
+                final_url,
+                content_type,
+                body,
+            })
+        } else {
+            let body = read_limited(response, limit, deadline)
+                .await
+                .unwrap_or_default();
+            Err(ClientError::Status {
+                status: status.as_u16(),
+                message: truncate_for_message(&body, secrets),
+            })
+        }
+    }
+
     /// 站点请求核心：限流 → 信号量 → 发送 → 读取响应体 → 在许可仍被持有时调用 `parse`。
     ///
     /// 外层 `Err` 表示 HTTP/传输层失败；外层 `Ok(Err(..))` 表示 2xx 但 `parse`
@@ -939,7 +1283,7 @@ impl HttpClient {
             .map(str::to_owned);
         let limit = self.inner.max_response_bytes;
         if status.is_success() {
-            let body = read_limited(response, limit).await?;
+            let body = read_limited(response, limit, deadline).await?;
             let response = SiteHttpResponse {
                 status: status.as_u16(),
                 final_url,
@@ -949,7 +1293,9 @@ impl HttpClient {
             // `_permits` 直到 `parse` 返回后才释放（解析在许可持有期间完成）。
             Ok(parse(response))
         } else {
-            let body = read_limited(response, limit).await.unwrap_or_default();
+            let body = read_limited(response, limit, deadline)
+                .await
+                .unwrap_or_default();
             Err(ClientError::Status {
                 status: status.as_u16(),
                 message: truncate_for_message(&body, secrets),
@@ -957,25 +1303,270 @@ impl HttpClient {
         }
     }
 
-    async fn acquire(&self, provider: ProviderKind) -> Result<HttpPermits, ClientError> {
+    async fn acquire_until(
+        &self,
+        provider: ProviderKind,
+        deadline: Instant,
+    ) -> Result<HttpPermits, ClientError> {
         // 先拿按数据源许可，再拿全局许可：被 TMDB 占满的全局许可不会被等待
         // TMDB 源内许可的请求占用，Douban 仍可取得自己的源许可并继续。
-        let source_semaphore = Arc::clone(&self.inner.per_source[provider.index()]);
-        let source_permit = source_semaphore.acquire_owned().await.map_err(|_| {
-            ClientError::Busy(format!(
-                "http semaphore for {} is closed",
-                provider.as_str()
-            ))
-        })?;
-        let global_permit = Arc::clone(&self.inner.global)
-            .acquire_owned()
-            .await
-            .map_err(|_| ClientError::Busy("global http semaphore is closed".to_owned()))?;
+        let source_permit = acquire_owned_until(
+            &self.inner.per_source[provider.index()],
+            deadline,
+            &format!("{} http concurrency", provider.as_str()),
+        )
+        .await?;
+        let global_permit =
+            acquire_owned_until(&self.inner.global, deadline, "global http concurrency").await?;
         Ok(HttpPermits {
             _global: global_permit,
             _source: Some(source_permit),
         })
     }
+}
+
+/// 从原始字符串校验外部 URL（在 `Url::parse` 之前拦截空 `@` userinfo 等被
+/// `url` crate 规范化的凭据形式），并返回解析后的 URL。
+pub fn validate_external_url_text(raw: &str) -> Result<Url, ClientError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ClientError::Config(
+            "external url must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::Config(
+            "external url must not be empty".to_owned(),
+        ));
+    }
+    let authority = trimmed
+        .split_once("://")
+        .map_or("", |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return Err(ClientError::Config(
+            "external url must not contain userinfo".to_owned(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|error| ClientError::Config(format!("invalid external url: {error}")))?;
+    validate_external_url(&parsed)?;
+    Ok(parsed)
+}
+
+/// 校验外部不可信 URL：仅允许绝对 `http`/`https`，必须有主机名，禁止 userinfo
+/// 与控制字符；允许查询串（部分 Webhook 以查询参数携带 token），但调用方必须
+/// 把敏感值纳入 `secrets` 以便错误脱敏。
+pub fn validate_external_url(url: &Url) -> Result<(), ClientError> {
+    if url.as_str().chars().any(char::is_control) {
+        return Err(ClientError::Config(
+            "external url must not contain control characters".to_owned(),
+        ));
+    }
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ClientError::Config(
+            "external url scheme must be http or https".to_owned(),
+        ));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(ClientError::Config(
+            "external url must include a host".to_owned(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ClientError::Config(
+            "external url must not contain userinfo".to_owned(),
+        ));
+    }
+    // Url 会把 `http://@host` 这类空 userinfo 规范化掉，这里直接检查 authority。
+    let authority = url
+        .as_str()
+        .split_once("://")
+        .map_or("", |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return Err(ClientError::Config(
+            "external url must not contain userinfo".to_owned(),
+        ));
+    }
+    if url.fragment().is_some() {
+        return Err(ClientError::Config(
+            "external url must not contain a fragment".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// 解析外部 URL 的可连接地址。
+///
+/// 生产模式（`allow_private_network = false`）要求**所有**解析结果均为公网地址，
+/// 任一私网/回环/链路本地/云元数据/保留地址即整体拒绝；域名解析包裹 5 秒超时。
+/// 返回的 `host` 与 `addrs` 供调用方通过 `resolve_to_addrs` 固定到临时客户端，
+/// 杜绝 DNS Rebinding。`allow_private_network = true` 仅供测试夹具使用。
+pub async fn resolve_public_addrs(
+    url: &Url,
+    allow_private_network: bool,
+) -> Result<(Option<String>, Vec<SocketAddr>), ClientError> {
+    resolve_public_addrs_until(
+        url,
+        allow_private_network,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn resolve_public_addrs_until(
+    url: &Url,
+    allow_private_network: bool,
+    deadline: Instant,
+) -> Result<(Option<String>, Vec<SocketAddr>), ClientError> {
+    validate_external_url(url)?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| ClientError::Config("external url has no port".to_owned()))?;
+    match url.host() {
+        Some(Host::Ipv4(ip)) => {
+            if !allow_private_network && !is_public_ipv4(ip) {
+                return Err(ClientError::Config(
+                    "external url resolves to a non-public address".to_owned(),
+                ));
+            }
+            Ok((None, vec![SocketAddr::new(IpAddr::V4(ip), port)]))
+        }
+        Some(Host::Ipv6(ip)) => {
+            if !allow_private_network && !is_public_ipv6(ip) {
+                return Err(ClientError::Config(
+                    "external url resolves to a non-public address".to_owned(),
+                ));
+            }
+            Ok((None, vec![SocketAddr::new(IpAddr::V6(ip), port)]))
+        }
+        Some(Host::Domain(domain)) => {
+            if domain.is_empty() {
+                return Err(ClientError::Config(
+                    "external url host must not be empty".to_owned(),
+                ));
+            }
+            let resolved =
+                tokio::time::timeout_at(deadline, tokio::net::lookup_host((domain, port)))
+                    .await
+                    .map_err(|_| {
+                        ClientError::Timeout("external url dns resolution timed out".to_owned())
+                    })?
+                    .map_err(|error| {
+                        ClientError::Http(format!("external url dns resolution failed: {error}"))
+                    })?;
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                return Err(ClientError::Config(
+                    "external url resolved to no addresses".to_owned(),
+                ));
+            }
+            if !allow_private_network && addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+                return Err(ClientError::Config(
+                    "external url resolves to a non-public address".to_owned(),
+                ));
+            }
+            Ok((Some(domain.to_owned()), addrs))
+        }
+        None => Err(ClientError::Config(
+            "external url must include a host".to_owned(),
+        )),
+    }
+}
+
+/// 判断 IP 是否属于可公开路由的公网地址（保守拒绝私网、环回、链路本地、CGNAT、
+/// 文档/基准/组播/保留段与云元数据地址）。
+#[must_use]
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => is_public_ipv6(ip),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+    {
+        return false;
+    }
+    let octets = ip.octets();
+    // 0.0.0.0/8 "this network"
+    if octets[0] == 0 {
+        return false;
+    }
+    // 100.64.0.0/10 CGNAT
+    if octets[0] == 100 && (64..=127).contains(&octets[1]) {
+        return false;
+    }
+    // 192.88.99.0/24 deprecated 6to4 relay
+    if octets[0] == 192 && octets[1] == 88 && octets[2] == 99 {
+        return false;
+    }
+    // 192.0.0.0/24 IETF protocol assignments
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+        return false;
+    }
+    // 198.18.0.0/15 benchmarking
+    if octets[0] == 198 && (octets[1] & 0xfe) == 18 {
+        return false;
+    }
+    // 240.0.0.0/4 reserved
+    if octets[0] >= 240 {
+        return false;
+    }
+    true
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let segments = ip.segments();
+    // fc00::/7 unique local
+    if (segments[0] & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    // fe80::/10 link local
+    if (segments[0] & 0xffc0) == 0xfe80 {
+        return false;
+    }
+    // 2001:db8::/32 documentation、2001:2::/48 benchmarking、2001:30::/28 ORCHIDv2
+    if segments[0] == 0x2001
+        && (segments[1] == 0x0db8 || segments[1] == 0x0002 || (segments[1] & 0xfff0) == 0x0030)
+    {
+        return false;
+    }
+    // 3fff::/20 documentation (RFC 9637)
+    if segments[0] == 0x3fff && (segments[1] & 0xf000) == 0 {
+        return false;
+    }
+    // 2001::/32 Teredo、2001:10::/28 & 2001:20::/28 ORCHID、2002::/16 6to4、
+    // 64:ff9b::/96 NAT64 保守拒绝
+    if (segments[0] == 0x2001
+        && (segments[1] == 0
+            || (segments[1] & 0xfff0) == 0x0010
+            || (segments[1] & 0xfff0) == 0x0020))
+        || segments[0] == 0x2002
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b)
+    {
+        return false;
+    }
+    // 仅允许 2000::/3 全球单播；其余（含 ::/96、100::/64 等）一律拒绝。
+    (segments[0] & 0xe000) == 0x2000
 }
 
 fn collect_response_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
@@ -1079,19 +1670,46 @@ fn collect_site_secrets(request: &SiteHttpRequest<'_>) -> Vec<String> {
     secrets
 }
 
+fn map_external_status(
+    label: &str,
+    status: u16,
+    body: &[u8],
+    secrets: &[&str],
+) -> Result<Vec<u8>, ClientError> {
+    if (200..300).contains(&status) {
+        return Ok(body.to_vec());
+    }
+    let message = truncate_for_message(body, secrets);
+    if status == 404 {
+        return Err(ClientError::NotFound(format!(
+            "{label} returned 404: {message}"
+        )));
+    }
+    Err(ClientError::Status { status, message })
+}
+
 async fn read_limited(
     mut response: reqwest::Response,
     limit: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, ClientError> {
-    let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(ClientError::from_reqwest)? {
-        let new_len = body.len().saturating_add(chunk.len());
-        if new_len > limit {
-            return Err(ClientError::ResponseTooLarge { limit });
+    let read = async {
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(ClientError::from_reqwest)? {
+            let new_len = body.len().saturating_add(chunk.len());
+            if new_len > limit {
+                return Err(ClientError::ResponseTooLarge { limit });
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
+        Ok(body)
+    };
+    match tokio::time::timeout_at(deadline, read).await {
+        Ok(result) => result,
+        Err(_) => Err(ClientError::Timeout(
+            "http response body read timed out".to_owned(),
+        )),
     }
-    Ok(body)
 }
 
 /// 错误响应体摘要：先把进入脱敏的 body 限定在 UTF-8 安全的有界窗口（最多前

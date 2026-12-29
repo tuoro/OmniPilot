@@ -1,0 +1,30 @@
+[package]
+name = "omni-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+omni-clients = { path = "../omni-clients" }
+omni-core = { path = "../omni-core" }
+omni-engine = { path = "../omni-engine" }
+omni-music = { path = "../omni-music" }
+omni-storage = { path = "../omni-storage" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

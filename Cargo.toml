@@ -6,6 +6,9 @@ members = [
     "crates/omni-storage",
     "crates/omni-clients",
     "crates/omni-engine",
+    "crates/omni-music",
+    "crates/omni-agent",
+    "crates/omni-plugin",
     "crates/omni-server",
 ]
 
@@ -24,6 +27,7 @@ chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 getrandom = "0.3"
 hkdf = "0.12"
 hmac = "0.12"
+lofty = { version = "0.24", default-features = false }
 mimalloc = "0.1"
 moka = { version = "0.12", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }

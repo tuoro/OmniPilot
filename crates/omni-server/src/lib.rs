@@ -236,6 +236,60 @@ pub fn build_app(state: AppState) -> Router {
             &path("/subscriptions/{id}/check"),
             post(api::subscription::check_subscription),
         )
+        // 音乐库（登录用户搜索/发行版；超管扫描/标签/整理）
+        .route(&path("/music/search"), get(api::music::search_music))
+        .route(
+            &path("/music/releases/{mbid}"),
+            get(api::music::get_release),
+        )
+        .route(&path("/music/scan"), post(api::music::scan_music))
+        .route(&path("/music/tag"), post(api::music::tag_music))
+        .route(&path("/music/organize"), post(api::music::organize_music))
+        // 纯原生 MCP Server 与管理端点
+        .route(&path("/mcp"), post(api::mcp::mcp_endpoint))
+        .route(
+            &path("/mcp/keys"),
+            get(api::mcp::list_mcp_keys).post(api::mcp::create_mcp_key),
+        )
+        .route(&path("/mcp/keys/{id}"), delete(api::mcp::delete_mcp_key))
+        .route(&path("/mcp/audit"), get(api::mcp::list_mcp_audit))
+        // 内置模块（超管）
+        .route(&path("/modules"), get(api::modules::list_modules))
+        .route(
+            &path("/modules/{id}"),
+            get(api::modules::get_module).patch(api::modules::patch_module),
+        )
+        .route(&path("/modules/{id}/run"), post(api::modules::run_module))
+        // 通知渠道（超管）
+        .route(
+            &path("/notifications"),
+            get(api::notification::list_notifications).post(api::notification::create_notification),
+        )
+        .route(
+            &path("/notifications/{id}"),
+            get(api::notification::get_notification)
+                .patch(api::notification::patch_notification)
+                .delete(api::notification::delete_notification),
+        )
+        .route(
+            &path("/notifications/{id}/test"),
+            post(api::notification::test_notification),
+        )
+        // 外部 Webhook（超管）
+        .route(
+            &path("/webhooks"),
+            get(api::webhook::list_webhooks).post(api::webhook::create_webhook),
+        )
+        .route(
+            &path("/webhooks/{id}"),
+            get(api::webhook::get_webhook)
+                .patch(api::webhook::patch_webhook)
+                .delete(api::webhook::delete_webhook),
+        )
+        .route(
+            &path("/webhooks/{id}/test"),
+            post(api::webhook::test_webhook),
+        )
         .fallback(error::route_not_found)
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(middleware::from_fn_with_state(
@@ -263,6 +317,7 @@ pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
     .with_graceful_shutdown(shutdown_signal())
     .await;
     state.subscription_scheduler.shutdown().await;
+    state.module_runtime.shutdown().await;
     state.watcher.shutdown().await;
     state.db.close().await;
     result.map_err(ServerError::from)

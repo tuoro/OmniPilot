@@ -1,0 +1,297 @@
+//! MCP 强类型 Scope 与工具清单（最小暴露）。
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// MCP API Key 的强类型权限 Scope。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McpScope {
+    /// 媒体识别与媒体元数据搜索。
+    #[serde(rename = "media:read")]
+    MediaRead,
+    /// 种子/站点搜索。
+    #[serde(rename = "search:read")]
+    SearchRead,
+    /// 下载任务读取。
+    #[serde(rename = "downloads:read")]
+    DownloadsRead,
+    /// 下载任务提交。
+    #[serde(rename = "downloads:write")]
+    DownloadsWrite,
+    /// 订阅读取。
+    #[serde(rename = "subscriptions:read")]
+    SubscriptionsRead,
+    /// 订阅创建/修改。
+    #[serde(rename = "subscriptions:write")]
+    SubscriptionsWrite,
+    /// 文件转移记录读取（需超管）。
+    #[serde(rename = "transfers:read")]
+    TransfersRead,
+    /// 音乐刮削读取。
+    #[serde(rename = "music:read")]
+    MusicRead,
+    /// 音乐标签/整理写入。
+    #[serde(rename = "music:write")]
+    MusicWrite,
+}
+
+impl McpScope {
+    /// 全部 Scope。
+    pub const ALL: [Self; 9] = [
+        Self::MediaRead,
+        Self::SearchRead,
+        Self::DownloadsRead,
+        Self::DownloadsWrite,
+        Self::SubscriptionsRead,
+        Self::SubscriptionsWrite,
+        Self::TransfersRead,
+        Self::MusicRead,
+        Self::MusicWrite,
+    ];
+
+    /// 默认只读 Scope 集合（创建 Key 未显式指定 scopes 时使用）。
+    pub const DEFAULT_READ_ONLY: [Self; 6] = [
+        Self::MediaRead,
+        Self::SearchRead,
+        Self::DownloadsRead,
+        Self::SubscriptionsRead,
+        Self::TransfersRead,
+        Self::MusicRead,
+    ];
+
+    /// 稳定字符串表示。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MediaRead => "media:read",
+            Self::SearchRead => "search:read",
+            Self::DownloadsRead => "downloads:read",
+            Self::DownloadsWrite => "downloads:write",
+            Self::SubscriptionsRead => "subscriptions:read",
+            Self::SubscriptionsWrite => "subscriptions:write",
+            Self::TransfersRead => "transfers:read",
+            Self::MusicRead => "music:read",
+            Self::MusicWrite => "music:write",
+        }
+    }
+}
+
+impl fmt::Display for McpScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for McpScope {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|scope| scope.as_str() == value)
+            .ok_or_else(|| format!("unknown mcp scope: {value}"))
+    }
+}
+
+/// 单个 MCP 工具描述。
+#[derive(Debug, Clone, Copy)]
+pub struct ToolSpec {
+    /// 工具名。
+    pub name: &'static str,
+    /// 人类可读说明。
+    pub description: &'static str,
+    /// 所需 Scope。
+    pub scope: McpScope,
+    /// 是否仅超级管理员可用。
+    pub superuser_only: bool,
+}
+
+/// 内置工具清单（9 个）。
+pub const TOOL_SPECS: [ToolSpec; 9] = [
+    ToolSpec {
+        name: "recognize_media",
+        description: "识别标题或文件路径并返回归一化媒体元数据。",
+        scope: McpScope::MediaRead,
+        superuser_only: false,
+    },
+    ToolSpec {
+        name: "search_media",
+        description: "按标题搜索电影/剧集元数据，或按 source + id 查询详情。",
+        scope: McpScope::MediaRead,
+        superuser_only: false,
+    },
+    ToolSpec {
+        name: "search_torrents",
+        description: "搜索站点种子资源（支持关键词或媒体精确搜索）。",
+        scope: McpScope::SearchRead,
+        superuser_only: false,
+    },
+    ToolSpec {
+        name: "list_downloads",
+        description: "列出当前用户可见的下载任务与实时进度。",
+        scope: McpScope::DownloadsRead,
+        superuser_only: false,
+    },
+    ToolSpec {
+        name: "submit_download",
+        description: "提交磁力链/.torrent 链接或已缓存种子到下载器。",
+        scope: McpScope::DownloadsWrite,
+        superuser_only: false,
+    },
+    ToolSpec {
+        name: "list_subscriptions",
+        description: "列出当前用户可见的订阅。",
+        scope: McpScope::SubscriptionsRead,
+        superuser_only: false,
+    },
+    ToolSpec {
+        name: "create_subscription",
+        description: "为当前用户创建电影/剧集订阅。",
+        scope: McpScope::SubscriptionsWrite,
+        superuser_only: false,
+    },
+    ToolSpec {
+        name: "list_transfers",
+        description: "列出文件转移记录（仅超级管理员）。",
+        scope: McpScope::TransfersRead,
+        superuser_only: true,
+    },
+    ToolSpec {
+        name: "search_music",
+        description: "通过 MusicBrainz 搜索音乐录音/发行版/艺术家。",
+        scope: McpScope::MusicRead,
+        superuser_only: false,
+    },
+];
+
+/// 按名称查找工具。
+#[must_use]
+pub fn find_tool(name: &str) -> Option<&'static ToolSpec> {
+    TOOL_SPECS.iter().find(|tool| tool.name == name)
+}
+
+/// 返回工具对应的 JSON Schema。
+#[must_use]
+pub fn tool_input_schema(name: &str) -> Value {
+    match name {
+        "recognize_media" => json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "待识别标题"},
+                "subtitle": {"type": "string", "description": "副标题/集数信息"},
+                "path": {"type": "string", "description": "待识别的媒体文件路径"}
+            },
+            "additionalProperties": false
+        }),
+        "search_media" => json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "媒体标题"},
+                "media_type": {"type": "string", "enum": ["movie", "tv", "music", "collection", "unknown"]},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+                "media_source": {"type": "string", "description": "详情查询数据源（tmdb/douban）"},
+                "media_id": {"type": "string", "description": "详情查询原生 ID"}
+            },
+            "additionalProperties": false
+        }),
+        "search_torrents" => json!({
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "关键词搜索"},
+                "media_source": {"type": "string", "description": "媒体精确搜索数据源"},
+                "media_id": {"type": "string", "description": "媒体精确搜索原生 ID"},
+                "media_type": {"type": "string", "enum": ["movie", "tv", "music", "collection", "unknown"]},
+                "season": {"type": "integer", "minimum": 0},
+                "site_ids": {"type": "array", "items": {"type": "integer"}},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+            },
+            "additionalProperties": false
+        }),
+        "list_downloads" => json!({
+            "type": "object",
+            "properties": {
+                "downloader_id": {"type": "integer"},
+                "status": {"type": "string", "enum": ["queued", "downloading", "paused", "seeding", "completed", "failed", "deleted"]},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+            },
+            "additionalProperties": false
+        }),
+        "submit_download" => json!({
+            "type": "object",
+            "properties": {
+                "enclosure": {"type": "string", "description": "磁力链或 HTTP(S) .torrent 链接"},
+                "torrent_cache_hash": {"type": "string", "description": "已缓存种子摘要键"},
+                "site_id": {"type": "integer"},
+                "downloader_id": {"type": "integer"},
+                "media_type": {"type": "string", "enum": ["movie", "tv", "music", "collection", "unknown"]},
+                "media_source": {"type": "string"},
+                "media_id": {"type": "string"},
+                "season": {"type": "integer"},
+                "episodes": {"type": "string"},
+                "title": {"type": "string"},
+                "save_path": {"type": "string"},
+                "category": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "paused": {"type": "boolean", "default": false}
+            },
+            "additionalProperties": false
+        }),
+        "list_subscriptions" => json!({
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["active", "paused", "completed"]},
+                "media_type": {"type": "string", "enum": ["movie", "tv"]},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+            },
+            "additionalProperties": false
+        }),
+        "create_subscription" => json!({
+            "type": "object",
+            "required": ["title", "media_type", "media_source", "media_id"],
+            "properties": {
+                "title": {"type": "string"},
+                "media_type": {"type": "string", "enum": ["movie", "tv"]},
+                "media_source": {"type": "string"},
+                "media_id": {"type": "string"},
+                "year": {"type": "integer"},
+                "season": {"type": "integer"},
+                "total_episodes": {"type": "integer"},
+                "quality_filter": {"type": "string"},
+                "resolution_filter": {"type": "string"},
+                "site_ids": {"type": "array", "items": {"type": "integer"}},
+                "downloader_id": {"type": "integer"},
+                "save_path": {"type": "string"},
+                "check_interval_secs": {"type": "integer", "minimum": 300, "maximum": 604800}
+            },
+            "additionalProperties": false
+        }),
+        "list_transfers" => json!({
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["pending", "completed", "skipped", "failed", "rolled_back"]},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+            },
+            "additionalProperties": false
+        }),
+        "search_music" => json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "description": "音乐搜索关键词"},
+                "kind": {"type": "string", "enum": ["recording", "release", "artist"], "default": "recording"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+            },
+            "additionalProperties": false
+        }),
+        _ => json!({"type": "object"}),
+    }
+}

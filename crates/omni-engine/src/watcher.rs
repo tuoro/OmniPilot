@@ -88,6 +88,7 @@ struct WatchedDir {
 }
 
 type PendingState = Arc<Mutex<HashMap<PathBuf, PendingFile>>>;
+type RecentState = Arc<Mutex<HashMap<PathBuf, (Instant, u64)>>>;
 
 /// watcher 默认停机/重载等待上限（5 秒）。
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -150,6 +151,7 @@ struct WatcherInner {
     reload_lock: AsyncMutex<()>,
     generation: Mutex<Option<Generation>>,
     shutdown: CancellationToken,
+    recent: RecentState,
 }
 
 /// 目录监控句柄（`Clone` 共享同一后台状态）。
@@ -201,6 +203,7 @@ impl DirectoryWatcher {
                 reload_lock: AsyncMutex::new(()),
                 generation: Mutex::new(None),
                 shutdown: CancellationToken::new(),
+                recent: Arc::new(Mutex::new(HashMap::new())),
             }),
         }
     }
@@ -317,25 +320,48 @@ impl DirectoryWatcher {
         }
         let now = Instant::now();
         let debounce = self.inner.debounce;
-        let pending: PendingState = Arc::new(Mutex::new({
+        let recent = Arc::clone(&self.inner.recent);
+        let drained: Vec<(PathBuf, PendingFile)> = {
             let mut map = previous_pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            map.drain()
-                .filter(|(path, entry)| {
-                    now.duration_since(entry.first_seen) <= MAX_PENDING_AGE
-                        && active.iter().any(|dir| {
-                            dir.id == entry.watch_dir_id
-                                && path.starts_with(&dir.root)
-                                && !path.starts_with(&dir.target_root)
-                        })
-                })
-                .map(|(path, mut entry)| {
-                    entry.deadline = now + debounce;
-                    (path, entry)
-                })
-                .collect::<HashMap<_, _>>()
-        }));
+            map.drain().collect()
+        };
+        let mut migrated = HashMap::new();
+        for (path, mut entry) in drained {
+            if now.duration_since(entry.first_seen) > MAX_PENDING_AGE {
+                continue;
+            }
+            let still_active = active.iter().any(|dir| {
+                dir.id == entry.watch_dir_id
+                    && path.starts_with(&dir.root)
+                    && !path.starts_with(&dir.target_root)
+            });
+            if !still_active {
+                continue;
+            }
+            // 重载时共享 recent 已跨 generation 保留：过滤旧 generation 已派发
+            // （或 worker 已完成并刷新）的同路径同大小 pending，避免新 generation
+            // 重复派发产生多余 Skipped 记录。未开始执行的回流任务不受此过滤影响。
+            if !entry.requeued {
+                let size = match entry.size {
+                    Some(size) => Some(size),
+                    None => tokio::fs::metadata(&path)
+                        .await
+                        .ok()
+                        .filter(|meta| meta.is_file())
+                        .map(|meta| meta.len()),
+                };
+                if let Some(size) = size {
+                    if recent_matches(&recent, &path, size, now) {
+                        continue;
+                    }
+                }
+            }
+            entry.deadline = now + debounce;
+            migrated.insert(path, entry);
+        }
+        let pending: PendingState = Arc::new(Mutex::new(migrated));
         let token = CancellationToken::new();
         let (job_tx, job_rx) = mpsc::channel::<TransferJob>(MAX_TRANSFER_QUEUE);
         let job_rx = Arc::new(AsyncMutex::new(job_rx));
@@ -345,6 +371,7 @@ impl DirectoryWatcher {
             let transfer = self.inner.transfer.clone();
             let worker_token = token.clone();
             let worker_pending = Arc::clone(&pending);
+            let worker_recent = Arc::clone(&recent);
             workers.push(tokio::spawn(async move {
                 loop {
                     let job = {
@@ -373,6 +400,9 @@ impl DirectoryWatcher {
                     // 写完 NFO/封面并更新记录为 Completed；仅由 shutdown_timeout
                     // 的外层超时 abort 兜底。
                     let result = transfer.transfer_file(job.watch_dir_id, &path, None).await;
+                    // 完成后再刷新共享 recent：10 秒去重窗口从完成时刻起算，
+                    // 覆盖慢封面等长耗时转移期间到达的重复事件。
+                    record_recent(&worker_recent, job.path.clone(), job.size, Instant::now());
                     if let Err(error) = result {
                         tracing::debug!("watched transfer skipped: {error}");
                     }
@@ -388,8 +418,8 @@ impl DirectoryWatcher {
         let dispatcher_dirs = active.clone();
         let dispatcher_pending = Arc::clone(&pending);
         let dispatcher_job_tx = job_tx.clone();
+        let dispatcher_recent = Arc::clone(&recent);
         let dispatcher = tokio::spawn(async move {
-            let mut recent: HashMap<PathBuf, (Instant, u64)> = HashMap::new();
             loop {
                 let sleep_for = {
                     let map = dispatcher_pending
@@ -419,7 +449,7 @@ impl DirectoryWatcher {
                     _ = tokio::time::sleep(sleep_for) => {
                         process_due(
                             &dispatcher_pending,
-                            &mut recent,
+                            &dispatcher_recent,
                             &dispatcher_job_tx,
                             &dispatcher_token,
                             Instant::now(),
@@ -462,6 +492,11 @@ impl DirectoryWatcher {
         if let Some(generation) = generation {
             generation.shutdown(self.inner.shutdown_timeout).await;
         }
+        self.inner
+            .recent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// 是否已进入停机状态。
@@ -573,6 +608,7 @@ impl Drop for WatcherInner {
 struct TransferJob {
     watch_dir_id: i64,
     path: PathBuf,
+    size: u64,
 }
 
 struct PendingFile {
@@ -580,6 +616,9 @@ struct PendingFile {
     deadline: Instant,
     size: Option<u64>,
     first_seen: Instant,
+    /// 由取消的 worker 从未开始执行的队列任务回流而来，重载迁移时不得被
+    /// recent 去重误过滤，否则未开始的任务会丢失。
+    requeued: bool,
 }
 
 fn resolve_watched_paths(source: &str, target: &str) -> Option<(PathBuf, PathBuf)> {
@@ -619,6 +658,7 @@ fn requeue_job(pending: &PendingState, job: &TransferJob, deadline: Instant) {
         deadline,
         size: None,
         first_seen: Instant::now(),
+        requeued: true,
     });
 }
 
@@ -663,6 +703,7 @@ fn handle_raw_event(
             deadline: now + debounce,
             size: None,
             first_seen: now,
+            requeued: false,
         },
     );
 }
@@ -687,14 +728,14 @@ fn match_dir<'a>(dirs: &'a [WatchedDir], path: &Path) -> Option<&'a WatchedDir> 
 
 async fn process_due(
     pending: &PendingState,
-    recent: &mut HashMap<PathBuf, (Instant, u64)>,
+    recent: &RecentState,
     job_tx: &mpsc::Sender<TransferJob>,
     token: &CancellationToken,
     now: Instant,
     debounce: Duration,
 ) {
-    // 过期去重表项先清理，保证表有界。
-    recent.retain(|_, (seen_at, _)| now.duration_since(*seen_at) < RECENT_DEDUPE_WINDOW);
+    // 过期去重表项先清理，保证表有界（跨 generation 共享，仅 shutdown 清空）。
+    prune_recent(recent, now);
     let due: Vec<(PathBuf, PendingFile)> = {
         let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
         let keys: Vec<PathBuf> = map
@@ -740,9 +781,7 @@ async fn process_due(
             Some(previous) if previous == size => {
                 // 同一路径在去重窗口内以相同大小再次稳定：视为重复事件（如元数据修改通知），
                 // 不重复生成转移记录。
-                if recent.get(&path).is_some_and(|(seen_at, seen_size)| {
-                    *seen_size == size && now.duration_since(*seen_at) < RECENT_DEDUPE_WINDOW
-                }) {
+                if !entry.requeued && recent_matches(recent, &path, size, now) {
                     continue;
                 }
                 if token.is_cancelled() {
@@ -753,21 +792,11 @@ async fn process_due(
                     .try_send(TransferJob {
                         watch_dir_id: entry.watch_dir_id,
                         path: path.clone(),
+                        size,
                     })
                     .is_ok()
                 {
-                    let oldest = (recent.len() >= MAX_RECENT_PATHS)
-                        .then(|| {
-                            recent
-                                .iter()
-                                .min_by_key(|(_, (seen_at, _))| *seen_at)
-                                .map(|(key, _)| key.clone())
-                        })
-                        .flatten();
-                    if let Some(oldest) = oldest {
-                        recent.remove(&oldest);
-                    }
-                    recent.insert(path, (now, size));
+                    record_recent(recent, path, size, now);
                 } else {
                     // 任务队列满：保留下次再试，不静默丢失。
                     entry.deadline = now + debounce;
@@ -788,6 +817,33 @@ fn requeue_pending_entry(pending: &PendingState, path: PathBuf, entry: PendingFi
     if map.len() < MAX_PENDING_PATHS {
         map.insert(path, entry);
     }
+}
+
+fn prune_recent(recent: &RecentState, now: Instant) {
+    let mut map = recent.lock().unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, (seen_at, _)| now.saturating_duration_since(*seen_at) < RECENT_DEDUPE_WINDOW);
+}
+
+fn recent_matches(recent: &RecentState, path: &Path, size: u64, now: Instant) -> bool {
+    let map = recent.lock().unwrap_or_else(PoisonError::into_inner);
+    map.get(path).is_some_and(|(seen_at, seen_size)| {
+        *seen_size == size && now.saturating_duration_since(*seen_at) < RECENT_DEDUPE_WINDOW
+    })
+}
+
+fn record_recent(recent: &RecentState, path: PathBuf, size: u64, now: Instant) {
+    let mut map = recent.lock().unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, (seen_at, _)| now.saturating_duration_since(*seen_at) < RECENT_DEDUPE_WINDOW);
+    if !map.contains_key(&path) && map.len() >= MAX_RECENT_PATHS {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (seen_at, _))| *seen_at)
+            .map(|(key, _)| key.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(path, (now, size));
 }
 
 async fn collect_media_files(root: &Path) -> (Vec<PathBuf>, bool) {

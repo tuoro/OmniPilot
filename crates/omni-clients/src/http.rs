@@ -679,6 +679,7 @@ impl HttpClient {
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .gzip(true)
             .brotli(true);
         if let Some(host) = host {

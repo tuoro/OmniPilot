@@ -1460,14 +1460,12 @@ async fn watcher_reload_waits_for_inflight_artwork_and_completes_record() {
             false,
         )
         .await;
-    let watcher = harness.watcher_with_shutdown_timeout(50, 2_000);
+    let watcher = harness.watcher_with_shutdown_timeout(40, 2_000);
     watcher.start().await.expect("watcher starts");
     assert!(watcher.is_running(), "active watch must start a generation");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    write_file(
-        &src.join("Slow Poster Movie (2020).mkv"),
-        b"slow poster movie bytes",
-    );
+    let source_path = src.join("Slow Poster Movie (2020).mkv");
+    write_file(&source_path, b"slow poster movie bytes");
     let deadline = Instant::now() + Duration::from_secs(5);
     while poster_hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1476,6 +1474,11 @@ async fn watcher_reload_waits_for_inflight_artwork_and_completes_record() {
         poster_hits.load(Ordering::SeqCst) >= 1,
         "transfer did not reach slow artwork download"
     );
+    // 慢封面持续远超 debounce（40ms）后，再写入同路径同大小文件模拟重复 FSEvent；
+    // 该 pending 随 reload 迁移到新 generation，必须被共享 recent 过滤而不再派发。
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    write_file(&source_path, b"slow poster movie bytes");
+    tokio::time::sleep(Duration::from_millis(15)).await;
     let reload_watcher = watcher.clone();
     let reload = tokio::spawn(async move { reload_watcher.reload().await });
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1489,12 +1492,18 @@ async fn watcher_reload_waits_for_inflight_artwork_and_completes_record() {
         .expect("reload finishes after in-flight transfer")
         .expect("reload task joins")
         .expect("reload succeeds");
+    // 留出超过一个 debounce 的观察窗口：若迁移的重复事件未被过滤，新 generation
+    // 会在此窗口内派发并产生第二条 Skipped 记录。
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let (records, total) = harness
         .records
         .list_page(None, None, 1, 50)
         .await
         .expect("records");
-    assert_eq!(total, 1, "reload must not duplicate records: {records:?}");
+    assert_eq!(
+        total, 1,
+        "reload must not duplicate Completed/Skipped records: {records:?}"
+    );
     assert_eq!(
         records[0].status,
         TransferStatus::Completed,

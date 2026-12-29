@@ -1382,125 +1382,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mp-agent"
-version = "0.1.0"
-
-[[package]]
-name = "mp-clients"
-version = "0.1.0"
-dependencies = [
- "aes",
- "base64 0.22.1",
- "cbc",
- "html5ever",
- "md-5",
- "moka",
- "mp-meta",
- "mp-storage",
- "quick-xml",
- "reqwest",
- "scraper",
- "serde",
- "serde_json",
- "sqlx",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "mp-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "getrandom 0.3.4",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "mp-engine"
-version = "0.1.0"
-dependencies = [
- "axum",
- "futures-util",
- "mp-clients",
- "mp-meta",
- "mp-storage",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "mp-meta"
-version = "0.1.0"
-dependencies = [
- "aho-corasick",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "mp-music"
-version = "0.1.0"
-
-[[package]]
-name = "mp-plugin"
-version = "0.1.0"
-
-[[package]]
-name = "mp-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "futures-util",
- "hmac",
- "mimalloc",
- "mp-clients",
- "mp-core",
- "mp-engine",
- "mp-meta",
- "mp-storage",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "mp-storage"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "base64 0.22.1",
- "chacha20poly1305",
- "getrandom 0.3.4",
- "hkdf",
- "moka",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "thiserror",
- "tokio",
- "zeroize",
-]
-
-[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1549,6 +1430,117 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
  "libm",
+]
+
+[[package]]
+name = "omni-clients"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "cbc",
+ "html5ever",
+ "md-5",
+ "moka",
+ "omni-core",
+ "omni-meta",
+ "omni-storage",
+ "quick-xml",
+ "reqwest",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "omni-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "omni-engine"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "omni-clients",
+ "omni-core",
+ "omni-meta",
+ "omni-storage",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "omni-meta"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "omni-core",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "omni-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "hmac",
+ "mimalloc",
+ "omni-clients",
+ "omni-core",
+ "omni-engine",
+ "omni-meta",
+ "omni-storage",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "omni-storage"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "getrandom 0.3.4",
+ "hkdf",
+ "moka",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

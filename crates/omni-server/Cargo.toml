@@ -1,0 +1,42 @@
+[package]
+name = "omni-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "omni_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omnipilot"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true, features = ["form", "http1", "json", "query", "tokio"] }
+base64.workspace = true
+futures-util = "0.3"
+hmac.workspace = true
+mimalloc.workspace = true
+omni-clients = { path = "../omni-clients" }
+omni-core = { path = "../omni-core" }
+omni-engine = { path = "../omni-engine" }
+omni-meta = { path = "../omni-meta" }
+omni-storage = { path = "../omni-storage" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tower = { version = "0.5", features = ["util"] }
+sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

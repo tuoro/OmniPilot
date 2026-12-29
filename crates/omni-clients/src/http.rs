@@ -1,0 +1,728 @@
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::Client;
+use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
+use url::Url;
+
+use crate::error::ClientError;
+use crate::redact::{redact_exact_secrets, redact_secrets_in_text};
+use crate::site_control::{SiteControlRegistry, SiteControlState, SiteRateLimits};
+use crate::url_safety::same_origin_or_standard_upgrade;
+
+/// 单个响应体允许的最大字节数（4 MiB）。
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// 默认全局并发上限。
+pub const DEFAULT_GLOBAL_CONCURRENCY: usize = 16;
+/// 默认单数据源并发上限。
+pub const DEFAULT_PER_SOURCE_CONCURRENCY: usize = 8;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ERROR_MESSAGE_CHARS: usize = 256;
+const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 8;
+const MAX_REDIRECTS: usize = 5;
+
+/// 已知的媒体数据源（用于固定大小的并发信号量映射，禁止任意字符串增长）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderKind {
+    /// TMDB。
+    Tmdb,
+    /// 豆瓣。
+    Douban,
+    /// 站点（站点 GET 请求共用同一并发信号量）。
+    Site,
+}
+
+impl ProviderKind {
+    /// 日志/错误信息中使用的固定名称。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tmdb => "tmdb",
+            Self::Douban => "douban",
+            Self::Site => "site",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Tmdb => 0,
+            Self::Douban => 1,
+            Self::Site => 2,
+        }
+    }
+}
+
+/// 校验 `base_url`：必须是绝对 `http`/`https` URL，带主机名，且不含 userinfo、
+/// query 或 fragment。失败时返回 [`ClientError::Config`]，错误信息不回显原始 URL。
+pub fn validate_base_url(raw: &str) -> Result<(), ClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::Config("base_url must not be empty".to_owned()));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|error| ClientError::Config(format!("invalid base_url: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ClientError::Config(
+            "base_url scheme must be http or https".to_owned(),
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(ClientError::Config(
+            "base_url must include a host".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ClientError::Config(
+            "base_url must not contain userinfo".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() {
+        return Err(ClientError::Config(
+            "base_url must not contain a query string".to_owned(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(ClientError::Config(
+            "base_url must not contain a fragment".to_owned(),
+        ));
+    }
+    // Url 会把 `http://@host` 这类空 userinfo 规范化掉，这里直接检查 authority。
+    let authority = trimmed
+        .split_once("://")
+        .map_or("", |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return Err(ClientError::Config(
+            "base_url must not contain userinfo".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// 重定向目标是否允许：严格同源（scheme/host/port 一致），唯一例外是
+/// `http:80 → https:443` 标准升级；同 host 不同端口、HTTPS → HTTP 降级一律拒绝。
+/// 判定委托给 [`same_origin_or_standard_upgrade`]。
+pub(crate) fn redirect_allowed(previous: &Url, next: &Url) -> bool {
+    same_origin_or_standard_upgrade(previous, next)
+}
+
+/// 共享的 HTTP 传输层。
+///
+/// 内部复用同一个 `reqwest::Client`（rustls、gzip、brotli、连接池、连接/请求
+/// 超时、严格同源的重定向（仅允许 `http:80 → https:443` 标准升级）），并在每次
+/// 网络请求外层同时受按数据源信号量与全局信号量约束（先取按数据源许可，再取
+/// 全局许可，避免一个数据源
+/// 占满全局许可后阻塞其它数据源）。响应体以流式分块读取：`Content-Length`
+/// 超限立即拒绝，累计超过 [`MAX_RESPONSE_BYTES`] 时中止并返回
+/// [`ClientError::ResponseTooLarge`]，不会无界缓冲。
+#[derive(Clone)]
+pub struct HttpClient {
+    inner: Arc<HttpClientInner>,
+}
+
+struct HttpClientInner {
+    client: Client,
+    global: Arc<Semaphore>,
+    per_source: [Arc<Semaphore>; 3],
+    controls: Arc<SiteControlRegistry>,
+    max_response_bytes: usize,
+}
+
+/// 一次请求持有的许可；字段按声明顺序析构（先还全局、再还按数据源）。
+struct HttpPermits {
+    _global: OwnedSemaphorePermit,
+    _source: Option<OwnedSemaphorePermit>,
+}
+
+/// 一次站点请求持有的许可；字段按声明顺序析构（全局 → 站点数据源 → 单站点）。
+struct SitePermits {
+    _global: OwnedSemaphorePermit,
+    _source: OwnedSemaphorePermit,
+    _site: OwnedSemaphorePermit,
+}
+
+/// 站点 GET 请求参数。
+///
+/// 凭据字段既用于组装请求头，也会与 `secrets` 一起用于错误信息精确脱敏。
+#[derive(Clone)]
+pub struct SiteHttpRequest<'a> {
+    /// 站点 ID（熔断器、限流器与信号量按它隔离）。
+    pub site_id: i64,
+    /// 已校验的绝对 `http`/`https` 地址。
+    pub url: &'a Url,
+    /// 站点 Cookie 请求头。
+    pub cookie: Option<&'a str>,
+    /// 站点 User-Agent。
+    pub user_agent: Option<&'a str>,
+    /// 站点 API Key（`X-API-Key` 请求头）。
+    pub apikey: Option<&'a str>,
+    /// 站点 Token（`Authorization: Bearer <token>` 请求头）。
+    pub token: Option<&'a str>,
+    /// 额外请求头。
+    pub extra_headers: &'a [(&'a str, &'a str)],
+    /// 本次请求的总超时预算（包含限流等待与信号量等待）。
+    pub timeout: Duration,
+    /// 站点流控配置。
+    pub limits: SiteRateLimits,
+    /// 额外需要脱敏的凭据（例如 RSS 地址中的 token）。
+    pub secrets: &'a [&'a str],
+}
+
+impl fmt::Debug for SiteHttpRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // URL 查询串可能携带 RSS passkey，额外请求头也可能携带凭据，Debug 一律不输出原文。
+        let redacted_presence = |value: Option<&str>| value.map(|_| "[REDACTED]");
+        let header_keys: Vec<&str> = self.extra_headers.iter().map(|(key, _)| *key).collect();
+        let secret_count = self.secrets.len();
+        f.debug_struct("SiteHttpRequest")
+            .field("site_id", &self.site_id)
+            .field("url", &"[REDACTED]")
+            .field("cookie", &redacted_presence(self.cookie))
+            .field("user_agent", &redacted_presence(self.user_agent))
+            .field("apikey", &redacted_presence(self.apikey))
+            .field("token", &redacted_presence(self.token))
+            .field("extra_header_keys", &header_keys)
+            .field("timeout", &self.timeout)
+            .field("limits", &self.limits)
+            .field("secret_count", &secret_count)
+            .finish()
+    }
+}
+
+/// 站点 GET 的成功响应（仅 2xx 会返回）。
+#[derive(Clone)]
+pub struct SiteHttpResponse {
+    /// HTTP 状态码。
+    pub status: u16,
+    /// 跟随重定向后的最终 URL。
+    pub final_url: Url,
+    /// 响应 `Content-Type` 头。
+    pub content_type: Option<String>,
+    /// 响应体（受 4 MiB 流式上限约束）。
+    pub body: Vec<u8>,
+}
+
+impl fmt::Debug for SiteHttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 最终 URL 的查询串可能携带 RSS passkey，响应体也可能回显登录凭据。
+        f.debug_struct("SiteHttpResponse")
+            .field("status", &self.status)
+            .field("final_url", &"[REDACTED]")
+            .field("content_type", &self.content_type)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl HttpClient {
+    /// 创建共享传输层；并发上限至少按 1 生效。
+    pub fn new(
+        global_concurrency: usize,
+        per_source_concurrency: usize,
+    ) -> Result<Self, ClientError> {
+        let client = Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS_PER_HOST)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    return attempt.error("too many redirects");
+                }
+                let allowed = attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| redirect_allowed(previous, attempt.url()));
+                if allowed {
+                    attempt.follow()
+                } else {
+                    attempt.error("redirect to a different host or a https downgrade is blocked")
+                }
+            }))
+            .gzip(true)
+            .brotli(true)
+            .build()
+            .map_err(ClientError::from_reqwest)?;
+        let per_source_limit = per_source_concurrency.max(1);
+        Ok(Self {
+            inner: Arc::new(HttpClientInner {
+                client,
+                global: Arc::new(Semaphore::new(global_concurrency.max(1))),
+                per_source: [
+                    Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
+                ],
+                controls: Arc::new(SiteControlRegistry::new()),
+                max_response_bytes: MAX_RESPONSE_BYTES,
+            }),
+        })
+    }
+
+    /// GET 请求并返回 JSON（响应体大小受 4 MiB 上限约束）。
+    pub async fn get_json(
+        &self,
+        provider: ProviderKind,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Value, ClientError> {
+        let bytes = self.get_bytes(provider, url, headers, timeout).await?;
+        serde_json::from_slice(&bytes).map_err(|error| {
+            ClientError::InvalidResponse(format!(
+                "{} returned invalid json: {error}",
+                provider.as_str()
+            ))
+        })
+    }
+
+    /// GET 请求并返回原始响应体（响应体大小受 4 MiB 上限约束）。
+    pub async fn get_bytes(
+        &self,
+        provider: ProviderKind,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ClientError> {
+        let permits = self.acquire(provider).await?;
+        self.send_get_bytes(provider.as_str(), permits, url, headers, timeout)
+            .await
+    }
+
+    /// 仅受全局并发信号量约束的 GET（供 CookieCloud 等非数据源调用复用同一传输层）。
+    pub(crate) async fn get_bytes_global(
+        &self,
+        label: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ClientError> {
+        let global_permit = Arc::clone(&self.inner.global)
+            .acquire_owned()
+            .await
+            .map_err(|_| ClientError::Busy("global http semaphore is closed".to_owned()))?;
+        self.send_get_bytes(
+            label,
+            HttpPermits {
+                _global: global_permit,
+                _source: None,
+            },
+            url,
+            headers,
+            timeout,
+        )
+        .await
+    }
+
+    async fn send_get_bytes(
+        &self,
+        provider_label: &str,
+        _permits: HttpPermits,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ClientError> {
+        let mut request = self.inner.client.get(url.clone()).timeout(timeout);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.send().await.map_err(ClientError::from_reqwest)?;
+        let status = response.status();
+        let limit = self.inner.max_response_bytes;
+
+        if status.is_success() {
+            if let Some(length) = response.content_length() {
+                if length > limit as u64 {
+                    return Err(ClientError::ResponseTooLarge { limit });
+                }
+            }
+            read_limited(response, limit).await
+        } else {
+            let body = read_limited(response, limit).await.unwrap_or_default();
+            let message = truncate_for_message(&body, &[]);
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(ClientError::NotFound(format!(
+                    "{provider_label} returned 404: {message}"
+                )));
+            }
+            Err(ClientError::Status {
+                status: status.as_u16(),
+                message,
+            })
+        }
+    }
+
+    /// 站点控制状态注册表（站点被修改/删除后可调用 [`Self::evict_site`] 淘汰）。
+    #[must_use]
+    pub fn controls(&self) -> Arc<SiteControlRegistry> {
+        Arc::clone(&self.inner.controls)
+    }
+
+    /// 淘汰单个站点的熔断/限流/并发状态。
+    pub fn evict_site(&self, site_id: i64) {
+        self.inner.controls.evict(site_id);
+    }
+
+    /// 站点 GET 请求（等价于 `site_get_with(request, Ok)`）。
+    ///
+    /// 顺序：熔断许可 → 站点限流（在 `timeout` 预算内等待）→ 单站点并发（4）→
+    /// 站点数据源并发 → 全局并发 → 发送请求 → 读取响应体。请求带 Cookie /
+    /// User-Agent / `X-API-Key` / `Authorization: Bearer <token>` 与额外请求头，
+    /// 沿用严格同源（仅允许 `http:80 → https:443` 标准升级）的重定向策略与 4 MiB
+    /// 流式响应上限。
+    ///
+    /// 非 2xx 返回 [`ClientError::Status`]（消息截断并脱敏）。所有错误都会用
+    /// `request.secrets` 与凭据类请求头的值做精确脱敏。熔断结算：2xx 与 4xx 记为
+    /// 成功（站点健康）；网络错误、5xx、超时、响应超限与非法响应记为失败；本地
+    /// 限流等待超时（[`ClientError::RateLimited`]）与并发等待超时不改变熔断状态。
+    pub async fn site_get(
+        &self,
+        request: SiteHttpRequest<'_>,
+    ) -> Result<SiteHttpResponse, ClientError> {
+        self.site_get_with(request, Ok).await
+    }
+
+    /// 站点 GET 请求，并在**仍持有**站点/数据源/全局信号量许可时调用 `parse` 解析响应。
+    ///
+    /// 解析发生在许可释放之前，因此 `parse` 的同步工作量同样受站点并发（4）约束。
+    /// `parse` 返回的错误与 HTTP 层错误一样，都会用 `request.secrets` 与凭据类
+    /// 请求头的值做精确脱敏。熔断结算只依据 HTTP 结果：2xx（即使 `parse` 失败）
+    /// 与 4xx 记为成功；网络错误、5xx、超时、响应超限与非法响应记为失败。
+    pub async fn site_get_with<T, F>(
+        &self,
+        request: SiteHttpRequest<'_>,
+        parse: F,
+    ) -> Result<T, ClientError>
+    where
+        F: FnOnce(SiteHttpResponse) -> Result<T, ClientError>,
+    {
+        let state = self
+            .inner
+            .controls
+            .state(request.site_id, request.limits.clone());
+        let Some(permit) = state.breaker.try_acquire() else {
+            return Err(ClientError::CircuitOpen(format!(
+                "site:{}",
+                request.site_id
+            )));
+        };
+        let secrets = collect_site_secrets(&request);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let deadline = Instant::now() + request.timeout;
+        // 外层 Err = HTTP/传输层结果；外层 Ok(Err(..)) = 2xx 但 parse 失败。
+        let outcome = self
+            .site_get_inner(&state, &request, deadline, &secret_refs, parse)
+            .await;
+        match &outcome {
+            Ok(_) => permit.record_success(),
+            Err(error) if error.counts_as_provider_failure() => permit.record_failure(),
+            Err(ClientError::Status { status, .. }) if (400..500).contains(status) => {
+                permit.record_success();
+            }
+            // 本地限流/并发等待失败或 3xx 等边缘响应不结算，直接释放许可。
+            Err(_) => {}
+        }
+        let result = match outcome {
+            Ok(parsed) => parsed,
+            Err(error) => Err(error),
+        };
+        result.map_err(|error| error.redact_secrets(&secret_refs))
+    }
+
+    /// 站点请求核心：限流 → 信号量 → 发送 → 读取响应体 → 在许可仍被持有时调用 `parse`。
+    ///
+    /// 外层 `Err` 表示 HTTP/传输层失败；外层 `Ok(Err(..))` 表示 2xx 但 `parse`
+    /// 失败；外层 `Ok(Ok(..))` 表示完整成功。`secrets` 用于在截断前对错误响应体
+    /// 做精确脱敏。
+    async fn site_get_inner<T, F>(
+        &self,
+        state: &SiteControlState,
+        request: &SiteHttpRequest<'_>,
+        deadline: Instant,
+        secrets: &[&str],
+        parse: F,
+    ) -> Result<Result<T, ClientError>, ClientError>
+    where
+        F: FnOnce(SiteHttpResponse) -> Result<T, ClientError>,
+    {
+        state.limiter.acquire(&request.limits, deadline).await?;
+        let site_permit =
+            acquire_owned_until(&state.semaphore, deadline, "site concurrency").await?;
+        let source_permit = acquire_owned_until(
+            &self.inner.per_source[ProviderKind::Site.index()],
+            deadline,
+            "site provider concurrency",
+        )
+        .await?;
+        let global_permit =
+            acquire_owned_until(&self.inner.global, deadline, "global http concurrency").await?;
+        let _permits = SitePermits {
+            _global: global_permit,
+            _source: source_permit,
+            _site: site_permit,
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "site request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
+        let mut builder = self
+            .inner
+            .client
+            .get(request.url.clone())
+            .timeout(remaining);
+        if let Some(cookie) = request.cookie {
+            builder = builder.header(reqwest::header::COOKIE, cookie);
+        }
+        if let Some(user_agent) = request.user_agent {
+            builder = builder.header(reqwest::header::USER_AGENT, user_agent);
+        }
+        if let Some(apikey) = request.apikey {
+            builder = builder.header("X-API-Key", apikey);
+        }
+        if let Some(token) = request.token {
+            builder = builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        for (name, value) in request.extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = builder.send().await.map_err(ClientError::from_reqwest)?;
+        let status = response.status();
+        let final_url = response.url().clone();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let limit = self.inner.max_response_bytes;
+        if status.is_success() {
+            let body = read_limited(response, limit).await?;
+            let response = SiteHttpResponse {
+                status: status.as_u16(),
+                final_url,
+                content_type,
+                body,
+            };
+            // `_permits` 直到 `parse` 返回后才释放（解析在许可持有期间完成）。
+            Ok(parse(response))
+        } else {
+            let body = read_limited(response, limit).await.unwrap_or_default();
+            Err(ClientError::Status {
+                status: status.as_u16(),
+                message: truncate_for_message(&body, secrets),
+            })
+        }
+    }
+
+    async fn acquire(&self, provider: ProviderKind) -> Result<HttpPermits, ClientError> {
+        // 先拿按数据源许可，再拿全局许可：被 TMDB 占满的全局许可不会被等待
+        // TMDB 源内许可的请求占用，Douban 仍可取得自己的源许可并继续。
+        let source_semaphore = Arc::clone(&self.inner.per_source[provider.index()]);
+        let source_permit = source_semaphore.acquire_owned().await.map_err(|_| {
+            ClientError::Busy(format!(
+                "http semaphore for {} is closed",
+                provider.as_str()
+            ))
+        })?;
+        let global_permit = Arc::clone(&self.inner.global)
+            .acquire_owned()
+            .await
+            .map_err(|_| ClientError::Busy("global http semaphore is closed".to_owned()))?;
+        Ok(HttpPermits {
+            _global: global_permit,
+            _source: Some(source_permit),
+        })
+    }
+}
+
+async fn acquire_owned_until(
+    semaphore: &Arc<Semaphore>,
+    deadline: Instant,
+    what: &str,
+) -> Result<OwnedSemaphorePermit, ClientError> {
+    match tokio::time::timeout_at(deadline, Arc::clone(semaphore).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_closed)) => Err(ClientError::Busy(format!("{what} semaphore is closed"))),
+        Err(_elapsed) => Err(ClientError::Busy(format!(
+            "timed out waiting for {what} semaphore"
+        ))),
+    }
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cookie" | "authorization" | "x-api-key" | "x-auth-token" | "proxy-authorization"
+    )
+}
+
+fn collect_site_secrets(request: &SiteHttpRequest<'_>) -> Vec<String> {
+    let mut secrets: Vec<String> = request
+        .secrets
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect();
+    for value in [request.cookie, request.apikey, request.token]
+        .into_iter()
+        .flatten()
+    {
+        secrets.push(value.to_owned());
+    }
+    if let Some(token) = request.token {
+        secrets.push(format!("Bearer {token}"));
+    }
+    for (name, value) in request.extra_headers {
+        if is_sensitive_header(name) {
+            secrets.push((*value).to_owned());
+        }
+    }
+    secrets
+}
+
+async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ClientError> {
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(ClientError::from_reqwest)? {
+        let new_len = body.len().saturating_add(chunk.len());
+        if new_len > limit {
+            return Err(ClientError::ResponseTooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// 错误响应体摘要：先在**完整原文**上做精确脱敏（配置的凭据）与通用参数脱敏，
+/// 最后才截断到 [`MAX_ERROR_MESSAGE_CHARS`] 个字符。
+///
+/// 顺序很重要：若先截断，跨过 256 字符边界的 cookie/apikey 只会剩下前缀，后续的
+/// 精确脱敏便无法匹配完整 secret，导致凭据前缀残留在错误信息里。
+fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    let exact = redact_exact_secrets(trimmed, secrets);
+    let redacted = redact_secrets_in_text(&exact);
+    let mut message: String = redacted.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
+    if redacted.chars().count() > MAX_ERROR_MESSAGE_CHARS {
+        message.push('…');
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use url::Url;
+
+    use super::{redirect_allowed, validate_base_url};
+
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).expect("test url parses")
+    }
+
+    #[test]
+    fn redirect_allowed_only_same_origin_or_standard_upgrade() {
+        // 同源（同 scheme / host / port）允许。
+        assert!(redirect_allowed(
+            &url("https://api.example.com/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(redirect_allowed(
+            &url("https://api.example.com:443/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(redirect_allowed(
+            &url("http://api.example.com/a"),
+            &url("http://api.example.com/b")
+        ));
+        // 唯一允许的 scheme 变化：http:80 → https:443。
+        assert!(redirect_allowed(
+            &url("http://api.example.com/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(redirect_allowed(
+            &url("http://api.example.com:80/a"),
+            &url("https://api.example.com:443/b")
+        ));
+        // 同 host 不同端口必须拒绝。
+        assert!(!redirect_allowed(
+            &url("https://api.example.com/a"),
+            &url("https://api.example.com:8443/b")
+        ));
+        assert!(!redirect_allowed(
+            &url("http://api.example.com:8080/a"),
+            &url("http://api.example.com/b")
+        ));
+        // 非标准 http 端口不能升级到 https（即便端口相同）。
+        assert!(!redirect_allowed(
+            &url("http://api.example.com:8080/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(!redirect_allowed(
+            &url("http://api.example.com:8080/a"),
+            &url("https://api.example.com:8080/b")
+        ));
+        assert!(!redirect_allowed(
+            &url("http://api.example.com/a"),
+            &url("https://api.example.com:8443/b")
+        ));
+        // HTTPS → HTTP 降级拒绝。
+        assert!(!redirect_allowed(
+            &url("https://api.example.com/a"),
+            &url("http://api.example.com/b")
+        ));
+        // 跨 host 拒绝。
+        assert!(!redirect_allowed(
+            &url("https://api.example.com/a"),
+            &url("https://evil.example.com/b")
+        ));
+        assert!(!redirect_allowed(
+            &url("https://api.example.com/a"),
+            &url("http://evil.example.com/b")
+        ));
+    }
+
+    #[test]
+    fn validate_base_url_accepts_http_and_https_with_paths() {
+        assert!(validate_base_url("https://api.themoviedb.org/3").is_ok());
+        assert!(validate_base_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_base_url("https://example.com/api/v2/").is_ok());
+        assert!(validate_base_url("  https://example.com  ").is_ok());
+    }
+
+    #[test]
+    fn validate_base_url_rejects_dangerous_forms() {
+        for invalid in [
+            "",
+            "api.themoviedb.org/3",
+            "/relative/path",
+            "ftp://example.com/3",
+            "file:///etc/passwd",
+            "http://",
+            "https://user:pw@example.com/3",
+            "https://user@example.com/3",
+            "http://@example.com/3",
+            "https://example.com/3?api_key=SECRET",
+            "https://example.com/3#fragment",
+            "https://example.com/3?",
+            "https://example.com/3#",
+        ] {
+            let result = validate_base_url(invalid);
+            assert!(
+                result.is_err(),
+                "expected base_url to be rejected: {invalid:?}"
+            );
+        }
+    }
+}

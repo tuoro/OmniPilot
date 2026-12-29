@@ -1,0 +1,254 @@
+use std::net::SocketAddr;
+
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{ConnectInfo, State};
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use omni_storage::{InitializationOutcome, NewUser, User};
+use serde::{Deserialize, Serialize};
+
+use crate::api::validation::{EmptyQuery, body_rejection, field_error, validate_password};
+use crate::auth::{
+    PURPOSE_AUTHENTICATION, PURPOSE_RESOURCE, clear_resource_cookie_header, current_timestamp,
+    issue_token, request_is_secure, resource_cookie_header,
+};
+use crate::error::ApiError;
+use crate::state::{
+    AppState, hash_password_bounded, invalidate_setting_cache, verify_password_bounded,
+};
+
+const MAX_USERNAME_CHARS: usize = 50;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct InitializationStatus {
+    initialized: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InitializationRequest {
+    username: String,
+    password: String,
+    confirm_password: String,
+    api_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct TokenResponse {
+    access_token: String,
+    token_type: &'static str,
+    expires_in: u64,
+    user: User,
+}
+
+/// `GET /api/v1/auth/initialization`
+pub(crate) async fn get_initialization(
+    State(state): State<AppState>,
+    _query: EmptyQuery,
+) -> Result<Json<InitializationStatus>, ApiError> {
+    let initialized = state.users.has_users().await.map_err(ApiError::internal)?;
+    Ok(Json(InitializationStatus { initialized }))
+}
+
+/// `POST /api/v1/auth/initialization`：原子创建首个超级管理员并加密保存 API Token。
+pub(crate) async fn post_initialization(
+    State(state): State<AppState>,
+    _query: EmptyQuery,
+    payload: Result<Json<InitializationRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(payload) = payload.map_err(|_| body_rejection())?;
+    let username = payload.username.trim();
+    if username.is_empty() || username.chars().count() > MAX_USERNAME_CHARS {
+        return Err(field_error(
+            "body",
+            "username",
+            format!("用户名长度须为 1 至 {MAX_USERNAME_CHARS} 个字符"),
+        ));
+    }
+    validate_password(&payload.password)?;
+    if payload.confirm_password != payload.password {
+        return Err(field_error(
+            "body",
+            "confirm_password",
+            "两次输入的密码不一致",
+        ));
+    }
+    let api_key = payload.api_key.trim();
+    let api_key_length = api_key.chars().count();
+    if !(16..=256).contains(&api_key_length) {
+        return Err(field_error(
+            "body",
+            "api_key",
+            "api_key 长度须为 16 至 256 个字符",
+        ));
+    }
+
+    let _guard = state.initialization_lock.lock().await;
+    if state.users.has_users().await.map_err(ApiError::internal)? {
+        return Err(ApiError::conflict(
+            "already_initialized",
+            "系统已完成初始化",
+        ));
+    }
+    let hashed_password = hash_password_bounded(&state, payload.password.clone()).await?;
+    let admin = NewUser {
+        name: username.to_owned(),
+        email: None,
+        hashed_password: Some(hashed_password),
+        is_active: true,
+        is_superuser: true,
+        avatar: None,
+        is_otp: false,
+        otp_secret: None,
+    };
+    match state
+        .users
+        .initialize(&admin, api_key)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        InitializationOutcome::Initialized => {
+            invalidate_setting_cache(&state, "auth.api_token").await;
+            let user = state
+                .users
+                .get_by_name(username)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::internal("initialized user missing"))?;
+            Ok((StatusCode::CREATED, Json(user)).into_response())
+        }
+        InitializationOutcome::AlreadyInitialized => Err(ApiError::conflict(
+            "already_initialized",
+            "系统已完成初始化",
+        )),
+    }
+}
+
+/// `POST /api/v1/auth/login`：JSON 凭据登录，返回 Bearer 令牌并下发资源 Cookie。
+pub(crate) async fn login(
+    State(state): State<AppState>,
+    connect_info: ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    _query: EmptyQuery,
+    payload: Result<Json<LoginRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(payload) = payload.map_err(|_| body_rejection())?;
+    let username = payload.username.trim().to_owned();
+    if username.is_empty() || username.chars().count() > MAX_USERNAME_CHARS {
+        return Err(field_error(
+            "body",
+            "username",
+            "用户名不能为空且不能超过 50 个字符",
+        ));
+    }
+    let client_ip = connect_info.0.ip();
+    let _guard = state
+        .login_throttle
+        .lock_attempt(client_ip, &username)
+        .await;
+    if let Some(retry_after) = state.login_throttle.check(client_ip, &username) {
+        return Err(ApiError::rate_limited(
+            "登录尝试过于频繁，请稍后重试",
+            Some(retry_after),
+        ));
+    }
+
+    let candidate = state
+        .users
+        .get_by_name(&username)
+        .await
+        .map_err(ApiError::internal)?;
+    let verified = match candidate.as_ref() {
+        Some(user) if user.is_active => match user.hashed_password.as_deref() {
+            Some(password_hash) => {
+                verify_password_bounded(&state, payload.password.clone(), password_hash.to_owned())
+                    .await?
+            }
+            None => {
+                dummy_verify(&state, &payload.password).await?;
+                false
+            }
+        },
+        _ => {
+            dummy_verify(&state, &payload.password).await?;
+            false
+        }
+    };
+    let Some(user) = candidate.filter(|user| user.is_active && verified) else {
+        state.login_throttle.record_failure(client_ip, &username);
+        return Err(ApiError::unauthorized("用户名或密码错误"));
+    };
+    if user.is_otp {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "mfa_required",
+            "账号已启用二次验证，当前版本暂不支持 OTP 登录",
+        ));
+    }
+    state.login_throttle.clear(client_ip, &username);
+
+    let now = current_timestamp()?;
+    let access_ttl = state
+        .security
+        .access_token_expire_minutes
+        .saturating_mul(60);
+    let resource_ttl = state.security.resource_token_expire_seconds;
+    let access_token = issue_token(
+        &user,
+        PURPOSE_AUTHENTICATION,
+        &state.security.secret_key,
+        access_ttl,
+        now,
+    )?;
+    let resource_token = issue_token(
+        &user,
+        PURPOSE_RESOURCE,
+        &state.security.resource_secret_key,
+        resource_ttl,
+        now,
+    )?;
+    let secure = request_is_secure(&uri, &headers);
+    let cookie = resource_cookie_header(&resource_token, secure, resource_ttl)?;
+    let response_body = TokenResponse {
+        access_token,
+        token_type: "Bearer",
+        expires_in: access_ttl,
+        user,
+    };
+    let mut response = (StatusCode::OK, Json(response_body)).into_response();
+    response.headers_mut().insert(SET_COOKIE, cookie);
+    Ok(response)
+}
+
+/// `POST /api/v1/auth/logout`：清除资源 Cookie，返回 204。
+pub(crate) async fn logout(
+    uri: Uri,
+    headers: HeaderMap,
+    _query: EmptyQuery,
+) -> Result<Response, ApiError> {
+    let secure = request_is_secure(&uri, &headers);
+    let cookie = clear_resource_cookie_header(secure)?;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(SET_COOKIE, cookie);
+    Ok(response)
+}
+
+async fn dummy_verify(state: &AppState, password: &str) -> Result<(), ApiError> {
+    let _ = verify_password_bounded(
+        state,
+        password.to_owned(),
+        (*state.dummy_password_hash).clone(),
+    )
+    .await?;
+    Ok(())
+}

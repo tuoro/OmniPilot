@@ -81,6 +81,12 @@ impl ApiError {
         }
     }
 
+    /// 构造 502 上游媒体服务错误。
+    #[must_use]
+    pub fn upstream(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, message)
+    }
+
     /// 构造 500 内部错误并记录诊断信息。
     #[must_use]
     pub fn internal(error: impl std::fmt::Display) -> Self {

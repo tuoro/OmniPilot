@@ -107,6 +107,9 @@ pub(crate) async fn set_setting(
         .await
         .map_err(ApiError::internal)?;
     invalidate_config_cache(&state, &key).await;
+    if crate::scraper_config::is_scraper_setting(&key) {
+        crate::scraper_config::reload_scraper_config(&state).await;
+    }
     let upper = key.to_ascii_uppercase();
     let sensitive = upper.contains("TOKEN")
         || upper.contains("SECRET")

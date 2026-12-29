@@ -6,6 +6,7 @@
 mod api;
 mod auth;
 mod error;
+mod scraper_config;
 mod state;
 mod throttle;
 
@@ -58,6 +59,19 @@ pub fn build_app(state: AppState) -> Router {
             &system_setting,
             get(api::system::get_setting).post(api::system::set_setting),
         )
+        .route(&path("/media/recognize"), get(api::media::recognize))
+        .route(
+            &path("/media/recognize_file"),
+            get(api::media::recognize_file),
+        )
+        .route(&path("/media/search"), get(api::media::search))
+        .route(&path("/media/{mediaid}"), get(api::media::detail))
+        .route(&path("/tmdb/seasons/{tmdbid}"), get(api::tmdb::seasons))
+        .route(
+            &path("/tmdb/{tmdbid}/{season}"),
+            get(api::tmdb::season_episodes),
+        )
+        .route(&path("/douban/{doubanid}"), get(api::douban::detail))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::refresh_resource_cookie,

@@ -180,19 +180,46 @@ mod tests {
         assert_eq!(busy_timeout, 5_000);
 
         let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('user', 'systemconfig', '_sqlx_migrations') ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('user', 'systemconfig', '_sqlx_migrations', 'metadata_cache') ORDER BY name",
         )
         .fetch_all(database.pool())
         .await
         .expect("schema tables are queryable");
-        assert_eq!(tables, ["_sqlx_migrations", "systemconfig", "user"]);
+        assert_eq!(
+            tables,
+            ["_sqlx_migrations", "metadata_cache", "systemconfig", "user"]
+        );
 
         let migrations: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions are queryable");
-        assert_eq!(migrations, [1]);
+        assert_eq!(migrations, [1, 2]);
+
+        let cache_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('metadata_cache') ORDER BY cid")
+                .fetch_all(database.pool())
+                .await
+                .expect("metadata_cache columns are queryable");
+        assert_eq!(
+            cache_columns,
+            [
+                "cache_key",
+                "provider",
+                "payload",
+                "expires_at",
+                "updated_at"
+            ]
+        );
+
+        let cache_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'metadata_cache' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("metadata_cache indexes are queryable");
+        assert_eq!(cache_indexes, ["ix_metadata_cache_expires_at"]);
 
         let extra_columns: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM pragma_table_info('user') WHERE name IN ('account_type', 'notification_identity') ORDER BY name",

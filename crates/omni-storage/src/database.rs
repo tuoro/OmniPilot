@@ -296,7 +296,7 @@ mod tests {
 
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
-             ('users','system_settings','sites','site_statistics','metadata_cache','_sqlx_migrations') ORDER BY name",
+             ('users','system_settings','sites','site_statistics','metadata_cache','schema_meta','_sqlx_migrations') ORDER BY name",
         )
         .fetch_all(database.pool())
         .await
@@ -306,6 +306,7 @@ mod tests {
             [
                 "_sqlx_migrations",
                 "metadata_cache",
+                "schema_meta",
                 "site_statistics",
                 "sites",
                 "system_settings",
@@ -343,9 +344,7 @@ mod tests {
                 "is_superuser",
                 "avatar",
                 "is_otp",
-                "otp_secret",
-                "permissions",
-                "settings"
+                "otp_secret"
             ]
         );
         let site_columns: Vec<String> =
@@ -533,7 +532,7 @@ mod tests {
                     json!("legacy-cookiecloud-password-value"),
                 ),
                 ("COOKIECLOUD_HOST", json!("https://cc.example")),
-                ("CUSTOM_SETTING", json!({"keep": true})),
+                ("custom.setting", json!({"keep": true})),
                 // 新命名空间已存在时优先于旧键。
                 ("tmdb.api_key", json!("new-namespace-key-value")),
             ] {
@@ -603,16 +602,14 @@ mod tests {
                 .expect("migration versions");
         assert_eq!(versions, [1, 2, 3, 4]);
 
-        let user_row: (String, Option<String>, Option<String>, String) = sqlx::query_as(
-            "SELECT name, email, otp_secret, permissions FROM users WHERE name = 'legacy-user'",
-        )
-        .fetch_one(database.pool())
-        .await
-        .expect("legacy user preserved");
+        let user_row: (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT name, email, otp_secret FROM users WHERE name = 'legacy-user'")
+                .fetch_one(database.pool())
+                .await
+                .expect("legacy user preserved");
         assert_eq!(user_row.0, "legacy-user");
         assert_eq!(user_row.1.as_deref(), Some("legacy@example.com"));
         assert_eq!(user_row.2.as_deref(), Some("legacy-otp-secret-value"));
-        assert_eq!(user_row.3, "{}");
 
         let settings: Vec<(String, Option<String>)> =
             sqlx::query_as("SELECT key, value FROM system_settings ORDER BY key")
@@ -623,11 +620,11 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "CUSTOM_SETTING",
                 "auth.api_token",
                 "cookiecloud.host",
                 "cookiecloud.key",
                 "cookiecloud.password",
+                "custom.setting",
                 "douban.enabled",
                 "tmdb.api_key",
                 "tmdb.base_url",
@@ -780,6 +777,428 @@ mod tests {
                 "plaintext credential {secret} remains in SQLite files"
             );
         }
+        database.close().await;
+    }
+
+    async fn fresh_route_a_database(
+        label: &str,
+    ) -> (crate::test_support::TempDir, PathBuf, Database) {
+        let dir = temp_dir(label);
+        let db_path = dir.path().join("omnipilot.db");
+        let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
+            .await
+            .expect("fresh route A database initializes");
+        (dir, db_path, database)
+    }
+
+    #[tokio::test]
+    async fn credential_backfill_wrong_key_leaves_database_untouched_and_original_key_starts() {
+        let (_dir, db_path, database) = fresh_route_a_database("backfill-wrong-key").await;
+        let vault_a = CredentialVault::from_master_key(&[7_u8; 32]).expect("vault a");
+        let vault_b = CredentialVault::from_master_key(&[8_u8; 32]).expect("vault b");
+        let secret_value = json!("wrong-key-must-not-rewrite").to_string();
+        sqlx::query("INSERT INTO system_settings (key, value) VALUES ('custom.secret', ?)")
+            .bind(&secret_value)
+            .execute(database.pool())
+            .await
+            .expect("plaintext setting");
+        sqlx::query("INSERT INTO users (name, otp_secret) VALUES ('legacy', 'otp-plain-value')")
+            .execute(database.pool())
+            .await
+            .expect("plaintext otp");
+        let site = sqlx::query(
+            "INSERT INTO sites (name, domain, url, rss, cookie, updated_at) \
+             VALUES ('Legacy', 'legacy.example.com', 'https://legacy.example.com', \
+                     'rss-plain-value', 'cookie-plain-value', 1)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("plaintext site");
+        let site_id = site.last_insert_rowid();
+
+        database
+            .migrate_credentials(&vault_a)
+            .await
+            .expect("initial backfill with original key");
+        sqlx::query("DELETE FROM schema_meta WHERE key = 'credential_backfill_v1'")
+            .execute(database.pool())
+            .await
+            .expect("remove marker to force preflight");
+
+        let before_settings: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT key, value FROM system_settings ORDER BY key")
+                .fetch_all(database.pool())
+                .await
+                .expect("settings before");
+        let before_otp: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT otp_secret FROM users ORDER BY id")
+                .fetch_all(database.pool())
+                .await
+                .expect("otp before");
+        let before_site: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT rss, cookie FROM sites WHERE id = ?")
+                .bind(site_id)
+                .fetch_one(database.pool())
+                .await
+                .expect("site before");
+
+        let wrong = database.migrate_credentials(&vault_b).await;
+        assert!(
+            matches!(wrong, Err(crate::StorageError::Encryption(_))),
+            "wrong key must fail preflight: {wrong:?}"
+        );
+        let after_settings: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT key, value FROM system_settings ORDER BY key")
+                .fetch_all(database.pool())
+                .await
+                .expect("settings after");
+        let after_otp: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT otp_secret FROM users ORDER BY id")
+                .fetch_all(database.pool())
+                .await
+                .expect("otp after");
+        let after_site: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT rss, cookie FROM sites WHERE id = ?")
+                .bind(site_id)
+                .fetch_one(database.pool())
+                .await
+                .expect("site after");
+        assert_eq!(after_settings, before_settings);
+        assert_eq!(after_otp, before_otp);
+        assert_eq!(after_site, before_site);
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM schema_meta WHERE key = 'credential_backfill_v1'",
+        )
+        .fetch_optional(database.pool())
+        .await
+        .expect("marker");
+        assert!(marker.is_none(), "failed preflight must not mark done");
+
+        database
+            .migrate_credentials(&vault_a)
+            .await
+            .expect("original key still starts");
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM schema_meta WHERE key = 'credential_backfill_v1'",
+        )
+        .fetch_optional(database.pool())
+        .await
+        .expect("marker");
+        assert_eq!(marker.as_deref(), Some("done"));
+        let cookie: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+            .bind(site_id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw cookie");
+        assert!(cookie.starts_with(CIPHERTEXT_PREFIX));
+        assert_eq!(
+            vault_a
+                .decrypt_field("sites", "cookie", site_id, &cookie)
+                .expect("original key decrypts"),
+            "cookie-plain-value"
+        );
+        assert!(!contains(&read_sidecars(&db_path), "cookie-plain-value"));
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn credential_backfill_without_marker_reruns_scrub_and_wal_has_no_plaintext() {
+        let (_dir, db_path, database) = fresh_route_a_database("backfill-restart").await;
+        let vault = CredentialVault::from_master_key(&[9_u8; 32]).expect("vault");
+        let first_secret = "wal-plaintext-secret-value";
+        let restart_secret = "restart-wal-plaintext-secret";
+        let restart_cookie = "restart-cookie-plaintext-secret";
+        sqlx::query("INSERT INTO system_settings (key, value) VALUES ('custom.secret', ?)")
+            .bind(json!(first_secret).to_string())
+            .execute(database.pool())
+            .await
+            .expect("plaintext setting");
+        sqlx::query("INSERT INTO users (name, otp_secret) VALUES ('legacy', 'otp-wal-plaintext')")
+            .execute(database.pool())
+            .await
+            .expect("plaintext otp");
+        let site = sqlx::query(
+            "INSERT INTO sites (name, domain, url, rss, cookie, updated_at) \
+             VALUES ('Legacy', 'legacy.example.com', 'https://legacy.example.com', \
+                     'rss-wal-plaintext', 'cookie-wal-plaintext', 1)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("plaintext site");
+        let site_id = site.last_insert_rowid();
+
+        database
+            .migrate_credentials(&vault)
+            .await
+            .expect("first backfill");
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM schema_meta WHERE key = 'credential_backfill_v1'",
+        )
+        .fetch_optional(database.pool())
+        .await
+        .expect("marker");
+        assert_eq!(marker.as_deref(), Some("done"));
+        assert!(!contains(&read_sidecars(&db_path), first_secret));
+        assert!(!contains(&read_sidecars(&db_path), "otp-wal-plaintext"));
+        assert!(!contains(&read_sidecars(&db_path), "cookie-wal-plaintext"));
+
+        // 模拟提交后、写 done 前崩溃：完成标记缺失，重启必须重新回填并 scrub。
+        sqlx::query("DELETE FROM schema_meta WHERE key = 'credential_backfill_v1'")
+            .execute(database.pool())
+            .await
+            .expect("remove marker");
+        sqlx::query("INSERT INTO system_settings (key, value) VALUES ('custom.restart', ?)")
+            .bind(json!(restart_secret).to_string())
+            .execute(database.pool())
+            .await
+            .expect("restart plaintext setting");
+        sqlx::query("UPDATE sites SET cookie = ? WHERE id = ?")
+            .bind(restart_cookie)
+            .bind(site_id)
+            .execute(database.pool())
+            .await
+            .expect("restart plaintext cookie");
+
+        database
+            .migrate_credentials(&vault)
+            .await
+            .expect("restart backfill");
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM schema_meta WHERE key = 'credential_backfill_v1'",
+        )
+        .fetch_optional(database.pool())
+        .await
+        .expect("marker");
+        assert_eq!(marker.as_deref(), Some("done"));
+        let raw = read_sidecars(&db_path);
+        for secret in [first_secret, restart_secret, restart_cookie] {
+            assert!(
+                !contains(&raw, secret),
+                "plaintext {secret} remains after restart scrub"
+            );
+        }
+        let raw_settings: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM system_settings ORDER BY key")
+                .fetch_all(database.pool())
+                .await
+                .expect("raw settings");
+        for (key, value) in raw_settings {
+            if crate::is_sensitive_setting_key(&key) {
+                assert!(value.starts_with(CIPHERTEXT_PREFIX), "{key} not encrypted");
+            }
+        }
+        let raw_cookie: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+            .bind(site_id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw cookie");
+        assert!(raw_cookie.starts_with(CIPHERTEXT_PREFIX));
+        assert_eq!(
+            vault
+                .decrypt_field("sites", "cookie", site_id, &raw_cookie)
+                .expect("cookie decrypts"),
+            restart_cookie
+        );
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn completed_backfill_rejects_plaintext_or_legacy_aad_tampering() {
+        let (_dir, _db_path, database) = fresh_route_a_database("backfill-tamper").await;
+        let vault = CredentialVault::from_master_key(&[10_u8; 32]).expect("vault");
+        let original_setting = json!("done-original-setting").to_string();
+        sqlx::query("INSERT INTO system_settings (key, value) VALUES ('custom.secret', ?)")
+            .bind(&original_setting)
+            .execute(database.pool())
+            .await
+            .expect("plaintext setting");
+        let site = sqlx::query(
+            "INSERT INTO sites (name, domain, url, cookie, updated_at) \
+             VALUES ('Legacy', 'legacy.example.com', 'https://legacy.example.com', \
+                     'done-original-cookie', 1)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("plaintext site");
+        let site_id = site.last_insert_rowid();
+        database
+            .migrate_credentials(&vault)
+            .await
+            .expect("completed backfill");
+        let encrypted_setting: String =
+            sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'custom.secret'")
+                .fetch_one(database.pool())
+                .await
+                .expect("encrypted setting");
+        let encrypted_cookie: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+            .bind(site_id)
+            .fetch_one(database.pool())
+            .await
+            .expect("encrypted cookie");
+
+        let tampered = json!("tampered-after-done").to_string();
+        sqlx::query("UPDATE system_settings SET value = ? WHERE key = 'custom.secret'")
+            .bind(&tampered)
+            .execute(database.pool())
+            .await
+            .expect("tamper setting");
+        let result = database.migrate_credentials(&vault).await;
+        assert!(
+            matches!(result, Err(crate::StorageError::Encryption(_))),
+            "plaintext after done must fail closed: {result:?}"
+        );
+        let raw: String =
+            sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'custom.secret'")
+                .fetch_one(database.pool())
+                .await
+                .expect("raw setting");
+        assert_eq!(
+            raw, tampered,
+            "fail-closed must not rewrite tampered plaintext"
+        );
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM schema_meta WHERE key = 'credential_backfill_v1'",
+        )
+        .fetch_optional(database.pool())
+        .await
+        .expect("marker");
+        assert_eq!(marker.as_deref(), Some("done"));
+
+        sqlx::query("UPDATE system_settings SET value = ? WHERE key = 'custom.secret'")
+            .bind(&encrypted_setting)
+            .execute(database.pool())
+            .await
+            .expect("restore setting");
+        let legacy_cookie = vault
+            .encrypt_field("site", "cookie", site_id, "legacy-aad-tamper")
+            .expect("legacy aad ciphertext");
+        sqlx::query("UPDATE sites SET cookie = ? WHERE id = ?")
+            .bind(&legacy_cookie)
+            .bind(site_id)
+            .execute(database.pool())
+            .await
+            .expect("tamper site with old aad");
+        let result = database.migrate_credentials(&vault).await;
+        assert!(
+            matches!(result, Err(crate::StorageError::Encryption(_))),
+            "old AAD after done must fail closed: {result:?}"
+        );
+        let raw_cookie: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+            .bind(site_id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw cookie");
+        assert_eq!(raw_cookie, legacy_cookie);
+        assert_ne!(raw_cookie, encrypted_cookie);
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_0004_drops_obsolete_settings_normalizes_domains_and_keeps_sequences() {
+        let dir = temp_dir("upgrade-0004-minor");
+        let db_path = dir.path().join("omnipilot.db");
+        let legacy_migrations = temp_dir("upgrade-0004-minor-migrations");
+        copy_legacy_migrations(legacy_migrations.path());
+        {
+            let pool = legacy_pool(&db_path, legacy_migrations.path()).await;
+            sqlx::query("INSERT INTO \"user\" (id, name) VALUES (7, 'legacy')")
+                .execute(&pool)
+                .await
+                .expect("legacy user");
+            sqlx::query("INSERT INTO \"user\" (id, name) VALUES (9, 'deleted-high-water')")
+                .execute(&pool)
+                .await
+                .expect("high water user");
+            sqlx::query("DELETE FROM \"user\" WHERE id = 9")
+                .execute(&pool)
+                .await
+                .expect("delete high water user");
+            for (key, value) in [
+                ("BANGUMI_ACCESS_TOKEN", "\"bangumi-secret\""),
+                ("BANGUMI_ENABLED", "true"),
+                ("TMDB_IMAGE_DOMAIN", "\"https://image.example\""),
+                ("WALLPAPER_PATH", "\"/wallpapers\""),
+                ("WALLPAPER_ENABLED", "true"),
+                ("bangumi.enabled", "true"),
+                ("wallpaper.mode", "\"dark\""),
+                ("custom.setting", "{\"keep\":true}"),
+            ] {
+                sqlx::query("INSERT INTO systemconfig (key, value) VALUES (?, ?)")
+                    .bind(key)
+                    .bind(value)
+                    .execute(&pool)
+                    .await
+                    .expect("legacy setting");
+            }
+            sqlx::query(
+                "INSERT INTO site (id, name, domain, url, lst_mod_date) VALUES \
+                 (9, 'Kept', ' Example.COM ', 'https://example.com', '2024-01-02 03:04:05'), \
+                 (10, 'Duplicate', 'example.com', 'https://example.com', '2024-01-02 03:04:05'), \
+                 (11, 'DeletedHighWater', 'deleted.example.com', 'https://deleted.example.com', '2024-01-02 03:04:05')",
+            )
+            .execute(&pool)
+            .await
+            .expect("legacy sites");
+            sqlx::query("DELETE FROM site WHERE id = 11")
+                .execute(&pool)
+                .await
+                .expect("delete high water site");
+            sqlx::query(
+                "INSERT INTO sitestatistic (id, domain, success, fail, seconds, lst_state, lst_mod_date) VALUES \
+                 (5, ' Example.COM ', 1, 0, 1, 0, '2024-01-02 03:04:05'), \
+                 (6, 'example.com', 2, 0, 2, 0, '2024-01-02 03:04:05')",
+            )
+            .execute(&pool)
+            .await
+            .expect("legacy statistics");
+            pool.close().await;
+        }
+        let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
+            .await
+            .expect("0004 applies");
+        let settings: Vec<String> =
+            sqlx::query_scalar("SELECT key FROM system_settings ORDER BY key")
+                .fetch_all(database.pool())
+                .await
+                .expect("settings");
+        assert_eq!(settings, ["custom.setting"]);
+        let sites: Vec<(i64, String)> = sqlx::query_as("SELECT id, domain FROM sites ORDER BY id")
+            .fetch_all(database.pool())
+            .await
+            .expect("sites");
+        assert_eq!(sites, [(9, "example.com".to_owned())]);
+        let stats: Vec<(i64, String, i64)> =
+            sqlx::query_as("SELECT id, domain, success FROM site_statistics ORDER BY id")
+                .fetch_all(database.pool())
+                .await
+                .expect("statistics");
+        assert_eq!(stats, [(6, "example.com".to_owned(), 2)]);
+
+        let user_seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'users'")
+                .fetch_one(database.pool())
+                .await
+                .expect("users sequence");
+        let site_seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'sites'")
+                .fetch_one(database.pool())
+                .await
+                .expect("sites sequence");
+        assert!(user_seq >= 9, "users high-water lost: {user_seq}");
+        assert!(site_seq >= 11, "sites high-water lost: {site_seq}");
+        let new_user = sqlx::query("INSERT INTO users (name) VALUES ('after-migration')")
+            .execute(database.pool())
+            .await
+            .expect("new user");
+        assert!(new_user.last_insert_rowid() > 9);
+        let new_site = sqlx::query(
+            "INSERT INTO sites (name, domain, url, updated_at) \
+             VALUES ('After', 'after.example.com', 'https://after.example.com', 1)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("new site");
+        assert!(new_site.last_insert_rowid() > 11);
         database.close().await;
     }
 }

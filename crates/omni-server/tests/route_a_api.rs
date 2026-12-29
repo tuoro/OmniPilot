@@ -188,7 +188,7 @@ async fn initialization_login_logout_and_no_query_credentials() {
     for path in [
         format!("/api/v1/users/me?token={token}"),
         format!("/api/v1/users/me?apikey={api_key}"),
-        "/api/v1/system/global?token=moviepilot".to_owned(),
+        "/api/v1/system/global?token=legacy-query-token".to_owned(),
     ] {
         let response = app.request(Method::GET, &path, Auth::None, None).await;
         assert_ne!(
@@ -201,7 +201,7 @@ async fn initialization_login_logout_and_no_query_credentials() {
     let global = app
         .request(
             Method::GET,
-            "/api/v1/system/global?token=moviepilot",
+            "/api/v1/system/global?token=legacy-query-token",
             Auth::None,
             None,
         )
@@ -512,14 +512,62 @@ async fn users_crud_pagination_and_rest_statuses() {
             Method::PATCH,
             &format!("/api/v1/users/{first_id}"),
             Auth::Bearer(&admin.access_token),
-            Some(&json!({"name": "renamed-user", "email": null, "settings": {"theme": "light"}})),
+            Some(&json!({"name": "renamed-user", "email": null})),
         )
         .await;
     assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
     let body = patched.json();
     assert_eq!(body["name"], "renamed-user");
     assert_eq!(body["email"], Value::Null);
-    assert_eq!(body["settings"]["theme"], "light");
+    assert!(body.get("settings").is_none());
+    assert!(body.get("permissions").is_none());
+
+    for (method, path, payload) in [
+        (
+            Method::POST,
+            "/api/v1/users".to_owned(),
+            json!({"name": "dead-write", "otp_secret": "SECRETOTP"}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/users".to_owned(),
+            json!({"name": "dead-write", "permissions": {"admin": true}}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/users".to_owned(),
+            json!({"name": "dead-write", "settings": {"theme": "dark"}}),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/v1/users/{first_id}"),
+            json!({"otp_secret": "SECRETOTP"}),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/v1/users/{first_id}"),
+            json!({"permissions": {}}),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/v1/users/{first_id}"),
+            json!({"settings": {"theme": "dark"}}),
+        ),
+    ] {
+        let response = app
+            .request(
+                method,
+                &path,
+                Auth::Bearer(&admin.access_token),
+                Some(&payload),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path} {payload}"
+        );
+    }
 
     let duplicate = app
         .request(
@@ -934,4 +982,205 @@ async fn site_test_resources_and_statistics_contract() {
         )
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn otp_enabled_user_cannot_login_without_second_factor() {
+    let app = TestApp::new("mfa-fail-closed").await;
+    let api_key = "test-api-key-0123456789";
+    let created = app.initialize("admin", "password-12345", api_key).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    sqlx::query("UPDATE users SET is_otp = 1 WHERE name = 'admin'")
+        .execute(app.state.db.pool())
+        .await
+        .expect("enable otp flag");
+
+    let response = app
+        .request(
+            Method::POST,
+            "/api/v1/auth/login",
+            Auth::None,
+            Some(&json!({"username": "admin", "password": "password-12345"})),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    let body = response.json();
+    assert_eq!(body["code"], "mfa_required");
+    assert_eq!(
+        body["message"],
+        "账号已启用二次验证，当前版本暂不支持 OTP 登录"
+    );
+    assert!(body.get("access_token").is_none());
+    assert!(response.headers.get("set-cookie").is_none());
+
+    let wrong = app
+        .request(
+            Method::POST,
+            "/api/v1/auth/login",
+            Auth::None,
+            Some(&json!({"username": "admin", "password": "wrong-password"})),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{}", wrong.text());
+    assert_eq!(wrong.json()["code"], "unauthorized");
+}
+
+#[tokio::test]
+async fn custom_settings_default_encrypted_and_keys_are_canonical() {
+    let app = TestApp::new("custom-settings").await;
+    let (admin, _api_key) = app.bootstrap_admin("custom-settings").await;
+
+    for key in [
+        "TMDB.API_KEY",
+        "Auth.Api_Token",
+        "tmdb-api-key",
+        "custom..secret",
+        "custom.Secret",
+    ] {
+        let response = app
+            .request(
+                Method::PUT,
+                &format!("/api/v1/system/settings/{key}"),
+                Auth::Bearer(&admin.access_token),
+                Some(&json!("must-be-rejected")),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{key} must be rejected as non-canonical"
+        );
+    }
+
+    let custom_secret = "custom-secret-value-not-in-allowlist";
+    let put = app
+        .request(
+            Method::PUT,
+            "/api/v1/system/settings/custom.secret",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!(custom_secret)),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text());
+    let raw: String =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'custom.secret'")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("raw custom setting");
+    assert!(raw.starts_with("enc:v1:"));
+    assert!(!raw.contains(custom_secret));
+    let get = app
+        .request(
+            Method::GET,
+            "/api/v1/system/settings/custom.secret",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(get["sensitive"], true);
+    assert_eq!(get["configured"], true);
+    assert_eq!(get["value"], "[REDACTED]");
+    assert!(!get.to_string().contains(custom_secret));
+
+    let public = app
+        .request(
+            Method::PUT,
+            "/api/v1/system/settings/tmdb.language",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!("zh-CN")),
+        )
+        .await;
+    assert_eq!(public.status, StatusCode::NO_CONTENT);
+    let raw_public: String =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'tmdb.language'")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("raw public setting");
+    assert!(!raw_public.starts_with("enc:v1:"));
+    assert_eq!(raw_public, "\"zh-CN\"");
+}
+
+#[tokio::test]
+async fn no_argument_endpoints_reject_any_query_parameter() {
+    let app = TestApp::new("empty-query").await;
+    let (admin, _) = app.bootstrap_admin("empty-query").await;
+    let paths = [
+        ("/api/v1/system/info?token=anything".to_owned(), false),
+        ("/api/v1/system/info?foo=bar".to_owned(), false),
+        ("/health/live?token=anything".to_owned(), false),
+        ("/health/live?foo=bar".to_owned(), false),
+        ("/health/ready?foo=bar".to_owned(), false),
+        ("/api/v1/auth/initialization?foo=bar".to_owned(), false),
+        ("/api/v1/users/me?token=anything".to_owned(), true),
+        ("/api/v1/users/me?foo=bar".to_owned(), true),
+        (
+            "/api/v1/search/last/context?token=anything".to_owned(),
+            true,
+        ),
+        ("/api/v1/search/last/context?foo=bar".to_owned(), true),
+        ("/api/v1/sites/999999?foo=bar".to_owned(), true),
+        ("/api/v1/sites/999999?token=anything".to_owned(), true),
+        (
+            "/api/v1/system/settings/tmdb.language?foo=bar".to_owned(),
+            true,
+        ),
+        ("/api/v1/users/1?foo=bar".to_owned(), true),
+    ];
+    for (path, authenticated) in paths {
+        let auth = if authenticated {
+            Auth::Bearer(&admin.access_token)
+        } else {
+            Auth::None
+        };
+        let response = app.request(Method::GET, &path, auth, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no-argument endpoint must reject query: {path}: {}",
+            response.text()
+        );
+    }
+    let logout = app
+        .request(
+            Method::POST,
+            "/api/v1/auth/logout?foo=bar",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(logout.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn login_create_user_and_season_detail_reject_query_parameters() {
+    let app = TestApp::new("empty-query-extra").await;
+    let (admin, _) = app.bootstrap_admin("empty-query-extra").await;
+    let login = app
+        .request(
+            Method::POST,
+            "/api/v1/auth/login?foo=bar",
+            Auth::None,
+            Some(&json!({"username": "admin", "password": "not-the-password"})),
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let create_user = app
+        .request(
+            Method::POST,
+            "/api/v1/users?foo=bar",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"name": "query-should-not-create"})),
+        )
+        .await;
+    assert_eq!(create_user.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let season_detail = app
+        .request(
+            Method::GET,
+            "/api/v1/media/tmdb/550/seasons/1?foo=bar",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(season_detail.status, StatusCode::UNPROCESSABLE_ENTITY);
 }

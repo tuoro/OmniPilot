@@ -43,7 +43,7 @@ fn path_merges_parent_season_year_and_ids() {
     assert_eq!(meta.en_name, "Breaking Bad");
     assert_eq!(meta.year, "2008");
     assert_eq!(meta.season, "S02");
-    assert_eq!(meta.media_source.as_deref(), Some("themoviedb"));
+    assert_eq!(meta.media_source.as_deref(), Some("tmdb"));
     assert_eq!(meta.media_id.as_deref(), Some("1396"));
 
     let meta = recognize_path("/movies/Breaking Bad (2008) [tmdb=1396]/S2", &empty());
@@ -346,7 +346,15 @@ fn serde_contract_uses_type_alias_and_defaults() {
     assert!(value.get("type").is_some(), "JSON must expose `type`");
     assert!(value.get("media_type").is_none());
     assert_eq!(value["type"], "tv");
-    assert_eq!(value["restype"], value["resource_type"]);
+    assert!(value.get("restype").is_none());
+    assert!(value.get("content_variant").is_none());
+    assert!(value.get("trace").is_none());
+    assert!(
+        !value["resource_type"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
 
     let from_type: omni_meta::MetaInfo =
         serde_json::from_value(serde_json::json!({"type": "movie", "year": "2024"}))

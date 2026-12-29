@@ -6,7 +6,9 @@
 //! [`HttpClient::site_get`]，并为每次成功/失败记录一条站点统计。
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -58,10 +60,20 @@ const MAX_FEED_DEPTH: usize = 64;
 const MAX_FEED_CAPTURES: usize = 64;
 /// 单个 XML 标签允许的最大属性数量。
 const MAX_FEED_ATTRIBUTES: usize = 64;
+/// HTML 单个标签允许的最大属性数量。
+const MAX_HTML_ATTRIBUTES_PER_TAG: usize = 64;
+/// HTML 整页允许的最大属性总数。
+const MAX_HTML_ATTRIBUTES_TOTAL: usize = 100_000;
 /// JSON 允许的最大容器嵌套深度。
 const MAX_JSON_DEPTH: usize = 64;
 /// 单个 JSON 对象允许的最大 key 数量。
 const MAX_JSON_OBJECT_KEYS: usize = 512;
+/// 单次 JSON 反序列化允许保留的全局节点总数。
+const MAX_JSON_NODES: usize = 20_000;
+/// 单次 JSON 反序列化允许的全局估算字节预算。
+const MAX_JSON_ESTIMATED_BYTES: usize = 8 * 1024 * 1024;
+/// 每个保留 JSON 节点的固定估算开销。
+const JSON_NODE_OVERHEAD_BYTES: usize = 32;
 
 /// 解析后的单条种子信息。
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -2237,10 +2249,132 @@ impl TreeSink for BoundedTreeSink {
 /// [`MAX_HTML_NODES`] 或元素嵌套深度超过 [`MAX_HTML_DEPTH`] 时返回
 /// [`ClientError::InvalidResponse`]，不会构建超深 DOM 造成 CPU/内存 DoS。
 fn prescan_html(html: &str) -> Result<(), ClientError> {
+    prescan_html_attributes(html)?;
     let sink = BoundedTreeSink::new();
     parse_document(sink, ParseOpts::default())
         .one(html)
         .map_err(|message| ClientError::InvalidResponse(message.to_owned()))
+}
+
+/// 在调用 html5ever 之前做线性、引号感知的原始字节属性预扫描。
+///
+/// 只统计标签内的属性数量：单标签超过 64 或整页超过 100,000 立即拒绝，
+/// 避免海量属性在树构建阶段产生超线性开销。
+fn prescan_html_attributes(html: &str) -> Result<(), ClientError> {
+    let bytes = html.as_bytes();
+    let mut index = 0_usize;
+    let mut total_attributes = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            index += 1;
+            continue;
+        }
+        if bytes[index..].starts_with(b"<!--") {
+            index += 4;
+            while index < bytes.len() && !bytes[index..].starts_with(b"-->") {
+                index += 1;
+            }
+            if index < bytes.len() {
+                index += 3;
+            }
+            continue;
+        }
+        if index + 1 >= bytes.len() {
+            break;
+        }
+        let next = bytes[index + 1];
+        if next == b'!' || next == b'?' || next == b'/' {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'>' {
+                index += 1;
+            }
+            if index < bytes.len() {
+                index += 1;
+            }
+            continue;
+        }
+        if !next.is_ascii_alphabetic() {
+            index += 1;
+            continue;
+        }
+        index += 2;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'>' | b'/')
+        {
+            index += 1;
+        }
+        let mut tag_attributes = 0_usize;
+        loop {
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            if index >= bytes.len() {
+                break;
+            }
+            match bytes[index] {
+                b'>' => {
+                    index += 1;
+                    break;
+                }
+                b'/' => {
+                    index += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let name_start = index;
+            while index < bytes.len()
+                && !bytes[index].is_ascii_whitespace()
+                && !matches!(bytes[index], b'=' | b'>' | b'/')
+            {
+                index += 1;
+            }
+            if index == name_start {
+                index += 1;
+                continue;
+            }
+            tag_attributes += 1;
+            total_attributes += 1;
+            if tag_attributes > MAX_HTML_ATTRIBUTES_PER_TAG {
+                return Err(ClientError::InvalidResponse(format!(
+                    "html tag exceeds {MAX_HTML_ATTRIBUTES_PER_TAG} attributes"
+                )));
+            }
+            if total_attributes > MAX_HTML_ATTRIBUTES_TOTAL {
+                return Err(ClientError::InvalidResponse(format!(
+                    "html page exceeds {MAX_HTML_ATTRIBUTES_TOTAL} attributes"
+                )));
+            }
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            if index < bytes.len() && bytes[index] == b'=' {
+                index += 1;
+                while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                    index += 1;
+                }
+                if index < bytes.len() && (bytes[index] == b'"' || bytes[index] == b'\'') {
+                    let quote = bytes[index];
+                    index += 1;
+                    while index < bytes.len() && bytes[index] != quote {
+                        index += 1;
+                    }
+                    if index < bytes.len() {
+                        index += 1;
+                    }
+                } else {
+                    while index < bytes.len()
+                        && !bytes[index].is_ascii_whitespace()
+                        && bytes[index] != b'>'
+                    {
+                        index += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 解析 NexusPHP 风格 `torrents.php` 页面（`table.torrents` 行）。
@@ -3805,10 +3939,51 @@ struct BoundedJson {
     truncated: bool,
 }
 
-/// 带深度限制、逐层构造 `Value` 的反序列化种子。
-#[derive(Clone, Copy)]
+/// 单次反序列化共享的全局节点数与估算字节预算。
+#[derive(Clone, Default)]
+struct JsonBudget {
+    nodes: Rc<Cell<usize>>,
+    bytes: Rc<Cell<usize>>,
+}
+
+impl JsonBudget {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn charge_node(&self, extra_bytes: usize) -> Result<(), String> {
+        let nodes = self.nodes.get().saturating_add(1);
+        if nodes > MAX_JSON_NODES {
+            return Err("json node budget exceeded".to_owned());
+        }
+        let bytes = self
+            .bytes
+            .get()
+            .saturating_add(JSON_NODE_OVERHEAD_BYTES)
+            .saturating_add(extra_bytes);
+        if bytes > MAX_JSON_ESTIMATED_BYTES {
+            return Err("json estimated byte budget exceeded".to_owned());
+        }
+        self.nodes.set(nodes);
+        self.bytes.set(bytes);
+        Ok(())
+    }
+
+    fn charge_bytes(&self, extra_bytes: usize) -> Result<(), String> {
+        let bytes = self.bytes.get().saturating_add(extra_bytes);
+        if bytes > MAX_JSON_ESTIMATED_BYTES {
+            return Err("json estimated byte budget exceeded".to_owned());
+        }
+        self.bytes.set(bytes);
+        Ok(())
+    }
+}
+
+/// 带深度限制、全局预算、逐层构造 `Value` 的反序列化种子。
+#[derive(Clone)]
 struct BoundedSeed {
     depth: usize,
+    budget: JsonBudget,
 }
 
 impl<'de> DeserializeSeed<'de> for BoundedSeed {
@@ -3836,28 +4011,44 @@ impl<'de> Visitor<'de> for BoundedVisitor {
         formatter.write_str("any valid JSON value")
     }
 
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.seed.budget.charge_node(0).map_err(de::Error::custom)?;
         Ok(BoundedJson {
             value: Value::Bool(value),
             truncated: false,
         })
     }
 
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.seed.budget.charge_node(0).map_err(de::Error::custom)?;
         Ok(BoundedJson {
             value: Value::Number(value.into()),
             truncated: false,
         })
     }
 
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.seed.budget.charge_node(0).map_err(de::Error::custom)?;
         Ok(BoundedJson {
             value: Value::Number(value.into()),
             truncated: false,
         })
     }
 
-    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.seed.budget.charge_node(0).map_err(de::Error::custom)?;
         let number = serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number);
         Ok(BoundedJson {
             value: number,
@@ -3865,28 +4056,50 @@ impl<'de> Visitor<'de> for BoundedVisitor {
         })
     }
 
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.seed
+            .budget
+            .charge_node(value.len())
+            .map_err(de::Error::custom)?;
         Ok(BoundedJson {
             value: Value::String(value.to_owned()),
             truncated: false,
         })
     }
 
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.seed
+            .budget
+            .charge_node(value.len())
+            .map_err(de::Error::custom)?;
         Ok(BoundedJson {
             value: Value::String(value),
             truncated: false,
         })
     }
 
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.seed.budget.charge_node(0).map_err(de::Error::custom)?;
         Ok(BoundedJson {
             value: Value::Null,
             truncated: false,
         })
     }
 
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.seed.budget.charge_node(0).map_err(de::Error::custom)?;
         Ok(BoundedJson {
             value: Value::Null,
             truncated: false,
@@ -3899,6 +4112,7 @@ impl<'de> Visitor<'de> for BoundedVisitor {
     {
         BoundedSeed {
             depth: self.seed.depth + 1,
+            budget: self.seed.budget,
         }
         .deserialize(deserializer)
     }
@@ -3907,14 +4121,16 @@ impl<'de> Visitor<'de> for BoundedVisitor {
     where
         A: SeqAccess<'de>,
     {
+        self.seed.budget.charge_node(0).map_err(de::Error::custom)?;
         let child = BoundedSeed {
             depth: self.seed.depth + 1,
+            budget: self.seed.budget.clone(),
         };
         let mut items: Vec<Value> = Vec::new();
         let mut truncated = false;
         loop {
             if items.len() < MAX_TORRENTS_PER_SITE_PAGE {
-                match seq.next_element_seed(child)? {
+                match seq.next_element_seed(child.clone())? {
                     Some(element) => {
                         truncated |= element.truncated;
                         items.push(element.value);
@@ -3938,18 +4154,26 @@ impl<'de> Visitor<'de> for BoundedVisitor {
     where
         A: MapAccess<'de>,
     {
+        self.seed.budget.charge_node(0).map_err(de::Error::custom)?;
         let child = BoundedSeed {
             depth: self.seed.depth + 1,
+            budget: self.seed.budget.clone(),
         };
         let mut object = Map::new();
         let mut truncated = false;
+        let mut keys = 0_usize;
         while let Some(key) = map.next_key::<String>()? {
-            if object.len() >= MAX_JSON_OBJECT_KEYS {
+            keys += 1;
+            if keys > MAX_JSON_OBJECT_KEYS {
                 return Err(de::Error::custom("json object has too many keys"));
             }
-            let element = map.next_value_seed(child)?;
-            truncated |= element.truncated;
-            object.insert(key, element.value);
+            self.seed
+                .budget
+                .charge_bytes(key.len())
+                .map_err(de::Error::custom)?;
+            let value = map.next_value_seed(child.clone())?;
+            truncated |= value.truncated;
+            object.insert(key, value.value);
         }
         Ok(BoundedJson {
             value: Value::Object(object),
@@ -3958,7 +4182,7 @@ impl<'de> Visitor<'de> for BoundedVisitor {
     }
 }
 
-/// 跳过截断尾部元素的有界反序列化种子：不构造 `Value`，但仍强制深度与对象 key 上限。
+/// 跳过超出数组元素上限的元素，仍受深度与对象 key 上限约束。
 #[derive(Clone, Copy)]
 struct BoundedSkipSeed {
     depth: usize,
@@ -4006,10 +4230,6 @@ impl<'de> Visitor<'de> for BoundedSkipVisitor {
     }
 
     fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
         Ok(())
     }
 
@@ -4080,11 +4300,14 @@ pub fn parse_json_torrents_streaming(
     note: Option<&Value>,
 ) -> Result<ParsedSitePage, ClientError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let bounded = BoundedSeed { depth: 1 }
-        .deserialize(&mut deserializer)
-        .map_err(|error| {
-            ClientError::InvalidResponse(format!("site returned invalid json: {error}"))
-        })?;
+    let bounded = BoundedSeed {
+        depth: 1,
+        budget: JsonBudget::new(),
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|error| {
+        ClientError::InvalidResponse(format!("site returned invalid json: {error}"))
+    })?;
     deserializer.end().map_err(|error| {
         ClientError::InvalidResponse(format!("site returned invalid json: {error}"))
     })?;
@@ -4235,5 +4458,88 @@ mod tests {
                 "{site_url} + {search_path} must be a config error, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn html_attribute_prescan_rejects_two_thousand_attributes_fast() {
+        let mut html = String::from("<div");
+        for index in 0..2000 {
+            html.push_str(&format!(" a{index}"));
+        }
+        html.push('>');
+        let started = std::time::Instant::now();
+        let error = prescan_html(&html).expect_err("excessive attributes must be rejected");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "attribute prescan took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn html_attribute_prescan_rejects_more_than_page_total() {
+        let mut html = String::new();
+        for _ in 0..2000 {
+            html.push_str("<div");
+            for index in 0..51 {
+                html.push_str(&format!(" a{index}"));
+            }
+            html.push('>');
+        }
+        let error = prescan_html(&html).expect_err("total attributes must be bounded");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn html_attribute_prescan_is_quote_aware() {
+        let html = "<div data-x=\"> not a tag <span a=1>\" title='ok'>";
+        prescan_html(html).expect("quoted angle brackets are not new tags");
+        let mut quoted = String::from("<div title='");
+        for _ in 0..100 {
+            quoted.push_str(" a=1");
+        }
+        quoted.push_str("'>");
+        prescan_html(&quoted).expect("quoted attribute names are not counted");
+    }
+
+    fn nested_json(depth: usize, width: usize) -> String {
+        if depth == 0 {
+            "[]".to_owned()
+        } else {
+            let child = nested_json(depth - 1, width);
+            let items = vec![child; width].join(",");
+            format!("[{items}]")
+        }
+    }
+
+    #[test]
+    fn streaming_json_budget_rejects_nested_array_amplification() {
+        let payload = nested_json(3, 30);
+        let base = Url::parse("https://tracker.test/").expect("base url");
+        let error = parse_json_torrents_streaming(payload.as_bytes(), &base, None)
+            .expect_err("nested arrays must exhaust the global node budget");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_json_budget_rejects_oversized_string_bytes() {
+        let payload = format!("{{\"data\":\"{}\"}}", "x".repeat(9 * 1024 * 1024));
+        let base = Url::parse("https://tracker.test/").expect("base url");
+        let error = parse_json_torrents_streaming(payload.as_bytes(), &base, None)
+            .expect_err("oversized JSON string must exhaust the byte budget");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "unexpected error: {error:?}"
+        );
     }
 }

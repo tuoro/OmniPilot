@@ -258,7 +258,7 @@ impl TmdbClient {
             .http
             .get_json(ProviderKind::Tmdb, &url, &headers, self.config.timeout)
             .await
-            .map_err(|error| error.redact_known_secrets(&secret_values));
+            .map_err(|error| error.redact_secrets(&secret_values));
         match &result {
             Ok(_) => permit.record_success(),
             Err(error) if error.counts_as_provider_failure() => permit.record_failure(),

@@ -491,8 +491,6 @@ mod tests {
             avatar: None,
             is_otp: false,
             otp_secret: None,
-            permissions: json!({}),
-            settings: json!({}),
         }
     }
 

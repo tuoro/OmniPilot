@@ -197,7 +197,15 @@ fn trim_samples(note: &mut Map<String, Value>) {
         return;
     }
     let mut keys: Vec<String> = note.keys().cloned().collect();
-    keys.sort();
+    keys.sort_by(|left, right| {
+        let left_time = left
+            .split_once('#')
+            .and_then(|(timestamp, _)| timestamp.parse::<i64>().ok());
+        let right_time = right
+            .split_once('#')
+            .and_then(|(timestamp, _)| timestamp.parse::<i64>().ok());
+        left_time.cmp(&right_time).then_with(|| left.cmp(right))
+    });
     let remove_count = note.len() - MAX_STAT_SAMPLES;
     for key in keys.into_iter().take(remove_count) {
         note.remove(&key);
@@ -226,9 +234,9 @@ fn average_seconds(note: &Map<String, Value>) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
 
-    use super::{MAX_STAT_SAMPLES, SiteStatisticRepo};
+    use super::{MAX_STAT_SAMPLES, SiteStatisticRepo, trim_samples};
     use crate::database::Database;
     use crate::error::StorageError;
     use crate::site::{NewSite, SiteRepo};
@@ -414,5 +422,25 @@ mod tests {
         assert_eq!(note.len(), MAX_STAT_SAMPLES);
         let _ = json!({});
         database.close().await;
+    }
+
+    #[test]
+    fn trim_samples_orders_timestamp_before_hash_numerically() {
+        let mut note = Map::new();
+        note.insert("10#000000000001".to_owned(), json!(100));
+        for index in 0..MAX_STAT_SAMPLES {
+            note.insert(format!("9#{index:012}"), json!(index));
+        }
+        assert_eq!(note.len(), MAX_STAT_SAMPLES + 1);
+        trim_samples(&mut note);
+        assert_eq!(note.len(), MAX_STAT_SAMPLES);
+        assert!(
+            note.contains_key("10#000000000001"),
+            "numeric timestamp 10 is newer than timestamp 9"
+        );
+        assert!(
+            !note.contains_key("9#000000000000"),
+            "oldest timestamp 9 sample should be evicted first"
+        );
     }
 }

@@ -1,21 +1,41 @@
-//! 启动期凭据回填：把旧明文与旧表 AAD 密文迁移为 Route A AEAD 密文。
+//! 启动期凭据迁移：把旧明文与旧表 AAD 密文迁移为 Route A AEAD 密文。
 //!
-//! 0004 只做 schema/键名迁移，无法在 SQL 中执行 AEAD；本模块在
-//! [`crate::Database::migrate_credentials`] 中完成加密回填，并在发生变更后执行
-//! `secure_delete + VACUUM + WAL TRUNCATE`，确保旧页与 WAL 中不残留明文凭据。
+//! 协议分三阶段：
+//! 0. 若 `schema_meta.credential_backfill_v1 = done`，只做全量校验，禁止再
+//!    加密任何非 `enc:v1:` 值；
+//! 1. 只读 preflight：改写前验证全部已有密文可解密（含旧 `site` AAD）；
+//! 2. 单事务原子回填后执行 `secure_delete + VACUUM + wal_checkpoint(TRUNCATE)`，
+//!    仅当 checkpoint 的 `busy == 0` 全部成功后才写入完成标记。
 
+use std::time::Duration;
+
+use sqlx::sqlite::SqliteConnection;
 use sqlx::{Row as _, SqlitePool};
 
 use crate::error::StorageError;
-use crate::system_settings::{SENSITIVE_SETTING_KEYS, is_sensitive_setting_key};
+use crate::system_settings::is_sensitive_setting_key;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
 const SITE_CREDENTIAL_COLUMNS: &[&str] = &["rss", "cookie", "apikey", "token", "note"];
+const BACKFILL_MARKER_KEY: &str = "credential_backfill_v1";
+const BACKFILL_MARKER_DONE: &str = "done";
+const CHECKPOINT_ATTEMPTS: usize = 20;
+const CHECKPOINT_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+struct SiteUpdate {
+    id: i64,
+    column: &'static str,
+    plaintext: String,
+}
 
 pub(crate) async fn run(pool: &SqlitePool, vault: &CredentialVault) -> Result<(), StorageError> {
-    let mut changed = false;
+    if backfill_done(pool).await? {
+        validate_all_credentials(pool, vault).await?;
+        return Ok(());
+    }
 
-    // 1. system_settings 敏感键：旧库为 JSON 明文，Route A 统一加密 JSON 文本。
+    // Phase 1: read-only preflight. 任何已有密文解密失败都在此返回，数据库零改动。
+    let mut setting_updates: Vec<(String, String)> = Vec::new();
     let setting_rows: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT key, value FROM system_settings")
             .fetch_all(pool)
@@ -29,41 +49,29 @@ pub(crate) async fn run(pool: &SqlitePool, vault: &CredentialVault) -> Result<()
         };
         if raw.starts_with(CIPHERTEXT_PREFIX) {
             vault.decrypt_field("system_settings", "value", &key, &raw)?;
-            continue;
+        } else {
+            setting_updates.push((key, raw));
         }
-        let encrypted = vault.encrypt_field("system_settings", "value", &key, &raw)?;
-        sqlx::query("UPDATE system_settings SET value = ? WHERE key = ?")
-            .bind(encrypted)
-            .bind(&key)
-            .execute(pool)
-            .await?;
-        changed = true;
     }
 
-    // 2. users.otp_secret：旧库明文，Route A 使用 users 表 + 行 ID AAD 加密。
-    let user_rows: Vec<(i64, Option<String>)> =
-        sqlx::query_as("SELECT id, otp_secret FROM users WHERE otp_secret IS NOT NULL")
-            .fetch_all(pool)
-            .await?;
-    for (id, raw) in user_rows {
+    let mut otp_updates: Vec<(i64, String)> = Vec::new();
+    let user_rows = sqlx::query("SELECT id, otp_secret FROM users ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+    for row in user_rows {
+        let id: i64 = row.try_get("id")?;
+        let raw: Option<String> = row.try_get("otp_secret")?;
         let Some(raw) = raw else {
             continue;
         };
         if raw.starts_with(CIPHERTEXT_PREFIX) {
             vault.decrypt_field("users", "otp_secret", id, &raw)?;
-            continue;
+        } else {
+            otp_updates.push((id, raw));
         }
-        let encrypted = vault.encrypt_field("users", "otp_secret", id, &raw)?;
-        sqlx::query("UPDATE users SET otp_secret = ? WHERE id = ?")
-            .bind(encrypted)
-            .bind(id)
-            .execute(pool)
-            .await?;
-        changed = true;
     }
 
-    // 3. sites 凭据与 note：旧库表名 site、旧 AAD `omnipilot:v1:site:{column}:{id}`。
-    // 0004 已改名为 sites，因此需要先用旧 AAD 解密再以新 AAD 重加密。
+    let mut site_updates: Vec<SiteUpdate> = Vec::new();
     let site_rows =
         sqlx::query("SELECT id, rss, cookie, apikey, token, note FROM sites ORDER BY id")
             .fetch_all(pool)
@@ -76,66 +84,183 @@ pub(crate) async fn run(pool: &SqlitePool, vault: &CredentialVault) -> Result<()
                 continue;
             };
             if raw.starts_with(CIPHERTEXT_PREFIX) {
-                if vault.decrypt_field("sites", column, id, &raw).is_ok() {
-                    continue;
+                match vault.decrypt_field("sites", column, id, &raw) {
+                    Ok(_) => {}
+                    Err(new_error) => match vault.decrypt_field("site", column, id, &raw) {
+                        Ok(plaintext) => site_updates.push(SiteUpdate {
+                            id,
+                            column,
+                            plaintext,
+                        }),
+                        Err(_) => return Err(new_error),
+                    },
                 }
-                let legacy_aad = CredentialVault::field_aad("site", column, id);
-                let plaintext = vault.decrypt(&raw, &legacy_aad).map_err(|_| {
-                    StorageError::Encryption(format!(
-                        "site credential {column} for row {id} cannot be decrypted with Route A or legacy AAD"
-                    ))
-                })?;
-                let encrypted = vault.encrypt_field("sites", column, id, &plaintext)?;
-                update_site_column(pool, column, id, &encrypted).await?;
-                changed = true;
             } else {
-                // 旧版本遗留的明文凭据：立即加密回填。
-                let encrypted = vault.encrypt_field("sites", column, id, &raw)?;
-                update_site_column(pool, column, id, &encrypted).await?;
-                changed = true;
+                site_updates.push(SiteUpdate {
+                    id,
+                    column,
+                    plaintext: raw,
+                });
             }
         }
     }
 
-    if changed {
-        scrub_old_pages(pool).await?;
+    // Phase 2: 单事务原子回填。
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    for (key, raw) in &setting_updates {
+        let encrypted = vault.encrypt_field("system_settings", "value", key, raw)?;
+        sqlx::query("UPDATE system_settings SET value = ? WHERE key = ?")
+            .bind(encrypted)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
     }
-    let _ = SENSITIVE_SETTING_KEYS;
+    for (id, raw) in &otp_updates {
+        let encrypted = vault.encrypt_field("users", "otp_secret", *id, raw)?;
+        sqlx::query("UPDATE users SET otp_secret = ? WHERE id = ?")
+            .bind(encrypted)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for update in &site_updates {
+        let encrypted =
+            vault.encrypt_field("sites", update.column, update.id, &update.plaintext)?;
+        let sql = match update.column {
+            "rss" => "UPDATE sites SET rss = ? WHERE id = ?",
+            "cookie" => "UPDATE sites SET cookie = ? WHERE id = ?",
+            "apikey" => "UPDATE sites SET apikey = ? WHERE id = ?",
+            "token" => "UPDATE sites SET token = ? WHERE id = ?",
+            "note" => "UPDATE sites SET note = ? WHERE id = ?",
+            _ => {
+                return Err(StorageError::InvalidData(
+                    "unknown site credential column".to_owned(),
+                ));
+            }
+        };
+        sqlx::query(sql)
+            .bind(encrypted)
+            .bind(update.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    // Scrub 与 checkpoint 校验；只有全部成功才写完成标记，崩溃窗口下次必重试。
+    scrub_and_checkpoint(pool).await?;
+    mark_backfill_done(pool).await?;
     Ok(())
 }
 
-async fn update_site_column(
+async fn backfill_done(pool: &SqlitePool) -> Result<bool, StorageError> {
+    let value: Option<String> = sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = ?")
+        .bind(BACKFILL_MARKER_KEY)
+        .fetch_optional(pool)
+        .await?;
+    match value.as_deref() {
+        None => Ok(false),
+        Some(BACKFILL_MARKER_DONE) => Ok(true),
+        Some(other) => Err(StorageError::InvalidData(format!(
+            "unexpected credential backfill marker: {other}"
+        ))),
+    }
+}
+
+async fn mark_backfill_done(pool: &SqlitePool) -> Result<(), StorageError> {
+    sqlx::query(
+        "INSERT INTO schema_meta (key, value) VALUES (?, ?) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(BACKFILL_MARKER_KEY)
+    .bind(BACKFILL_MARKER_DONE)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn validate_all_credentials(
     pool: &SqlitePool,
-    column: &str,
-    id: i64,
-    encrypted: &str,
+    vault: &CredentialVault,
 ) -> Result<(), StorageError> {
-    if !SITE_CREDENTIAL_COLUMNS.contains(&column) {
-        return Err(StorageError::InvalidData(format!(
-            "unexpected site credential column: {column}"
-        )));
+    let setting_rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT key, value FROM system_settings")
+            .fetch_all(pool)
+            .await?;
+    for (key, raw) in setting_rows {
+        if !is_sensitive_setting_key(&key) {
+            continue;
+        }
+        let Some(raw) = raw else {
+            continue;
+        };
+        require_ciphertext(&raw, &format!("system_settings.{key}"))?;
+        vault.decrypt_field("system_settings", "value", &key, &raw)?;
     }
-    let sql = format!("UPDATE sites SET {column} = ? WHERE id = ?");
-    sqlx::query(&sql)
-        .bind(encrypted)
-        .bind(id)
-        .execute(pool)
+
+    let user_rows = sqlx::query("SELECT id, otp_secret FROM users ORDER BY id")
+        .fetch_all(pool)
         .await?;
+    for row in user_rows {
+        let id: i64 = row.try_get("id")?;
+        let raw: Option<String> = row.try_get("otp_secret")?;
+        let Some(raw) = raw else {
+            continue;
+        };
+        require_ciphertext(&raw, &format!("users.otp_secret[{id}]"))?;
+        vault.decrypt_field("users", "otp_secret", id, &raw)?;
+    }
+
+    let site_rows =
+        sqlx::query("SELECT id, rss, cookie, apikey, token, note FROM sites ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    for row in site_rows {
+        let id: i64 = row.try_get("id")?;
+        for column in SITE_CREDENTIAL_COLUMNS {
+            let raw: Option<String> = row.try_get(*column)?;
+            let Some(raw) = raw else {
+                continue;
+            };
+            require_ciphertext(&raw, &format!("sites.{column}[{id}]"))?;
+            vault.decrypt_field("sites", column, id, &raw)?;
+        }
+    }
     Ok(())
 }
 
-/// 清零已删除/覆盖的页并重建数据库文件，最后截断 WAL，避免旧明文残留在磁盘。
-async fn scrub_old_pages(pool: &SqlitePool) -> Result<(), StorageError> {
+fn require_ciphertext(raw: &str, label: &str) -> Result<(), StorageError> {
+    if raw.starts_with(CIPHERTEXT_PREFIX) {
+        Ok(())
+    } else {
+        Err(StorageError::Encryption(format!(
+            "credential {label} is not encrypted after completed backfill"
+        )))
+    }
+}
+
+async fn scrub_and_checkpoint(pool: &SqlitePool) -> Result<(), StorageError> {
     let mut connection = pool.acquire().await?;
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&mut *connection)
-        .await?;
     sqlx::query("PRAGMA secure_delete = ON")
         .execute(&mut *connection)
         .await?;
+    checkpoint_truncate(&mut connection).await?;
     sqlx::query("VACUUM").execute(&mut *connection).await?;
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&mut *connection)
-        .await?;
+    checkpoint_truncate(&mut connection).await?;
     Ok(())
+}
+
+async fn checkpoint_truncate(connection: &mut SqliteConnection) -> Result<(), StorageError> {
+    for _ in 0..CHECKPOINT_ATTEMPTS {
+        let row = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut *connection)
+            .await?;
+        let busy: i64 = row.try_get(0)?;
+        if busy == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(CHECKPOINT_RETRY_DELAY).await;
+    }
+    Err(StorageError::InvalidData(
+        "wal_checkpoint(TRUNCATE) remained busy after credential scrub".to_owned(),
+    ))
 }

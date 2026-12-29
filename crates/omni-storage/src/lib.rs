@@ -29,6 +29,9 @@ pub use metadata_cache::{
 pub use password::{hash_password, verify_password};
 pub use site::{NewSite, SitePatch, SiteRecord, SiteRepo, normalize_domain};
 pub use site_statistic::{MAX_STAT_SAMPLES, SiteStatisticRecord, SiteStatisticRepo};
-pub use system_settings::{SENSITIVE_SETTING_KEYS, SystemSettingsRepo, is_sensitive_setting_key};
+pub use system_settings::{
+    PUBLIC_SETTING_KEYS, SystemSettingsRepo, is_public_setting_key, is_sensitive_setting_key,
+    validate_setting_key,
+};
 pub use user::{InitializationOutcome, NewUser, User, UserList, UserPatch, UserRepo};
 pub use vault::CredentialVault;

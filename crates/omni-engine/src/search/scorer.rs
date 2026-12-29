@@ -189,7 +189,6 @@ fn raw_text(context: &SearchContext) -> String {
             meta.resource_effect.as_str(),
             meta.resource_pix.as_str(),
             meta.web_source.as_str(),
-            meta.restype.as_str(),
         ] {
             if !part.is_empty() {
                 raw.push_str(&part.to_lowercase());
@@ -248,7 +247,7 @@ fn resolution_score(meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'st
 
 fn source_score(meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'static str) {
     let declared = meta
-        .map(|m| format!("{} {}", m.resource_type, m.restype).to_lowercase())
+        .map(|m| m.resource_type.to_lowercase())
         .unwrap_or_default();
     for (needle, score, label) in [
         ("remux", SOURCE_REMUX, "remux"),
@@ -293,10 +292,10 @@ fn hdr_score(meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'static st
         .map(|m| m.resource_effect.to_lowercase())
         .unwrap_or_default();
     let declared = meta
-        .map(|m| format!("{} {}", m.resource_effect, m.restype).to_lowercase())
+        .map(|m| format!("{} {}", m.resource_effect, m.resource_type).to_lowercase())
         .unwrap_or_default();
     // Dolby Vision 只认结构化 resource_effect，或完整词边界匹配（RE_HDR_DV）；
-    // 绝不对 restype/title 做裸 `contains("dv")`（否则 DVDRip / HDDVD 误判）。
+    // 绝不对 resource_type/title 做裸 `contains("dv")`（否则 DVDRip / HDDVD 误判）。
     if effect.contains("dolby vision")
         || effect.contains("dolbyvision")
         || effect.contains("dovi")
@@ -476,7 +475,6 @@ mod tests {
         if let Some(meta) = context.meta_info.as_mut() {
             meta.resource_pix.clear();
             meta.resource_type.clear();
-            meta.restype.clear();
         }
         // 促销不再扫描描述里的 `50%`，必须来自结构化倍率字段。
         assert_eq!(score_context(&context).promotion, 0);

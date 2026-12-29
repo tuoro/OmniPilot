@@ -8,9 +8,8 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use omni_storage::{InitializationOutcome, NewUser, User};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
-use crate::api::validation::{body_rejection, field_error, validate_password};
+use crate::api::validation::{EmptyQuery, body_rejection, field_error, validate_password};
 use crate::auth::{
     PURPOSE_AUTHENTICATION, PURPOSE_RESOURCE, clear_resource_cookie_header, current_timestamp,
     issue_token, request_is_secure, resource_cookie_header,
@@ -54,6 +53,7 @@ pub(crate) struct TokenResponse {
 /// `GET /api/v1/auth/initialization`
 pub(crate) async fn get_initialization(
     State(state): State<AppState>,
+    _query: EmptyQuery,
 ) -> Result<Json<InitializationStatus>, ApiError> {
     let initialized = state.users.has_users().await.map_err(ApiError::internal)?;
     Ok(Json(InitializationStatus { initialized }))
@@ -62,6 +62,7 @@ pub(crate) async fn get_initialization(
 /// `POST /api/v1/auth/initialization`：原子创建首个超级管理员并加密保存 API Token。
 pub(crate) async fn post_initialization(
     State(state): State<AppState>,
+    _query: EmptyQuery,
     payload: Result<Json<InitializationRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(payload) = payload.map_err(|_| body_rejection())?;
@@ -108,8 +109,6 @@ pub(crate) async fn post_initialization(
         avatar: None,
         is_otp: false,
         otp_secret: None,
-        permissions: json!({}),
-        settings: json!({}),
     };
     match state
         .users
@@ -140,6 +139,7 @@ pub(crate) async fn login(
     connect_info: ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
+    _query: EmptyQuery,
     payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(payload) = payload.map_err(|_| body_rejection())?;
@@ -188,6 +188,13 @@ pub(crate) async fn login(
         state.login_throttle.record_failure(client_ip, &username);
         return Err(ApiError::unauthorized("用户名或密码错误"));
     };
+    if user.is_otp {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "mfa_required",
+            "账号已启用二次验证，当前版本暂不支持 OTP 登录",
+        ));
+    }
     state.login_throttle.clear(client_ip, &username);
 
     let now = current_timestamp()?;
@@ -224,7 +231,11 @@ pub(crate) async fn login(
 }
 
 /// `POST /api/v1/auth/logout`：清除资源 Cookie，返回 204。
-pub(crate) async fn logout(uri: Uri, headers: HeaderMap) -> Result<Response, ApiError> {
+pub(crate) async fn logout(
+    uri: Uri,
+    headers: HeaderMap,
+    _query: EmptyQuery,
+) -> Result<Response, ApiError> {
     let secure = request_is_secure(&uri, &headers);
     let cookie = clear_resource_cookie_header(secure)?;
     let mut response = StatusCode::NO_CONTENT.into_response();

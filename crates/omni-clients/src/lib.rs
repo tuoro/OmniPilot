@@ -1,14 +1,12 @@
 //! OmniPilot 外部服务客户端。
 //!
-//! Phase 2 提供媒体元数据刮削所需的网络原语与客户端：
+//! 提供媒体元数据刮削所需的网络原语与客户端：
 //! - [`SingleFlight`]：有界同键并发合并；
 //! - [`CircuitBreaker`]：按数据源隔离的熔断器；
 //! - [`HttpClient`]：共享 `reqwest` 客户端、4 MiB 流式响应上限与并发信号量；
 //! - [`TmdbClient`] / [`DoubanClient`]：TMDB 与豆瓣元数据客户端；
 //! - [`MediaScraper`]：L1（moka）→ L2（SQLite）→ SingleFlight → 数据源的
-//!   多源刮削编排与 TMDB→豆瓣降级。
-//!
-//! Phase 3 增加站点访问核心：
+//!   多源刮削编排与 TMDB→豆瓣降级；
 //! - [`SiteControlRegistry`] / [`SiteRateLimiter`]：按站点隔离的熔断、并发与限流；
 //! - [`HttpClient::site_get`]：带站点凭据头、4 MiB 上限与精确脱敏的站点 GET；
 //! - [`validate_site_url`] / [`resolve_site_url`]：站点地址与页面链接安全校验；

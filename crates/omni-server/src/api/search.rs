@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONNECTION};
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
@@ -22,8 +22,9 @@ use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::api::validation::{
-    PageQuery, field_error, normalize_media_source, parse_boolish_query, parse_media_type_input,
-    parse_pagination, parse_query_text, parse_site_ids, path_rejection, query_rejection,
+    EmptyQuery, PageQuery, field_error, normalize_media_source, parse_boolish_query,
+    parse_media_type_input, parse_pagination, parse_query_text, parse_site_ids, path_rejection,
+    query_rejection,
 };
 use crate::auth::{AuthUser, ResourceAuth};
 use crate::error::ApiError;
@@ -53,6 +54,8 @@ pub(crate) struct TitleSearchParams {
     #[serde(default)]
     page_size: Option<u32>,
     #[serde(default)]
+    source_page: Option<u32>,
+    #[serde(default)]
     sites: Option<String>,
     #[serde(default)]
     include_candidates: Option<String>,
@@ -72,9 +75,48 @@ pub(crate) struct MediaSearchParams {
     #[serde(default)]
     page_size: Option<u32>,
     #[serde(default)]
+    source_page: Option<u32>,
+    #[serde(default)]
     sites: Option<String>,
     #[serde(default)]
     include_candidates: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TitleStreamParams {
+    #[serde(default)]
+    keyword: Option<String>,
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    source_page: Option<u32>,
+    #[serde(default)]
+    sites: Option<String>,
+    #[serde(default)]
+    include_candidates: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MediaStreamParams {
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    area: Option<String>,
+    #[serde(default)]
+    season: Option<u32>,
+    #[serde(default)]
+    source_page: Option<u32>,
+    #[serde(default)]
+    sites: Option<String>,
+    #[serde(default)]
+    include_candidates: Option<String>,
+}
+
+fn parse_source_page(raw: Option<u32>) -> Result<u32, ApiError> {
+    let (page, _) = parse_pagination(raw, None)?;
+    Ok(page)
 }
 
 fn build_title_query(
@@ -90,6 +132,7 @@ fn build_title_query(
         ));
     }
     let (page, page_size) = parse_pagination(params.page, params.page_size)?;
+    let source_page = parse_source_page(params.source_page)?;
     let media_type = parse_media_type_input(params.media_type.as_deref(), "media_type")?;
     let site_ids = parse_site_ids(params.sites.as_deref())?;
     let include_candidates =
@@ -99,7 +142,7 @@ fn build_title_query(
         SearchQuery {
             keyword: keyword.to_owned(),
             media_type,
-            site_page: page - 1,
+            site_page: source_page - 1,
             site_ids,
             user_id: Some(user_id),
             include_candidates,
@@ -129,6 +172,7 @@ fn build_media_query(
         return Err(field_error("path", "id", "媒体 ID 必须为正整数"));
     }
     let (page, page_size) = parse_pagination(params.page, params.page_size)?;
+    let source_page = parse_source_page(params.source_page)?;
     let media_type = parse_media_type_input(params.media_type.as_deref(), "media_type")?;
     let area = parse_query_text(params.area.as_deref(), "area", MAX_AREA_BYTES)?
         .unwrap_or_else(|| "title".to_owned());
@@ -147,13 +191,84 @@ fn build_media_query(
             area: Some(area),
             season: params.season,
             site_ids,
-            site_page: page - 1,
+            site_page: source_page - 1,
             user_id: Some(user_id),
             include_candidates,
         },
         page,
         page_size,
     ))
+}
+
+fn build_title_stream_query(
+    params: &TitleStreamParams,
+    user_id: i64,
+) -> Result<SearchQuery, ApiError> {
+    let keyword = params.keyword.as_deref().unwrap_or("").trim();
+    if keyword.len() > MAX_KEYWORD_BYTES {
+        return Err(field_error(
+            "query",
+            "keyword",
+            "keyword 长度不能超过 512 字节",
+        ));
+    }
+    let source_page = parse_source_page(params.source_page)?;
+    let media_type = parse_media_type_input(params.media_type.as_deref(), "media_type")?;
+    let site_ids = parse_site_ids(params.sites.as_deref())?;
+    let include_candidates =
+        parse_boolish_query(params.include_candidates.as_deref(), "include_candidates")?
+            .unwrap_or(true);
+    Ok(SearchQuery {
+        keyword: keyword.to_owned(),
+        media_type,
+        site_page: source_page - 1,
+        site_ids,
+        user_id: Some(user_id),
+        include_candidates,
+    })
+}
+
+fn build_media_stream_query(
+    source_raw: &str,
+    id_raw: &str,
+    params: &MediaStreamParams,
+    user_id: i64,
+) -> Result<MediaSearchQuery, ApiError> {
+    let source = normalize_media_source(source_raw)
+        .ok_or_else(|| field_error("path", "source", "media source 仅支持 tmdb 或 douban"))?;
+    let media_id = id_raw.trim();
+    if media_id.is_empty() || media_id.len() > MAX_MEDIA_ID_BYTES {
+        return Err(field_error(
+            "path",
+            "id",
+            "媒体 ID 不能为空且不能超过 128 字节",
+        ));
+    }
+    if media_id.parse::<u64>().ok().filter(|id| *id > 0).is_none() {
+        return Err(field_error("path", "id", "媒体 ID 必须为正整数"));
+    }
+    let source_page = parse_source_page(params.source_page)?;
+    let media_type = parse_media_type_input(params.media_type.as_deref(), "media_type")?;
+    let area = parse_query_text(params.area.as_deref(), "area", MAX_AREA_BYTES)?
+        .unwrap_or_else(|| "title".to_owned());
+    if !matches!(area.as_str(), "title" | "imdbid") {
+        return Err(field_error("query", "area", "area 仅支持 title 或 imdbid"));
+    }
+    let site_ids = parse_site_ids(params.sites.as_deref())?;
+    let include_candidates =
+        parse_boolish_query(params.include_candidates.as_deref(), "include_candidates")?
+            .unwrap_or(true);
+    Ok(MediaSearchQuery {
+        media_id: media_id.to_owned(),
+        media_source: source.to_owned(),
+        media_type,
+        area: Some(area),
+        season: params.season,
+        site_ids,
+        site_page: source_page - 1,
+        user_id: Some(user_id),
+        include_candidates,
+    })
 }
 
 /// `GET /api/v1/search/title`
@@ -214,7 +329,7 @@ pub(crate) async fn search_last(
         .search
         .result_cache()
         .get(auth.user.id)
-        .unwrap_or_else(SearchLastContext::empty);
+        .unwrap_or_else(|| Arc::new(SearchLastContext::empty()));
     Ok(Json(crate::api::validation::paginate(
         &context.results,
         page,
@@ -226,34 +341,40 @@ pub(crate) async fn search_last(
 pub(crate) async fn search_last_context(
     State(state): State<AppState>,
     auth: AuthUser,
+    _query: EmptyQuery,
 ) -> Json<SearchLastContext> {
     let context = state
         .search
         .result_cache()
         .get(auth.user.id)
-        .unwrap_or_else(SearchLastContext::empty);
-    Json(context)
+        .unwrap_or_else(|| Arc::new(SearchLastContext::empty()));
+    Json(context.as_ref().clone())
 }
 
 /// `GET /api/v1/search/title/stream`
 pub(crate) async fn stream_title(
     State(state): State<AppState>,
     auth: ResourceAuth,
-    query: Result<Query<TitleSearchParams>, QueryRejection>,
+    query: Result<Query<TitleStreamParams>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(params) = query.map_err(|_| query_rejection())?;
-    let (search_query, _, _) = build_title_query(&params, auth.user.id)?;
-    let search_stream = state
-        .search
-        .prepare_title_stream(search_query)
-        .await
-        .map_err(map_search_error)?;
+    let search_query = build_title_stream_query(&params, auth.user.id)?;
+    let started = tokio::time::Instant::now();
     let permit = acquire_sse_permit(&state)?;
     let timeout_ms = state.sse_absolute_timeout_ms.load(Ordering::SeqCst);
+    let deadline = started + Duration::from_millis(timeout_ms.max(1));
+    let search_stream =
+        match tokio::time::timeout_at(deadline, state.search.prepare_title_stream(search_query))
+            .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => return Err(map_search_error(error)),
+            Err(_) => return Err(stream_timeout_error()),
+        };
     Ok(sse_response_with_timeout(
         search_stream,
         permit,
-        Duration::from_millis(timeout_ms.max(1)),
+        deadline,
         state.events.clone(),
     ))
 }
@@ -263,24 +384,37 @@ pub(crate) async fn stream_media(
     State(state): State<AppState>,
     auth: ResourceAuth,
     path: Result<Path<(String, String)>, PathRejection>,
-    query: Result<Query<MediaSearchParams>, QueryRejection>,
+    query: Result<Query<MediaStreamParams>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Path((source, id)) = path.map_err(|_| path_rejection())?;
     let Query(params) = query.map_err(|_| query_rejection())?;
-    let (search_query, _, _) = build_media_query(&source, &id, &params, auth.user.id)?;
-    let search_stream = state
-        .search
-        .prepare_media_stream(search_query)
-        .await
-        .map_err(map_search_error)?;
+    let search_query = build_media_stream_query(&source, &id, &params, auth.user.id)?;
+    let started = tokio::time::Instant::now();
     let permit = acquire_sse_permit(&state)?;
     let timeout_ms = state.sse_absolute_timeout_ms.load(Ordering::SeqCst);
+    let deadline = started + Duration::from_millis(timeout_ms.max(1));
+    let search_stream =
+        match tokio::time::timeout_at(deadline, state.search.prepare_media_stream(search_query))
+            .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => return Err(map_search_error(error)),
+            Err(_) => return Err(stream_timeout_error()),
+        };
     Ok(sse_response_with_timeout(
         search_stream,
         permit,
-        Duration::from_millis(timeout_ms.max(1)),
+        deadline,
         state.events.clone(),
     ))
+}
+
+fn stream_timeout_error() -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        "stream_timeout",
+        "搜索流超过最大时长",
+    )
 }
 
 pub(crate) fn map_search_error(error: SearchError) -> ApiError {
@@ -370,12 +504,11 @@ async fn send_sse_non_terminal(
 fn sse_response_with_timeout(
     mut search_stream: SearchStream,
     permit: OwnedSemaphorePermit,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     events: EventBus,
 ) -> Response {
     let (tx, rx) = mpsc::channel::<SseChannelItem>(SSE_CHANNEL_CAPACITY);
     let event_slots = Arc::new(Semaphore::new(SSE_NON_TERMINAL_SLOTS));
-    let deadline = tokio::time::Instant::now() + timeout;
     tokio::spawn(async move {
         let _permit = permit;
         loop {

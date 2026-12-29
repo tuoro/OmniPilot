@@ -2133,9 +2133,10 @@ async fn site_limit_caps_search_at_sixty_four_sites() {
         Duration::ZERO,
     ))
     .await;
+    let mut site_ids = Vec::new();
     for index in 0..70u32 {
         let name = format!("LimitSite{index:02}");
-        add_rss_site(
+        let site = add_rss_site(
             &env.sites,
             &name,
             "127.0.0.1",
@@ -2145,6 +2146,7 @@ async fn site_limit_caps_search_at_sixty_four_sites() {
             10,
         )
         .await;
+        site_ids.push(site.id);
     }
 
     let mut stream = env
@@ -2173,6 +2175,35 @@ async fn site_limit_caps_search_at_sixty_four_sites() {
             .any(|warning| warning.code == "site_limit_reached")
     );
     assert_eq!(server.requests().len(), 64);
+
+    let mut explicit = title_query("Limit Show");
+    explicit.site_ids = Some(site_ids);
+    let mut stream = env
+        .engine
+        .stream_title(explicit)
+        .expect("explicit stream builds");
+    let mut start_total = None;
+    let mut site_events = 0usize;
+    let mut done = None;
+    while let Some(event) = stream.next_event().await {
+        match event {
+            SearchStreamEvent::Start { total_sites, .. } => start_total = Some(total_sites),
+            SearchStreamEvent::Site { .. } => site_events += 1,
+            SearchStreamEvent::Done { diagnostics, .. } => done = Some(diagnostics),
+            _ => {}
+        }
+    }
+    assert_eq!(start_total, Some(64));
+    assert_eq!(site_events, 64);
+    let diagnostics = done.expect("done event");
+    assert_eq!(diagnostics.searched_sites.len(), 64);
+    assert!(
+        diagnostics
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "site_limit_reached")
+    );
+    assert_eq!(server.requests().len(), 128);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

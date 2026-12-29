@@ -45,26 +45,6 @@ impl MetadataCacheRepo {
         }
     }
 
-    /// 使用自定义条目上限创建缓存仓储（负载上限仍为默认值）。
-    #[must_use]
-    pub fn with_max_entries(pool: SqlitePool, max_entries: usize) -> Self {
-        Self {
-            pool,
-            max_entries,
-            max_payload_bytes: DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES,
-        }
-    }
-
-    /// 使用自定义条目上限与单条负载上限创建缓存仓储。
-    #[must_use]
-    pub fn with_limits(pool: SqlitePool, max_entries: usize, max_payload_bytes: usize) -> Self {
-        Self {
-            pool,
-            max_entries,
-            max_payload_bytes,
-        }
-    }
-
     /// 读取未过期的缓存负载与绝对过期时间（Unix 秒）。
     pub async fn get(&self, cache_key: &str) -> Result<Option<(String, i64)>, StorageError> {
         let now = unix_now_seconds();

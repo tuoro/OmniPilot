@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::api::search::map_search_error;
 use crate::api::validation::{
-    PageQuery, body_rejection, deserialize_double_option, field_error, paginate,
+    EmptyQuery, PageQuery, body_rejection, deserialize_double_option, field_error, paginate,
     parse_media_type_input, parse_pagination, parse_query_text, path_rejection, query_rejection,
 };
 use crate::auth::{AuthUser, Superuser, current_timestamp};
@@ -201,6 +201,7 @@ pub(crate) async fn list_sites(
 pub(crate) async fn create_site(
     State(state): State<AppState>,
     _admin: Superuser,
+    _query: EmptyQuery,
     payload: Result<Json<SiteCreateRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = payload.map_err(|_| body_rejection())?;
@@ -267,6 +268,7 @@ pub(crate) async fn get_site(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Json<SiteRecord>, ApiError> {
     let site_id = parse_site_id_path(path)?;
     state
@@ -283,6 +285,7 @@ pub(crate) async fn patch_site(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
     payload: Result<Json<SitePatchRequest>, JsonRejection>,
 ) -> Result<Json<SiteRecord>, ApiError> {
     let site_id = parse_site_id_path(path)?;
@@ -334,6 +337,7 @@ pub(crate) async fn delete_site(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Response, ApiError> {
     let site_id = parse_site_id_path(path)?;
     let existing = state
@@ -360,6 +364,7 @@ pub(crate) async fn delete_site(
 pub(crate) async fn update_priorities(
     State(state): State<AppState>,
     _admin: Superuser,
+    _query: EmptyQuery,
     payload: Result<Json<Vec<SitePriorityUpdate>>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(updates) = payload.map_err(|_| body_rejection())?;
@@ -399,6 +404,7 @@ pub(crate) async fn set_cookie(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
     payload: Result<Json<SiteCookieRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let site_id = parse_site_id_path(path)?;
@@ -444,6 +450,7 @@ pub(crate) async fn test_site(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Json<Value>, ApiError> {
     let site_id = parse_site_id_path(path)?;
     let result = state
@@ -494,13 +501,19 @@ pub(crate) async fn site_resources(
         )
         .await
         .map_err(map_search_error)?;
-    Ok(Json(paginate(&torrents, page, page_size)))
+    let total = u64::try_from(torrents.len()).unwrap_or(u64::MAX);
+    let items = torrents
+        .into_iter()
+        .take(usize::try_from(page_size).unwrap_or(usize::MAX))
+        .collect();
+    Ok(Json(Page::new(items, total, page, page_size)))
 }
 
 /// `POST /api/v1/sites/cookiecloud/sync`
 pub(crate) async fn cookiecloud_sync(
     State(state): State<AppState>,
     _admin: Superuser,
+    _query: EmptyQuery,
 ) -> Result<Json<Value>, ApiError> {
     let config = load_cookiecloud_config(&state).await?;
     let client = CookieCloudClient::new(state.http.clone());
@@ -515,18 +528,17 @@ pub(crate) async fn cookiecloud_sync(
             }
         })?;
     let domain_count = sync.cookies.len();
-    let updated_sites = state
+    let updated_ids = state
         .sites
         .sync_cookies_by_domain(&sync.cookies)
         .await
         .map_err(ApiError::internal)?;
-    if updated_sites > 0 {
-        if let Ok(sites) = state.sites.list_all().await {
-            for site in sites {
-                state
-                    .events
-                    .publish(Event::site_updated(site.id, site.domain));
-            }
+    let updated_sites = updated_ids.len();
+    for site_id in updated_ids {
+        if let Ok(Some(site)) = state.sites.get_by_id(site_id).await {
+            state
+                .events
+                .publish(Event::site_updated(site.id, site.domain));
         }
     }
     let message = format!(
@@ -564,6 +576,7 @@ pub(crate) async fn get_statistics(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Json<SiteStatisticRecord>, ApiError> {
     let Path(raw_domain) = path.map_err(|_| path_rejection())?;
     let domain = normalize_domain(&raw_domain);

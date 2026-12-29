@@ -1,11 +1,11 @@
 //! OmniPilot 媒体元数据识别引擎。
 //!
-//! Phase 2 zero-backtracking recognition engine for movies, TV series and
-//! anime titles. Public entry points:
+//! Zero-backtracking recognition engine for movies, TV series and anime titles.
+//! Public entry points:
 //!
 //! * [`recognize_title`] / [`recognize_title_with_trace`]
 //! * [`recognize_path`] / [`recognize_path_with_trace`]
-//! * [`CustomWordRules`] for legacy-compatible custom words
+//! * [`CustomWordRules`] for custom word rules
 //! * [`MetaInfo`] / [`RecognitionTrace`] result types
 //!
 //! All regular expressions are compiled once into `LazyLock` statics and the

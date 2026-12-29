@@ -806,10 +806,10 @@ impl SiteRepo {
     pub async fn sync_cookies_by_domain(
         &self,
         cookies: &HashMap<String, String>,
-    ) -> Result<u64, StorageError> {
+    ) -> Result<Vec<i64>, StorageError> {
         let now = unix_now();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let mut updated = 0_u64;
+        let mut updated = Vec::new();
         for (domain, cookie) in cookies {
             let normalized = normalize_domain(domain);
             if normalized.is_empty() {
@@ -835,7 +835,7 @@ impl SiteRepo {
                         .execute(&mut *transaction)
                         .await?;
                 if result.rows_affected() > 0 {
-                    updated = updated.saturating_add(result.rows_affected());
+                    updated.push(row_id);
                     break;
                 }
             }
@@ -1230,7 +1230,10 @@ mod tests {
             .expect("reset");
         let cookies = HashMap::from([("example.com".to_owned(), "parent-cookie".to_owned())]);
         assert_eq!(
-            repo.sync_cookies_by_domain(&cookies).await.expect("sync"),
+            repo.sync_cookies_by_domain(&cookies)
+                .await
+                .expect("sync")
+                .len(),
             1
         );
         let loaded = repo

@@ -6,11 +6,10 @@ use axum::response::{IntoResponse, Response};
 use omni_core::Page;
 use omni_storage::{NewUser, StorageError, User, UserPatch};
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use crate::api::validation::{
-    PageQuery, body_rejection, deserialize_double_option, field_error, parse_pagination,
-    path_rejection, query_rejection, validate_password,
+    EmptyQuery, PageQuery, body_rejection, deserialize_double_option, field_error,
+    parse_pagination, path_rejection, query_rejection, validate_password,
 };
 use crate::auth::{AuthUser, Superuser};
 use crate::error::ApiError;
@@ -19,7 +18,6 @@ use crate::state::{AppState, hash_password_bounded};
 const MAX_USERNAME_CHARS: usize = 50;
 const MAX_EMAIL_BYTES: usize = 254;
 const MAX_AVATAR_BYTES: usize = 1024;
-const MAX_JSON_SETTING_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,12 +35,6 @@ pub(crate) struct UserCreateRequest {
     avatar: Option<String>,
     #[serde(default)]
     is_otp: Option<bool>,
-    #[serde(default)]
-    otp_secret: Option<String>,
-    #[serde(default)]
-    permissions: Option<Value>,
-    #[serde(default)]
-    settings: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,12 +54,6 @@ pub(crate) struct UserPatchRequest {
     avatar: Option<Option<String>>,
     #[serde(default)]
     is_otp: Option<bool>,
-    #[serde(default)]
-    otp_secret: Option<String>,
-    #[serde(default)]
-    permissions: Option<Value>,
-    #[serde(default)]
-    settings: Option<Value>,
 }
 
 /// `GET /api/v1/users`：1-based 分页用户列表。
@@ -87,7 +73,7 @@ pub(crate) async fn list_users(
 }
 
 /// `GET /api/v1/users/me`：当前认证用户。
-pub(crate) async fn get_me(auth: AuthUser) -> Json<User> {
+pub(crate) async fn get_me(auth: AuthUser, _query: EmptyQuery) -> Json<User> {
     Json(auth.user)
 }
 
@@ -96,6 +82,7 @@ pub(crate) async fn get_user(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Json<User>, ApiError> {
     let user_id = parse_user_id_path(path)?;
     state
@@ -111,6 +98,7 @@ pub(crate) async fn get_user(
 pub(crate) async fn create_user(
     State(state): State<AppState>,
     _admin: Superuser,
+    _query: EmptyQuery,
     payload: Result<Json<UserCreateRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = payload.map_err(|_| body_rejection())?;
@@ -129,8 +117,6 @@ pub(crate) async fn create_user(
         }
         None => None,
     };
-    let permissions = validate_json_object(request.permissions, "permissions")?;
-    let settings = validate_json_object(request.settings, "settings")?;
     let new_user = NewUser {
         name: name.to_owned(),
         email,
@@ -139,14 +125,7 @@ pub(crate) async fn create_user(
         is_superuser: request.is_superuser.unwrap_or(false),
         avatar,
         is_otp,
-        otp_secret: validate_optional_text(
-            request.otp_secret.as_deref(),
-            "otp_secret",
-            MAX_EMAIL_BYTES,
-            false,
-        )?,
-        permissions,
-        settings,
+        otp_secret: None,
     };
     let user = state
         .users
@@ -161,6 +140,7 @@ pub(crate) async fn patch_user(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
     payload: Result<Json<UserPatchRequest>, JsonRejection>,
 ) -> Result<Json<User>, ApiError> {
     let user_id = parse_user_id_path(path)?;
@@ -194,14 +174,6 @@ pub(crate) async fn patch_user(
         }
         None => None,
     };
-    let permissions = request
-        .permissions
-        .map(|value| validate_json_object(Some(value), "permissions"))
-        .transpose()?;
-    let settings = request
-        .settings
-        .map(|value| validate_json_object(Some(value), "settings"))
-        .transpose()?;
     let patch = UserPatch {
         name: name.map(str::to_owned),
         email,
@@ -210,14 +182,7 @@ pub(crate) async fn patch_user(
         is_superuser: request.is_superuser,
         avatar,
         is_otp: request.is_otp,
-        otp_secret: validate_optional_text(
-            request.otp_secret.as_deref(),
-            "otp_secret",
-            MAX_EMAIL_BYTES,
-            false,
-        )?,
-        permissions,
-        settings,
+        otp_secret: None,
     };
     let updated = state
         .users
@@ -232,6 +197,7 @@ pub(crate) async fn delete_user(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Response, ApiError> {
     let user_id = parse_user_id_path(path)?;
     let removed = state
@@ -297,26 +263,6 @@ fn validate_optional_text(
         ));
     }
     Ok(Some(trimmed.to_owned()))
-}
-
-fn validate_json_object(value: Option<Value>, field: &str) -> Result<Value, ApiError> {
-    let value = value.unwrap_or_else(|| json!({}));
-    if !value.is_object() {
-        return Err(field_error(
-            "body",
-            field,
-            format!("{field} 必须为 JSON 对象"),
-        ));
-    }
-    let encoded = serde_json::to_vec(&value).map_err(ApiError::internal)?;
-    if encoded.len() > MAX_JSON_SETTING_BYTES {
-        return Err(field_error(
-            "body",
-            field,
-            format!("{field} 不能超过 {MAX_JSON_SETTING_BYTES} 字节"),
-        ));
-    }
-    Ok(value)
 }
 
 fn map_user_storage_error(error: StorageError) -> ApiError {

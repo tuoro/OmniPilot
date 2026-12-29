@@ -1,12 +1,12 @@
 # OmniPilot
 
 独立、纯 Rust 的媒体元数据识别与聚合搜索服务，对外提供现代 REST + SSE API（Route A）。
-本仓库不再沿用旧版 v3 的响应壳、路由、数据库死列或品牌残留；长期方向是 MCP-First，本阶段交付的是可独立运行、可验证的 HTTP/SSE 核心。
+本仓库不再沿用旧版 v3 的响应壳、路由、数据库死列或品牌残留；当前交付的是可独立运行、可验证的 HTTP/SSE 核心。
 
 ## 已交付能力（Route A）
 
-- **认证**：`GET/POST /api/v1/auth/initialization`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout`。支持 `Authorization: Bearer`、`X-API-Key` 与 `HttpOnly` 资源 Cookie；查询参数凭据一律拒绝。
-- **系统与用户**：`/api/v1/system/info`、`/api/v1/system/settings/{key}`（超级管理员；敏感值读取脱敏）、`/api/v1/users` 与 `/api/v1/users/{id}`、`/api/v1/users/me`。
+- **认证**：`GET/POST /api/v1/auth/initialization`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout`。支持 `Authorization: Bearer`、`X-API-Key` 与 `HttpOnly` 资源 Cookie；查询参数凭据一律拒绝。已启用 OTP 的账号登录 fail-closed 返回 `401` 与 `{code:"mfa_required"}`（当前版本不支持 OTP 登录）；用户创建/更新 API 不接受 `otp_secret`、`permissions`、`settings` 写入。
+- **系统与用户**：`/api/v1/system/info`、`/api/v1/system/settings/{key}`（超级管理员）、`/api/v1/users` 与 `/api/v1/users/{id}`、`/api/v1/users/me`。设置键强制规范小写点分命名；除公开 allowlist（`tmdb.base_url`、`tmdb.language`、`douban.enabled`、`douban.base_url`、`cookiecloud.host`、`cookiecloud.blacklist`）外默认 AEAD 加密存储，敏感值 GET 脱敏为 `[REDACTED]`；用户响应不再暴露无消费者的 `permissions`/`settings` 字段。
 - **媒体**：`/api/v1/media/recognize`、`/api/v1/media/recognize-path`、`/api/v1/media/search`、`/api/v1/media/{source}/{id}`、`/api/v1/media/tmdb/{id}/seasons` 与 `/seasons/{season}`。
 - **站点**：`/api/v1/sites` 增删改查、`PUT /sites/priorities`、`PUT /sites/{id}/cookie`、`POST /sites/{id}/test`、`GET /sites/{id}/resources`、`POST /sites/cookiecloud/sync`、`GET /sites/statistics` 与 `/sites/statistics/{domain}`。
 - **搜索**：`GET /api/v1/search/title`、`/search/title/stream`、`/search/media/{source}/{id}`、`/search/media/{source}/{id}/stream`、`/search/last`、`/search/last/context`。
@@ -16,11 +16,12 @@
 ### API 契约
 
 - **统一分页体**：`{ "items": [...], "total": n, "page": 1, "page_size": 20 }`；`page` 为 1-based，`page_size` 默认 20、最大 200。
+- **搜索分页**：标题/媒体聚合搜索的 `page` 只做本地集合切片，可选 `source_page`（默认 1）映射上游页；`total` 为当前 `source_page` 的聚合结果总数。`/sites/{id}/resources` 的 `page` 只映射上游页，不再二次切片，`page_size` 仅截断单页展示。SSE 只接受 `source_page`，拒绝 `page`/`page_size`。
 - **统一错误体**：`{ "code": "...", "message": "...", "details": ... }`；404 与 405 fallback 同样返回 JSON。
 - **状态码**：创建返回 `201`，删除/退出/优先级更新返回 `204`，重复/冲突返回 `409`，校验失败返回 `422`，未认证 `401`，权限不足 `403`，限流 `429` + `Retry-After`。
 - **媒体类型**：强类型英文 `movie` / `tv` / `music` / `collection` / `unknown`；查询输入兼容中文别名，响应只输出规范英文。
 - **SSE**：仅接受资源 Cookie；事件为 `data: {"type":"start"|"site"|"result"|"done"|"error",...}`。有界通道、绝对超时、慢消费者与断连取消、并发上限 16（超限返回 `429`）。
-- **严格参数**：请求体/查询参数拒绝未知字段；已删除的旧参数与旧字段返回 `422`。
+- **严格参数**：请求体/查询参数拒绝未知字段；已删除的旧参数与旧字段返回 `422`。显式 `sources=` 或 `sources=,` 等空列表返回 `422`；无参端点对任何查询串（包括 `?token=`、`?foo=bar`）返回 `422`。
 
 ## 架构
 
@@ -37,8 +38,10 @@
 
 - 工作区禁止 `unsafe`，`clippy::unwrap_used` 与 `clippy::mem_forget` 为 deny；全局分配器为 mimalloc；许可证 GPL-3.0-only。
 - 用户密码使用 Argon2id（全局并发信号量 2），登录失败指数退避；`LoginThrottle` 为 64-shard 有界结构。
-- 站点凭据、用户 OTP、系统敏感设置全部 AEAD 加密；AAD 绑定表/列/行主键，篡改或跨行搬运 fail-closed。启动期把旧明文/旧 AAD 凭据迁移并执行 `secure_delete + VACUUM + WAL TRUNCATE`。
-- HTML 解析使用 html5ever 有界解析；上游响应上限 4 MiB；重定向仅允许同源；SSE 使用绝对 deadline 与预留终态槽，防止慢消费者阻塞终态。
+- 站点凭据、用户 OTP、系统敏感设置全部 AEAD 加密；AAD 绑定表/列/行主键，篡改或跨行搬运 fail-closed。启动期凭据迁移分三阶段：只读 preflight 验证全部已有密文（错 key 不改库）、单事务回填、`secure_delete + VACUUM + WAL TRUNCATE`（checkpoint `busy == 0`）成功后才写 `schema_meta.credential_backfill_v1=done`；无完成标记的重启会重跑 scrub，完成标记存在时明文/旧 AAD 篡改 fail-closed。0004 迁移丢弃 `BANGUMI_*`、`*_IMAGE_DOMAIN`、`WALLPAPER_*` 废键，归一化域名小写并保留 `sqlite_sequence` 高水位。
+- HTML 解析在调用 html5ever 前做线性、引号感知的属性预扫描（单标签 ≤ 64、整页 ≤ 100,000 属性）；JSON 解析对保留节点（≤ 20,000）与估算字节（≤ 8 MiB）设置全局预算；上游响应上限 4 MiB；重定向仅允许同源。
+- SSE 在轻量参数校验后立即记录 wall-clock deadline 并 acquire 并发许可（上限 16，满载直接 `429` 且不触发上游），再在剩余预算内准备数据；`site_ids` 去重后先截断到 64 再查库解密；SSE 使用绝对 deadline 与预留终态槽，防止慢消费者阻塞终态。
+- 搜索上下文缓存锁内只做 `Arc` clone/容量淘汰，权重用轻量字段长度估算；种子缓存 `list`/`update_identity` 锁内只读写 `Arc<str>`，JSON 编解码在锁外完成。
 - 缓存均有容量/字节/TTL 上界；搜索最多 64 个站点、并发 8 个站点请求。
 
 ## 快速开始
@@ -83,12 +86,12 @@ python3 scripts/rss_benchmark.py
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | 全部通过（含迁移/凭据残留扫描、REST/SSE 契约与安全测试） |
-| `omni-meta` release 单核吞吐 | **227,601 标题/秒**（200,000 次解析，0.879s） |
-| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **24.27 MB**（≤ 25 MB） |
-| 稳态首末增长 | **288 KB**（< 2 MB） |
-| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **24.72 MB**（≤ 28 MB） |
-| 恶意轮结束 RSS | **24.72 MB** |
+| 工作区测试 | **459 passed, 0 failed**（31 个测试目标，含迁移/凭据残留扫描、REST/SSE 契约与安全测试） |
+| `omni-meta` release 单核吞吐 | **221,016 标题/秒**（200,000 次解析，0.905s） |
+| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **24.09 MB**（≤ 25 MB） |
+| 稳态首末增长 | **80 KB**（< 2 MB） |
+| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **24.48 MB**（≤ 28 MB） |
+| 恶意轮结束 RSS | **24.62 MB** |
 
 > 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条），每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md)。
 

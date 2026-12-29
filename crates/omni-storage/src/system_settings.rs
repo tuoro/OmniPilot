@@ -4,25 +4,53 @@ use sqlx::SqlitePool;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
-/// 所有需要 AEAD 静态加密的系统设置键。
-pub const SENSITIVE_SETTING_KEYS: &[&str] = &[
-    "auth.api_token",
-    "tmdb.api_key",
-    "tmdb.bearer_token",
-    "cookiecloud.key",
-    "cookiecloud.password",
-    // 迁移前的历史兼容键；0004 会映射到新命名，保留在列表中以覆盖未迁移/外部写入。
-    "API_TOKEN",
-    "TMDB_API_KEY",
-    "TMDB_API_TOKEN",
-    "COOKIECLOUD_KEY",
-    "COOKIECLOUD_PASSWORD",
+/// 显式公开、允许明文存储的非敏感系统设置键白名单。
+///
+/// 未列入白名单的任何规范小写点分键都按敏感凭据处理，默认 AEAD 加密。
+pub const PUBLIC_SETTING_KEYS: &[&str] = &[
+    "tmdb.base_url",
+    "tmdb.language",
+    "douban.enabled",
+    "douban.base_url",
+    "cookiecloud.host",
+    "cookiecloud.blacklist",
 ];
 
-/// 判断系统设置键是否为敏感凭据。
+/// 判断系统设置键是否属于公开非敏感白名单。
+#[must_use]
+pub fn is_public_setting_key(key: &str) -> bool {
+    PUBLIC_SETTING_KEYS.contains(&key)
+}
+
+/// 判断系统设置键是否敏感；除公开白名单外默认全部敏感。
 #[must_use]
 pub fn is_sensitive_setting_key(key: &str) -> bool {
-    SENSITIVE_SETTING_KEYS.contains(&key)
+    !is_public_setting_key(key)
+}
+
+/// 校验设置键是否为规范小写点分键名。
+pub fn validate_setting_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 128 {
+        return Err("设置键长度须为 1 至 128 字节".to_owned());
+    }
+    if !key.contains('.') {
+        return Err("设置键必须为点分命名空间".to_owned());
+    }
+    for segment in key.split('.') {
+        if segment.is_empty() {
+            return Err("设置键不能包含空段".to_owned());
+        }
+        if !segment.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        }) {
+            return Err("设置键仅允许小写字母、数字、下划线、连字符与点".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn ensure_setting_key(key: &str) -> Result<(), StorageError> {
+    validate_setting_key(key).map_err(StorageError::InvalidData)
 }
 
 /// 系统设置键值仓储，对应 `system_settings` 表。
@@ -47,6 +75,7 @@ impl SystemSettingsRepo {
     /// 敏感键若发现未加密明文或解密失败，严格 fail-closed 返回
     /// [`StorageError::Encryption`]。
     pub async fn get(&self, key: &str) -> Result<Option<Value>, StorageError> {
+        ensure_setting_key(key)?;
         let row: Option<Option<String>> =
             sqlx::query_scalar("SELECT value FROM system_settings WHERE key = ?")
                 .bind(key)
@@ -76,6 +105,7 @@ impl SystemSettingsRepo {
 
     /// 写入或覆盖指定键的 JSON 值；敏感键透明加密后落盘。
     pub async fn set(&self, key: &str, value: &Value) -> Result<(), StorageError> {
+        ensure_setting_key(key)?;
         let stored = if is_sensitive_setting_key(key) {
             if value.is_null() {
                 None
@@ -106,16 +136,12 @@ impl SystemSettingsRepo {
 
     /// 删除指定键，返回是否确实删除了记录。
     pub async fn delete(&self, key: &str) -> Result<bool, StorageError> {
+        ensure_setting_key(key)?;
         let result = sqlx::query("DELETE FROM system_settings WHERE key = ?")
             .bind(key)
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
-    }
-
-    /// 返回敏感键是否已配置且值非 null（不泄露明文）。
-    pub async fn is_configured(&self, key: &str) -> Result<bool, StorageError> {
-        Ok(matches!(self.get(key).await?, Some(value) if !value.is_null()))
     }
 }
 

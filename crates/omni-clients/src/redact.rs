@@ -53,7 +53,7 @@ pub(crate) fn sanitize_for_log(text: &str) -> String {
 
 /// 对实际配置的凭据做精确脱敏：同时替换原始值、URL 编码值（含 `%XX` 大小写
 /// 两种形式）。用于响应体未带 `api_key=` 参数名、但仍回显密钥的场景。
-pub(crate) fn redact_known_secrets(text: &str, secrets: &[&str]) -> String {
+pub(crate) fn redact_exact_secrets(text: &str, secrets: &[&str]) -> String {
     let mut variants: Vec<String> = Vec::new();
     for secret in secrets {
         let trimmed = secret.trim();
@@ -206,7 +206,7 @@ fn is_secret_delimiter(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_known_secrets, redact_secrets_in_text, sanitize_for_log};
+    use super::{redact_exact_secrets, redact_secrets_in_text, sanitize_for_log};
 
     #[test]
     fn redacts_query_parameters_in_text() {
@@ -232,7 +232,7 @@ mod tests {
         let secret = "SECRET/KEY+VAL";
         let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
         let lower_encoded = encoded.to_ascii_lowercase();
-        let redacted = redact_known_secrets(
+        let redacted = redact_exact_secrets(
             &format!("raw {secret} encoded {encoded} lower {lower_encoded}"),
             &[secret],
         );

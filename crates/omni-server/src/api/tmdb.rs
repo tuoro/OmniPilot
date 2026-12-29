@@ -6,7 +6,7 @@ use omni_core::Page;
 
 use crate::api::media::map_client_error;
 use crate::api::validation::{
-    PageQuery, field_error, paginate, parse_pagination, path_rejection, query_rejection,
+    EmptyQuery, PageQuery, field_error, paginate, parse_pagination, path_rejection, query_rejection,
 };
 use crate::auth::AuthUser;
 use crate::error::ApiError;
@@ -41,6 +41,7 @@ pub(crate) async fn season_detail(
     State(state): State<AppState>,
     _auth: AuthUser,
     path: Result<Path<(String, String)>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Json<SeasonInfo>, ApiError> {
     let Path((raw_id, raw_season)) = path.map_err(|_| path_rejection())?;
     let tmdb_id = raw_id

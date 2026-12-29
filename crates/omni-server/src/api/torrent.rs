@@ -12,8 +12,8 @@ use serde::Deserialize;
 
 use crate::api::search::map_search_error;
 use crate::api::validation::{
-    field_error, normalize_media_source, paginate, parse_boolish_query, parse_pagination,
-    parse_query_text, path_rejection, query_rejection,
+    EmptyQuery, field_error, normalize_media_source, paginate, parse_boolish_query,
+    parse_pagination, parse_query_text, path_rejection, query_rejection,
 };
 use crate::auth::Superuser;
 use crate::error::ApiError;
@@ -74,6 +74,7 @@ pub(crate) async fn list_torrent_cache(
 pub(crate) async fn clear_torrent_cache(
     State(state): State<AppState>,
     _admin: Superuser,
+    _query: EmptyQuery,
 ) -> Response {
     state.search.torrent_cache().clear();
     StatusCode::NO_CONTENT.into_response()
@@ -84,6 +85,7 @@ pub(crate) async fn delete_torrent_cache_entry(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<(String, String)>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Response, ApiError> {
     let Path((domain, torrent_hash)) = path.map_err(|_| path_rejection())?;
     let (domain, torrent_hash) = validate_cache_key(&domain, &torrent_hash)?;

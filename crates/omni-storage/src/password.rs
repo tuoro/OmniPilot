@@ -5,8 +5,7 @@ use crate::error::StorageError;
 
 /// Argon2id 使用的内存开销（KiB）。
 ///
-/// Phase 1 的发布进程常驻 RSS 硬上限为 15 MB，因此采用 4 MiB 内存、
-/// 3 轮迭代、单并行度的 Argon2id 参数，在保持纯 Rust 常量时间校验的同时
+/// 采用 4 MiB 内存、3 轮迭代、单并行度的 Argon2 参数，在保持纯 Rust 常量时间校验的同时
 /// 为运行时与 SQLite 留出内存预算。
 pub(crate) const PASSWORD_MEMORY_KIB: u32 = 4_096;
 /// Argon2id 迭代轮数。

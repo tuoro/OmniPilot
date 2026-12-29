@@ -147,19 +147,6 @@ impl CircuitBreaker {
         }
     }
 
-    /// 是否允许发起请求（兼容旧布尔接口）。
-    ///
-    /// 仅在 Closed 时返回 `true`；HalfOpen 的探测必须通过
-    /// [`Self::try_acquire`] 获取可结算的许可（本方法不占用探测槽位）。
-    /// `record_success` / `record_failure` 只对 Closed 状态生效。
-    #[must_use]
-    pub fn allow(&self) -> bool {
-        let now = Instant::now();
-        let mut inner = self.lock_inner();
-        self.refresh(&mut inner, now);
-        inner.state == CircuitState::Closed
-    }
-
     /// 记录一次成功（仅 Closed 状态有效）：清零连续失败计数。
     ///
     /// HalfOpen/Open 下的直接调用被忽略——半开探测只能由当前探测许可结算。
@@ -302,14 +289,17 @@ mod tests {
         assert_eq!(breaker.state(), CircuitState::Closed);
 
         for _ in 0..4 {
-            assert!(breaker.allow());
+            assert!(breaker.try_acquire().is_some());
             breaker.record_failure();
             assert_eq!(breaker.state(), CircuitState::Closed);
         }
-        assert!(breaker.allow());
+        assert!(breaker.try_acquire().is_some());
         breaker.record_failure();
         assert_eq!(breaker.state(), CircuitState::Open);
-        assert!(!breaker.allow(), "open circuit rejects requests");
+        assert!(
+            !breaker.try_acquire().is_some(),
+            "open circuit rejects requests"
+        );
         assert!(breaker.try_acquire().is_none());
     }
 
@@ -335,18 +325,24 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(29)).await;
         assert_eq!(breaker.state(), CircuitState::Open);
-        assert!(!breaker.allow(), "still open before open_duration elapses");
+        assert!(
+            !breaker.try_acquire().is_some(),
+            "still open before open_duration elapses"
+        );
         assert!(breaker.try_acquire().is_none());
 
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
         let probe = breaker.try_acquire().expect("first probe is allowed");
         assert!(breaker.try_acquire().is_none(), "only one probe is allowed");
-        assert!(!breaker.allow(), "allow() never claims the half-open probe");
+        assert!(
+            !breaker.try_acquire().is_some(),
+            "allow() never claims the half-open probe"
+        );
 
         probe.record_success();
         assert_eq!(breaker.state(), CircuitState::Closed);
-        assert!(breaker.allow());
+        assert!(breaker.try_acquire().is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -358,7 +354,7 @@ mod tests {
         let probe = breaker.try_acquire().expect("probe permit is issued");
         probe.record_failure();
         assert_eq!(breaker.state(), CircuitState::Open);
-        assert!(!breaker.allow());
+        assert!(!breaker.try_acquire().is_some());
 
         tokio::time::advance(Duration::from_secs(30)).await;
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
@@ -381,7 +377,7 @@ mod tests {
             CircuitState::Open,
             "stale success permit must not close an opened circuit"
         );
-        assert!(!breaker.allow());
+        assert!(!breaker.try_acquire().is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -512,7 +508,7 @@ mod tests {
         trip(&breaker);
         breaker.reset();
         assert_eq!(breaker.state(), CircuitState::Closed);
-        assert!(breaker.allow());
+        assert!(breaker.try_acquire().is_some());
         for _ in 0..4 {
             breaker.record_failure();
         }

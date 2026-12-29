@@ -4,7 +4,7 @@ use std::fmt;
 
 use axum::Json;
 use axum::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,8 +27,6 @@ pub struct ApiError {
     code: &'static str,
     message: String,
     details: Option<Vec<ValidationIssue>>,
-    headers: Vec<(HeaderName, HeaderValue)>,
-    mfa_required: bool,
     retry_after: Option<u64>,
 }
 
@@ -41,8 +39,6 @@ impl ApiError {
             code,
             message: message.into(),
             details: None,
-            headers: Vec::new(),
-            mfa_required: false,
             retry_after: None,
         }
     }
@@ -63,8 +59,6 @@ impl ApiError {
                 message: message.into(),
                 error_type: error_type.to_owned(),
             }]),
-            headers: Vec::new(),
-            mfa_required: false,
             retry_after: None,
         }
     }
@@ -145,20 +139,6 @@ impl ApiError {
         )
     }
 
-    /// 标记需要 MFA（保留兼容响应头）。
-    #[must_use]
-    pub fn with_mfa_required(mut self) -> Self {
-        self.mfa_required = true;
-        self
-    }
-
-    /// 追加响应头。
-    #[must_use]
-    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.headers.push((name, value));
-        self
-    }
-
     /// 返回状态码。
     #[must_use]
     pub const fn status(&self) -> StatusCode {
@@ -190,14 +170,8 @@ impl IntoResponse for ApiError {
         }
         let mut response = (self.status, Json(Value::Object(body))).into_response();
         let headers = response.headers_mut();
-        for (name, value) in self.headers {
-            headers.insert(name, value);
-        }
         if self.status == StatusCode::UNAUTHORIZED {
             headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        }
-        if self.mfa_required {
-            headers.insert("x-mfa-required", HeaderValue::from_static("true"));
         }
         if let Some(retry_after) = self.retry_after {
             if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {

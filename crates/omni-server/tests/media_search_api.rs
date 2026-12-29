@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{Method, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -153,6 +153,41 @@ async fn mock_tmdb_search_tv() -> Json<Value> {
             "vote_average": 8.9
         }]
     }))
+}
+
+async fn mock_paged_site(
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    let page = query
+        .get("page")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    let data: Vec<Value> = if page == 1 {
+        (1u64..=60)
+            .map(|index| {
+                mock_torrent_item(&format!("Fight Club 1999 1080p WEB-DL X{index:02}"), index)
+            })
+            .collect()
+    } else {
+        (1u64..=20)
+            .map(|index| {
+                mock_torrent_item(
+                    &format!("Fight Club 1999 1080p WEB-DL Y{index:02}"),
+                    1_000 + index,
+                )
+            })
+            .collect()
+    };
+    Json(json!({"data": data}))
+}
+
+fn paged_site_router() -> Router {
+    Router::new()
+        .route(
+            "/",
+            get(|| async { "<html><body>paged tracker home</body></html>" }),
+        )
+        .route("/api/torrents", get(mock_paged_site))
 }
 
 fn mock_torrent_item(title: &str, id: u64) -> Value {
@@ -785,6 +820,15 @@ async fn cookiecloud_sync_summary_updates_encrypted_cookie() {
         "/api/torrents?search={keyword}&page={page}",
     )
     .await;
+    let other_site_id = create_site(
+        &app,
+        &admin,
+        site_addr,
+        "OtherSite",
+        "other.example",
+        "/api/torrents?search={keyword}&page={page}",
+    )
+    .await;
     put_setting(
         &app,
         &admin,
@@ -795,6 +839,7 @@ async fn cookiecloud_sync_summary_updates_encrypted_cookie() {
     put_setting(&app, &admin, "cookiecloud.key", json!(CC_KEY)).await;
     put_setting(&app, &admin, "cookiecloud.password", json!(CC_PASSWORD)).await;
 
+    let mut events = app.state.events.subscribe();
     let synced = app
         .request(
             Method::POST,
@@ -807,6 +852,14 @@ async fn cookiecloud_sync_summary_updates_encrypted_cookie() {
     let body = synced.json();
     assert!(body["message"].as_str().expect("message").contains("1"));
     assert_eq!(body["updated_sites"], 1);
+    let mut updated_site_ids = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.event_type == omni_core::OmniEvent::SiteUpdated {
+            updated_site_ids.push(event.data["site_id"].as_i64().expect("site id"));
+        }
+    }
+    assert_eq!(updated_site_ids, [site_id]);
+    assert!(!updated_site_ids.contains(&other_site_id));
     assert_eq!(body["domain_count"], 1);
     assert_eq!(body["skipped_expired"], 0);
     assert_eq!(body["skipped_blacklisted"], 0);
@@ -860,4 +913,234 @@ async fn cookiecloud_sync_summary_updates_encrypted_cookie() {
         )
         .await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn search_pagination_is_local_and_source_page_maps_upstream() {
+    let site_addr = spawn_router(paged_site_router()).await;
+    let tmdb_addr = spawn_router(tmdb_router()).await;
+    let app = TestApp::new("search-pagination").await;
+    let (admin, _) = app.bootstrap_admin("search-pagination").await;
+    configure_tmdb(&app, &admin, tmdb_addr).await;
+    let site_id = create_site(
+        &app,
+        &admin,
+        site_addr,
+        "PagedSite",
+        "paged.example",
+        "/api/torrents?search={keyword}&page={page}",
+    )
+    .await;
+
+    let title = app
+        .request(
+            Method::GET,
+            "/api/v1/search/title?keyword=Fight&media_type=电影&page=2&page_size=20",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(title.status, StatusCode::OK, "{}", title.text());
+    let body = title.json();
+    assert_eq!(body["page"], 2);
+    assert_eq!(body["page_size"], 20);
+    assert_eq!(body["total"], 60);
+    let items = body["items"].as_array().expect("title items");
+    assert_eq!(items.len(), 20);
+    assert_eq!(
+        items[0]["torrent_info"]["title"],
+        "Fight Club 1999 1080p WEB-DL X21"
+    );
+    assert_eq!(
+        items[19]["torrent_info"]["title"],
+        "Fight Club 1999 1080p WEB-DL X40"
+    );
+
+    let source = app
+        .request(
+            Method::GET,
+            "/api/v1/search/title?keyword=Fight&media_type=电影&source_page=2&page=1&page_size=20",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(source.status, StatusCode::OK, "{}", source.text());
+    let body = source.json();
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["total"], 20);
+    let items = body["items"].as_array().expect("source page items");
+    assert_eq!(items.len(), 20);
+    assert_eq!(
+        items[0]["torrent_info"]["title"],
+        "Fight Club 1999 1080p WEB-DL Y01"
+    );
+
+    let invalid_source_page = app
+        .request(
+            Method::GET,
+            "/api/v1/search/title?keyword=Fight&source_page=0",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(invalid_source_page.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let media = app
+        .request(
+            Method::GET,
+            "/api/v1/search/media/tmdb/550?media_type=movie&page=2&page_size=20",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(media.status, StatusCode::OK, "{}", media.text());
+    let body = media.json();
+    assert_eq!(body["page"], 2);
+    assert_eq!(body["page_size"], 20);
+    assert_eq!(body["total"], 60);
+    let items = body["items"].as_array().expect("media items");
+    assert_eq!(items.len(), 20);
+    assert_eq!(
+        items[0]["torrent_info"]["title"],
+        "Fight Club 1999 1080p WEB-DL X21"
+    );
+
+    let media_source = app
+        .request(
+            Method::GET,
+            "/api/v1/search/media/tmdb/550?media_type=movie&source_page=2&page=1&page_size=20",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        media_source.status,
+        StatusCode::OK,
+        "{}",
+        media_source.text()
+    );
+    let body = media_source.json();
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["total"], 20);
+    let items = body["items"].as_array().expect("media source items");
+    assert_eq!(items.len(), 20);
+    assert_eq!(
+        items[0]["torrent_info"]["title"],
+        "Fight Club 1999 1080p WEB-DL Y01"
+    );
+
+    let invalid_media_source = app
+        .request(
+            Method::GET,
+            "/api/v1/search/media/tmdb/550?media_type=movie&source_page=0",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        invalid_media_source.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let resources = app
+        .request(
+            Method::GET,
+            &format!("/api/v1/sites/{site_id}/resources?page=2&page_size=5&media_type=电影"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(resources.status, StatusCode::OK, "{}", resources.text());
+    let body = resources.json();
+    assert_eq!(body["page"], 2);
+    assert_eq!(body["page_size"], 5);
+    assert_eq!(body["total"], 20);
+    let items = body["items"].as_array().expect("resource items");
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["title"], "Fight Club 1999 1080p WEB-DL Y01");
+    assert_eq!(items[4]["title"], "Fight Club 1999 1080p WEB-DL Y05");
+
+    for path in [
+        "/api/v1/search/title/stream?keyword=Fight&page_size=1",
+        "/api/v1/search/title/stream?keyword=Fight&page=1",
+        "/api/v1/search/media/tmdb/550/stream?media_type=movie&page_size=1",
+        "/api/v1/search/media/tmdb/550/stream?media_type=movie&page=1",
+    ] {
+        let response = app
+            .request(Method::GET, path, Auth::Cookie(&admin.cookie), None)
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SSE must reject page/page_size: {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recognize_explicit_sources_propagate_provider_errors() {
+    let app = TestApp::new("recognize-sources").await;
+    let (admin, _) = app.bootstrap_admin("recognize-sources").await;
+
+    let default = app
+        .request(
+            Method::GET,
+            "/api/v1/media/recognize?title=Fight%20Club%201999%201080p",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(default.status, StatusCode::OK, "{}", default.text());
+    let body = default.json();
+    assert!(body["meta_info"].is_object());
+    assert!(body.get("media_info").is_some());
+    assert!(
+        body["media_info"].is_null(),
+        "default best-effort may degrade to null"
+    );
+
+    for path in [
+        "/api/v1/media/recognize?title=Fight%20Club%201999%201080p&sources=tmdb",
+        "/api/v1/media/recognize-path?path=Fight.Club.1999.1080p.mkv&sources=tmdb",
+    ] {
+        let response = app
+            .request(Method::GET, path, Auth::Bearer(&admin.access_token), None)
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "explicit unconfigured source must propagate provider error: {path}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["code"], "provider_unavailable");
+    }
+
+    for path in [
+        "/api/v1/media/recognize?title=Fight&sources=",
+        "/api/v1/media/recognize?title=Fight&sources=,",
+        "/api/v1/media/recognize-path?path=Fight.mkv&sources=tmdb,",
+        "/api/v1/media/recognize?title=Fight&sources=tmdb,",
+    ] {
+        let response = app
+            .request(Method::GET, path, Auth::Bearer(&admin.access_token), None)
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid sources must be 422: {path}"
+        );
+    }
+
+    let tmdb_addr = spawn_router(tmdb_router()).await;
+    configure_tmdb(&app, &admin, tmdb_addr).await;
+    let configured = app
+        .request(
+            Method::GET,
+            "/api/v1/media/recognize?title=Fight%20Club%201999%201080p&sources=tmdb",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(configured.status, StatusCode::OK, "{}", configured.text());
+    assert!(configured.json()["media_info"].is_object());
 }

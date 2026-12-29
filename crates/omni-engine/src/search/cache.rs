@@ -79,7 +79,7 @@ impl SearchLastContext {
 }
 
 struct SearchResultSlot {
-    value: SearchLastContext,
+    value: Arc<SearchLastContext>,
     weight: u64,
     generation: u64,
     expires_at: Instant,
@@ -154,7 +154,13 @@ impl SearchResultCacheInner {
         false
     }
 
-    fn insert_entry(&mut self, user_id: i64, value: SearchLastContext, weight: u64, now: Instant) {
+    fn insert_entry(
+        &mut self,
+        user_id: i64,
+        value: Arc<SearchLastContext>,
+        weight: u64,
+        now: Instant,
+    ) {
         let existing = self.entries.contains_key(&user_id);
         if existing {
             // 更新已有 key：先移除旧权重，绝不因条目上限淘汰无关条目。
@@ -256,13 +262,14 @@ impl SearchResultCache {
     /// 写入前按保守权重估算；超过单条或总上限时跳过，并移除该用户旧条目。
     pub fn store(&self, user_id: i64, context: SearchLastContext) {
         let now = Instant::now();
+        let context = Arc::new(context);
+        let weight = last_context_weight(&context);
         let mut inner = self.lock();
         inner.purge_expired(now);
         if context.results.len() > SEARCH_RESULT_MAX_RESULTS_FOR_CACHE {
             inner.remove_entry(user_id);
             return;
         }
-        let weight = last_context_weight(&context);
         if weight > inner.max_entry_bytes || weight > inner.max_bytes {
             inner.remove_entry(user_id);
             return;
@@ -283,33 +290,44 @@ impl SearchResultCache {
         diagnostics: &Option<SearchDiagnostics>,
     ) -> bool {
         let now = Instant::now();
-        let mut inner = self.lock();
-        inner.purge_expired(now);
         if results.len() > SEARCH_RESULT_MAX_RESULTS_FOR_CACHE {
+            let mut inner = self.lock();
+            inner.purge_expired(now);
             inner.remove_entry(user_id);
             return false;
         }
         let weight = last_context_weight_parts(params, results, diagnostics);
+        if weight > SEARCH_RESULT_CACHE_MAX_ENTRY_BYTES || weight > SEARCH_RESULT_CACHE_MAX_BYTES {
+            let mut inner = self.lock();
+            inner.purge_expired(now);
+            inner.remove_entry(user_id);
+            return false;
+        }
+        let context = Arc::new(SearchLastContext {
+            params: params.clone(),
+            results: results.to_vec(),
+            diagnostics: diagnostics.clone(),
+        });
+        let mut inner = self.lock();
+        inner.purge_expired(now);
         if weight > inner.max_entry_bytes || weight > inner.max_bytes {
             inner.remove_entry(user_id);
             return false;
         }
-        let context = SearchLastContext {
-            params: params.clone(),
-            results: results.to_vec(),
-            diagnostics: diagnostics.clone(),
-        };
         inner.insert_entry(user_id, context, weight, now);
         true
     }
 
     /// 读取某用户的最近搜索上下文（已过期或被淘汰时为 `None`）。
     #[must_use]
-    pub fn get(&self, user_id: i64) -> Option<SearchLastContext> {
+    pub fn get(&self, user_id: i64) -> Option<Arc<SearchLastContext>> {
         let now = Instant::now();
         let mut inner = self.lock();
         inner.purge_expired(now);
-        inner.entries.get(&user_id).map(|slot| slot.value.clone())
+        inner
+            .entries
+            .get(&user_id)
+            .map(|slot| Arc::clone(&slot.value))
     }
 
     /// 删除某用户的最近搜索上下文，返回是否删除了条目。
@@ -351,20 +369,195 @@ impl Default for SearchResultCache {
     }
 }
 
-/// 保守估算一条最近搜索上下文的常驻内存权重。
-///
-/// 结构体自身尺寸 + 每个结果的结构体尺寸 + JSON 序列化堆开销 + 条目/键开销，
-/// 整体乘以 2 的保守系数，最低 1024 B。
-fn last_context_weight(context: &SearchLastContext) -> u64 {
-    last_context_weight_parts(&context.params, &context.results, &context.diagnostics)
+/// 轻量字段长度上界估算最近搜索上下文权重；不进行 JSON 序列化。
+fn string_bytes(value: &str) -> u64 {
+    value.len() as u64 + 16
 }
 
-/// 借用视图：与 [`SearchLastContext`] 的序列化字段完全一致，不克隆结果。
-#[derive(Serialize)]
-struct LastContextView<'a> {
-    params: &'a serde_json::Value,
-    results: &'a [SearchContext],
-    diagnostics: &'a Option<SearchDiagnostics>,
+fn json_value_estimate(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(text) => string_bytes(text),
+        serde_json::Value::Array(items) => {
+            24u64.saturating_add(items.iter().map(json_value_estimate).sum::<u64>())
+        }
+        serde_json::Value::Object(map) => 24u64.saturating_add(
+            map.iter()
+                .map(|(key, value)| string_bytes(key).saturating_add(json_value_estimate(value)))
+                .sum::<u64>(),
+        ),
+    }
+}
+
+fn optional_string_bytes(value: &Option<String>) -> u64 {
+    value.as_deref().map_or(0, string_bytes)
+}
+
+fn meta_info_estimate(meta: &MetaInfo) -> u64 {
+    std::mem::size_of::<MetaInfo>() as u64
+        + string_bytes(&meta.cn_name)
+        + string_bytes(&meta.en_name)
+        + string_bytes(&meta.name)
+        + string_bytes(&meta.original_name)
+        + string_bytes(&meta.title)
+        + string_bytes(&meta.subtitle)
+        + string_bytes(&meta.year)
+        + string_bytes(&meta.part)
+        + string_bytes(&meta.season)
+        + string_bytes(&meta.episode)
+        + string_bytes(&meta.season_episode)
+        + string_bytes(&meta.resource_type)
+        + string_bytes(&meta.resource_effect)
+        + string_bytes(&meta.resource_pix)
+        + string_bytes(&meta.video_encode)
+        + string_bytes(&meta.audio_encode)
+        + string_bytes(&meta.resource_team)
+        + string_bytes(&meta.web_source)
+        + optional_string_bytes(&meta.media_source)
+        + optional_string_bytes(&meta.media_id)
+        + (meta.season_list.len() + meta.episode_list.len()) as u64 * 8
+        + meta
+            .apply_words
+            .iter()
+            .map(|word| string_bytes(word))
+            .sum::<u64>()
+}
+
+fn media_info_estimate(info: &MediaInfo) -> u64 {
+    std::mem::size_of::<MediaInfo>() as u64
+        + string_bytes(&info.title)
+        + optional_string_bytes(&info.original_title)
+        + optional_string_bytes(&info.year)
+        + optional_string_bytes(&info.douban_id)
+        + optional_string_bytes(&info.imdb_id)
+        + optional_string_bytes(&info.overview)
+        + optional_string_bytes(&info.poster_path)
+        + optional_string_bytes(&info.backdrop_path)
+        + string_bytes(&info.source)
+        + optional_string_bytes(&info.status)
+        + optional_string_bytes(&info.tagline)
+        + info
+            .genres
+            .iter()
+            .map(|item| string_bytes(item))
+            .sum::<u64>()
+        + info
+            .seasons
+            .iter()
+            .map(|season| {
+                std::mem::size_of::<omni_clients::SeasonInfo>() as u64
+                    + string_bytes(&season.name)
+                    + optional_string_bytes(&season.overview)
+                    + optional_string_bytes(&season.poster_path)
+                    + optional_string_bytes(&season.air_date)
+                    + season
+                        .episodes
+                        .iter()
+                        .map(|episode| {
+                            std::mem::size_of::<omni_clients::EpisodeInfo>() as u64
+                                + string_bytes(&episode.name)
+                                + optional_string_bytes(&episode.overview)
+                                + optional_string_bytes(&episode.still_path)
+                                + optional_string_bytes(&episode.air_date)
+                        })
+                        .sum::<u64>()
+            })
+            .sum::<u64>()
+}
+
+fn torrent_info_estimate(torrent: &TorrentInfo) -> u64 {
+    std::mem::size_of::<TorrentInfo>() as u64
+        + optional_string_bytes(&torrent.site_name)
+        + optional_string_bytes(&torrent.title)
+        + optional_string_bytes(&torrent.description)
+        + optional_string_bytes(&torrent.media_source)
+        + optional_string_bytes(&torrent.media_id)
+        + optional_string_bytes(&torrent.enclosure)
+        + optional_string_bytes(&torrent.page_url)
+        + optional_string_bytes(&torrent.pubdate)
+        + torrent
+            .labels
+            .iter()
+            .map(|label| string_bytes(label))
+            .sum::<u64>()
+}
+
+fn search_context_estimate(context: &SearchContext) -> u64 {
+    std::mem::size_of::<SearchContext>() as u64
+        + context.meta_info.as_deref().map_or(0, meta_info_estimate)
+        + context.media_info.as_deref().map_or(0, media_info_estimate)
+        + context
+            .torrent_info
+            .as_deref()
+            .map_or(0, torrent_info_estimate)
+        + string_bytes(&context.resource_source)
+        + string_bytes(&context.match_source)
+        + optional_string_bytes(&context.match_status)
+        + optional_string_bytes(&context.match_reason)
+        + context.score_breakdown.as_ref().map_or(0, |breakdown| {
+            std::mem::size_of::<crate::search::types::ScoreBreakdown>() as u64
+                + breakdown
+                    .reasons
+                    .iter()
+                    .map(|reason| string_bytes(reason))
+                    .sum::<u64>()
+        })
+}
+
+fn diagnostics_estimate(diagnostics: &Option<SearchDiagnostics>) -> u64 {
+    let Some(diagnostics) = diagnostics else {
+        return 0;
+    };
+    std::mem::size_of::<SearchDiagnostics>() as u64
+        + string_bytes(&diagnostics.search_id)
+        + string_bytes(&diagnostics.scope)
+        + diagnostics
+            .searched_sites
+            .iter()
+            .map(|site| {
+                std::mem::size_of_val(site) as u64
+                    + string_bytes(&site.site_name)
+                    + string_bytes(&site.outcome)
+            })
+            .sum::<u64>()
+        + diagnostics
+            .rejection_reasons
+            .iter()
+            .map(|reason| std::mem::size_of_val(reason) as u64 + string_bytes(&reason.code))
+            .sum::<u64>()
+        + diagnostics
+            .warnings
+            .iter()
+            .map(|warning| {
+                std::mem::size_of_val(warning) as u64
+                    + string_bytes(&warning.code)
+                    + optional_string_bytes(&warning.message)
+                    + optional_string_bytes(&warning.site_name)
+                    + optional_string_bytes(&warning.rule_group)
+                    + warning
+                        .rule_ids
+                        .iter()
+                        .map(|id| string_bytes(id))
+                        .sum::<u64>()
+            })
+            .sum::<u64>()
+        + diagnostics
+            .site_timings
+            .iter()
+            .map(|timing| {
+                std::mem::size_of_val(timing) as u64
+                    + string_bytes(&timing.site_name)
+                    + string_bytes(&timing.outcome)
+            })
+            .sum::<u64>()
+}
+
+/// 保守估算一条最近搜索上下文的常驻内存权重。
+///
+/// 结构体自身尺寸 + 轻量字段长度上界 + 条目/键开销，整体乘以 2 的保守系数，
+/// 最低 1024 B；全程不进行 JSON 序列化。
+fn last_context_weight(context: &SearchLastContext) -> u64 {
+    last_context_weight_parts(&context.params, &context.results, &context.diagnostics)
 }
 
 fn last_context_weight_parts(
@@ -372,21 +565,16 @@ fn last_context_weight_parts(
     results: &[SearchContext],
     diagnostics: &Option<SearchDiagnostics>,
 ) -> u64 {
-    let view = LastContextView {
-        params,
-        results,
-        diagnostics,
-    };
-    let json_bytes = serde_json::to_vec(&view)
-        .map(|bytes| bytes.len() as u64)
-        .unwrap_or(0);
     let struct_bytes = std::mem::size_of::<SearchLastContext>() as u64
         + results.len() as u64 * std::mem::size_of::<SearchContext>() as u64
         + std::mem::size_of::<Vec<SearchContext>>() as u64
         + std::mem::size_of::<serde_json::Value>() as u64
         + std::mem::size_of::<Option<SearchDiagnostics>>() as u64;
+    let payload_bytes = json_value_estimate(params)
+        .saturating_add(results.iter().map(search_context_estimate).sum::<u64>())
+        .saturating_add(diagnostics_estimate(diagnostics));
     let key_overhead = 128u64;
-    (struct_bytes + json_bytes + key_overhead)
+    (struct_bytes + payload_bytes + key_overhead)
         .saturating_mul(2)
         .max(SEARCH_RESULT_MIN_WEIGHT)
 }
@@ -652,12 +840,11 @@ impl TorrentCacheInner {
 
 /// 站点种子缓存。
 ///
-/// 键为 `(domain, sha256_len_prefix_hex(title, description, enclosure))`（路线 A：
-/// 独立现代 API，不再兼容 旧版 v3 的 MD5 拼接怪癖）；总量 4 MiB
-/// （按紧凑 JSON 载荷字节 + 固定常驻开销计重）、硬条目上限 2000、TTL 1 小时。
-/// 锁内完成过期清理 + 条目/字节淘汰 + 插入，保证并发下条目绝对不超过 2000、
-/// 字节权重绝对不超过 4 MiB。哈希始终基于完整原始描述，`list(brief=true)` 只
-/// 截断返回值。
+/// 键为 `(domain, sha256_len_prefix_hex(title, description, enclosure))`；
+/// 总量 4 MiB（按紧凑 JSON 载荷字节 + 固定常驻开销计重）、硬条目上限 2000、
+/// TTL 1 小时。锁内只完成过期清理、条目/字节淘汰与插入，JSON 编解码在锁外完成；
+/// 并发下条目不超过 2000、字节权重不超过 4 MiB。哈希始终基于完整原始描述，
+/// `list(brief=true)` 只截断返回值。
 #[derive(Clone)]
 pub struct TorrentCache {
     inner: Arc<Mutex<TorrentCacheInner>>,
@@ -731,14 +918,6 @@ impl TorrentCache {
         stored.then_some(hash)
     }
 
-    fn get_entry_locked(
-        inner: &TorrentCacheInner,
-        key: &(String, String),
-    ) -> Option<TorrentCacheEntry> {
-        let slot = inner.entries.get(key)?;
-        serde_json::from_str(&slot.payload).ok()
-    }
-
     /// 查询种子缓存。
     ///
     /// - `title`：标题不区分大小写包含匹配；
@@ -751,20 +930,24 @@ impl TorrentCache {
             .filter(|value| !value.is_empty())
             .map(str::to_lowercase);
         let site_filter = site.map(str::trim).filter(|value| !value.is_empty());
-        let mut entries: Vec<((String, String), TorrentCacheEntry)> = {
+        let snapshots: Vec<((String, String), Arc<str>)> = {
             let now = Instant::now();
             let mut inner = self.lock();
             inner.purge_expired(now);
             inner
                 .entries
                 .iter()
-                .filter_map(|(key, slot)| {
-                    serde_json::from_str::<TorrentCacheEntry>(&slot.payload)
-                        .ok()
-                        .map(|entry| (key.clone(), entry))
-                })
+                .map(|(key, slot)| (key.clone(), Arc::clone(&slot.payload)))
                 .collect()
         };
+        let mut entries: Vec<((String, String), TorrentCacheEntry)> = snapshots
+            .into_iter()
+            .filter_map(|(key, payload)| {
+                serde_json::from_str::<TorrentCacheEntry>(&payload)
+                    .ok()
+                    .map(|entry| (key, entry))
+            })
+            .collect();
         entries.sort_by(|left, right| left.0.cmp(&right.0));
 
         let count = entries.len();
@@ -858,10 +1041,16 @@ impl TorrentCache {
         meta_info: Option<MetaInfo>,
     ) -> Option<TorrentReidentifyData> {
         let key = (domain.to_owned(), hash.to_owned());
-        let now = Instant::now();
-        let mut inner = self.lock();
-        inner.purge_expired(now);
-        let mut entry = Self::get_entry_locked(&inner, &key)?;
+        let payload = {
+            let now = Instant::now();
+            let mut inner = self.lock();
+            inner.purge_expired(now);
+            inner
+                .entries
+                .get(&key)
+                .map(|slot| Arc::clone(&slot.payload))?
+        };
+        let mut entry: TorrentCacheEntry = serde_json::from_str(&payload).ok()?;
         let source = media_source.trim();
         let id = media_id.trim();
         let recognized = !source.is_empty() && !id.is_empty();
@@ -882,8 +1071,7 @@ impl TorrentCache {
             if let Some(season_episode) = non_empty(&Some(meta.season_episode.clone())) {
                 entry.season_episode = Some(season_episode);
             }
-            let resource_term = non_empty(&Some(meta.resource_type.clone()))
-                .or_else(|| non_empty(&Some(meta.restype.clone())));
+            let resource_term = non_empty(&Some(meta.resource_type.clone()));
             if resource_term.is_some() {
                 entry.resource_term = resource_term;
             }
@@ -917,6 +1105,9 @@ impl TorrentCache {
         let data = reidentify_data(&entry);
         let payload = serde_json::to_string(&entry).ok()?;
         let weight = torrent_cache_weight(payload.len());
+        let now = Instant::now();
+        let mut inner = self.lock();
+        inner.purge_expired(now);
         let stored = inner.put(key, Arc::from(payload.as_str()), weight, now, true);
         stored.then_some(data)
     }
@@ -927,11 +1118,18 @@ impl TorrentCache {
         domain: &str,
         hash: &str,
     ) -> Option<(String, String)> {
-        let now = Instant::now();
-        let mut inner = self.lock();
-        inner.purge_expired(now);
-        Self::get_entry_locked(&inner, &(domain.to_owned(), hash.to_owned()))
-            .map(|entry| (entry.torrent.title, entry.torrent.description))
+        let key = (domain.to_owned(), hash.to_owned());
+        let payload = {
+            let now = Instant::now();
+            let mut inner = self.lock();
+            inner.purge_expired(now);
+            inner
+                .entries
+                .get(&key)
+                .map(|slot| Arc::clone(&slot.payload))?
+        };
+        let entry: TorrentCacheEntry = serde_json::from_str(&payload).ok()?;
+        Some((entry.torrent.title, entry.torrent.description))
     }
 }
 
@@ -975,8 +1173,7 @@ fn entry_from_context(context: &SearchContext, torrent: &TorrentInfo) -> Torrent
         .or_else(|| non_empty(&meta.and_then(|meta| meta.media_id.clone())))
         .or_else(|| non_empty(&torrent.media_id));
     let season_episode = non_empty(&meta.map(|meta| meta.season_episode.clone()));
-    let resource_term = non_empty(&meta.map(|meta| meta.resource_type.clone()))
-        .or_else(|| non_empty(&meta.map(|meta| meta.restype.clone())));
+    let resource_term = non_empty(&meta.map(|meta| meta.resource_type.clone()));
     TorrentCacheEntry {
         torrent: CachedTorrent {
             title: torrent.title.clone().unwrap_or_default(),

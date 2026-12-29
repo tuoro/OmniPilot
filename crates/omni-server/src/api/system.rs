@@ -4,15 +4,14 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use omni_core::Event;
-use omni_storage::is_sensitive_setting_key;
+use omni_storage::{is_sensitive_setting_key, validate_setting_key};
 use serde_json::{Value, json};
 
-use crate::api::validation::{body_rejection, field_error, path_rejection};
+use crate::api::validation::{EmptyQuery, body_rejection, field_error, path_rejection};
 use crate::auth::Superuser;
 use crate::error::ApiError;
 use crate::state::{AppState, get_setting_cached, invalidate_setting_cache};
 
-const MAX_CONFIG_KEY_BYTES: usize = 128;
 const MAX_CONFIG_VALUE_BYTES: usize = 64 * 1024;
 const MAX_SECRET_BYTES: usize = 4096;
 const MAX_API_TOKEN_CHARS: usize = 256;
@@ -20,7 +19,10 @@ const MIN_API_TOKEN_CHARS: usize = 16;
 const REDACTED: &str = "[REDACTED]";
 
 /// `GET /api/v1/system/info`：公开非敏感实例信息。
-pub(crate) async fn info(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+pub(crate) async fn info(
+    State(state): State<AppState>,
+    _query: EmptyQuery,
+) -> Result<Json<Value>, ApiError> {
     let initialized = state.users.has_users().await.map_err(ApiError::internal)?;
     Ok(Json(json!({
         "name": "OmniPilot",
@@ -33,6 +35,7 @@ pub(crate) async fn get_setting(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Json<Value>, ApiError> {
     let Path(key) = path.map_err(|_| path_rejection())?;
     validate_config_key(&key)?;
@@ -64,6 +67,7 @@ pub(crate) async fn put_setting(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Path(key) = path.map_err(|_| path_rejection())?;
@@ -94,6 +98,7 @@ pub(crate) async fn delete_setting(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
+    _query: EmptyQuery,
 ) -> Result<Response, ApiError> {
     let Path(key) = path.map_err(|_| path_rejection())?;
     validate_config_key(&key)?;
@@ -118,20 +123,7 @@ pub(crate) async fn delete_setting(
 }
 
 fn validate_config_key(key: &str) -> Result<(), ApiError> {
-    if key.is_empty() || key.len() > MAX_CONFIG_KEY_BYTES {
-        return Err(field_error("path", "key", "配置键长度须为 1 至 128 位"));
-    }
-    if !key
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-    {
-        return Err(field_error(
-            "path",
-            "key",
-            "配置键只能包含字母、数字、下划线、点和连字符",
-        ));
-    }
-    Ok(())
+    validate_setting_key(key).map_err(|message| field_error("path", "key", message))
 }
 
 fn validate_setting_value(key: &str, value: &Value) -> Result<(), ApiError> {

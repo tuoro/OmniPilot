@@ -1,5 +1,7 @@
 //! Route A 请求校验与统一分页工具。
 
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use omni_core::{DEFAULT_PAGE, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MediaType, Page};
 use serde::Deserialize;
 
@@ -214,6 +216,24 @@ pub(crate) fn validate_password(raw: &str) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+/// 无参端点查询提取器：任何非空查询串（包括 `?token=` 或未知参数）一律 422。
+#[derive(Debug, Default)]
+pub(crate) struct EmptyQuery;
+
+impl<S> FromRequestParts<S> for EmptyQuery
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        match parts.uri.query() {
+            None | Some("") => Ok(Self),
+            Some(_) => Err(field_error("query", "query", "该端点不接受查询参数")),
+        }
+    }
 }
 
 #[cfg(test)]

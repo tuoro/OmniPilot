@@ -2485,7 +2485,7 @@
         "pix": "1080p",
         "video_codec": "",
         "audio_codec": "",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "18165",
         "fps": null
       },
@@ -2512,7 +2512,7 @@
         "pix": "1080p",
         "video_codec": "",
         "audio_codec": "",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "27205",
         "fps": null
       },
@@ -2539,7 +2539,7 @@
         "pix": "",
         "video_codec": "",
         "audio_codec": "",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "1396"
       },
       "source": "tests/fixtures/recognition/titles.py::meta_cases[71]",
@@ -2565,7 +2565,7 @@
         "pix": "",
         "video_codec": "",
         "audio_codec": "",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "1396"
       },
       "source": "tests/fixtures/recognition/titles.py::meta_cases[72]",
@@ -2615,7 +2615,7 @@
         "pix": "1080p",
         "video_codec": "",
         "audio_codec": "",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "1396",
         "fps": null
       },
@@ -2642,7 +2642,7 @@
         "pix": "1080p",
         "video_codec": "",
         "audio_codec": "",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "1399",
         "fps": null
       },
@@ -2669,7 +2669,7 @@
         "pix": "1080p",
         "video_codec": "",
         "audio_codec": "",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "19995",
         "fps": null
       },
@@ -2793,7 +2793,7 @@
       },
       "is_path": true,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "18165"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_emby_format_ids",
@@ -2811,7 +2811,7 @@
       },
       "is_path": true,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "27205"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_emby_format_ids",
@@ -2829,7 +2829,7 @@
       },
       "is_path": true,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "1396"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_emby_format_ids",
@@ -2847,7 +2847,7 @@
       },
       "is_path": true,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "1399"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_emby_format_ids",
@@ -2865,7 +2865,7 @@
       },
       "is_path": true,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "19995"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_emby_format_ids",
@@ -2883,7 +2883,7 @@
       },
       "is_path": true,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "727340"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_emby_format_ids",
@@ -3570,7 +3570,7 @@
       "is_path": false,
       "expected": {
         "name": "哈哈哈哈哈",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "112732",
         "begin_season": 6,
         "episode": "E05",
@@ -3633,7 +3633,7 @@
       },
       "is_path": false,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "46195",
         "type": "tv",
         "begin_season": 1,
@@ -3657,7 +3657,7 @@
       },
       "is_path": false,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "12345",
         "type": "tv",
         "begin_season": 0
@@ -3784,7 +3784,7 @@
       },
       "is_path": false,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "222"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_emby_tmdbid_overrides_braced_metainfo_tmdbid",
@@ -3807,7 +3807,7 @@
       "is_path": false,
       "expected": {
         "parsed_title_stripped": "狩猎 (2022)",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "727340"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_parenthesized_tmdb_id_is_extracted_from_title",
@@ -3824,7 +3824,7 @@
       "is_path": false,
       "expected": {
         "parsed_title_stripped": "Movie",
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "550"
       },
       "source": "tests/domain/recognition/test_metainfo.py::test_custom_identifier_uses_source_specific_id_and_returns_unified_identity",
@@ -7895,7 +7895,7 @@
       },
       "is_path": false,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "23155"
       },
       "source": "tests/chain/recognition/test_recognize_source_selection.py::test_recognize_media_meta_identity_same_source_uses_id",
@@ -7910,7 +7910,7 @@
       },
       "is_path": false,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "938416",
         "cn_name": "空之境界"
       },
@@ -7926,7 +7926,7 @@
       },
       "is_path": false,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "496891",
         "type": "tv"
       },
@@ -8304,7 +8304,7 @@
       },
       "is_path": false,
       "expected": {
-        "media_source": "themoviedb",
+        "media_source": "tmdb",
         "media_id": "46195",
         "type": "tv",
         "episode_group": "5ad0ec240e0a26303f00d84d",

@@ -423,7 +423,7 @@ impl SearchEngine {
 
     /// 浏览指定站点的一页结果，仅返回种子信息（不构建评分/媒体上下文）。
     ///
-    /// 供 `/site/resource/{site_id}` 使用：保留站点过滤、超时与统计语义，
+    /// 供 `/api/v1/sites/{site_id}/resources` 使用：保留站点过滤、超时与统计语义，
     /// 但不保留 500 条级 `SearchContext`/`MetaInfo`/评分明细，降低瞬时峰值。
     pub async fn browse_site_torrents(
         &self,
@@ -579,18 +579,23 @@ impl SearchEngine {
     /// 发生截断时返回 `site_limit_reached` 警告。
     ///
     /// 无 `site_ids` 时通过 SQL `LIMIT 65` 只读取并解密最多 65 行（多取一条以准确
-    /// 判断是否需要告警），避免全表加载/解密；指定 `site_ids` 时按 id 逐个读取并
-    /// 去重，避免加载无关站点。
+    /// 判断是否需要告警），避免全表加载/解密；指定 `site_ids` 时先去重并截断到
+    /// 64 个，再逐个按 id 读取，避免对超量 ID 做无谓的数据库查询与解密。
     async fn load_sites_limited(
         &self,
         site_ids: Option<&[i64]>,
     ) -> Result<(Vec<SiteRecord>, Option<SearchDiagnosticWarning>), StorageError> {
+        let mut truncated = false;
         let mut sites = if let Some(ids) = site_ids {
-            let mut seen: Vec<i64> = Vec::with_capacity(ids.len());
+            let mut seen: Vec<i64> = Vec::with_capacity(MAX_SITES_PER_SEARCH);
             let mut loaded: Vec<SiteRecord> = Vec::new();
             for &id in ids {
                 if seen.contains(&id) {
                     continue;
+                }
+                if seen.len() >= MAX_SITES_PER_SEARCH {
+                    truncated = true;
+                    break;
                 }
                 seen.push(id);
                 if let Some(site) = self.sites.get_by_id(id).await? {
@@ -611,8 +616,11 @@ impl SearchEngine {
                 .cmp(&right.priority)
                 .then_with(|| left.id.cmp(&right.id))
         });
-        let warning = if sites.len() > MAX_SITES_PER_SEARCH {
+        if sites.len() > MAX_SITES_PER_SEARCH {
+            truncated = true;
             sites.truncate(MAX_SITES_PER_SEARCH);
+        }
+        let warning = if truncated {
             Some(SearchDiagnosticWarning {
                 code: "site_limit_reached".to_owned(),
                 message: Some(format!(
@@ -1478,18 +1486,19 @@ fn build_site_outcome(
         let mut context = context_from_parsed(site, item, meta);
         let breakdown = score_context(&context);
         context.score_breakdown = Some(Box::new(breakdown));
-        // 每个站点上下文都写入种子缓存（含后续因目标不匹配被拒绝的候选）。
-        let _ = torrent_cache.insert_for_site(&site.domain, &context);
 
         if let Some(target) = target {
             match evaluate_target(&context, target) {
                 TargetDecision::Rejected(reason) => {
                     bump_rejection(&mut rejection, reason);
+                    // 目标不匹配的候选仍写入缓存（仅携带本地识别元信息）。
+                    let _ = torrent_cache.insert_for_site(&site.domain, &context);
                     continue;
                 }
                 TargetDecision::Accepted { status, reason } => {
                     if status == "candidate" && !target.include_candidates {
                         bump_rejection(&mut rejection, "candidate_excluded");
+                        let _ = torrent_cache.insert_for_site(&site.domain, &context);
                         continue;
                     }
                     context.media_info = Some(target.media.clone());
@@ -1497,12 +1506,11 @@ fn build_site_outcome(
                     context.match_status = Some(status.to_owned());
                     context.match_reason = Some(reason.to_owned());
                     context.match_source = target_match_source(&context, target);
-                    // 目标匹配成功后回填目标媒体身份并刷新缓存条目，
-                    // 让媒体搜索写入的种子缓存携带 media_source/media_id。
-                    let _ = torrent_cache.insert_for_site(&site.domain, &context);
                 }
             }
         }
+        // 每个站点上下文只写一次种子缓存；接受目标时已回填目标媒体身份。
+        let _ = torrent_cache.insert_for_site(&site.domain, &context);
         contexts.push(context);
     }
 

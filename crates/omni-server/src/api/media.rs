@@ -94,9 +94,11 @@ pub(crate) async fn recognize(
         ));
     }
     let rules = parse_custom_words(query.custom_words.as_deref())?;
-    let sources = parse_sources(query.sources.as_deref())?;
+    let (sources, explicit_sources) = parse_sources(query.sources.as_deref())?;
     let meta = omni_meta::recognize_title(title, subtitle, &rules);
-    Ok(Json(recognize_and_scrape(&state, meta, sources).await))
+    Ok(Json(
+        recognize_and_scrape(&state, meta, sources, explicit_sources).await?,
+    ))
 }
 
 /// `GET /api/v1/media/recognize-path`
@@ -114,9 +116,11 @@ pub(crate) async fn recognize_path(
         return Err(field_error("query", "path", "path 长度不能超过 4096 字节"));
     }
     let rules = parse_custom_words(query.custom_words.as_deref())?;
-    let sources = parse_sources(query.sources.as_deref())?;
+    let (sources, explicit_sources) = parse_sources(query.sources.as_deref())?;
     let meta = omni_meta::recognize_path(path, &rules);
-    Ok(Json(recognize_and_scrape(&state, meta, sources).await))
+    Ok(Json(
+        recognize_and_scrape(&state, meta, sources, explicit_sources).await?,
+    ))
 }
 
 /// `GET /api/v1/media/search`
@@ -140,7 +144,7 @@ pub(crate) async fn search(
     let (page, page_size) = parse_pagination(query.page, query.page_size)?;
     let media_type = parse_media_type_input(query.media_type.as_deref(), "media_type")?;
     let type_hint = search_type_hint(media_type)?;
-    let sources = parse_sources(query.sources.as_deref())?;
+    let (sources, _) = parse_sources(query.sources.as_deref())?;
     let search_page = state
         .scraper
         .search_with_sources(title, type_hint, page, page_size, sources)
@@ -194,16 +198,21 @@ async fn recognize_and_scrape(
     state: &AppState,
     meta: MetaInfo,
     sources: MediaSources,
-) -> RecognizeContext {
-    let media_info = state
+    explicit_sources: bool,
+) -> Result<RecognizeContext, ApiError> {
+    let media_info = match state
         .scraper
         .recognize_media_with_sources(&meta, sources)
         .await
-        .unwrap_or(None);
-    RecognizeContext {
+    {
+        Ok(info) => info,
+        Err(error) if explicit_sources => return Err(map_client_error(error)),
+        Err(_) => None,
+    };
+    Ok(RecognizeContext {
         meta_info: meta,
         media_info,
-    }
+    })
 }
 
 fn parse_custom_words(raw: Option<&str>) -> Result<CustomWordRules, ApiError> {
@@ -233,10 +242,14 @@ fn parse_custom_words(raw: Option<&str>) -> Result<CustomWordRules, ApiError> {
     Ok(CustomWordRules::compile(&lines))
 }
 
-fn parse_sources(raw: Option<&str>) -> Result<MediaSources, ApiError> {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(MediaSources::all());
+fn parse_sources(raw: Option<&str>) -> Result<(MediaSources, bool), ApiError> {
+    let Some(raw) = raw else {
+        return Ok((MediaSources::all(), false));
     };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(field_error("query", "sources", "sources 不能为空"));
+    }
     if raw.len() > MAX_SOURCES_BYTES {
         return Err(field_error("query", "sources", "sources 参数过长"));
     }
@@ -245,7 +258,7 @@ fn parse_sources(raw: Option<&str>) -> Result<MediaSources, ApiError> {
     for token in raw.split(',') {
         let token = token.trim();
         if token.is_empty() {
-            continue;
+            return Err(field_error("query", "sources", "sources 包含空项"));
         }
         match normalize_media_source(token) {
             Some("tmdb") => tmdb = true,
@@ -260,9 +273,9 @@ fn parse_sources(raw: Option<&str>) -> Result<MediaSources, ApiError> {
         }
     }
     if !tmdb && !douban {
-        return Ok(MediaSources::all());
+        return Err(field_error("query", "sources", "sources 不能为空"));
     }
-    Ok(MediaSources { tmdb, douban })
+    Ok((MediaSources { tmdb, douban }, true))
 }
 
 fn search_type_hint(media_type: Option<MediaType>) -> Result<Option<&'static str>, ApiError> {

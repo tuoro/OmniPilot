@@ -95,6 +95,25 @@ fn tmdb_router() -> Router {
     )
 }
 
+async fn mock_counted_tmdb_movie(State(hits): State<Arc<AtomicUsize>>) -> Json<Value> {
+    hits.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "id": 550,
+        "title": "Fight Club",
+        "original_title": "Fight Club",
+        "release_date": "1999-10-15",
+        "poster_path": "/p.jpg",
+        "vote_average": 8.4,
+        "genres": [{"id": 18, "name": "Drama"}]
+    }))
+}
+
+fn counted_tmdb_router(hits: Arc<AtomicUsize>) -> Router {
+    AxumRouter::new()
+        .route("/movie/550", get(mock_counted_tmdb_movie))
+        .with_state(hits)
+}
+
 async fn create_site(
     app: &TestApp,
     session: &common::Session,
@@ -192,7 +211,7 @@ async fn sse_requires_resource_cookie_and_emits_ordered_events() {
     )
     .await;
 
-    let path = "/api/v1/search/title/stream?keyword=Fight&page=2&page_size=1&media_type=电影";
+    let path = "/api/v1/search/title/stream?keyword=Fight&source_page=2&media_type=电影";
     let bearer_only = app
         .app
         .clone()
@@ -321,7 +340,7 @@ async fn media_sse_requires_cookie_and_streams_target_results() {
     )
     .await;
 
-    let path = "/api/v1/search/media/tmdb/550/stream?media_type=movie&page=2";
+    let path = "/api/v1/search/media/tmdb/550/stream?media_type=movie&source_page=2";
     let bearer_only = app
         .app
         .clone()
@@ -566,4 +585,57 @@ async fn login_failures_lock_out_with_429_and_retry_after() {
         .and_then(|value| value.parse::<u64>().ok())
         .expect("numeric retry-after");
     assert!(retry_after >= 30, "retry-after: {retry_after}");
+}
+
+#[tokio::test]
+async fn saturated_sse_media_stream_is_429_without_tmdb_requests() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let tmdb_addr = spawn_router(counted_tmdb_router(Arc::clone(&hits))).await;
+    let app = TestApp::new("sse-media-cap").await;
+    let (admin, _) = app.bootstrap_admin("sse-media-cap").await;
+    put_setting(&app, &admin, "tmdb.api_key", json!("tmdb-test-key")).await;
+    put_setting(
+        &app,
+        &admin,
+        "tmdb.base_url",
+        json!(format!("http://{tmdb_addr}")),
+    )
+    .await;
+    put_setting(&app, &admin, "douban.enabled", json!(false)).await;
+
+    let mut held = Vec::new();
+    while let Ok(permit) = app.state.sse_semaphore.clone().try_acquire_owned() {
+        held.push(permit);
+    }
+    assert_eq!(held.len(), 16);
+    let limited = app
+        .request(
+            Method::GET,
+            "/api/v1/search/media/tmdb/550/stream?media_type=movie",
+            Auth::Cookie(&admin.cookie),
+            None,
+        )
+        .await;
+    assert_eq!(
+        limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        limited.text()
+    );
+    assert_eq!(
+        limited
+            .headers
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(limited.json()["code"], "rate_limited");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "saturated stream must return 429 before touching TMDB"
+    );
+    assert_eq!(app.state.sse_semaphore.available_permits(), 0);
+    drop(held);
+    assert_eq!(app.state.sse_semaphore.available_permits(), 16);
 }

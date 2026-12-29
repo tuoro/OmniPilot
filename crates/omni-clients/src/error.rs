@@ -82,7 +82,7 @@ impl ClientError {
     /// 对错误文本中实际配置的凭据（原始值与 URL 编码形式）做精确脱敏。
     #[must_use]
     pub fn redact_secrets(self, secrets: &[&str]) -> Self {
-        let redact = |text: String| crate::redact::redact_known_secrets(&text, secrets);
+        let redact = |text: String| crate::redact::redact_exact_secrets(&text, secrets);
         match self {
             Self::Http(message) => Self::Http(redact(message)),
             Self::Timeout(message) => Self::Timeout(redact(message)),
@@ -103,11 +103,6 @@ impl ClientError {
             Self::Serialization(message) => Self::Serialization(redact(message)),
             Self::Cache(message) => Self::Cache(redact(message)),
         }
-    }
-
-    /// [`ClientError::redact_secrets`] 的兼容别名（旧调用点使用）。
-    pub(crate) fn redact_known_secrets(self, secrets: &[&str]) -> Self {
-        self.redact_secrets(secrets)
     }
 
     /// 是否属于应计入数据源熔断失败的错误。

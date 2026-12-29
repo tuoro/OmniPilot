@@ -75,20 +75,17 @@ pub struct MetaInfo {
     pub web_source: String,
     /// Frames per second when explicitly tagged.
     pub fps: Option<u32>,
-    /// Content variant marker (reserved; empty when unknown).
-    pub content_variant: String,
     /// Custom word rules that actually changed the input.
     pub apply_words: Vec<String>,
-    /// Unified media source (`themoviedb`, `bangumi`, `anilist`).
+    /// Unified media source (`tmdb`, `bangumi`, `anilist`).
     pub media_source: Option<String>,
     /// Native media id for [`MetaInfo::media_source`].
     pub media_id: Option<String>,
     /// Recognition confidence in the range `0.0..=1.0`.
     pub confidence: f32,
     /// Optional trace, only populated by `*_with_trace` entry points.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<RecognitionTrace>,
-    /// Alias of the combined edition, mirroring upstream `restype`.
-    pub restype: String,
 }
 
 impl MetaInfo {
@@ -162,12 +159,8 @@ impl MetaInfo {
         }
 
         let edition = self.edition();
-        if edition.is_empty() {
-            // Keep an explicitly supplied resource_type (e.g. edition without effect).
-            self.restype = self.resource_type.trim().to_string();
-        } else {
-            self.resource_type = edition.clone();
-            self.restype = edition;
+        if !edition.is_empty() {
+            self.resource_type = edition;
         }
     }
 }

@@ -453,8 +453,8 @@ def main() -> int:
         sampler = RssSampler(proc.pid)
         sampler.start()
 
-        password = "phase3-admin-password"
-        api_key = "phase3-benchmark-api-key"
+        password = "route-a-admin-password"
+        api_key = "route-a-benchmark-api-key"
         init_body = json.dumps(
             {
                 "username": "admin",
@@ -581,7 +581,7 @@ def main() -> int:
         def stream_title_path(keyword: str) -> str:
             return (
                 f"/api/v1/search/title/stream?keyword={urllib.parse.quote(keyword)}"
-                f"&media_type=tv&page=1&sites="
+                f"&media_type=tv&sites="
                 + ",".join(str(site_id) for site_id in site_ids)
             )
 

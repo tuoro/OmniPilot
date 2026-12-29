@@ -134,7 +134,7 @@ fn is_season_dir(segment: &str) -> bool {
 
 fn extract_media_id(path: &str) -> (Option<String>, Option<String>) {
     for (source, list) in [
-        ("themoviedb", &*RE_TMDB_LIST),
+        ("tmdb", &*RE_TMDB_LIST),
         ("bangumi", &*RE_BANGUMI_LIST),
         ("anilist", &*RE_ANILIST_LIST),
     ] {

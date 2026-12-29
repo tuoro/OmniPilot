@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::error::ClientError;
-use crate::redact::{redact_known_secrets, redact_secrets_in_text};
+use crate::redact::{redact_exact_secrets, redact_secrets_in_text};
 use crate::site_control::{SiteControlRegistry, SiteControlState, SiteRateLimits};
 use crate::url_safety::same_origin_or_standard_upgrade;
 
@@ -612,7 +612,7 @@ async fn read_limited(
 fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
     let text = String::from_utf8_lossy(body);
     let trimmed = text.trim();
-    let exact = redact_known_secrets(trimmed, secrets);
+    let exact = redact_exact_secrets(trimmed, secrets);
     let redacted = redact_secrets_in_text(&exact);
     let mut message: String = redacted.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
     if redacted.chars().count() > MAX_ERROR_MESSAGE_CHARS {

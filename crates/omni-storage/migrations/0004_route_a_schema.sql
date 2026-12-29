@@ -1,5 +1,10 @@
 -- OmniPilot Route A 规范化 schema（不修改 0001–0003 校验和）。
--- 统一 snake_case 复数表名、Unix 秒时间戳、1-based 语义数据模型，并移除 MP 死列。
+-- 统一 snake_case 复数表名、Unix 秒时间戳、1-based 语义数据模型，并移除旧版死列。
+
+CREATE TABLE schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 CREATE TABLE users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -10,14 +15,19 @@ CREATE TABLE users (
     is_superuser INTEGER NOT NULL DEFAULT 0 CHECK (is_superuser IN (0, 1)),
     avatar TEXT,
     is_otp INTEGER NOT NULL DEFAULT 0 CHECK (is_otp IN (0, 1)),
-    otp_secret TEXT,
-    permissions TEXT NOT NULL DEFAULT '{}',
-    settings TEXT NOT NULL DEFAULT '{}'
+    otp_secret TEXT
 );
 
-INSERT INTO users (id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, permissions, settings)
-SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, permissions, settings
+INSERT INTO users (id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret)
+SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret
 FROM "user";
+
+UPDATE sqlite_sequence
+SET seq = MAX(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'user'), 0))
+WHERE name = 'users' AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'user');
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'users', seq FROM sqlite_sequence
+WHERE name = 'user' AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'users');
 
 DROP TABLE "user";
 CREATE UNIQUE INDEX ux_users_name ON users (name);
@@ -44,6 +54,17 @@ SELECT CASE key
     ELSE key
 END, value
 FROM systemconfig
+WHERE key IN (
+    'API_TOKEN', 'TMDB_API_KEY', 'TMDB_API_TOKEN', 'TMDB_API_DOMAIN',
+    'TMDB_LANGUAGE', 'DOUBAN_API_DOMAIN', 'DOUBAN_ENABLED',
+    'COOKIECLOUD_HOST', 'COOKIECLOUD_KEY', 'COOKIECLOUD_PASSWORD',
+    'COOKIECLOUD_BLACKLIST'
+) OR (
+    key NOT GLOB '*[A-Z]*'
+    AND instr(key, '.') > 0
+    AND key NOT LIKE 'bangumi.%'
+    AND key NOT LIKE 'wallpaper.%'
+)
 ORDER BY CASE WHEN key IN (
     'API_TOKEN', 'TMDB_API_KEY', 'TMDB_API_TOKEN', 'TMDB_API_DOMAIN',
     'TMDB_LANGUAGE', 'DOUBAN_API_DOMAIN', 'DOUBAN_ENABLED',
@@ -75,9 +96,21 @@ CREATE TABLE sites (
 );
 
 INSERT INTO sites (id, name, domain, url, priority, rss, cookie, ua, apikey, token, "filter", note, limit_interval, limit_count, limit_seconds, timeout, is_active, updated_at)
-SELECT id, name, domain, url, pri, rss, cookie, ua, apikey, token, "filter", note, limit_interval, limit_count, limit_seconds, timeout, is_active,
-       COALESCE(CAST(strftime('%s', lst_mod_date) AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER))
-FROM site;
+SELECT s.id, s.name, lower(trim(s.domain)), s.url, s.pri, s.rss, s.cookie, s.ua, s.apikey, s.token, s."filter", s.note,
+       s.limit_interval, s.limit_count, s.limit_seconds, s.timeout, s.is_active,
+       COALESCE(CAST(strftime('%s', s.lst_mod_date) AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER))
+FROM site s
+WHERE s.id = (
+    SELECT MIN(s2.id) FROM site s2
+    WHERE lower(trim(s2.domain)) = lower(trim(s.domain))
+);
+
+UPDATE sqlite_sequence
+SET seq = MAX(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'site'), 0))
+WHERE name = 'sites' AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'site');
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'sites', seq FROM sqlite_sequence
+WHERE name = 'site' AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'sites');
 
 DROP TABLE site;
 CREATE UNIQUE INDEX ux_sites_domain ON sites (domain);
@@ -96,11 +129,14 @@ CREATE TABLE site_statistics (
 
 -- 只保留仍对应现存站点的统计；孤儿统计在迁移时清除。
 INSERT INTO site_statistics (id, domain, success, fail, seconds, last_state, updated_at, note)
-SELECT s.id, s.domain, s.success, s.fail, s.seconds, s.lst_state,
+SELECT s.id, lower(trim(s.domain)), s.success, s.fail, s.seconds, s.lst_state,
        COALESCE(CAST(strftime('%s', s.lst_mod_date) AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER)),
        s.note
 FROM sitestatistic s
-WHERE EXISTS (SELECT 1 FROM sites WHERE sites.domain = s.domain);
+WHERE s.id = (
+    SELECT MAX(s2.id) FROM sitestatistic s2
+    WHERE lower(trim(s2.domain)) = lower(trim(s.domain))
+) AND EXISTS (SELECT 1 FROM sites WHERE sites.domain = lower(trim(s.domain)));
 
 DROP TABLE sitestatistic;
 CREATE UNIQUE INDEX ux_site_statistics_domain ON site_statistics (domain);

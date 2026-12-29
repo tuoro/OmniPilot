@@ -8,11 +8,12 @@ use sqlx::sqlite::{SqlitePool, SqliteRow};
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
-const USER_COLUMNS: &str = "id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, permissions, settings";
-const SELECT_USER_BY_ID: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, permissions, settings FROM users WHERE id = ?";
-const SELECT_USER_BY_NAME: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, permissions, settings FROM users WHERE name = ?";
-const SELECT_ACTIVE_SUPERUSER: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, permissions, settings FROM users WHERE is_active = 1 AND is_superuser = 1 ORDER BY id LIMIT 1";
-const INSERT_USER: &str = "INSERT INTO users (name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, permissions, settings) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)";
+const USER_COLUMNS: &str =
+    "id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret";
+const SELECT_USER_BY_ID: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret FROM users WHERE id = ?";
+const SELECT_USER_BY_NAME: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret FROM users WHERE name = ?";
+const SELECT_ACTIVE_SUPERUSER: &str = "SELECT id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret FROM users WHERE is_active = 1 AND is_superuser = 1 ORDER BY id LIMIT 1";
+const INSERT_USER: &str = "INSERT INTO users (name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)";
 const LOCK_SUPERUSERS: &str = "UPDATE users SET is_superuser = is_superuser WHERE is_superuser = 1";
 const COUNT_ACTIVE_SUPERUSERS: &str =
     "SELECT COUNT(*) FROM users WHERE is_active = 1 AND is_superuser = 1";
@@ -42,10 +43,6 @@ pub struct User {
     /// OTP 密钥明文（仅内存），仅内部使用，不参与序列化。
     #[serde(skip_serializing)]
     pub otp_secret: Option<String>,
-    /// 权限 JSON。
-    pub permissions: Value,
-    /// 个性化设置 JSON。
-    pub settings: Value,
 }
 
 /// 创建用户所需的字段集合。
@@ -67,10 +64,6 @@ pub struct NewUser {
     pub is_otp: bool,
     /// OTP 密钥，可空。
     pub otp_secret: Option<String>,
-    /// 权限 JSON。
-    pub permissions: Value,
-    /// 个性化设置 JSON。
-    pub settings: Value,
 }
 
 impl fmt::Debug for NewUser {
@@ -85,8 +78,6 @@ impl fmt::Debug for NewUser {
             .field("avatar", &self.avatar)
             .field("is_otp", &self.is_otp)
             .field("otp_secret", &"[REDACTED]")
-            .field("permissions", &self.permissions)
-            .field("settings", &self.settings)
             .finish()
     }
 }
@@ -104,8 +95,6 @@ impl fmt::Debug for User {
             .field("avatar", &self.avatar)
             .field("is_otp", &self.is_otp)
             .field("otp_secret", &"[REDACTED]")
-            .field("permissions", &self.permissions)
-            .field("settings", &self.settings)
             .finish()
     }
 }
@@ -132,10 +121,6 @@ pub struct UserPatch {
     pub is_otp: Option<bool>,
     /// 新 OTP 密钥；普通资料更新不会触碰。
     pub otp_secret: Option<String>,
-    /// 新权限 JSON。
-    pub permissions: Option<Value>,
-    /// 新个性化设置 JSON。
-    pub settings: Option<Value>,
 }
 
 impl fmt::Debug for UserPatch {
@@ -150,8 +135,6 @@ impl fmt::Debug for UserPatch {
             .field("avatar", &self.avatar)
             .field("is_otp", &self.is_otp)
             .field("otp_secret", &"[REDACTED]")
-            .field("permissions", &self.permissions)
-            .field("settings", &self.settings)
             .finish()
     }
 }
@@ -274,15 +257,6 @@ impl UserRepo {
             .transpose()
     }
 
-    /// 统计启用状态的超级管理员数量。
-    pub async fn count_active_superusers(&self) -> Result<u64, StorageError> {
-        let total: i64 = sqlx::query_scalar(COUNT_ACTIVE_SUPERUSERS)
-            .fetch_one(&self.pool)
-            .await?;
-        u64::try_from(total)
-            .map_err(|_| StorageError::InvalidData("negative superuser count".to_owned()))
-    }
-
     /// 判断系统中是否已经存在任意用户。
     pub async fn has_users(&self) -> Result<bool, StorageError> {
         let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users)")
@@ -293,8 +267,6 @@ impl UserRepo {
 
     /// 创建用户；用户名重复时返回 [`StorageError::UserNameConflict`]。
     pub async fn create(&self, new_user: &NewUser) -> Result<User, StorageError> {
-        let permissions = encode_json(&new_user.permissions, "permissions")?;
-        let settings = encode_json(&new_user.settings, "settings")?;
         let mut transaction = self.pool.begin().await?;
         let result = sqlx::query(INSERT_USER)
             .bind(&new_user.name)
@@ -304,8 +276,6 @@ impl UserRepo {
             .bind(new_user.is_superuser)
             .bind(&new_user.avatar)
             .bind(new_user.is_otp)
-            .bind(permissions)
-            .bind(settings)
             .execute(&mut *transaction)
             .await
             .map_err(|error| map_user_write_error(error, &new_user.name))?;
@@ -370,12 +340,6 @@ impl UserRepo {
         if let Some(otp_secret) = &patch.otp_secret {
             merged.otp_secret = Some(otp_secret.clone());
         }
-        if let Some(permissions) = &patch.permissions {
-            merged.permissions = permissions.clone();
-        }
-        if let Some(settings) = &patch.settings {
-            merged.settings = settings.clone();
-        }
 
         let removes_active_superuser = existing.is_active
             && existing.is_superuser
@@ -390,8 +354,6 @@ impl UserRepo {
             }
         }
 
-        let permissions = encode_json(&merged.permissions, "permissions")?;
-        let settings = encode_json(&merged.settings, "settings")?;
         let encrypted_otp = match &merged.otp_secret {
             Some(secret) => {
                 Some(
@@ -403,7 +365,7 @@ impl UserRepo {
         };
         let update_result = sqlx::query(
             "UPDATE users SET name = ?, email = ?, hashed_password = ?, is_active = ?, \
-             is_superuser = ?, avatar = ?, is_otp = ?, otp_secret = ?, permissions = ?, settings = ? \
+             is_superuser = ?, avatar = ?, is_otp = ?, otp_secret = ? \
              WHERE id = ?",
         )
         .bind(&merged.name)
@@ -414,8 +376,6 @@ impl UserRepo {
         .bind(&merged.avatar)
         .bind(merged.is_otp)
         .bind(encrypted_otp)
-        .bind(permissions)
-        .bind(settings)
         .bind(user_id)
         .execute(&mut *transaction)
         .await;
@@ -473,8 +433,6 @@ impl UserRepo {
         new_user: &NewUser,
         api_key: &str,
     ) -> Result<InitializationOutcome, StorageError> {
-        let permissions = encode_json(&new_user.permissions, "permissions")?;
-        let settings = encode_json(&new_user.settings, "settings")?;
         let api_token_json =
             serde_json::to_string(&Value::String(api_key.to_owned())).map_err(|error| {
                 StorageError::InvalidData(format!("invalid API token JSON: {error}"))
@@ -511,8 +469,6 @@ impl UserRepo {
             .bind(new_user.is_superuser)
             .bind(&new_user.avatar)
             .bind(new_user.is_otp)
-            .bind(permissions)
-            .bind(settings)
             .execute(&mut *transaction)
             .await;
         let row_id = match insert_result {
@@ -539,12 +495,6 @@ impl UserRepo {
 
 fn user_from_row(row: &SqliteRow, vault: &CredentialVault) -> Result<User, StorageError> {
     let id: i64 = row.try_get("id")?;
-    let permissions_raw: String = row.try_get("permissions")?;
-    let settings_raw: String = row.try_get("settings")?;
-    let permissions = serde_json::from_str(&permissions_raw)
-        .map_err(|error| StorageError::InvalidData(format!("invalid permissions JSON: {error}")))?;
-    let settings = serde_json::from_str(&settings_raw)
-        .map_err(|error| StorageError::InvalidData(format!("invalid settings JSON: {error}")))?;
     let otp_raw: Option<String> = row.try_get("otp_secret")?;
     let otp_secret = match otp_raw {
         Some(raw) if raw.starts_with(CIPHERTEXT_PREFIX) => {
@@ -567,14 +517,7 @@ fn user_from_row(row: &SqliteRow, vault: &CredentialVault) -> Result<User, Stora
         avatar: row.try_get("avatar")?,
         is_otp: row.try_get("is_otp")?,
         otp_secret,
-        permissions,
-        settings,
     })
-}
-
-fn encode_json(value: &Value, field: &str) -> Result<String, StorageError> {
-    serde_json::to_string(value)
-        .map_err(|error| StorageError::InvalidData(format!("invalid {field} JSON: {error}")))
 }
 
 fn map_user_write_error(error: sqlx::Error, name: &str) -> StorageError {
@@ -607,8 +550,6 @@ mod tests {
             avatar: None,
             is_otp: false,
             otp_secret: Some("otp-secret-value".to_owned()),
-            permissions: json!({"search": true}),
-            settings: json!({"theme": "dark"}),
         }
     }
 
@@ -833,7 +774,6 @@ mod tests {
                 created.id,
                 &UserPatch {
                     name: Some("renamed".to_owned()),
-                    settings: Some(json!({"theme": "light"})),
                     ..UserPatch::default()
                 },
             )
@@ -842,7 +782,6 @@ mod tests {
         assert_eq!(updated.name, "renamed");
         assert_eq!(updated.email, created.email);
         assert_eq!(updated.otp_secret, created.otp_secret);
-        assert_eq!(updated.settings, json!({"theme": "light"}));
         let cleared = repo
             .update(
                 created.id,

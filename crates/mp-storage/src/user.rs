@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::Row as _;
@@ -19,7 +21,7 @@ const COUNT_ACTIVE_SUPERUSERS: &str =
 /// 对外公开的用户记录。
 ///
 /// 序列化时自动省略 `hashed_password` 与 `otp_secret`，避免凭据经 API 泄漏。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct User {
     /// 数据库自增主键。
     pub id: i64,
@@ -48,7 +50,7 @@ pub struct User {
 }
 
 /// 创建用户所需的字段集合。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NewUser {
     /// 唯一用户名。
     pub name: String,
@@ -70,6 +72,89 @@ pub struct NewUser {
     pub permissions: Value,
     /// 个性化设置 JSON。
     pub settings: Value,
+}
+
+impl fmt::Debug for NewUser {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NewUser")
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("hashed_password", &"[REDACTED]")
+            .field("is_active", &self.is_active)
+            .field("is_superuser", &self.is_superuser)
+            .field("avatar", &self.avatar)
+            .field("is_otp", &self.is_otp)
+            .field("otp_secret", &"[REDACTED]")
+            .field("permissions", &self.permissions)
+            .field("settings", &self.settings)
+            .finish()
+    }
+}
+
+impl fmt::Debug for User {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("User")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("hashed_password", &"[REDACTED]")
+            .field("is_active", &self.is_active)
+            .field("is_superuser", &self.is_superuser)
+            .field("avatar", &self.avatar)
+            .field("is_otp", &self.is_otp)
+            .field("otp_secret", &"[REDACTED]")
+            .field("permissions", &self.permissions)
+            .field("settings", &self.settings)
+            .finish()
+    }
+}
+
+/// 用户部分更新补丁；`None` 表示省略该字段，保持数据库中的当前值。
+///
+/// `email` 与 `avatar` 使用双 `Option`：`None` 省略，`Some(None)` 显式清空，
+/// `Some(Some(value))` 写入新值。
+#[derive(Clone, Default, PartialEq)]
+pub struct UserPatch {
+    /// 新用户名。
+    pub name: Option<String>,
+    /// 新邮箱或显式清空。
+    pub email: Option<Option<String>>,
+    /// 新密码哈希；仅显式提供时更新。
+    pub hashed_password: Option<String>,
+    /// 新激活状态。
+    pub is_active: Option<bool>,
+    /// 新超级管理员标记。
+    pub is_superuser: Option<bool>,
+    /// 新头像或显式清空。
+    pub avatar: Option<Option<String>>,
+    /// 新 OTP 启用标记。
+    pub is_otp: Option<bool>,
+    /// 新 OTP 密钥；普通资料更新不会触碰。
+    pub otp_secret: Option<String>,
+    /// 新权限 JSON。
+    pub permissions: Option<Value>,
+    /// 新个性化设置 JSON。
+    pub settings: Option<Value>,
+}
+
+impl fmt::Debug for UserPatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UserPatch")
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("hashed_password", &"[REDACTED]")
+            .field("is_active", &self.is_active)
+            .field("is_superuser", &self.is_superuser)
+            .field("avatar", &self.avatar)
+            .field("is_otp", &self.is_otp)
+            .field("otp_secret", &"[REDACTED]")
+            .field("permissions", &self.permissions)
+            .field("settings", &self.settings)
+            .finish()
+    }
 }
 
 /// 用户列表查询结果，包含当前窗口条目与精确总数。
@@ -112,33 +197,35 @@ impl UserRepo {
         page: Option<u32>,
         page_size: Option<u32>,
     ) -> Result<UserList, StorageError> {
-        let total = self.count().await?;
-        let rows = match (page, page_size) {
-            (None, None) => {
-                let sql = format!("SELECT {USER_COLUMNS} FROM \"user\" ORDER BY id");
-                sqlx::query(&sql).fetch_all(&self.pool).await?
-            }
-            (page, page_size) => {
-                let page = u64::from(page.unwrap_or(1).max(1));
-                let page_size = u64::from(page_size.unwrap_or(50).max(1));
-                let offset = (page - 1).saturating_mul(page_size);
-                let limit = i64::try_from(page_size).map_err(|_| {
-                    StorageError::InvalidData("page size exceeds SQLite integer range".to_owned())
-                })?;
-                let offset = i64::try_from(offset).map_err(|_| {
-                    StorageError::InvalidData(
-                        "pagination offset exceeds SQLite integer range".to_owned(),
-                    )
-                })?;
-                let sql =
-                    format!("SELECT {USER_COLUMNS} FROM \"user\" ORDER BY id LIMIT ? OFFSET ?");
-                sqlx::query(&sql)
-                    .bind(limit)
-                    .bind(offset)
-                    .fetch_all(&self.pool)
-                    .await?
-            }
+        let mut transaction = self.pool.begin().await?;
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM \"user\"")
+            .fetch_one(&mut *transaction)
+            .await?;
+        let total = u64::try_from(total)
+            .map_err(|_| StorageError::InvalidData("negative user count".to_owned()))?;
+        let rows = if page.is_none() && page_size.is_none() {
+            let sql = format!("SELECT {USER_COLUMNS} FROM \"user\" ORDER BY id");
+            sqlx::query(&sql).fetch_all(&mut *transaction).await?
+        } else {
+            let page = u64::from(page.unwrap_or(1).max(1));
+            let page_size = u64::from(page_size.unwrap_or(50).max(1));
+            let offset = (page - 1).saturating_mul(page_size);
+            let limit = i64::try_from(page_size).map_err(|_| {
+                StorageError::InvalidData("page size exceeds SQLite integer range".to_owned())
+            })?;
+            let offset = i64::try_from(offset).map_err(|_| {
+                StorageError::InvalidData(
+                    "pagination offset exceeds SQLite integer range".to_owned(),
+                )
+            })?;
+            let sql = format!("SELECT {USER_COLUMNS} FROM \"user\" ORDER BY id LIMIT ? OFFSET ?");
+            sqlx::query(&sql)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&mut *transaction)
+                .await?
         };
+        transaction.commit().await?;
         let users = rows
             .iter()
             .map(user_from_row)
@@ -202,6 +289,7 @@ impl UserRepo {
     pub async fn create(&self, new_user: &NewUser) -> Result<User, StorageError> {
         let permissions = encode_json(&new_user.permissions, "permissions")?;
         let settings = encode_json(&new_user.settings, "settings")?;
+        let mut transaction = self.pool.begin().await?;
         let result = sqlx::query(INSERT_USER)
             .bind(&new_user.name)
             .bind(&new_user.email)
@@ -213,40 +301,74 @@ impl UserRepo {
             .bind(&new_user.otp_secret)
             .bind(permissions)
             .bind(settings)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(|error| map_user_write_error(error, &new_user.name))?;
-        let user_id = result.last_insert_rowid();
-        self.get_by_id(user_id)
-            .await?
-            .ok_or(StorageError::UserNotFound(user_id))
+        let row = sqlx::query(SELECT_USER_BY_ID)
+            .bind(result.last_insert_rowid())
+            .fetch_one(&mut *transaction)
+            .await?;
+        let user = user_from_row(&row)?;
+        transaction.commit().await?;
+        Ok(user)
     }
 
-    /// 原子更新用户全部可变字段。
+    /// 原子地部分更新用户字段。
     ///
+    /// 事务内先锁定超级管理员集合再重读当前行，并将补丁合并到最新值上；
+    /// 省略的字段保持原值，`otp_secret` 仅在补丁显式提供时更新。
     /// 若更新会使最后一个启用的超级管理员失活或降权，返回
     /// [`StorageError::LastActiveSuperuser`] 并回滚。
-    pub async fn update(&self, user: &User) -> Result<User, StorageError> {
-        let permissions = encode_json(&user.permissions, "permissions")?;
-        let settings = encode_json(&user.settings, "settings")?;
-
+    pub async fn update(&self, user_id: i64, patch: &UserPatch) -> Result<User, StorageError> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query(LOCK_SUPERUSERS)
             .execute(&mut *transaction)
             .await?;
 
         let existing_row = sqlx::query(SELECT_USER_BY_ID)
-            .bind(user.id)
+            .bind(user_id)
             .fetch_optional(&mut *transaction)
             .await?;
         let Some(existing_row) = existing_row else {
             transaction.rollback().await?;
-            return Err(StorageError::UserNotFound(user.id));
+            return Err(StorageError::UserNotFound(user_id));
         };
         let existing = user_from_row(&existing_row)?;
+        let mut merged = existing.clone();
+        if let Some(name) = &patch.name {
+            merged.name = name.clone();
+        }
+        if let Some(email) = &patch.email {
+            merged.email = email.clone();
+        }
+        if let Some(hashed_password) = &patch.hashed_password {
+            merged.hashed_password = Some(hashed_password.clone());
+        }
+        if let Some(is_active) = patch.is_active {
+            merged.is_active = is_active;
+        }
+        if let Some(is_superuser) = patch.is_superuser {
+            merged.is_superuser = is_superuser;
+        }
+        if let Some(avatar) = &patch.avatar {
+            merged.avatar = avatar.clone();
+        }
+        if let Some(is_otp) = patch.is_otp {
+            merged.is_otp = is_otp;
+        }
+        if let Some(otp_secret) = &patch.otp_secret {
+            merged.otp_secret = Some(otp_secret.clone());
+        }
+        if let Some(permissions) = &patch.permissions {
+            merged.permissions = permissions.clone();
+        }
+        if let Some(settings) = &patch.settings {
+            merged.settings = settings.clone();
+        }
 
-        let removes_active_superuser =
-            existing.is_active && existing.is_superuser && !(user.is_active && user.is_superuser);
+        let removes_active_superuser = existing.is_active
+            && existing.is_superuser
+            && !(merged.is_active && merged.is_superuser);
         if removes_active_superuser {
             let administrators: i64 = sqlx::query_scalar(COUNT_ACTIVE_SUPERUSERS)
                 .fetch_one(&mut *transaction)
@@ -257,29 +379,33 @@ impl UserRepo {
             }
         }
 
+        let permissions = encode_json(&merged.permissions, "permissions")?;
+        let settings = encode_json(&merged.settings, "settings")?;
         let update_result = sqlx::query(UPDATE_USER)
-            .bind(&user.name)
-            .bind(&user.email)
-            .bind(&user.hashed_password)
-            .bind(user.is_active)
-            .bind(user.is_superuser)
-            .bind(&user.avatar)
-            .bind(user.is_otp)
-            .bind(&user.otp_secret)
+            .bind(&merged.name)
+            .bind(&merged.email)
+            .bind(&merged.hashed_password)
+            .bind(merged.is_active)
+            .bind(merged.is_superuser)
+            .bind(&merged.avatar)
+            .bind(merged.is_otp)
+            .bind(&merged.otp_secret)
             .bind(permissions)
             .bind(settings)
-            .bind(user.id)
+            .bind(user_id)
             .execute(&mut *transaction)
             .await;
         if let Err(error) = update_result {
             let _ = transaction.rollback().await;
-            return Err(map_user_write_error(error, &user.name));
+            return Err(map_user_write_error(error, &merged.name));
         }
+        let updated_row = sqlx::query(SELECT_USER_BY_ID)
+            .bind(user_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let updated = user_from_row(&updated_row)?;
         transaction.commit().await?;
-
-        self.get_by_id(user.id)
-            .await?
-            .ok_or(StorageError::UserNotFound(user.id))
+        Ok(updated)
     }
 
     /// 原子删除用户。
@@ -413,7 +539,7 @@ fn map_user_write_error(error: sqlx::Error, name: &str) -> StorageError {
 mod tests {
     use serde_json::json;
 
-    use super::{InitializationOutcome, NewUser, UserRepo};
+    use super::{InitializationOutcome, NewUser, UserPatch, UserRepo};
     use crate::database::Database;
     use crate::error::StorageError;
     use crate::system_config::SystemConfigRepo;
@@ -524,9 +650,11 @@ mod tests {
             1
         );
 
-        let mut demoted = admin.clone();
-        demoted.is_superuser = false;
-        let result = repo.update(&demoted).await;
+        let demoted = UserPatch {
+            is_superuser: Some(false),
+            ..UserPatch::default()
+        };
+        let result = repo.update(admin.id, &demoted).await;
         assert!(matches!(result, Err(StorageError::LastActiveSuperuser)));
         let stored_admin = repo
             .get_by_id(admin.id)
@@ -535,12 +663,17 @@ mod tests {
             .expect("admin exists");
         assert!(stored_admin.is_superuser);
 
-        let mut updated = admin.clone();
-        updated.name = "renamed-admin".to_owned();
-        updated.email = None;
-        updated.permissions = json!({"admin": true});
-        updated.settings = json!({});
-        let saved = repo.update(&updated).await.expect("update succeeds");
+        let updated = UserPatch {
+            name: Some("renamed-admin".to_owned()),
+            email: Some(None),
+            permissions: Some(json!({"admin": true})),
+            settings: Some(json!({})),
+            ..UserPatch::default()
+        };
+        let saved = repo
+            .update(admin.id, &updated)
+            .await
+            .expect("update succeeds");
         assert_eq!(saved.name, "renamed-admin");
         assert_eq!(saved.email, None);
         assert_eq!(saved.permissions, json!({"admin": true}));
@@ -561,11 +694,12 @@ mod tests {
             repo.count_active_superusers().await.expect("count works"),
             2
         );
-        let mut demoted_with_peer = admin.clone();
-        demoted_with_peer.name = "renamed-admin".to_owned();
-        demoted_with_peer.is_superuser = false;
+        let demoted_with_peer = UserPatch {
+            is_superuser: Some(false),
+            ..UserPatch::default()
+        };
         let saved = repo
-            .update(&demoted_with_peer)
+            .update(admin.id, &demoted_with_peer)
             .await
             .expect("demotion allowed with peer");
         assert!(!saved.is_superuser);
@@ -695,6 +829,151 @@ mod tests {
             config.get("API_TOKEN").await.expect("config lookup works"),
             Some(json!("{{SECRET_5q2v9x7m}}"))
         );
+        database.close().await;
+    }
+    #[tokio::test]
+    async fn partial_update_preserves_omitted_fields_and_supports_explicit_clear() {
+        let (database, _dir) = test_database("user-patch").await;
+        let repo = UserRepo::new(database.pool().clone());
+        let created = repo
+            .create(&new_user("alice", false, true))
+            .await
+            .expect("user is created");
+        let mut seeded = new_user("alice", false, true);
+        seeded.email = Some("alice@example.com".to_owned());
+        seeded.avatar = Some("avatar.png".to_owned());
+        let saved = repo
+            .update(
+                created.id,
+                &UserPatch {
+                    email: Some(seeded.email.clone()),
+                    avatar: Some(seeded.avatar.clone()),
+                    ..UserPatch::default()
+                },
+            )
+            .await
+            .expect("seed update succeeds");
+        assert_eq!(saved.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(saved.avatar.as_deref(), Some("avatar.png"));
+
+        let updated = repo
+            .update(
+                created.id,
+                &UserPatch {
+                    name: Some("renamed".to_owned()),
+                    settings: Some(json!({"theme": "light"})),
+                    ..UserPatch::default()
+                },
+            )
+            .await
+            .expect("partial update succeeds");
+        assert_eq!(updated.name, "renamed");
+        assert_eq!(updated.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(updated.avatar.as_deref(), Some("avatar.png"));
+        assert_eq!(updated.hashed_password, created.hashed_password);
+        assert_eq!(updated.otp_secret, created.otp_secret);
+        assert_eq!(updated.permissions, created.permissions);
+        assert_eq!(updated.is_active, created.is_active);
+        assert_eq!(updated.is_superuser, created.is_superuser);
+        assert_eq!(updated.settings, json!({"theme": "light"}));
+
+        let cleared = repo
+            .update(
+                created.id,
+                &UserPatch {
+                    email: Some(None),
+                    avatar: Some(None),
+                    ..UserPatch::default()
+                },
+            )
+            .await
+            .expect("explicit clear succeeds");
+        assert_eq!(cleared.email, None);
+        assert_eq!(cleared.avatar, None);
+        assert_eq!(cleared.name, "renamed");
+        assert_eq!(cleared.hashed_password, created.hashed_password);
+        assert_eq!(cleared.otp_secret, created.otp_secret);
+
+        let missing = repo
+            .update(
+                9_999,
+                &UserPatch {
+                    name: Some("nobody".to_owned()),
+                    ..UserPatch::default()
+                },
+            )
+            .await;
+        assert!(matches!(missing, Err(StorageError::UserNotFound(9_999))));
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_password_reset_and_profile_update_do_not_clobber_each_other() {
+        let (database, _dir) = test_database("user-concurrent-update").await;
+        let repo = UserRepo::new(database.pool().clone());
+        let created = repo
+            .create(&new_user("alice", false, true))
+            .await
+            .expect("user is created");
+        let password_patch = UserPatch {
+            hashed_password: Some("$argon2id$reset-password-hash".to_owned()),
+            ..UserPatch::default()
+        };
+        let profile_patch = UserPatch {
+            name: Some("alice-renamed".to_owned()),
+            settings: Some(json!({"theme": "light"})),
+            ..UserPatch::default()
+        };
+        let (password_result, profile_result) = tokio::join!(
+            repo.update(created.id, &password_patch),
+            repo.update(created.id, &profile_patch)
+        );
+        let password_saved = password_result.expect("password reset succeeds");
+        let profile_saved = profile_result.expect("profile update succeeds");
+        assert_eq!(
+            password_saved.hashed_password.as_deref(),
+            Some("$argon2id$reset-password-hash")
+        );
+        assert_eq!(profile_saved.name, "alice-renamed");
+        assert_eq!(profile_saved.settings, json!({"theme": "light"}));
+
+        let final_user = repo
+            .get_by_id(created.id)
+            .await
+            .expect("lookup works")
+            .expect("user exists");
+        assert_eq!(
+            final_user.hashed_password.as_deref(),
+            Some("$argon2id$reset-password-hash")
+        );
+        assert_eq!(final_user.name, "alice-renamed");
+        assert_eq!(final_user.settings, json!({"theme": "light"}));
+        assert_eq!(final_user.permissions, created.permissions);
+        assert_eq!(final_user.email, created.email);
+        assert_eq!(final_user.otp_secret, created.otp_secret);
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn debug_output_redacts_user_credentials() {
+        let (database, _dir) = test_database("user-debug").await;
+        let repo = UserRepo::new(database.pool().clone());
+        let created = repo
+            .create(&new_user("alice", false, true))
+            .await
+            .expect("user is created");
+        let rendered = format!("{created:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("$argon2id$test-hash"));
+        assert!(!rendered.contains("otp-secret-value"));
+        let patch = UserPatch {
+            hashed_password: Some("$argon2id$patch-secret".to_owned()),
+            otp_secret: Some("patch-otp-secret".to_owned()),
+            ..UserPatch::default()
+        };
+        let rendered_patch = format!("{patch:?}");
+        assert!(!rendered_patch.contains("$argon2id$patch-secret"));
+        assert!(!rendered_patch.contains("patch-otp-secret"));
         database.close().await;
     }
 }

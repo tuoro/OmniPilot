@@ -1,20 +1,25 @@
+use std::net::SocketAddr;
+
 use axum::Json;
 use axum::extract::rejection::{FormRejection, JsonRejection};
-use axum::extract::{Form, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Form, State};
 use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use mp_core::ApiResponse;
 use mp_storage::{InitializationOutcome, NewUser, User};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::api::validation::validate_password;
 use crate::auth::{
     PURPOSE_AUTHENTICATION, PURPOSE_RESOURCE, TOKEN_LEVEL, current_timestamp, issue_token,
-    resource_cookie_header,
+    request_is_secure, resource_cookie_header,
 };
 use crate::error::ApiError;
-use crate::state::AppState;
+use crate::state::{
+    AppState, hash_password_bounded, invalidate_config_cache, verify_password_bounded,
+};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct InitializationStatus {
@@ -66,29 +71,37 @@ pub(crate) async fn post_initialization(
     State(state): State<AppState>,
     payload: Result<Json<InitializationRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
-    let Json(payload) = payload.map_err(|_| ApiError::unprocessable("请求参数不正确"))?;
+    let Json(payload) = payload
+        .map_err(|_| ApiError::validation(vec![json!("body")], "请求参数不正确", "value_error"))?;
     let username = payload.username.trim();
     let api_key = payload.api_key.trim();
-    let password_length = payload.password.chars().count();
 
     if username.is_empty() || username.chars().count() > 50 {
-        return Err(ApiError::unprocessable("用户名长度须为1至50位"));
+        return Err(ApiError::validation(
+            vec![json!("body"), json!("username")],
+            "用户名长度须为1至50位",
+            "value_error",
+        ));
     }
-    if !(6..=50).contains(&password_length) {
-        return Err(ApiError::unprocessable("密码长度须为6至50位"));
-    }
+    validate_password(&payload.password)?;
     if payload.confirm_password != payload.password {
         return Err(ApiError::bad_request("两次输入的密码不一致"));
     }
     let api_key_length = api_key.chars().count();
     if !(16..=256).contains(&api_key_length) {
-        return Err(ApiError::unprocessable("API Key 长度须为16至256位"));
+        return Err(ApiError::validation(
+            vec![json!("body"), json!("api_key")],
+            "API Key 长度须为16至256位",
+            "value_error",
+        ));
     }
+
+    let _guard = state.initialization_lock.lock().await;
     if state.users.has_users().await.map_err(ApiError::internal)? {
         return Err(ApiError::conflict("系统已经完成初始化"));
     }
 
-    let hashed_password = hash_password_async(payload.password).await?;
+    let hashed_password = hash_password_bounded(&state, payload.password).await?;
     let admin = NewUser {
         name: username.to_owned(),
         email: Some("admin@movie-pilot.org".to_owned()),
@@ -108,37 +121,69 @@ pub(crate) async fn post_initialization(
         .await
         .map_err(ApiError::internal)?
     {
-        InitializationOutcome::Initialized => Ok(Json(ApiResponse::success())),
+        InitializationOutcome::Initialized => {
+            invalidate_config_cache(&state, "API_TOKEN").await;
+            Ok(Json(ApiResponse::success()))
+        }
         InitializationOutcome::AlreadyInitialized => Err(ApiError::conflict("系统已经完成初始化")),
     }
 }
 
 pub(crate) async fn access_token(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
     form: Result<Form<LoginForm>, FormRejection>,
 ) -> Result<Response, ApiError> {
-    let Form(form) = form.map_err(|_| ApiError::unprocessable("请求参数不正确"))?;
+    let Form(form) = form
+        .map_err(|_| ApiError::validation(vec![json!("body")], "请求参数不正确", "value_error"))?;
 
-    let user = state
+    let client_ip = peer.ip();
+    // 同一 (IP, 规范化用户名) 的登录尝试串行化，避免多个并发请求同时通过
+    // 限流检查后在 Argon2 校验期间绕过第 5 次失败锁定或清掉刚设置的锁。
+    let _attempt_guard = state
+        .login_throttle
+        .lock_attempt(client_ip, &form.username)
+        .await;
+    if let Some(retry_after) = state.login_throttle.check(client_ip, &form.username) {
+        return Err(ApiError::too_many_requests(retry_after));
+    }
+
+    let candidate = state
         .users
         .get_by_name(&form.username)
         .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::unauthorized("用户名或密码错误"))?;
-    if !user.is_active {
-        return Err(ApiError::unauthorized("用户未激活"));
-    }
-    let Some(password_hash) = user.hashed_password.clone() else {
+        .map_err(ApiError::internal)?;
+    let verified = match candidate.as_ref() {
+        Some(user) if user.is_active => match user.hashed_password.as_deref() {
+            Some(password_hash) => {
+                verify_password_bounded(&state, form.password.clone(), password_hash.to_owned())
+                    .await?
+            }
+            None => {
+                dummy_verify(&state, &form.password).await?;
+                false
+            }
+        },
+        _ => {
+            dummy_verify(&state, &form.password).await?;
+            false
+        }
+    };
+    let Some(user) = candidate else {
+        state
+            .login_throttle
+            .record_failure(client_ip, &form.username);
         return Err(ApiError::unauthorized("用户名或密码错误"));
     };
-    let password = form.password;
-    let verified =
-        tokio::task::spawn_blocking(move || mp_storage::verify_password(&password, &password_hash))
-            .await
-            .map_err(ApiError::internal)?;
-    if !verified {
+    if !user.is_active || !verified {
+        state
+            .login_throttle
+            .record_failure(client_ip, &form.username);
         return Err(ApiError::unauthorized("用户名或密码错误"));
     }
+    state.login_throttle.clear(client_ip, &form.username);
     if user.is_otp {
         // Phase 1 不实现 TOTP 绑定/校验；对启用 OTP 的账号安全失败并提示二次验证。
         return Err(ApiError::mfa_required());
@@ -164,11 +209,22 @@ pub(crate) async fn access_token(
         state.security.resource_token_expire_seconds,
         now,
     )?;
-    let cookie = resource_cookie_header(&resource_token)?;
+    let secure = request_is_secure(&uri, &headers);
+    let cookie = resource_cookie_header(&resource_token, secure)?;
     let response_body = token_response(&user, access_token);
     let mut response = (StatusCode::OK, Json(response_body)).into_response();
     response.headers_mut().insert(SET_COOKIE, cookie);
     Ok(response)
+}
+
+async fn dummy_verify(state: &AppState, password: &str) -> Result<(), ApiError> {
+    let _ = verify_password_bounded(
+        state,
+        password.to_owned(),
+        (*state.dummy_password_hash).clone(),
+    )
+    .await?;
+    Ok(())
 }
 
 fn token_response(user: &User, access_token: String) -> TokenResponse {
@@ -186,11 +242,4 @@ fn token_response(user: &User, access_token: String) -> TokenResponse {
             user.permissions.clone()
         },
     }
-}
-
-async fn hash_password_async(password: String) -> Result<String, ApiError> {
-    tokio::task::spawn_blocking(move || mp_storage::hash_password(&password))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::internal)
 }

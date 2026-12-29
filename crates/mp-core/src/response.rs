@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+/// 上游 422 校验错误的单项结构。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationIssue {
+    /// 出错参数位置，例如 `["body", "password"]`。
+    pub location: Vec<serde_json::Value>,
+    /// 错误说明。
+    pub message: String,
+    /// 错误类型标识。
+    pub error_type: String,
+}
+
 /// 与上游 `Response[T]` 对齐的统一接口响应壳。
 ///
 /// JSON 形状固定为 `{ "success": bool, "message": string, "data": T | null }`，
@@ -59,7 +70,7 @@ impl<T> ApiResponse<T> {
 mod tests {
     use serde_json::json;
 
-    use super::ApiResponse;
+    use super::{ApiResponse, ValidationIssue};
 
     #[test]
     fn success_with_data_matches_upstream_shape() {
@@ -95,6 +106,24 @@ mod tests {
         assert!(response.success);
         assert_eq!(response.message, "");
         assert_eq!(response.data, None);
+    }
+
+    #[test]
+    fn validation_issue_matches_upstream_shape() {
+        let issue = ValidationIssue {
+            location: vec![json!("body"), json!("password")],
+            message: "密码过短".to_owned(),
+            error_type: "value_error".to_owned(),
+        };
+        let encoded = serde_json::to_value(&issue).expect("issue serializes");
+        assert_eq!(
+            encoded,
+            json!({
+                "location": ["body", "password"],
+                "message": "密码过短",
+                "error_type": "value_error"
+            })
+        );
     }
 
     #[test]

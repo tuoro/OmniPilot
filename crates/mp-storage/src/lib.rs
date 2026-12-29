@@ -17,4 +17,4 @@ pub use database::Database;
 pub use error::StorageError;
 pub use password::{hash_password, verify_password};
 pub use system_config::SystemConfigRepo;
-pub use user::{InitializationOutcome, NewUser, User, UserList, UserRepo};
+pub use user::{InitializationOutcome, NewUser, User, UserList, UserPatch, UserRepo};

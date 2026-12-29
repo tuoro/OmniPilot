@@ -40,18 +40,30 @@ enum Command {
     InvalidUtf8,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     match parse_args(env::args_os().skip(1)) {
         Command::Version => print_to_stdout(&version_text()),
         Command::Help => print_to_stdout(USAGE),
-        Command::Serve(options) => match run_serve(options).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("error: {error}");
-                ExitCode::from(1)
+        Command::Serve(options) => {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(8)
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("error: failed to start async runtime: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            match runtime.block_on(run_serve(options)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::from(1)
+                }
             }
-        },
+        }
         Command::Unknown(arg) => {
             let mut stderr = io::stderr().lock();
             let _ = writeln!(stderr, "error: unrecognized argument '{arg}'");

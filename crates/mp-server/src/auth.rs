@@ -1,9 +1,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{FromRequestParts, Query};
-use axum::http::header::{AUTHORIZATION, COOKIE};
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue, Uri};
+use axum::middleware::Next;
+use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
@@ -14,7 +16,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
-use crate::state::AppState;
+use crate::state::{AppState, get_config_cached};
 
 /// 访问令牌用途：普通 JSON API 认证。
 pub(crate) const PURPOSE_AUTHENTICATION: &str = "authentication";
@@ -47,6 +49,9 @@ pub(crate) struct TokenClaims {
     pub level: u32,
     /// 令牌用途：`authentication` 或 `resource`。
     pub purpose: String,
+    /// 上游渠道授权 ID；Phase 1 不接受该字段，普通签发始终省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_authorization_id: Option<String>,
 }
 
 /// 普通 JSON API 的已认证用户 Extractor。
@@ -176,15 +181,61 @@ fn credential_from_header_or_query(
     query_param(&parts.uri, query_name)
 }
 
-fn query_param(uri: &axum::http::Uri, name: &str) -> Option<String> {
-    let query = Query::<std::collections::HashMap<String, String>>::try_from_uri(uri).ok()?;
-    query.0.get(name).cloned()
+fn query_param(uri: &Uri, name: &str) -> Option<String> {
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(raw_key) == name {
+            return Some(percent_decode(raw_value));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                output.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                if let (Some(high), Some(low)) =
+                    (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+                {
+                    output.push(high * 16 + low);
+                    index += 3;
+                } else {
+                    output.push(b'%');
+                    index += 1;
+                }
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 async fn authenticate_api_token(candidate: &str, state: &AppState) -> Result<User, ApiError> {
-    let stored = state
-        .system_config
-        .get("API_TOKEN")
+    let stored = get_config_cached(state, "API_TOKEN")
         .await
         .map_err(ApiError::internal)?;
     let stored_token = match stored {
@@ -271,6 +322,7 @@ pub(crate) fn issue_token(
         super_user: user.is_superuser,
         level: TOKEN_LEVEL,
         purpose: purpose.to_owned(),
+        agent_authorization_id: None,
     };
     sign_claims(&claims, secret)
 }
@@ -314,17 +366,113 @@ pub(crate) fn decode_and_verify(
     mac.verify_slice(&signature_bytes).ok()?;
 
     let payload_bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let claims: TokenClaims = serde_json::from_slice(&payload_bytes).ok()?;
+    let payload_value: Value = serde_json::from_slice(&payload_bytes).ok()?;
+    if payload_value
+        .as_object()
+        .is_some_and(|object| object.contains_key("agent_authorization_id"))
+    {
+        return None;
+    }
+    let claims: TokenClaims = serde_json::from_value(payload_value).ok()?;
     if claims.purpose != expected_purpose || claims.exp <= now {
         return None;
     }
     Some(claims)
 }
 
-/// 构造登录响应的资源 Cookie 头。
-pub(crate) fn resource_cookie_header(token: &str) -> Result<HeaderValue, ApiError> {
-    let value = format!("{RESOURCE_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/");
+/// 构造资源 Cookie 头；HTTPS 或 `X-Forwarded-Proto: https` 时追加 `Secure`。
+pub(crate) fn resource_cookie_header(token: &str, secure: bool) -> Result<HeaderValue, ApiError> {
+    let secure_attribute = if secure { "; Secure" } else { "" };
+    let value =
+        format!("{RESOURCE_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/{secure_attribute}");
     HeaderValue::from_str(&value).map_err(ApiError::internal)
+}
+
+/// 根据请求 URI scheme 或 `X-Forwarded-Proto` 判断是否应按 HTTPS 下发安全 Cookie。
+pub(crate) fn request_is_secure(uri: &Uri, headers: &HeaderMap) -> bool {
+    if uri
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+/// 认证中间件：仅对携带有效 Bearer JWT 的请求检查资源 Cookie，必要时重签
+/// 并追加 `Set-Cookie`。缺失/无效/身份不匹配/剩余 TTL 小于三分之一时刷新；
+/// API Key 与 Cookie-only 请求不受影响。
+pub(crate) async fn refresh_resource_cookie(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(now) = current_timestamp() else {
+        return next.run(request).await;
+    };
+    let bearer = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_token)
+        .map(str::to_owned);
+    let Some(token) = bearer else {
+        return next.run(request).await;
+    };
+    let Some(claims) = decode_and_verify(
+        &token,
+        &state.security.secret_key,
+        PURPOSE_AUTHENTICATION,
+        now,
+    ) else {
+        return next.run(request).await;
+    };
+    let Ok(user) = load_user_from_claims(&claims, &state).await else {
+        return next.run(request).await;
+    };
+
+    let ttl = state.security.resource_token_expire_seconds;
+    let current_cookie = cookie_value(request.headers(), RESOURCE_COOKIE_NAME);
+    let needs_refresh = match current_cookie.as_deref() {
+        Some(cookie) => match decode_and_verify(
+            cookie,
+            &state.security.resource_secret_key,
+            PURPOSE_RESOURCE,
+            now,
+        ) {
+            Some(resource_claims) => {
+                let identity_matches = resource_claims.sub == user.id.to_string()
+                    && resource_claims.username == user.name
+                    && resource_claims.super_user == user.is_superuser;
+                let remaining = resource_claims.exp.saturating_sub(now);
+                !identity_matches || remaining.saturating_mul(3) < ttl
+            }
+            None => true,
+        },
+        None => true,
+    };
+    let secure = request_is_secure(request.uri(), request.headers());
+    let mut response = next.run(request).await;
+    // 处理器（如登录）已下发资源 Cookie 时，不再追加基于旧 Bearer 身份刷新出的
+    // Set-Cookie，避免同名 Cookie 被旧账号身份覆盖。
+    if needs_refresh && !response.headers().contains_key(SET_COOKIE) {
+        if let Ok(resource_token) = issue_token(
+            &user,
+            PURPOSE_RESOURCE,
+            &state.security.resource_secret_key,
+            ttl,
+            now,
+        ) {
+            if let Ok(cookie) = resource_cookie_header(&resource_token, secure) {
+                response.headers_mut().append(SET_COOKIE, cookie);
+            }
+        }
+    }
+    response
 }
 
 fn deserialize_subject<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -427,6 +575,7 @@ mod tests {
         .expect("payload is JSON");
         assert_eq!(payload["sub"], "7");
         assert_eq!(payload["purpose"], "authentication");
+        assert!(payload.get("agent_authorization_id").is_none());
     }
 
     #[test]
@@ -460,6 +609,7 @@ mod tests {
             super_user: false,
             level: 1,
             purpose: PURPOSE_AUTHENTICATION.to_owned(),
+            agent_authorization_id: None,
         };
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
@@ -487,6 +637,7 @@ mod tests {
             super_user: true,
             level: 1,
             purpose: PURPOSE_AUTHENTICATION.to_owned(),
+            agent_authorization_id: None,
         };
         let token = sign_claims(&claims, "secret-key").expect("token is signed");
         let header = token.split('.').next().expect("header segment exists");
@@ -614,5 +765,80 @@ mod tests {
 
         state.db.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn query_parameter_parser_handles_percent_encoding_and_unrelated_params() {
+        use super::query_param;
+        let uri: axum::http::Uri = "/path?bad=%ZZ&other&token=abc%2Bdef+ghi&apikey=my%20key%2F1"
+            .parse()
+            .expect("uri parses");
+        assert_eq!(query_param(&uri, "token").as_deref(), Some("abc+def ghi"));
+        assert_eq!(query_param(&uri, "apikey").as_deref(), Some("my key/1"));
+        assert_eq!(query_param(&uri, "missing"), None);
+    }
+
+    #[test]
+    fn tokens_with_agent_authorization_key_are_rejected_even_when_null() {
+        let user = sample_user();
+        let token = issue_token(&user, PURPOSE_AUTHENTICATION, "secret-key", 3600, 1_000)
+            .expect("token is issued");
+        let mut segments = token.split('.');
+        let header = segments.next().expect("header");
+        let payload = segments.next().expect("payload");
+        assert!(segments.next().is_some());
+        let mut payload_value: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .expect("payload decodes"),
+        )
+        .expect("payload parses");
+        for agent_value in [serde_json::json!("agent-1"), serde_json::Value::Null] {
+            payload_value["agent_authorization_id"] = agent_value;
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&payload_value).expect("payload encodes"));
+            let signing_input = format!("{header}.{encoded}");
+            let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"secret-key")
+                .expect("hmac key is accepted");
+            hmac::Mac::update(&mut mac, signing_input.as_bytes());
+            let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(hmac::Mac::finalize(mac).into_bytes());
+            let forged = format!("{signing_input}.{signature}");
+            assert!(
+                decode_and_verify(&forged, "secret-key", PURPOSE_AUTHENTICATION, 1_000).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn request_secure_detection_uses_scheme_or_forwarded_proto() {
+        use super::request_is_secure;
+        let mut headers = axum::http::HeaderMap::new();
+        let plain: axum::http::Uri = "http://example.test/api".parse().expect("uri parses");
+        assert!(!request_is_secure(&plain, &headers));
+        let secure: axum::http::Uri = "https://example.test/api".parse().expect("uri parses");
+        assert!(request_is_secure(&secure, &headers));
+        headers.insert(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_static("https, http"),
+        );
+        assert!(request_is_secure(&plain, &headers));
+        headers.insert(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_static("http"),
+        );
+        assert!(!request_is_secure(&plain, &headers));
+    }
+
+    #[test]
+    fn secure_cookie_flag_is_appended_only_when_requested() {
+        use super::resource_cookie_header;
+        let plain = resource_cookie_header("abc", false).expect("cookie builds");
+        let secure = resource_cookie_header("abc", true).expect("cookie builds");
+        let plain = plain.to_str().expect("cookie is ascii");
+        let secure = secure.to_str().expect("cookie is ascii");
+        assert!(!plain.to_ascii_lowercase().contains("secure"));
+        assert!(secure.to_ascii_lowercase().contains("; secure"));
+        assert!(secure.contains("HttpOnly") || secure.contains("HttpOnly"));
+        assert!(secure.contains("Path=/"));
     }
 }

@@ -6,6 +6,12 @@ pub enum StorageError {
     /// SQLite 驱动或查询错误。
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
+    /// SQLx 迁移执行失败。
+    #[error("migration error: {0}")]
+    Migration(#[from] sqlx::migrate::MigrateError),
+    /// 文件系统权限或密钥文件收紧失败。
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
     /// 用户名违反唯一约束。
     #[error("user name already exists: {0}")]
     UserNameConflict(String),

@@ -12,5 +12,5 @@ mod types;
 pub use config::AppConfig;
 pub use error::{Error, Result};
 pub use events::{Event, EventBus};
-pub use response::ApiResponse;
+pub use response::{ApiResponse, ValidationIssue};
 pub use types::{ChainEventType, EventType, MediaType};

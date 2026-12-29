@@ -1,6 +1,8 @@
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -18,13 +20,17 @@ const SECRET_FILE_NAME: &str = ".secret_key";
 const RESOURCE_SECRET_FILE_NAME: &str = ".resource_secret_key";
 const GENERATED_SECRET_MIN_LENGTH: usize = 32;
 const GENERATED_SECRET_BYTES: usize = 32;
+const EXPLICIT_SECRET_MIN_BYTES: usize = 32;
+const EXPLICIT_API_TOKEN_MIN_CHARS: usize = 16;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 应用运行所需的核心配置。
 ///
 /// 默认值与 `OMNIPILOT_*` 环境变量一一对应；`secret_key` 与
 /// `resource_secret_key` 未显式提供时由 [`AppConfig::ensure_secrets`] 使用 CSPRNG
 /// 生成并持久化到数据目录，重启后保持不变。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppConfig {
     /// 监听地址，`OMNIPILOT_HOST`，默认 `0.0.0.0`。
     pub host: String,
@@ -48,6 +54,31 @@ pub struct AppConfig {
     pub resource_token_expire_seconds: u64,
     /// 全局有界缓存最大容量，`OMNIPILOT_CACHE_MAX_CAPACITY`，默认 `2048`。
     pub cache_max_capacity: u64,
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AppConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("data_dir", &self.data_dir)
+            .field("api_prefix", &self.api_prefix)
+            .field("db_url", &self.db_url)
+            .field("secret_key", &"[REDACTED]")
+            .field("resource_secret_key", &"[REDACTED]")
+            .field("api_token", &"[REDACTED]")
+            .field(
+                "access_token_expire_minutes",
+                &self.access_token_expire_minutes,
+            )
+            .field(
+                "resource_token_expire_seconds",
+                &self.resource_token_expire_seconds,
+            )
+            .field("cache_max_capacity", &self.cache_max_capacity)
+            .finish()
+    }
 }
 
 impl Default for AppConfig {
@@ -123,6 +154,7 @@ impl AppConfig {
             resource_token_expire_seconds,
             cache_max_capacity,
         };
+        validate_explicit_credentials(&config)?;
         config.normalized_api_prefix()?;
         Ok(config)
     }
@@ -132,6 +164,7 @@ impl AppConfig {
     /// 显式配置的密钥原样保留；缺失的密钥会从数据目录读取，不存在时使用
     /// CSPRNG 生成 32 字节随机值并以 `0600` 权限原子写入文件，保证重启后不失效。
     pub fn ensure_secrets(&mut self) -> Result<()> {
+        validate_explicit_credentials(self)?;
         if self.secret_key.is_none() {
             self.secret_key = Some(load_or_create_secret(
                 &self.data_dir.join(SECRET_FILE_NAME),
@@ -195,12 +228,61 @@ fn parse_positive_u64(key: &str, raw: Option<String>) -> Result<Option<u64>> {
     }
 }
 
+fn validate_explicit_credentials(config: &AppConfig) -> Result<()> {
+    if let Some(secret) = &config.secret_key {
+        if secret.len() < EXPLICIT_SECRET_MIN_BYTES {
+            return Err(Error::Config(format!(
+                "OMNIPILOT_SECRET_KEY must be at least {EXPLICIT_SECRET_MIN_BYTES} bytes"
+            )));
+        }
+    }
+    if let Some(secret) = &config.resource_secret_key {
+        if secret.len() < EXPLICIT_SECRET_MIN_BYTES {
+            return Err(Error::Config(format!(
+                "OMNIPILOT_RESOURCE_SECRET_KEY must be at least {EXPLICIT_SECRET_MIN_BYTES} bytes"
+            )));
+        }
+    }
+    if let (Some(secret), Some(resource)) = (&config.secret_key, &config.resource_secret_key) {
+        if secret == resource {
+            return Err(Error::Config(
+                "OMNIPILOT_SECRET_KEY and OMNIPILOT_RESOURCE_SECRET_KEY must differ".to_owned(),
+            ));
+        }
+    }
+    if let Some(token) = &config.api_token {
+        if token.chars().count() < EXPLICIT_API_TOKEN_MIN_CHARS {
+            return Err(Error::Config(format!(
+                "OMNIPILOT_API_TOKEN must be at least {EXPLICIT_API_TOKEN_MIN_CHARS} characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn load_or_create_secret(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => validate_persisted_secret(path, &text),
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => read_existing_secret(path, &metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_secret_file(path),
         Err(error) => Err(Error::Io(error)),
     }
+}
+
+fn read_existing_secret(path: &Path, metadata: &fs::Metadata) -> Result<String> {
+    if metadata.file_type().is_symlink() {
+        return Err(Error::Config(format!(
+            "secret path {} must not be a symlink",
+            path.display()
+        )));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(Error::Config(format!(
+            "secret path {} must be a regular file",
+            path.display()
+        )));
+    }
+    let text = fs::read_to_string(path)?;
+    validate_persisted_secret(path, &text)
 }
 
 fn validate_persisted_secret(path: &Path, text: &str) -> Result<String> {
@@ -216,9 +298,24 @@ fn validate_persisted_secret(path: &Path, text: &str) -> Result<String> {
 
 fn create_secret_file(path: &Path) -> Result<String> {
     let secret = generate_secret()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Config("secret path has no parent directory".to_owned()))?;
+    fs::create_dir_all(parent)?;
+
+    let mut random_suffix = [0_u8; 8];
+    getrandom::fill(&mut random_suffix)
+        .map_err(|error| Error::Config(format!("failed to generate temp suffix: {error}")))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("secret");
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}-{}",
+        std::process::id(),
+        TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        URL_SAFE_NO_PAD.encode(random_suffix)
+    ));
 
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -228,16 +325,27 @@ fn create_secret_file(path: &Path) -> Result<String> {
         options.mode(0o600);
     }
 
-    match options.open(path) {
-        Ok(mut file) => {
-            file.write_all(secret.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            Ok(secret)
-        }
+    let mut file = options.open(&temp_path).map_err(Error::Io)?;
+    let write_result = (|| -> Result<()> {
+        file.write_all(secret.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    // 同目录硬链接原子发布新密钥：不覆盖已存在文件，并发启动时失败方安全重读。
+    let publish_result = fs::hard_link(&temp_path, path);
+    let _ = fs::remove_file(&temp_path);
+    match publish_result {
+        Ok(()) => Ok(secret),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let text = fs::read_to_string(path)?;
-            validate_persisted_secret(path, &text)
+            let metadata = fs::symlink_metadata(path)?;
+            read_existing_secret(path, &metadata)
         }
         Err(error) => Err(Error::Io(error)),
     }
@@ -295,9 +403,15 @@ mod tests {
             ("OMNIPILOT_DATA_DIR", "/tmp/omnipilot-data"),
             ("OMNIPILOT_API_PREFIX", "/api/v2/"),
             ("OMNIPILOT_DB_URL", "sqlite://custom.db"),
-            ("OMNIPILOT_SECRET_KEY", "explicit-secret"),
-            ("OMNIPILOT_RESOURCE_SECRET_KEY", "explicit-resource-secret"),
-            ("OMNIPILOT_API_TOKEN", "explicit-api-token"),
+            (
+                "OMNIPILOT_SECRET_KEY",
+                "explicit-secret-key-0123456789abcdef",
+            ),
+            (
+                "OMNIPILOT_RESOURCE_SECRET_KEY",
+                "explicit-resource-key-0123456789abcdef",
+            ),
+            ("OMNIPILOT_API_TOKEN", "explicit-api-token-1234"),
             ("OMNIPILOT_ACCESS_TOKEN_EXPIRE_MINUTES", "60"),
             ("OMNIPILOT_RESOURCE_TOKEN_EXPIRE_SECONDS", "90"),
             ("OMNIPILOT_CACHE_MAX_CAPACITY", "16"),
@@ -313,12 +427,15 @@ mod tests {
             "/api/v2"
         );
         assert_eq!(config.db_url.as_deref(), Some("sqlite://custom.db"));
-        assert_eq!(config.secret_key.as_deref(), Some("explicit-secret"));
+        assert_eq!(
+            config.secret_key.as_deref(),
+            Some("explicit-secret-key-0123456789abcdef")
+        );
         assert_eq!(
             config.resource_secret_key.as_deref(),
-            Some("explicit-resource-secret")
+            Some("explicit-resource-key-0123456789abcdef")
         );
-        assert_eq!(config.api_token.as_deref(), Some("explicit-api-token"));
+        assert_eq!(config.api_token.as_deref(), Some("explicit-api-token-1234"));
         assert_eq!(config.access_token_expire_minutes, 60);
         assert_eq!(config.resource_token_expire_seconds, 90);
         assert_eq!(config.cache_max_capacity, 16);
@@ -426,18 +543,18 @@ mod tests {
         let dir = temp_dir("explicit");
         let mut config = AppConfig {
             data_dir: dir.clone(),
-            secret_key: Some("explicit-secret-key-value".to_owned()),
-            resource_secret_key: Some("explicit-resource-key-value".to_owned()),
+            secret_key: Some("explicit-secret-key-value-0123456789".to_owned()),
+            resource_secret_key: Some("explicit-resource-key-value-0123456789".to_owned()),
             ..AppConfig::default()
         };
         config.ensure_secrets().expect("explicit secrets are kept");
         assert_eq!(
             config.secret_key.as_deref(),
-            Some("explicit-secret-key-value")
+            Some("explicit-secret-key-value-0123456789")
         );
         assert_eq!(
             config.resource_secret_key.as_deref(),
-            Some("explicit-resource-key-value")
+            Some("explicit-resource-key-value-0123456789")
         );
         assert!(!dir.join(".secret_key").exists());
         assert!(!dir.join(".resource_secret_key").exists());
@@ -453,6 +570,67 @@ mod tests {
             ..AppConfig::default()
         };
         assert!(config.ensure_secrets().is_err());
+        fs::remove_dir_all(&dir).expect("temp dir is removed");
+    }
+    #[test]
+    fn weak_or_duplicate_explicit_credentials_are_rejected() {
+        let cases = [
+            ("OMNIPILOT_SECRET_KEY", "too-short-secret-key"),
+            ("OMNIPILOT_RESOURCE_SECRET_KEY", "too-short-resource-key"),
+            ("OMNIPILOT_API_TOKEN", "short-token-123"),
+        ];
+        for (key, value) in cases {
+            let values = HashMap::from([(key, value)]);
+            let result =
+                AppConfig::from_lookup(|name| values.get(name).map(|found| (*found).to_owned()));
+            assert!(result.is_err(), "{key}={value} must be rejected");
+        }
+
+        let equal_secret = "same-secret-key-0123456789abcdef";
+        let values = HashMap::from([
+            ("OMNIPILOT_SECRET_KEY", equal_secret),
+            ("OMNIPILOT_RESOURCE_SECRET_KEY", equal_secret),
+        ]);
+        let result =
+            AppConfig::from_lookup(|name| values.get(name).map(|found| (*found).to_owned()));
+        assert!(
+            result.is_err(),
+            "equal JWT and resource secrets must be rejected"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_all_credentials() {
+        let config = AppConfig {
+            secret_key: Some("secret-key-0123456789abcdef0123456789".to_owned()),
+            resource_secret_key: Some("resource-key-0123456789abcdef0123456789".to_owned()),
+            api_token: Some("api-token-0123456789".to_owned()),
+            ..AppConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("secret-key-0123456789abcdef0123456789"));
+        assert!(!rendered.contains("resource-key-0123456789abcdef0123456789"));
+        assert!(!rendered.contains("api-token-0123456789"));
+        assert_eq!(rendered.matches("[REDACTED]").count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_secret_path_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink");
+        let target = dir.join("target-secret");
+        fs::write(&target, "existing-secret-0123456789abcdef0123456789")
+            .expect("target secret is written");
+        symlink(&target, dir.join(".secret_key")).expect("symlink is created");
+        let mut config = AppConfig {
+            data_dir: dir.clone(),
+            ..AppConfig::default()
+        };
+        let result = config.ensure_secrets();
+        assert!(result.is_err(), "symlink secret path must be rejected");
         fs::remove_dir_all(&dir).expect("temp dir is removed");
     }
 }

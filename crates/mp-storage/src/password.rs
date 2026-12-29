@@ -15,6 +15,7 @@ pub(crate) const PASSWORD_TIME_COST: u32 = 3;
 pub(crate) const PASSWORD_PARALLELISM: u32 = 1;
 
 const SALT_BYTES: usize = 16;
+const MAX_PHC_MEMORY_KIB: u32 = 65_536;
 
 fn hasher() -> Result<Argon2<'static>, StorageError> {
     let params = Params::new(
@@ -41,15 +42,22 @@ pub fn hash_password(password: &str) -> Result<String, StorageError> {
     Ok(hash.to_string())
 }
 
-/// 常量时间校验密码与 PHC 哈希；格式异常或校验失败均返回 `false`。
+/// 常量时间校验密码与 PHC 哈希；格式异常、非 argon2id、内存参数超限或校验失败均返回 `false`。
 #[must_use]
 pub fn verify_password(password: &str, encoded_hash: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(encoded_hash) else {
         return false;
     };
-    let Ok(hasher) = hasher() else {
+    if parsed.algorithm.as_str() != "argon2id" {
+        return false;
+    }
+    let Ok(params) = Params::try_from(&parsed) else {
         return false;
     };
+    if params.m_cost() > MAX_PHC_MEMORY_KIB {
+        return false;
+    }
+    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     hasher.verify_password(password.as_bytes(), &parsed).is_ok()
 }
 
@@ -82,5 +90,15 @@ mod tests {
             "anything",
             "$argon2id$v=19$m=4096,t=3,p=1$bad"
         ));
+    }
+
+    #[test]
+    fn non_argon2id_and_excessive_memory_hashes_are_rejected() {
+        let argon2i =
+            "$argon2i$v=19$m=4096,t=3,p=1$c29tZXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!verify_password("anything", argon2i));
+
+        let huge_memory = "$argon2id$v=19$m=1048576,t=3,p=1$c29tZXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!verify_password("anything", huge_memory));
     }
 }

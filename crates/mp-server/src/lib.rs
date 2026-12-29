@@ -7,14 +7,19 @@ mod api;
 mod auth;
 mod error;
 mod state;
+mod throttle;
 
 pub use auth::{AuthUser, ResourceAuth, Superuser};
 pub use error::ApiError;
-pub use state::{AppState, SecurityConfig, ServerError, init_state};
+pub use state::{
+    AppState, SecurityConfig, ServerError, get_config_cached, init_state, invalidate_config_cache,
+};
 
 use std::io::Write as _;
+use std::net::SocketAddr;
 
 use axum::Router;
+use axum::middleware;
 use axum::routing::{MethodRouter, delete, get, post};
 use mp_core::AppConfig;
 use tokio::net::TcpListener;
@@ -53,6 +58,10 @@ pub fn build_app(state: AppState) -> Router {
             &system_setting,
             get(api::system::get_setting).post(api::system::set_setting),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::refresh_resource_cookie,
+        ))
         .with_state(state)
 }
 
@@ -67,9 +76,12 @@ pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
     let _ = std::io::stdout().flush();
 
     let app = build_app(state.clone());
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
     state.db.close().await;
     result.map_err(ServerError::from)
 }

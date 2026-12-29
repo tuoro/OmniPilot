@@ -100,6 +100,8 @@ pub struct AppState {
     pub search: SearchEngine,
     /// 全局 SSE 并发信号量（上限 16）；满载时流式端点返回 429。
     pub sse_semaphore: Arc<Semaphore>,
+    /// SSE 固定墙钟超时（毫秒，默认 120000）；测试可注入较短值验证资源释放。
+    pub sse_absolute_timeout_ms: Arc<AtomicU64>,
     /// 串行化 scraper 配置“写库 + 失效缓存 + 原子重载”。
     pub(crate) scraper_config_lock: Arc<Mutex<()>>,
     /// 有界异步事件总线。
@@ -256,6 +258,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         http,
         search,
         sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
+        sse_absolute_timeout_ms: Arc::new(AtomicU64::new(120_000)),
         scraper_config_lock: Arc::new(Mutex::new(())),
         events: EventBus::default(),
         security,

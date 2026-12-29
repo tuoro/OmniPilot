@@ -674,11 +674,11 @@ pub(crate) struct SiteUpdateRequest {
     downloader: Option<Option<String>>,
 }
 
-/// `PUT /api/v1/site/`：更新站点。缺失或 `[REDACTED]` 凭据保留原值；超管可显式
-/// `null`/空串清空凭据；非超管不得修改域名或站点地址。
+/// `PUT /api/v1/site/`：更新站点（仅 Superuser）。缺失或 `[REDACTED]` 凭据保留
+/// 原值；超管可显式 `null`/空串清空凭据。
 pub(crate) async fn update_site(
     State(state): State<AppState>,
-    auth: AuthUser,
+    _admin: Superuser,
     payload: Result<Json<SiteUpdateRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
     let Json(request) = payload.map_err(|_| body_rejection())?;
@@ -686,29 +686,16 @@ pub(crate) async fn update_site(
         .id
         .filter(|id| *id > 0)
         .ok_or_else(|| field_error("body", "id", "id 必须为正整数"))?;
-    let existing = state
-        .sites
-        .get_by_id(id)
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::not_found("站点不存在"))?;
-    let can_clear = auth.user.is_superuser;
     let mut patch = SitePatch::default();
     if let Some(name) = request.name.as_deref() {
         patch.name = Some(validate_name(Some(name))?);
     }
     if let Some(domain) = request.domain.as_deref() {
         let normalized = validate_domain_field(Some(domain))?;
-        if !auth.user.is_superuser && normalized != existing.domain {
-            return Err(ApiError::forbidden("无权修改站点域名"));
-        }
         patch.domain = Some(normalized);
     }
     if let Some(url) = request.url.as_deref() {
         let normalized = validate_url_field(Some(url))?;
-        if !auth.user.is_superuser && normalized != existing.url {
-            return Err(ApiError::forbidden("无权修改站点地址"));
-        }
         patch.url = Some(normalized);
     }
     if let Some(pri) = request.pri {
@@ -733,25 +720,25 @@ pub(crate) async fn update_site(
         request.rss.as_ref().map(|value| value.as_deref()),
         "rss",
         MAX_RSS_BYTES,
-        can_clear,
+        true,
     )?;
     patch.cookie = secret_patch(
         request.cookie.as_ref().map(|value| value.as_deref()),
         "cookie",
         MAX_COOKIE_BYTES,
-        can_clear,
+        true,
     )?;
     patch.apikey = secret_patch(
         request.apikey.as_ref().map(|value| value.as_deref()),
         "apikey",
         MAX_CREDENTIAL_BYTES,
-        can_clear,
+        true,
     )?;
     patch.token = secret_patch(
         request.token.as_ref().map(|value| value.as_deref()),
         "token",
         MAX_CREDENTIAL_BYTES,
-        can_clear,
+        true,
     )?;
     patch.ua = optional_text_patch(request.ua, "ua", MAX_UA_BYTES, true)?;
     patch.filter = optional_text_patch(request.filter, "filter", MAX_FILTER_BYTES, false)?;

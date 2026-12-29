@@ -1,9 +1,10 @@
 //! 搜索 API：一次性聚合搜索、SSE 流式搜索与最近搜索上下文。
 //!
 //! SSE 端点只接受资源 Cookie（[`ResourceAuth`]），并受全局 SSE 信号量约束；
-//! 响应体通过 `futures_util::stream::unfold` 直接驱动 [`SearchStream`]，客户端
-//! 断开时响应体被丢弃，`SearchStream` 内的 `FuturesUnordered` 随之取消全部在途
-//! 站点请求，信号量许可也随流状态一起释放。
+//! 每个响应启动独立的驱动任务持有 [`SearchStream`]、并发许可与有界 channel
+//! 发送端，响应体仅消费 channel。固定墙钟 deadline 到期或客户端断开（接收端关闭）
+//! 时驱动任务立即退出并丢弃流与许可，`SearchStream` 内的 `FuturesUnordered`
+//! 随之取消全部在途站点请求；慢消费者不会阻塞 deadline，也不会泄漏许可。
 //!
 //! 流式端点先调用 `prepare_*_stream` 完成参数、目标媒体与站点列表初始化，
 //! 失败直接返回对应 4xx/5xx JSON；只有准备成功后才占用 SSE 并发许可。SSE 帧
@@ -11,6 +12,8 @@
 //! `start` / `site` / `result` / `done` / `error` 事件。
 
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Json;
@@ -28,7 +31,7 @@ use mp_engine::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::api::media::attach_page_headers;
 use crate::api::validation::{
@@ -52,7 +55,11 @@ const MAX_SEARCH_COUNT: u32 = 200;
 const DEFAULT_LAST_COUNT: u32 = 20;
 const SSE_RETRY_AFTER_SECONDS: u64 = 1;
 const SSE_KEEP_ALIVE_SECONDS: u64 = 15;
-const SSE_ABSOLUTE_TIMEOUT_SECONDS: u64 = 120;
+const SSE_CHANNEL_CAPACITY: usize = 8;
+const SSE_TIMEOUT_EVENT_DATA: &str =
+    r#"{"type":"error","code":"stream_timeout","message":"搜索流超过最大时长"}"#;
+const SSE_FAILED_EVENT_DATA: &str =
+    r#"{"type":"error","code":"stream_failed","message":"搜索流意外结束"}"#;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TitleSearchParams {
@@ -443,75 +450,135 @@ fn encode_stream_event(event: SearchStreamEvent) -> Event {
     }
 }
 
-/// SSE 流状态：引擎流、并发许可与是否已收到终止事件（`done`/`error`）。
-struct SseState {
-    stream: Option<SearchStream>,
-    permit: Option<OwnedSemaphorePermit>,
-    terminal: bool,
+/// SSE 驱动任务发给响应体的 channel 项；非终止事件携带一个槽位许可，
+/// 消费端取出后释放，保证 channel 始终至少保留一个槽位给终止事件。
+struct SseChannelItem {
+    event: Event,
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
-/// 构造 SSE 响应：流状态持有引擎流与 SSE 并发许可，任一方被丢弃都会立即释放。
+fn sse_timeout_item() -> SseChannelItem {
+    SseChannelItem {
+        event: Event::default().data(SSE_TIMEOUT_EVENT_DATA),
+        _slot: None,
+    }
+}
+
+/// 发送终止事件（`done`/`error`/`stream_timeout`/`stream_failed`）。
 ///
-/// 收到 `done`/`error` 事件后立即结束流；绝对最大时长 120 秒到期时丢弃引擎流
-/// 与许可并补发 `stream_timeout` 错误事件；引擎流在未给出终止事件时意外结束
-/// 时补发一条默认 `error` 事件，绝不静默 EOF。
-fn sse_response(search_stream: SearchStream, permit: OwnedSemaphorePermit) -> Response {
-    let body = stream::unfold(
-        SseState {
-            stream: Some(search_stream),
-            permit: Some(permit),
-            terminal: false,
-        },
-        |mut state| async move {
-            let event = {
-                let stream = state.stream.as_mut()?;
-                match tokio::time::timeout(
-                    Duration::from_secs(SSE_ABSOLUTE_TIMEOUT_SECONDS),
-                    stream.next_event(),
-                )
+/// 非终止事件最多占用 7 个槽位（容量 8），因此这里始终有一个保留槽位，
+/// 慢消费者不会导致终止事件被 `try_send` 丢弃。
+async fn send_sse_terminal(
+    tx: &mpsc::Sender<SseChannelItem>,
+    event: Event,
+    deadline: tokio::time::Instant,
+) -> Result<(), ()> {
+    let item = SseChannelItem { event, _slot: None };
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => {
+            let _ = tx.try_send(sse_timeout_item());
+            Err(())
+        }
+        () = tx.closed() => Err(()),
+        result = tx.send(item) => result.map_err(|_| ()),
+    }
+}
+
+/// 发送非终止事件：调用方先取得非终止槽位许可，再在固定 deadline 与接收端
+/// 存活约束下写入 channel；deadline 到期时改发保留槽位的 `stream_timeout`。
+async fn send_sse_non_terminal(
+    tx: &mpsc::Sender<SseChannelItem>,
+    event: Event,
+    slot: OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+) -> Result<(), ()> {
+    let item = SseChannelItem {
+        event,
+        _slot: Some(slot),
+    };
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => {
+            let _ = tx.try_send(sse_timeout_item());
+            Err(())
+        }
+        () = tx.closed() => Err(()),
+        result = tx.send(item) => result.map_err(|_| ()),
+    }
+}
+
+/// 构造 SSE 响应：独立驱动任务持有引擎流与 SSE 并发许可，响应体只读有界 channel。
+///
+/// 固定墙钟 deadline（默认 120 秒，可由 `AppState::sse_absolute_timeout_ms` 注入）
+/// 到期时任务丢弃引擎流与许可并补发 `stream_timeout` 错误事件；客户端断开
+/// 时 `tx.closed()` 立即唤醒任务并释放资源；channel 容量 8，其中 7 个槽位由
+/// 信号量限制给非终止事件、1 个槽位保留给终止事件，慢消费者不会阻塞 deadline
+/// 也不会导致 `stream_timeout`/`stream_failed` 被丢弃。收到 `done`/`error`
+/// 后立即结束；引擎流在未给出终止事件时意外结束时补发一条 `stream_failed`
+/// 错误事件，绝不静默 EOF。
+fn sse_response_with_timeout(
+    search_stream: SearchStream,
+    permit: OwnedSemaphorePermit,
+    timeout: Duration,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<SseChannelItem>(SSE_CHANNEL_CAPACITY);
+    let event_slots = Arc::new(Semaphore::new(SSE_CHANNEL_CAPACITY - 1));
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut stream = search_stream;
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    let _ = tx.try_send(sse_timeout_item());
+                    break;
+                }
+                () = tx.closed() => break,
+                event = stream.next_event() => event,
+            };
+            let Some(event) = event else {
+                let _ =
+                    send_sse_terminal(&tx, Event::default().data(SSE_FAILED_EVENT_DATA), deadline)
+                        .await;
+                break;
+            };
+            let terminal = matches!(
+                event,
+                SearchStreamEvent::Done { .. } | SearchStreamEvent::Error { .. }
+            );
+            let encoded = encode_stream_event(event);
+            if terminal {
+                let _ = send_sse_terminal(&tx, encoded, deadline).await;
+                break;
+            }
+            let slot = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    let _ = tx.try_send(sse_timeout_item());
+                    break;
+                }
+                () = tx.closed() => break,
+                result = event_slots.clone().acquire_owned() => match result {
+                    Ok(slot) => slot,
+                    Err(_) => break,
+                },
+            };
+            if send_sse_non_terminal(&tx, encoded, slot, deadline)
                 .await
-                {
-                    Ok(event) => event,
-                    Err(_) => {
-                        state.terminal = true;
-                        state.stream = None;
-                        state.permit = None;
-                        return Some((
-                            Ok::<Event, Infallible>(Event::default().data(
-                                r#"{"type":"error","code":"stream_timeout","message":"搜索流超过最大时长"}"#,
-                            )),
-                            state,
-                        ));
-                    }
-                }
-            };
-            let item = match event {
-                Some(event) => {
-                    if matches!(
-                        event,
-                        SearchStreamEvent::Done { .. } | SearchStreamEvent::Error { .. }
-                    ) {
-                        state.terminal = true;
-                        state.stream = None;
-                        state.permit = None;
-                    }
-                    Ok::<Event, Infallible>(encode_stream_event(event))
-                }
-                None => {
-                    if state.terminal {
-                        return None;
-                    }
-                    state.terminal = true;
-                    state.stream = None;
-                    state.permit = None;
-                    Ok(Event::default().data(
-                        r#"{"type":"error","code":"stream_failed","message":"搜索流意外结束"}"#,
-                    ))
-                }
-            };
-            Some((item, state))
-        },
-    );
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let body = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| {
+            let SseChannelItem { event, _slot } = item;
+            (Ok::<Event, Infallible>(event), rx)
+        })
+    });
     let mut response = Sse::new(body)
         .keep_alive(
             KeepAlive::new()
@@ -541,7 +608,12 @@ pub(crate) async fn stream_title(
         .await
         .map_err(map_search_error)?;
     let permit = acquire_sse_permit(&state)?;
-    Ok(sse_response(search_stream, permit))
+    let timeout_ms = state.sse_absolute_timeout_ms.load(Ordering::SeqCst);
+    Ok(sse_response_with_timeout(
+        search_stream,
+        permit,
+        Duration::from_millis(timeout_ms.max(1)),
+    ))
 }
 
 /// `GET /api/v1/search/media/{media_id}/stream`：仅资源 Cookie 可访问的渐进式
@@ -561,5 +633,10 @@ pub(crate) async fn stream_media(
         .await
         .map_err(map_search_error)?;
     let permit = acquire_sse_permit(&state)?;
-    Ok(sse_response(search_stream, permit))
+    let timeout_ms = state.sse_absolute_timeout_ms.load(Ordering::SeqCst);
+    Ok(sse_response_with_timeout(
+        search_stream,
+        permit,
+        Duration::from_millis(timeout_ms.max(1)),
+    ))
 }

@@ -5,14 +5,20 @@
 //! `site.note` 的 `schema`/`type` 与响应内容选择解析器、构造 URL、调用
 //! [`HttpClient::site_get`]，并为每次成功/失败记录一条站点统计。
 
+use std::borrow::Cow;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use html5ever::{
+    Attribute, ExpandedName, LocalName, Namespace, ParseOpts, QualName, parse_document,
+};
 use mp_storage::{SiteRecord, SiteStatisticRepo};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use scraper::{ElementRef, Html, Selector};
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -368,10 +374,7 @@ impl SiteIndexer {
         let path = response.final_url.path().to_ascii_lowercase();
         if path.contains("login") || path.contains("signin") || path.contains("sign-in") {
             return SiteTestOutcome::failure(
-                format!(
-                    "login required (redirected to {})",
-                    response.final_url.path()
-                ),
+                "站点重定向至登录页，请检查 Cookie".to_owned(),
                 status,
                 true,
             );
@@ -562,25 +565,17 @@ fn push_secret(secrets: &mut Vec<String>, raw: &str) {
     }
 }
 
-/// 登记 URL 路径段：跳过模板占位符、常见固定词与纯数字 ID，保留疑似密钥段。
-fn push_path_secret(secrets: &mut Vec<String>, raw_segment: &str) {
-    let trimmed = raw_segment.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('{')
-        || trimmed.contains('}')
-        || trimmed.chars().any(char::is_whitespace)
-        || trimmed.chars().any(char::is_control)
+/// 登记路径段中的一个候选（key 或 value）：跳过模板占位符、常见固定词与纯数字 ID。
+fn push_path_candidate(secrets: &mut Vec<String>, raw_candidate: &str) {
+    let candidate = raw_candidate.trim();
+    if candidate.is_empty()
+        || candidate.contains('{')
+        || candidate.contains('}')
+        || candidate.chars().any(char::is_whitespace)
+        || candidate.chars().any(char::is_control)
     {
         return;
     }
-    let decoded: String = url::form_urlencoded::parse(trimmed.as_bytes())
-        .map(|(key, _)| key)
-        .collect();
-    let candidate = if decoded.is_empty() {
-        trimmed.to_owned()
-    } else {
-        decoded
-    };
     let lower = candidate.to_ascii_lowercase();
     if COMMON_PATH_SEGMENTS.contains(&lower.as_str()) {
         return;
@@ -591,7 +586,37 @@ fn push_path_secret(secrets: &mut Vec<String>, raw_segment: &str) {
     {
         return;
     }
-    push_secret(secrets, &candidate);
+    push_secret(secrets, candidate);
+}
+
+/// 登记 URL 路径段：跳过模板占位符、常见固定词与纯数字 ID，保留疑似密钥段。
+///
+/// 路径段可能内嵌 `token=SECRET` 或 `token=SECRET%34%32` 形式的凭据；解析
+/// `form_urlencoded` 键值对后同时登记 key 与非空 value（值会先做百分号解码），
+/// 避免只登记 `token` 而漏掉真正的秘密值。
+fn push_path_secret(secrets: &mut Vec<String>, raw_segment: &str) {
+    let trimmed = raw_segment.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+    {
+        return;
+    }
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(trimmed.as_bytes())
+        .into_owned()
+        .collect();
+    if pairs.is_empty() {
+        push_path_candidate(secrets, trimmed);
+        return;
+    }
+    for (key, value) in pairs {
+        push_path_candidate(secrets, &key);
+        if !value.is_empty() {
+            push_path_candidate(secrets, &value);
+        }
+    }
 }
 
 /// 从 URL/模板字符串中提取全部非空 query 参数值与疑似密钥的路径段。
@@ -1828,176 +1853,394 @@ fn parse_html_row(
     Some(torrent)
 }
 
-/// 找到从 `from` 开始的下一个标签结束 `>`（跳过引号内的内容）。
-fn find_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    let mut index = from;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        match quote {
-            Some(active) => {
-                if byte == active {
-                    quote = None;
-                }
-            }
-            None => {
-                if byte == b'"' || byte == b'\'' {
-                    quote = Some(byte);
-                } else if byte == b'>' {
-                    return Some(index);
-                }
-            }
+/// 有界 HTML5 树构建 sink 的轻量节点：只保留父子关系、元素名与高度上界，
+/// 不保存属性/文本/DOM 节点内容；用于在 html5ever 完整树构建语义下提前拒绝
+/// 超深或超大 HTML，避免近似标签栈被作用域/格式化元素重建等规则绕过。
+const NO_NODE: usize = usize::MAX;
+
+struct BoundedNode {
+    name: Option<QualName>,
+    parent: Option<usize>,
+    first_child: usize,
+    next_sibling: usize,
+    template_contents: Option<usize>,
+    is_element: bool,
+    depth: usize,
+}
+
+/// 使用 html5ever 树构建器但不构建真实 DOM 的预扫描 sink。
+struct BoundedTreeSink {
+    nodes: Vec<BoundedNode>,
+    error: Option<&'static str>,
+    created_nodes: usize,
+    fallback_name: QualName,
+}
+
+impl BoundedTreeSink {
+    fn new() -> Self {
+        Self {
+            nodes: vec![BoundedNode {
+                name: None,
+                parent: None,
+                first_child: NO_NODE,
+                next_sibling: NO_NODE,
+                template_contents: None,
+                is_element: false,
+                depth: 0,
+            }],
+            error: None,
+            created_nodes: 0,
+            fallback_name: QualName::new(None, Namespace::from(""), LocalName::from("")),
         }
-        index += 1;
     }
-    None
-}
 
-/// 在 `from` 之后寻找 `</name` 形式的原始文本元素结束标签（大小写不敏感）。
-fn find_raw_text_close(html: &str, from: usize, name: &str) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let name_len = name.len();
-    let mut index = from;
-    while index + 2 + name_len <= bytes.len() {
-        if bytes[index] == b'<' && bytes[index + 1] == b'/' {
-            let name_start = index + 2;
-            let name_end = name_start + name_len;
-            if bytes[name_start..name_end].eq_ignore_ascii_case(name.as_bytes())
-                && bytes
-                    .get(name_end)
-                    .is_some_and(|byte| *byte == b'>' || byte.is_ascii_whitespace())
-            {
-                return Some(index);
-            }
+    fn allocate_node(&mut self, name: Option<QualName>, is_element: bool) -> usize {
+        if self.error.is_some() {
+            return 0;
         }
-        index += 1;
+        // html5ever 的文档解析会隐式创建 html/head/body 三个元素；留出 3 个
+        // 隐式节点余量，使显式 100000 个标签仍可通过、100001 个被拒绝。
+        let limit = MAX_HTML_NODES.saturating_add(3);
+        if self.created_nodes >= limit {
+            self.error = Some("html page has too many tags");
+            return 0;
+        }
+        self.created_nodes += 1;
+        self.nodes.push(BoundedNode {
+            name,
+            parent: None,
+            first_child: NO_NODE,
+            next_sibling: NO_NODE,
+            template_contents: None,
+            is_element,
+            depth: 0,
+        });
+        self.nodes.len().saturating_sub(1)
     }
-    None
-}
 
-fn is_void_html_element(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
+    fn subtree_height(&self, handle: usize) -> usize {
+        let Some(node) = self.nodes.get(handle) else {
+            return 0;
+        };
+        let mut child = node.first_child;
+        let mut child_max = 0_usize;
+        while child != NO_NODE {
+            let next = self
+                .nodes
+                .get(child)
+                .map_or(NO_NODE, |node| node.next_sibling);
+            child_max = child_max.max(self.subtree_height(child));
+            child = next;
+        }
+        if node.is_element {
+            child_max.saturating_add(1)
+        } else {
+            child_max
+        }
+    }
 
-/// 在构建 DOM 之前做 O(n) 的标签/深度预扫描，拒绝会放大内存的输入。
-///
-/// 注释、CDATA、doctype、处理指令不计入；`script`/`style`/`textarea`/`title`
-/// 的原始文本内容按 HTML 规则跳到对应结束标签；自闭合标签与 void 元素不增加
-/// 嵌套深度。节点数超过 [`MAX_HTML_NODES`] 或深度超过 [`MAX_HTML_DEPTH`]
-/// 时返回 [`ClientError::InvalidResponse`]，不调用 `Html::parse_document`。
-fn prescan_html(html: &str) -> Result<(), ClientError> {
-    let bytes = html.as_bytes();
-    let len = bytes.len();
-    let mut index = 0_usize;
-    let mut depth = 0_usize;
-    let mut nodes = 0_usize;
-    while index < len {
-        let Some(offset) = html[index..].find('<') else {
-            break;
+    fn node_depth(&self, handle: usize) -> usize {
+        self.nodes.get(handle).map_or(0, |node| node.depth)
+    }
+
+    fn assign_depth(&mut self, handle: usize, depth: usize) {
+        let Some(node) = self.nodes.get_mut(handle) else {
+            return;
         };
-        index += offset;
-        if html[index..].starts_with("<!--") {
-            match html[index + 4..].find("-->") {
-                Some(end) => index += 4 + end + 3,
-                None => break,
-            }
-            continue;
-        }
-        if html[index..].starts_with("<![CDATA[") {
-            match html[index + 9..].find("]]>") {
-                Some(end) => index += 9 + end + 3,
-                None => break,
-            }
-            continue;
-        }
-        if html[index..].starts_with("<!") || html[index..].starts_with("<?") {
-            match html[index..].find('>') {
-                Some(end) => index += end + 1,
-                None => break,
-            }
-            continue;
-        }
-        if html[index..].starts_with("</") {
-            match find_tag_end(bytes, index + 2) {
-                Some(end) => {
-                    depth = depth.saturating_sub(1);
-                    index = end + 1;
-                }
-                None => break,
-            }
-            continue;
-        }
-        let Some(next) = html[index + 1..].chars().next() else {
-            break;
-        };
-        if !next.is_ascii_alphabetic() {
-            index += 1;
-            continue;
-        }
-        let name_start = index + 1;
-        let mut name_end = name_start;
-        while name_end < len
-            && (bytes[name_end].is_ascii_alphanumeric()
-                || matches!(bytes[name_end], b'-' | b':' | b'_'))
-        {
-            name_end += 1;
-        }
-        let name = &html[name_start..name_end];
-        let Some(end) = find_tag_end(bytes, name_end) else {
-            break;
-        };
-        nodes += 1;
-        if nodes > MAX_HTML_NODES {
-            return Err(ClientError::InvalidResponse(
-                "html page has too many tags".to_owned(),
+        node.depth = depth;
+        let mut child = node.first_child;
+        while child != NO_NODE {
+            let next = self
+                .nodes
+                .get(child)
+                .map_or(NO_NODE, |node| node.next_sibling);
+            let child_depth = depth.saturating_add(usize::from(
+                self.nodes.get(child).is_some_and(|node| node.is_element),
             ));
+            self.assign_depth(child, child_depth);
+            child = next;
         }
-        let mut probe = end;
-        while probe > name_end && bytes[probe - 1].is_ascii_whitespace() {
-            probe -= 1;
+    }
+
+    fn link_child(&mut self, parent: usize, child: usize) {
+        let old_first = self
+            .nodes
+            .get(parent)
+            .map_or(NO_NODE, |node| node.first_child);
+        if let Some(node) = self.nodes.get_mut(child) {
+            node.parent = Some(parent);
+            node.next_sibling = old_first;
         }
-        let self_closing = probe > name_end && bytes[probe - 1] == b'/';
-        let name = name.to_ascii_lowercase();
-        index = end + 1;
-        if self_closing || is_void_html_element(&name) {
-            continue;
+        if let Some(node) = self.nodes.get_mut(parent) {
+            node.first_child = child;
         }
-        depth += 1;
-        if depth > MAX_HTML_DEPTH {
-            return Err(ClientError::InvalidResponse(
-                "html page is nested too deeply".to_owned(),
-            ));
+    }
+
+    /// 计算把 `child` 挂到 `parent` 下的新深度，并在超限时记录错误。
+    fn child_attach_depth(&mut self, parent: usize, child: usize) -> Option<usize> {
+        let parent_depth = self.node_depth(parent);
+        let child_is_element = self.nodes.get(child).is_some_and(|node| node.is_element);
+        let child_depth = parent_depth.saturating_add(usize::from(child_is_element));
+        let child_height = self.subtree_height(child);
+        let max_depth = if child_is_element {
+            child_depth.saturating_add(child_height.saturating_sub(1))
+        } else {
+            child_depth.saturating_add(child_height)
+        };
+        if max_depth > MAX_HTML_DEPTH {
+            self.error = Some("html page is nested too deeply");
+            return None;
         }
-        if matches!(name.as_str(), "script" | "style" | "textarea" | "title") {
-            match find_raw_text_close(html, index, &name) {
-                Some(close_start) => match html[close_start..].find('>') {
-                    Some(close_end) => {
-                        index = close_start + close_end + 1;
-                        depth -= 1;
+        Some(child_depth)
+    }
+
+    fn detach(&mut self, handle: usize) {
+        let Some(old_parent) = self.nodes.get(handle).and_then(|node| node.parent) else {
+            return;
+        };
+        let first = self
+            .nodes
+            .get(old_parent)
+            .map_or(NO_NODE, |node| node.first_child);
+        if first == handle {
+            let next = self
+                .nodes
+                .get(handle)
+                .map_or(NO_NODE, |node| node.next_sibling);
+            if let Some(parent) = self.nodes.get_mut(old_parent) {
+                parent.first_child = next;
+            }
+        } else {
+            let mut previous = first;
+            while previous != NO_NODE {
+                let next = self
+                    .nodes
+                    .get(previous)
+                    .map_or(NO_NODE, |node| node.next_sibling);
+                if next == handle {
+                    let after = self
+                        .nodes
+                        .get(handle)
+                        .map_or(NO_NODE, |node| node.next_sibling);
+                    if let Some(node) = self.nodes.get_mut(previous) {
+                        node.next_sibling = after;
                     }
-                    None => break,
-                },
-                None => break,
+                    break;
+                }
+                previous = next;
             }
         }
+        if let Some(node) = self.nodes.get_mut(handle) {
+            node.parent = None;
+            node.next_sibling = NO_NODE;
+        }
     }
-    Ok(())
+
+    fn attach(&mut self, parent: usize, child: usize) {
+        if self.error.is_some()
+            || parent == child
+            || child == 0
+            || self.nodes.get(parent).is_none()
+            || self.nodes.get(child).is_none()
+        {
+            return;
+        }
+        let Some(child_depth) = self.child_attach_depth(parent, child) else {
+            return;
+        };
+        self.detach(child);
+        self.link_child(parent, child);
+        self.assign_depth(child, child_depth);
+    }
+
+    fn append_before(&mut self, sibling: usize, child: usize) {
+        if self.error.is_some() || child == 0 || child == sibling || self.nodes.get(child).is_none()
+        {
+            return;
+        }
+        let Some(parent) = self.nodes.get(sibling).and_then(|node| node.parent) else {
+            return;
+        };
+        if parent == child {
+            return;
+        }
+        let Some(child_depth) = self.child_attach_depth(parent, child) else {
+            return;
+        };
+        self.detach(child);
+        self.link_child(parent, child);
+        self.assign_depth(child, child_depth);
+    }
+}
+
+impl TreeSink for BoundedTreeSink {
+    type Handle = usize;
+    type Output = Result<(), &'static str>;
+
+    fn finish(self) -> Self::Output {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn parse_error(&mut self, _msg: Cow<'static, str>) {}
+
+    fn get_document(&mut self) -> Self::Handle {
+        0
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> ExpandedName<'a> {
+        self.nodes
+            .get(*target)
+            .and_then(|node| node.name.as_ref())
+            .unwrap_or(&self.fallback_name)
+            .expanded()
+    }
+
+    fn create_element(
+        &mut self,
+        name: QualName,
+        _attrs: Vec<Attribute>,
+        _flags: ElementFlags,
+    ) -> Self::Handle {
+        self.allocate_node(Some(name), true)
+    }
+
+    fn create_comment(&mut self, _text: StrTendril) -> Self::Handle {
+        self.allocate_node(None, false)
+    }
+
+    fn create_pi(&mut self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+        self.allocate_node(None, false)
+    }
+
+    fn append(&mut self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        if let NodeOrText::AppendNode(child) = child {
+            self.attach(*parent, child);
+        }
+    }
+
+    fn append_based_on_parent_node(
+        &mut self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: NodeOrText<Self::Handle>,
+    ) {
+        if self
+            .nodes
+            .get(*element)
+            .is_some_and(|node| node.parent.is_some())
+        {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_doctype_to_document(
+        &mut self,
+        _name: StrTendril,
+        _public_id: StrTendril,
+        _system_id: StrTendril,
+    ) {
+    }
+
+    fn get_template_contents(&mut self, target: &Self::Handle) -> Self::Handle {
+        if self.error.is_some() {
+            return 0;
+        }
+        if let Some(node) = self.nodes.get(*target) {
+            if let Some(fragment) = node.template_contents {
+                return fragment;
+            }
+        } else {
+            return 0;
+        }
+        let fragment = self.allocate_node(None, false);
+        if fragment == 0 {
+            return 0;
+        }
+        if let Some(node) = self.nodes.get_mut(*target) {
+            node.template_contents = Some(fragment);
+        }
+        // 与 scraper 的 DOM 一致：模板内容 fragment 是 template 元素的子节点，
+        // 其内部元素深度从 template 继续累加，不能从根重新计数。
+        self.attach(*target, fragment);
+        fragment
+    }
+
+    fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+        x == y
+    }
+
+    fn set_quirks_mode(&mut self, _mode: QuirksMode) {}
+
+    fn append_before_sibling(
+        &mut self,
+        sibling: &Self::Handle,
+        new_node: NodeOrText<Self::Handle>,
+    ) {
+        if let NodeOrText::AppendNode(child) = new_node {
+            self.append_before(*sibling, child);
+        }
+    }
+
+    fn add_attrs_if_missing(&mut self, _target: &Self::Handle, _attrs: Vec<Attribute>) {}
+
+    fn remove_from_parent(&mut self, target: &Self::Handle) {
+        if self.error.is_none() {
+            self.detach(*target);
+        }
+    }
+
+    fn reparent_children(&mut self, node: &Self::Handle, new_parent: &Self::Handle) {
+        if self.error.is_some()
+            || node == new_parent
+            || self.nodes.get(*node).is_none()
+            || self.nodes.get(*new_parent).is_none()
+        {
+            return;
+        }
+        let first_child = match self.nodes.get_mut(*node) {
+            Some(node) => {
+                let first = node.first_child;
+                node.first_child = NO_NODE;
+                first
+            }
+            None => return,
+        };
+        let mut child = first_child;
+        while child != NO_NODE {
+            let next = self
+                .nodes
+                .get(child)
+                .map_or(NO_NODE, |node| node.next_sibling);
+            if let Some(node) = self.nodes.get_mut(child) {
+                node.next_sibling = NO_NODE;
+            }
+            let Some(child_depth) = self.child_attach_depth(*new_parent, child) else {
+                return;
+            };
+            self.link_child(*new_parent, child);
+            self.assign_depth(child, child_depth);
+            child = next;
+        }
+    }
+}
+
+/// 用 html5ever 的有界树构建 sink 预扫描 HTML。
+///
+/// 与 `Html::parse_document` 使用同一 HTML5 树构建语义（void 元素、原始文本、
+/// 注释/CDATA、作用域、adoption agency、隐式元素与重挂载均按规范处理），但
+/// 不保存属性/文本/DOM 节点内容；仅跟踪父子关系与高度上界，节点数超过
+/// [`MAX_HTML_NODES`] 或元素嵌套深度超过 [`MAX_HTML_DEPTH`] 时返回
+/// [`ClientError::InvalidResponse`]，不会构建超深 DOM 造成 CPU/内存 DoS。
+fn prescan_html(html: &str) -> Result<(), ClientError> {
+    let sink = BoundedTreeSink::new();
+    parse_document(sink, ParseOpts::default())
+        .one(html)
+        .map_err(|message| ClientError::InvalidResponse(message.to_owned()))
 }
 
 /// 解析 NexusPHP 风格 `torrents.php` 页面（`table.torrents` 行）。
@@ -3679,8 +3922,8 @@ impl<'de> Visitor<'de> for BoundedVisitor {
                     None => break,
                 }
             } else {
-                match seq.next_element::<IgnoredAny>()? {
-                    Some(_) => truncated = true,
+                match seq.next_element_seed(BoundedSkipSeed { depth: child.depth })? {
+                    Some(()) => truncated = true,
                     None => break,
                 }
             }
@@ -3715,12 +3958,116 @@ impl<'de> Visitor<'de> for BoundedVisitor {
     }
 }
 
+/// 跳过截断尾部元素的有界反序列化种子：不构造 `Value`，但仍强制深度与对象 key 上限。
+#[derive(Clone, Copy)]
+struct BoundedSkipSeed {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedSkipSeed {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(de::Error::custom("json nesting is too deep"));
+        }
+        deserializer.deserialize_any(BoundedSkipVisitor { depth: self.depth })
+    }
+}
+
+struct BoundedSkipVisitor {
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for BoundedSkipVisitor {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        BoundedSkipSeed {
+            depth: self.depth + 1,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let child = BoundedSkipSeed {
+            depth: self.depth + 1,
+        };
+        while seq.next_element_seed(child)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let child = BoundedSkipSeed {
+            depth: self.depth + 1,
+        };
+        let mut keys = 0_usize;
+        while map.next_key_seed(child)?.is_some() {
+            keys += 1;
+            if keys > MAX_JSON_OBJECT_KEYS {
+                return Err(de::Error::custom("json object has too many keys"));
+            }
+            map.next_value_seed(child)?;
+        }
+        Ok(())
+    }
+}
+
 /// 流式解析 JSON API 响应为种子列表（反序列化阶段即有界）。
 ///
 /// 与 [`parse_json_torrents`] 的差别：
 /// - 直接在字节流上反序列化，不先构造完整的 `serde_json::Value` 树；
-/// - 任意数组最多保留 500 个元素，超出的元素用 `IgnoredAny` 跳过并置
-///   `truncated`（条目同样被限制在 [`MAX_TORRENTS_PER_SITE_PAGE`]）；
+/// - 任意数组最多保留 500 个元素，超出的元素用带深度/对象 key 上限的跳过
+///   visitor 丢弃（不构造 `Value`）并置 `truncated`（条目同样被限制在
+///   [`MAX_TORRENTS_PER_SITE_PAGE`]）；
 /// - 容器嵌套深度超过 64 或单个对象 key 超过 512 时返回
 ///   [`ClientError::InvalidResponse`]；
 /// - 非法 JSON 与尾随垃圾同样返回 [`ClientError::InvalidResponse`]。
@@ -3829,6 +4176,27 @@ mod tests {
         )
         .expect("explicit default port matches same origin");
         assert_eq!(explicit_default.host_str(), Some("tracker.test"));
+    }
+
+    #[test]
+    fn path_secret_collection_registers_embedded_query_values() {
+        let mut secrets = Vec::new();
+        push_path_secret(&mut secrets, "token=SECRET42");
+        assert!(secrets.iter().any(|value| value == "token"));
+        assert!(secrets.iter().any(|value| value == "SECRET42"));
+
+        let mut encoded = Vec::new();
+        push_path_secret(&mut encoded, "token=SECRET%34%32");
+        assert!(encoded.iter().any(|value| value == "SECRET42"));
+        assert!(!encoded.iter().any(|value| value == "SECRET%34%32"));
+
+        let mut plain = Vec::new();
+        push_path_secret(&mut plain, "torrents.php");
+        push_path_secret(&mut plain, "12345");
+        push_path_secret(&mut plain, "token=");
+        assert!(!plain.iter().any(|value| value == "torrents.php"));
+        assert!(!plain.iter().any(|value| value == "12345"));
+        assert!(plain.iter().any(|value| value == "token"));
     }
 
     #[test]

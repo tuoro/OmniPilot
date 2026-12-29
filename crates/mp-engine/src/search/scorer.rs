@@ -319,11 +319,10 @@ fn hdr_score(meta: Option<&mp_meta::MetaInfo>, raw: &str) -> (i64, &'static str)
     {
         return (HDR_DOLBY_VISION, "dolby_vision");
     }
-    if declared.contains("hdr10+") || declared.contains("hdr10plus") || RE_HDR10_PLUS.is_match(raw)
-    {
+    if RE_HDR10_PLUS.is_match(&declared) || RE_HDR10_PLUS.is_match(raw) {
         return (HDR10_PLUS, "hdr10+");
     }
-    if declared.contains("hdr") || RE_HDR.is_match(raw) {
+    if RE_HDR.is_match(&declared) || RE_HDR.is_match(raw) {
         return (HDR_BASE, "hdr");
     }
     (0, "none")
@@ -555,8 +554,10 @@ mod tests {
     fn dvdrip_and_hddvd_are_not_dolby_vision() {
         let dvdrip = context("Show 2024 DVDRip 1080p", "", 20, 0);
         let hddvd = context("Show 2024 HDDVD 1080p", "", 20, 0);
+        let hdrip = context("Show 2024 HDRip 1080p", "", 20, 0);
         assert_eq!(score_context(&dvdrip).hdr, 0);
         assert_eq!(score_context(&hddvd).hdr, 0);
+        assert_eq!(score_context(&hdrip).hdr, 0);
         let dolby = context("Show 2024 2160p Dolby Vision 中字", "", 20, 0);
         assert_eq!(score_context(&dolby).hdr, HDR_DOLBY_VISION);
     }

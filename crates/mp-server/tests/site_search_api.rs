@@ -951,71 +951,41 @@ async fn site_crud_projection_and_validation() {
     assert_eq!(updated.cookie.as_deref(), Some("new=1"));
     assert_eq!(updated.ua.as_deref(), Some("UA2"));
 
-    // 非超管：显式 null/空串/[REDACTED] 保留原值；非空值可写入；其它字段可改。
-    for payload in [
-        json!({"id": site_a.id, "cookie": null}),
-        json!({"id": site_a.id, "cookie": ""}),
-        json!({"id": site_a.id, "cookie": "[REDACTED]"}),
-    ] {
-        let (status, _, body) = server.put(&alice, "/api/v1/site/", payload).await;
-        assert_eq!(status, 200, "alice keep cookie: {body}");
-        let current = server
-            .state
-            .sites
-            .get_by_id(site_a.id)
-            .await
-            .expect("lookup")
-            .expect("site exists");
-        assert_eq!(current.cookie.as_deref(), Some("new=1"));
-    }
-    let (status, _, body) = server
-        .put(
-            &alice,
-            "/api/v1/site/",
-            json!({"id": site_a.id, "cookie": "alice=1", "name": "Alice Renamed"}),
-        )
-        .await;
-    assert_eq!(status, 200, "alice set cookie: {body}");
-    let updated = server
+    // 非超管 PUT 一律 403 Forbidden（权限收紧为 Superuser），不得修改任何字段。
+    let before = server
         .state
         .sites
         .get_by_id(site_a.id)
         .await
         .expect("lookup")
         .expect("site exists");
-    assert_eq!(updated.cookie.as_deref(), Some("alice=1"));
-    assert_eq!(updated.name, "Alice Renamed");
-
-    // 非超管不得修改 domain/url（相同值允许）。
-    let (status, _, body) = server
-        .put(
-            &alice,
-            "/api/v1/site/",
-            json!({"id": site_a.id, "domain": "other.example"}),
-        )
-        .await;
-    assert_eq!(status, 403);
-    assert_eq!(body["success"], json!(false));
-    let (status, _, _) = server
-        .put(
-            &alice,
-            "/api/v1/site/",
-            json!({"id": site_a.id, "url": format!("http://{}/elsewhere", server.site_addr)}),
-        )
-        .await;
-    assert_eq!(status, 403);
-    let (status, _, body) = server
-        .put(
-            &alice,
-            "/api/v1/site/",
-            json!({
-                "id": site_a.id,
-                "domain": "mock.example",
-                "url": format!("http://{}/", server.site_addr)
-            }),
-        )
-        .await;
-    assert_eq!(status, 200, "alice same domain/url: {body}");
+    for payload in [
+        json!({"id": site_a.id, "cookie": null}),
+        json!({"id": site_a.id, "cookie": ""}),
+        json!({"id": site_a.id, "cookie": "[REDACTED]"}),
+        json!({"id": site_a.id, "cookie": "alice=evil", "name": "Alice Renamed"}),
+        json!({"id": site_a.id, "domain": "other.example"}),
+        json!({"id": site_a.id, "url": format!("http://{}/elsewhere", server.site_addr)}),
+        json!({"id": site_a.id, "domain": "mock.example", "url": format!("http://{}/", server.site_addr)}),
+    ] {
+        let (status, _, body) = server.put(&alice, "/api/v1/site/", payload).await;
+        assert_eq!(status, 403, "non-superuser PUT must be forbidden: {body}");
+        assert_eq!(body["success"], json!(false));
+    }
+    let after = server
+        .state
+        .sites
+        .get_by_id(site_a.id)
+        .await
+        .expect("lookup")
+        .expect("site exists");
+    assert_eq!(after.name, before.name);
+    assert_eq!(after.domain, before.domain);
+    assert_eq!(after.url, before.url);
+    assert_eq!(after.cookie, before.cookie);
+    assert_eq!(after.apikey, before.apikey);
+    assert_eq!(after.token, before.token);
+    assert_eq!(after.rss, before.rss);
     // 超管可修改 domain。
     let (status, _, body) = server
         .put(
@@ -1077,7 +1047,7 @@ async fn site_crud_projection_and_validation() {
             json!({"id": 999999, "name": "Ghost"}),
         )
         .await;
-    assert_eq!(status, 404);
+    assert_eq!(status, 403);
 
     // 删除：超管；删除后 404；普通用户 403。
     let (status, _, _) = server
@@ -2053,6 +2023,167 @@ async fn sse_stream_auth_events_isolation_cancel_and_cap() {
     let done = events.last().expect("done event");
     assert!(!done.1["results"].as_array().expect("results").is_empty());
 
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_slow_consumer_deadline_releases_permit_and_cancels_upstream() {
+    let server = TestServer::start().await;
+    let admin = server.init_admin().await;
+    let alice = server.create_user(&admin, "alice", ALICE_PASSWORD).await;
+
+    let mut slow_body = server.site_body("Slow Site", "slow.example", true);
+    slow_body["timeout"] = json!(15);
+    slow_body["note"] =
+        json!({"schema": "json", "search_path": "/api/slow?search={keyword}&page={page}"});
+    let slow_site = server.create_site(&admin, "slow.example", slow_body).await;
+    server
+        .state
+        .sse_absolute_timeout_ms
+        .store(800, Ordering::SeqCst);
+
+    let mut response = server
+        .sse(
+            &alice.cookie,
+            &format!("/api/v1/search/title/stream?keyword=Fight&sites={slow_site}"),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    // 读取首个 chunk 后保持响应体存活但不再读取：模拟慢消费者/背压。
+    let first = tokio::time::timeout(Duration::from_secs(3), response.chunk())
+        .await
+        .expect("first SSE chunk arrives in time")
+        .expect("first SSE chunk is readable")
+        .expect("first SSE chunk is non-empty");
+    assert!(!first.is_empty());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while server.mock.slow_active.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slow upstream request was never issued"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 不轮询响应体，固定墙钟 deadline 仍应释放 SSE permit 并取消上游请求。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let permits = server.state.sse_semaphore.available_permits();
+        let active = server.mock.slow_active.load(Ordering::SeqCst);
+        if permits == 16 && active == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slow consumer did not release permit/upstream: permits={permits}, active={active}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(server.mock.slow_hits.load(Ordering::SeqCst) > 0);
+
+    // 驱动任务退出后仍可排空已入队事件，并看到补发的 stream_timeout。
+    let mut tail = String::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), response.chunk()).await {
+            Ok(Ok(Some(chunk))) => tail.push_str(&String::from_utf8_lossy(chunk.as_ref())),
+            Ok(Ok(None)) | Err(_) => break,
+            Ok(Err(_)) => break,
+        }
+    }
+    assert!(
+        tail.contains("stream_timeout"),
+        "expected timeout event in remaining SSE body: {tail}"
+    );
+    drop(response);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_full_channel_slow_consumer_still_receives_timeout_terminal() {
+    let server = TestServer::start().await;
+    let admin = server.init_admin().await;
+    let alice = server.create_user(&admin, "alice", ALICE_PASSWORD).await;
+
+    let mut site_ids = Vec::new();
+    for index in 0..5 {
+        let mut body = server.site_body(
+            &format!("Fast Site {index}"),
+            &format!("fast-{index}.example"),
+            true,
+        );
+        body["timeout"] = json!(5);
+        site_ids.push(
+            server
+                .create_site(&admin, &format!("fast-{index}.example"), body)
+                .await,
+        );
+    }
+    let mut slow_body = server.site_body("Slow Site", "slow.example", true);
+    slow_body["timeout"] = json!(15);
+    slow_body["note"] =
+        json!({"schema": "json", "search_path": "/api/slow?search={keyword}&page={page}"});
+    let slow_site = server.create_site(&admin, "slow.example", slow_body).await;
+    site_ids.push(slow_site);
+    let sites_param = site_ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    server
+        .state
+        .sse_absolute_timeout_ms
+        .store(1_500, Ordering::SeqCst);
+
+    let mut response = server
+        .sse(
+            &alice.cookie,
+            &format!("/api/v1/search/title/stream?keyword=Fight&sites={sites_param}"),
+        )
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(3), response.chunk())
+        .await
+        .expect("first SSE chunk arrives in time")
+        .expect("first SSE chunk is readable")
+        .expect("first SSE chunk is non-empty");
+    assert!(!first.is_empty());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while server.mock.slow_active.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slow upstream request was never issued"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let permits = server.state.sse_semaphore.available_permits();
+        let active = server.mock.slow_active.load(Ordering::SeqCst);
+        if permits == 16 && active == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slow consumer did not release permit/upstream: permits={permits}, active={active}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 慢消费者未读取期间 channel 已被非终止事件填满；保留槽位必须仍能送达终止事件。
+    let mut tail = String::new();
+    while let Ok(Ok(Some(chunk))) =
+        tokio::time::timeout(Duration::from_secs(2), response.chunk()).await
+    {
+        tail.push_str(&String::from_utf8_lossy(chunk.as_ref()));
+    }
+    assert!(
+        tail.contains("stream_timeout"),
+        "full channel dropped timeout terminal: {tail}"
+    );
+    drop(response);
     server.stop().await;
 }
 

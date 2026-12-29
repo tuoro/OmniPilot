@@ -11,6 +11,7 @@ aes = "0.8"
 base64.workspace = true
 cbc = { version = "0.1", features = ["alloc"] }
 md-5 = "0.10"
+html5ever = "0.27"
 mp-meta = { path = "../mp-meta" }
 mp-storage = { path = "../mp-storage" }
 moka = { workspace = true, features = ["future", "sync"] }

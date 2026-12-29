@@ -1392,6 +1392,7 @@ dependencies = [
  "aes",
  "base64 0.22.1",
  "cbc",
+ "html5ever",
  "md-5",
  "moka",
  "mp-meta",

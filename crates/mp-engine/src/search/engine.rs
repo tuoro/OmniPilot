@@ -585,14 +585,34 @@ impl SearchEngine {
 
     /// 加载启用站点（可选 site_ids 子集），按 `(pri, id)` 排序并截断到 64 个；
     /// 发生截断时返回 `site_limit_reached` 警告。
+    ///
+    /// 无 `site_ids` 时通过 SQL `LIMIT 65` 只读取并解密最多 65 行（多取一条以准确
+    /// 判断是否需要告警），避免全表加载/解密；指定 `site_ids` 时按 id 逐个读取并
+    /// 去重，避免加载无关站点。
     async fn load_sites_limited(
         &self,
         site_ids: Option<&[i64]>,
     ) -> Result<(Vec<SiteRecord>, Option<SearchDiagnosticWarning>), StorageError> {
-        let mut sites = self.sites.list_active().await?;
-        if let Some(ids) = site_ids {
-            sites.retain(|site| ids.contains(&site.id));
-        }
+        let mut sites = if let Some(ids) = site_ids {
+            let mut seen: Vec<i64> = Vec::with_capacity(ids.len());
+            let mut loaded: Vec<SiteRecord> = Vec::new();
+            for &id in ids {
+                if seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+                if let Some(site) = self.sites.get_by_id(id).await? {
+                    if site.is_active {
+                        loaded.push(site);
+                    }
+                }
+            }
+            loaded
+        } else {
+            self.sites
+                .list_active_limited(MAX_SITES_PER_SEARCH.saturating_add(1))
+                .await?
+        };
         sites.retain(|site| site.is_active);
         sites.sort_by(|left, right| {
             left.pri

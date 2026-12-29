@@ -1289,7 +1289,8 @@ async fn indexer_test_site_detects_login_redirects_and_login_pages() {
     let result = indexer.test_site(&probe).await;
     assert!(!result.ok, "login redirect must fail: {result:?}");
     assert_eq!(result.status, Some(200));
-    assert!(result.message.contains("redirected"));
+    assert_eq!(result.message, "站点重定向至登录页，请检查 Cookie");
+    assert!(!result.message.contains("/login.php"));
     assert_eq!(counts(&stats).await, (2, 3));
 
     probe.url = format!("{}/error", server.base_url());
@@ -1377,6 +1378,94 @@ fn nexusphp_deep_html_is_accepted_at_moderate_depth_and_rejected_beyond_the_limi
         matches!(error, ClientError::InvalidResponse(_)),
         "unexpected error: {error:?}"
     );
+}
+
+#[test]
+fn nexusphp_prescan_rejects_self_closing_non_void_and_mismatched_closers() {
+    for malicious in [
+        format!("{}{}", "<div/>".repeat(5000), NEXUSPHP_HTML),
+        format!("{}{}", "<div></x>".repeat(5000), NEXUSPHP_HTML),
+    ] {
+        let started = Instant::now();
+        let error = parse_nexusphp_html(&malicious, &base("https://tracker.test/"), None)
+            .expect_err("non-void self-closing / mismatched closers must count toward depth");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "malicious prescan took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn nexusphp_prescan_rejects_comment_cdata_quote_and_scope_bypasses() {
+    let tail = "<div>".repeat(5000);
+    for prefix in [
+        "<!--x--!>",
+        "<!-->",
+        "<!--->",
+        "<![CDATA[>",
+        "<div \">",
+        "<div =\"foo>",
+        "<div = \"foo>",
+        "<div a/=\"x>",
+        "<div a=\"x\" =\"y>",
+        "<div a=b =\"y>",
+        "</div =\"x>",
+        "<div\" = \"foo>",
+        "</div\" = \"foo>",
+        "<div=\"foo>",
+    ] {
+        let malicious = format!("{prefix}{tail}");
+        let started = Instant::now();
+        let error = parse_nexusphp_html(&malicious, &base("https://tracker.test/"), None)
+            .expect_err("comment/CDATA/quote bypass must not hide nested tags");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "unexpected error for {prefix:?}: {error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "malicious prescan for {prefix:?} took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // 模板内容 fragment 继承 template 深度，不能从根重新计数。
+    let template_bypass = format!("{}<template>{}", "<div>".repeat(3000), "<div>".repeat(2000));
+    let error = parse_nexusphp_html(&template_bypass, &base("https://tracker.test/"), None)
+        .expect_err("template contents must inherit template depth");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected template error: {error:?}"
+    );
+
+    // td 是通用作用域边界：`</div>` 不能弹出外层 div，重复拼装必须触发深度上限。
+    let mut scoped = String::new();
+    for _ in 0..100 {
+        scoped.push_str("<div><table><tr><td>");
+        scoped.push_str(&"<span>".repeat(100));
+        scoped.push_str("</div>");
+    }
+    let error = parse_nexusphp_html(&scoped, &base("https://tracker.test/"), None)
+        .expect_err("scope boundary must prevent popping outer div");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+
+    // 正常表格结束标签仍可在 table scope 中关闭单元格/行/表格。
+    let valid = format!(
+        "<div><table><tr><td><span></span></td></tr></table></div>{}",
+        NEXUSPHP_HTML
+    );
+    let page = parse_nexusphp_html(&valid, &base("https://tracker.test/"), None)
+        .expect("well-formed table closers remain valid");
+    assert_eq!(page.items.len(), 2);
 }
 
 #[test]
@@ -1654,6 +1743,25 @@ fn streaming_json_rejects_excessive_depth_and_object_keys() {
     );
     assert!(
         error.to_string().contains("too many keys"),
+        "unexpected error: {error}"
+    );
+
+    // 超过 500 个元素后的尾部元素也不能绕过深度上限（skip visitor 不构造 Value）。
+    let mut deep_tail = json!({"leaf": true});
+    for _ in 0..70 {
+        deep_tail = json!([deep_tail]);
+    }
+    let mut items: Vec<Value> = (0..500).map(|index| json!(index)).collect();
+    items.push(deep_tail);
+    let bytes = serde_json::to_vec(&json!({"data": items})).expect("deep tail serializes");
+    let error = parse_json_torrents_streaming(&bytes, &base, None)
+        .expect_err("deep tail beyond 500 elements must be rejected");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("nesting is too deep"),
         "unexpected error: {error}"
     );
 }

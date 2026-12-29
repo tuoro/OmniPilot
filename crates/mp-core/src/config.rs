@@ -190,6 +190,7 @@ impl AppConfig {
                 &self.data_dir.join(VAULT_KEY_FILE_NAME),
             )?);
         }
+        validate_resolved_credentials(self)?;
         Ok(())
     }
 
@@ -292,6 +293,36 @@ fn validate_explicit_credentials(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+fn validate_resolved_credentials(config: &AppConfig) -> Result<()> {
+    let secret = config.secret_key.as_deref();
+    let resource = config.resource_secret_key.as_deref();
+    let vault = config.vault_key.as_deref();
+    for (left, right, left_name, right_name) in [
+        (
+            secret,
+            resource,
+            "OMNIPILOT_SECRET_KEY",
+            "OMNIPILOT_RESOURCE_SECRET_KEY",
+        ),
+        (secret, vault, "OMNIPILOT_SECRET_KEY", "OMNIPILOT_VAULT_KEY"),
+        (
+            resource,
+            vault,
+            "OMNIPILOT_RESOURCE_SECRET_KEY",
+            "OMNIPILOT_VAULT_KEY",
+        ),
+    ] {
+        if let (Some(left), Some(right)) = (left, right) {
+            if left == right {
+                return Err(Error::Config(format!(
+                    "{left_name} and {right_name} must differ"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_or_create_secret(path: &Path) -> Result<String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => read_existing_secret(path, &metadata),
@@ -380,6 +411,12 @@ fn create_secret_file(path: &Path) -> Result<String> {
     // 同目录硬链接原子发布新密钥：不覆盖已存在文件，并发启动时失败方安全重读。
     let publish_result = fs::hard_link(&temp_path, path);
     let _ = fs::remove_file(&temp_path);
+    // 目录项变更（硬链接发布 + 临时文件删除）也需要 fsync 父目录，避免崩溃后
+    // 密钥文件目录项丢失或回退到旧状态。
+    #[cfg(unix)]
+    {
+        fs::File::open(parent)?.sync_all()?;
+    }
     match publish_result {
         Ok(()) => Ok(secret),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -761,6 +798,30 @@ mod tests {
             "existing secret files must be tightened to 0600"
         );
         fs::remove_dir_all(&dir).expect("temp dir is removed");
+    }
+
+    #[test]
+    fn persisted_duplicate_secrets_are_rejected() {
+        for (label, first, second) in [
+            ("jwt-resource", ".secret_key", ".resource_secret_key"),
+            ("jwt-vault", ".secret_key", ".vault_key"),
+            ("resource-vault", ".resource_secret_key", ".vault_key"),
+        ] {
+            let dir = temp_dir(label);
+            let shared = "same-persisted-secret-0123456789abcdef";
+            fs::write(dir.join(first), shared).expect("first persisted secret is written");
+            fs::write(dir.join(second), shared).expect("second persisted secret is written");
+            let mut config = AppConfig {
+                data_dir: dir.clone(),
+                ..AppConfig::default()
+            };
+            let result = config.ensure_secrets();
+            assert!(
+                result.is_err(),
+                "persisted duplicate secrets {first}/{second} must be rejected"
+            );
+            fs::remove_dir_all(&dir).expect("temp dir is removed");
+        }
     }
 
     #[test]

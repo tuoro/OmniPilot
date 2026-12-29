@@ -270,15 +270,33 @@ fn normalize_raw_cookie_domain(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// 常见二级公共后缀（注册商下可注册域名的最后两段）。命中时归组键需要保留
+/// 最后三段（如 `www.example.co.uk` → `example.co.uk`），不能折叠成 `co.uk`。
+const SECOND_LEVEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "com.hk", "com.tw",
+    "co.jp", "com.au", "co.kr",
+];
+
 /// 把已规范化的原始域名折叠为 CookieCloud 归组键。
 ///
 /// 非 IP 且分段数 ≤ 3 时取最后两段（`www.example.com` → `example.com`，
-/// `example.com` 保持）；>3 段或 IP 字面量原样保留。
+/// `example.com` 保持）；>3 段或 IP 字面量原样保留。命中常见二级公共后缀时
+/// 保留最后三段（`www.example.co.uk` → `example.co.uk`，`example.co.uk` 保持），
+/// 避免把整个注册域折叠成 `co.uk` 之类的公共后缀。
 fn fold_cookie_domain(normalized: &str) -> String {
     if normalized.is_empty() || normalized.parse::<std::net::IpAddr>().is_ok() {
         return normalized.to_owned();
     }
     let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() >= 2 {
+        let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+        if SECOND_LEVEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+            if labels.len() > 3 {
+                return format!("{}.{}", labels[labels.len() - 3], last_two);
+            }
+            return normalized.to_owned();
+        }
+    }
     if (2..=3).contains(&labels.len()) {
         format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
     } else {

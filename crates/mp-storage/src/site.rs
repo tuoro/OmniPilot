@@ -533,6 +533,22 @@ impl SiteRepo {
             .collect()
     }
 
+    /// 返回按 `pri, id` 升序的前 `limit` 个启用站点。
+    ///
+    /// 在 SQL 层使用 `LIMIT`，避免调用方（如搜索引擎）先解密整张表再截断。
+    pub async fn list_active_limited(&self, limit: usize) -> Result<Vec<SiteRecord>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql =
+            format!("SELECT {SITE_COLUMNS} FROM site WHERE is_active = 1 ORDER BY pri, id LIMIT ?");
+        let rows = sqlx::query(&sql).bind(limit).fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|row| site_from_row(row, &self.vault))
+            .collect()
+    }
+
     /// 返回全部 RSS 地址非空白的站点（不论是否启用），按 `pri, id` 升序。
     pub async fn list_rss(&self) -> Result<Vec<SiteRecord>, StorageError> {
         // `rss` 落盘为密文，不能再用 SQL `TRIM(rss)` 判断空白；先解密再按明文过滤。
@@ -580,8 +596,9 @@ impl SiteRepo {
     /// 事务内先校验域名是否已存在，冲突返回 [`StorageError::SiteDomainConflict`]；
     /// 数据库唯一约束错误同样映射为该变体（并发写入的兜底）。
     pub async fn create(&self, site: &NewSite) -> Result<SiteRecord, StorageError> {
+        validate_stored_site_url(&site.url)?;
         let domain = normalize_domain(&site.domain);
-        let note = encode_optional_json(site.note.as_ref(), "note")?;
+        let note_json = encode_optional_json(site.note.as_ref(), "note")?;
         let lst_mod_date = utc_now_text();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let duplicate: i64 =
@@ -612,7 +629,7 @@ impl SiteRepo {
         .bind(&site.filter)
         .bind(site.render)
         .bind(site.public)
-        .bind(&note)
+        .bind(None::<&str>)
         .bind(site.limit_interval)
         .bind(site.limit_count)
         .bind(site.limit_seconds)
@@ -628,14 +645,21 @@ impl SiteRepo {
         let cookie = encrypt_optional(&self.vault, "cookie", row_id, &site.cookie)?;
         let apikey = encrypt_optional(&self.vault, "apikey", row_id, &site.apikey)?;
         let token = encrypt_optional(&self.vault, "token", row_id, &site.token)?;
-        sqlx::query("UPDATE site SET rss = ?, cookie = ?, apikey = ?, token = ? WHERE id = ?")
-            .bind(rss.as_deref())
-            .bind(cookie.as_deref())
-            .bind(apikey.as_deref())
-            .bind(token.as_deref())
-            .bind(row_id)
-            .execute(&mut *transaction)
-            .await?;
+        let note_cipher = match note_json {
+            Some(json) => Some(self.vault.encrypt_field("site", "note", row_id, &json)?),
+            None => None,
+        };
+        sqlx::query(
+            "UPDATE site SET rss = ?, cookie = ?, apikey = ?, token = ?, note = ? WHERE id = ?",
+        )
+        .bind(rss.as_deref())
+        .bind(cookie.as_deref())
+        .bind(apikey.as_deref())
+        .bind(token.as_deref())
+        .bind(note_cipher.as_deref())
+        .bind(row_id)
+        .execute(&mut *transaction)
+        .await?;
         let sql = format!("SELECT {SITE_COLUMNS} FROM site WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(row_id)
@@ -657,6 +681,9 @@ impl SiteRepo {
         id: i64,
         patch: &SitePatch,
     ) -> Result<Option<SiteRecord>, StorageError> {
+        if let Some(url) = patch.url.as_deref() {
+            validate_stored_site_url(url)?;
+        }
         let domain = patch.domain.as_deref().map(normalize_domain);
         let note: Option<Option<String>> = match &patch.note {
             None => None,
@@ -671,7 +698,10 @@ impl SiteRepo {
         let apikey_value = encrypt_patch_optional(&self.vault, "apikey", id, &patch.apikey)?;
         let token_value = encrypt_patch_optional(&self.vault, "token", id, &patch.token)?;
         let filter_value = patch.filter.as_ref().and_then(|value| value.as_deref());
-        let note_value = note.as_ref().and_then(|value| value.as_deref());
+        let note_value = match note.as_ref() {
+            Some(Some(json)) => Some(self.vault.encrypt_field("site", "note", id, json)?),
+            Some(None) | None => None,
+        };
         let limit_interval_value = patch.limit_interval.flatten();
         let limit_count_value = patch.limit_count.flatten();
         let limit_seconds_value = patch.limit_seconds.flatten();
@@ -720,7 +750,7 @@ impl SiteRepo {
             .bind(patch.render)
             .bind(patch.public)
             .bind(patch.note.is_some())
-            .bind(note_value)
+            .bind(note_value.as_deref())
             .bind(patch.limit_interval.is_some())
             .bind(limit_interval_value)
             .bind(patch.limit_count.is_some())
@@ -823,10 +853,10 @@ impl SiteRepo {
             if normalized.is_empty() {
                 continue;
             }
-            for candidate in domain_candidates(&normalized) {
+            for candidate in cookie_match_candidates(&normalized) {
                 let row_id: Option<i64> =
                     sqlx::query_scalar("SELECT id FROM site WHERE domain = ?")
-                        .bind(candidate)
+                        .bind(&candidate)
                         .fetch_optional(&mut *transaction)
                         .await?;
                 let Some(row_id) = row_id else {
@@ -848,6 +878,15 @@ impl SiteRepo {
         transaction.commit().await?;
         Ok(updated)
     }
+}
+
+fn validate_stored_site_url(url: &str) -> Result<(), StorageError> {
+    if url.contains('?') || url.contains('#') {
+        return Err(StorageError::InvalidData(
+            "site url must not contain query or fragment".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn encrypt_optional(
@@ -893,8 +932,8 @@ fn decrypt_optional(
 }
 
 fn site_from_row(row: &SqliteRow, vault: &CredentialVault) -> Result<SiteRecord, StorageError> {
-    let note_raw: Option<String> = row.try_get("note")?;
     let id: i64 = row.try_get("id")?;
+    let note_raw = decrypt_optional(vault, "note", id, row.try_get("note")?)?;
     Ok(SiteRecord {
         id,
         name: row.try_get("name")?,
@@ -945,6 +984,28 @@ fn decode_optional_json(raw: Option<String>, field: &str) -> Result<Option<Value
 /// 返回按「自身 → 逐级父域」排列的域名候选，至少保留两级标签。
 ///
 /// 例如 `a.b.example.com` → `["a.b.example.com", "b.example.com", "example.com"]`。
+/// CookieCloud 同步时的站点域名匹配候选（精确优先，兼容 www./裸域双向归一）。
+///
+/// 对每个父域候选先保留原值，再追加其 `www.` 变体（已有 `www.` 前缀则追加裸域），
+/// 并去重；确保同一父域下精确站点优先于其 `www.` 对应站点。
+fn cookie_match_candidates(normalized: &str) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for candidate in domain_candidates(normalized) {
+        if !candidates.iter().any(|existing| existing == candidate) {
+            candidates.push(candidate.to_owned());
+        }
+        let alternate = if let Some(stripped) = candidate.strip_prefix("www.") {
+            stripped.to_owned()
+        } else {
+            format!("www.{candidate}")
+        };
+        if !candidates.iter().any(|existing| existing == &alternate) {
+            candidates.push(alternate);
+        }
+    }
+    candidates
+}
+
 fn domain_candidates(normalized: &str) -> Vec<&str> {
     let mut candidates = vec![normalized];
     let mut current = normalized;
@@ -977,7 +1038,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        NewSite, SitePatch, SiteRepo, domain_candidates, normalize_domain, redact_sensitive_query,
+        NewSite, SitePatch, SiteRepo, cookie_match_candidates, domain_candidates, normalize_domain,
+        redact_sensitive_query,
     };
     use crate::database::Database;
     use crate::error::StorageError;
@@ -1688,7 +1750,7 @@ mod tests {
         let (database, _dir) = test_database("site-query-redaction").await;
         let repo = SiteRepo::new(database.pool().clone(), test_vault());
         let mut site = new_site("alpha", "alpha.example.com");
-        site.url = "https://x.example/rss?passkey=abc&a=1".to_owned();
+        site.url = "https://x.example/path".to_owned();
         site.note = Some(json!({
             "schema": "nexusphp",
             "search_path": "/torrents.php?passkey=abc&a=1",
@@ -1705,10 +1767,7 @@ mod tests {
         let created = repo.create(&site).await.expect("site is created");
 
         let encoded = serde_json::to_value(&created).expect("site serializes");
-        assert_eq!(
-            encoded["url"],
-            "https://x.example/rss?passkey=[REDACTED]&a=1"
-        );
+        assert_eq!(encoded["url"], "https://x.example/path");
         assert_eq!(
             encoded["note"]["search_path"],
             "/torrents.php?passkey=[REDACTED]&a=1"
@@ -1926,6 +1985,90 @@ mod tests {
         assert_eq!(domain_candidates("localhost"), vec!["localhost"]);
     }
 
+    #[test]
+    fn cookie_match_candidates_prefer_exact_and_bridge_www() {
+        assert_eq!(
+            cookie_match_candidates("example.com"),
+            vec!["example.com", "www.example.com"]
+        );
+        assert_eq!(
+            cookie_match_candidates("www.example.org"),
+            vec!["www.example.org", "example.org"]
+        );
+        assert_eq!(
+            cookie_match_candidates("a.example.com"),
+            vec![
+                "a.example.com",
+                "www.a.example.com",
+                "example.com",
+                "www.example.com"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cookie_sync_matches_www_and_bare_domains_with_exact_priority() {
+        let (database, _dir) = test_database("site-cookie-www-sync").await;
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
+        let www_site = repo
+            .create(&new_site("www-site", "www.example.com"))
+            .await
+            .expect("www site is created");
+        let bare_site = repo
+            .create(&new_site("bare-site", "example.org"))
+            .await
+            .expect("bare site is created");
+        let exact_site = repo
+            .create(&new_site("exact-site", "exact.example.net"))
+            .await
+            .expect("exact site is created");
+        let www_peer = repo
+            .create(&new_site("www-peer", "www.exact.example.net"))
+            .await
+            .expect("www peer is created");
+
+        let peer_before = repo
+            .get_by_id(www_peer.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        let mut cookies = HashMap::new();
+        cookies.insert("example.com".to_owned(), "sid=from-bare".to_owned());
+        cookies.insert("www.example.org".to_owned(), "sid=from-www".to_owned());
+        cookies.insert("exact.example.net".to_owned(), "sid=exact".to_owned());
+        let updated = repo
+            .sync_cookies_by_domain(&cookies)
+            .await
+            .expect("cookie sync works");
+        assert_eq!(updated, 3);
+
+        let www_saved = repo
+            .get_by_id(www_site.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(www_saved.cookie.as_deref(), Some("sid=from-bare"));
+        let bare_saved = repo
+            .get_by_id(bare_site.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(bare_saved.cookie.as_deref(), Some("sid=from-www"));
+        let exact_saved = repo
+            .get_by_id(exact_site.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(exact_saved.cookie.as_deref(), Some("sid=exact"));
+        let peer_saved = repo
+            .get_by_id(www_peer.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(peer_saved.cookie, peer_before.cookie);
+        database.close().await;
+    }
+
     #[tokio::test]
     async fn site_credentials_are_encrypted_at_rest_and_round_trip() {
         use std::fs;
@@ -1943,13 +2086,18 @@ mod tests {
         site.cookie = Some(cookie_one.to_owned());
         site.apikey = Some(apikey_one.to_owned());
         site.token = Some(token_one.to_owned());
+        let note_one = json!({
+            "search_path": "https://tracker.test/torrents.php?passkey=note-raw-secret-one"
+        });
+        site.note = Some(note_one.clone());
         let created = repo.create(&site).await.expect("site is created");
         assert_eq!(created.cookie.as_deref(), Some(cookie_one));
         assert_eq!(created.apikey.as_deref(), Some(apikey_one));
         assert_eq!(created.token.as_deref(), Some(token_one));
         assert_eq!(created.rss.as_deref(), Some(rss_one));
+        assert_eq!(created.note.as_ref(), Some(&note_one));
 
-        let raw = sqlx::query("SELECT rss, cookie, apikey, token FROM site WHERE id = ?")
+        let raw = sqlx::query("SELECT rss, cookie, apikey, token, note FROM site WHERE id = ?")
             .bind(created.id)
             .fetch_one(database.pool())
             .await
@@ -1958,6 +2106,14 @@ mod tests {
         let raw_cookie: Option<String> = raw.try_get("cookie").expect("raw cookie");
         let raw_apikey: Option<String> = raw.try_get("apikey").expect("raw apikey");
         let raw_token: Option<String> = raw.try_get("token").expect("raw token");
+        let raw_note: Option<String> = raw.try_get("note").expect("raw note");
+        let raw_note = raw_note.expect("note stored");
+        assert!(raw_note.starts_with("enc:v1:"), "note must be ciphertext");
+        assert!(
+            !raw_note.contains("note-raw-secret-one"),
+            "note plaintext must not be stored"
+        );
+        assert!(raw_note.contains("enc:v1:"));
         for (stored, plaintext) in [
             (&raw_rss, rss_one),
             (&raw_cookie, cookie_one),
@@ -1987,6 +2143,9 @@ mod tests {
                     cookie: Some(Some(cookie_two.to_owned())),
                     apikey: Some(Some(apikey_two.to_owned())),
                     token: Some(Some(token_two.to_owned())),
+                    note: Some(Some(json!({
+                        "search_path": "https://tracker.test/torrents.php?passkey=note-raw-secret-two"
+                    }))),
                     ..SitePatch::default()
                 },
             )
@@ -1994,6 +2153,14 @@ mod tests {
             .expect("update works")
             .expect("site exists");
         assert_eq!(updated.cookie.as_deref(), Some(cookie_two));
+        assert_eq!(
+            updated
+                .note
+                .as_ref()
+                .and_then(|note| note.get("search_path"))
+                .and_then(|value| value.as_str()),
+            Some("https://tracker.test/torrents.php?passkey=note-raw-secret-two")
+        );
         let raw_cookie_two: Option<String> =
             sqlx::query_scalar("SELECT cookie FROM site WHERE id = ?")
                 .bind(created.id)
@@ -2004,6 +2171,15 @@ mod tests {
         assert!(raw_cookie_two.starts_with("enc:v1:"));
         assert_ne!(raw_cookie_two, raw_cookie_one);
         assert!(!raw_cookie_two.contains(cookie_two));
+        let raw_note_two: Option<String> = sqlx::query_scalar("SELECT note FROM site WHERE id = ?")
+            .bind(created.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw note");
+        let raw_note_two = raw_note_two.expect("note stored");
+        assert!(raw_note_two.starts_with("enc:v1:"));
+        assert_ne!(raw_note_two, raw_note);
+        assert!(!raw_note_two.contains("note-raw-secret-two"));
 
         // 同一明文两次写入必须因随机 Nonce 产生不同密文。
         repo.set_cookie(created.id, "cookie-same-plaintext", None)
@@ -2066,6 +2242,7 @@ mod tests {
                     apikey: Some(None),
                     token: Some(None),
                     rss: Some(None),
+                    note: Some(None),
                     ..SitePatch::default()
                 },
             )
@@ -2080,6 +2257,14 @@ mod tests {
                 .await
                 .expect("raw cookie");
         assert_eq!(raw_cleared, None);
+        let raw_note_cleared: Option<String> =
+            sqlx::query_scalar("SELECT note FROM site WHERE id = ?")
+                .bind(created.id)
+                .fetch_one(database.pool())
+                .await
+                .expect("raw note");
+        assert_eq!(raw_note_cleared, None);
+        assert_eq!(cleared.note, None);
 
         // 关闭连接池后扫描 SQLite 主文件及 WAL/SHM，确认任何明文子串都未落盘。
         let db_path = dir.path().join("omnipilot.db");
@@ -2104,12 +2289,96 @@ mod tests {
             token_two,
             "cookie-same-plaintext",
             "cookie-sync-plaintext",
+            "note-raw-secret-one",
+            "note-raw-secret-two",
         ] {
             assert!(
                 !haystack.contains(plaintext),
                 "plaintext credential leaked to SQLite files: {plaintext}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn site_repo_rejects_url_query_or_fragment_and_limits_active_sites() {
+        let (database, _dir) = test_database("site-url-query-and-limit").await;
+        let repo = SiteRepo::new(database.pool().clone(), test_vault());
+        for url in [
+            "https://tracker.example/?token=secret",
+            "https://tracker.example/#fragment",
+        ] {
+            let mut site = new_site("bad", "bad.example.com");
+            site.url = url.to_owned();
+            let error = repo
+                .create(&site)
+                .await
+                .expect_err("url query/fragment must be rejected");
+            assert!(
+                matches!(error, StorageError::InvalidData(ref message) if message.contains("must not contain query or fragment")),
+                "unexpected error: {error:?}"
+            );
+        }
+        assert!(repo.list_all().await.expect("list works").is_empty());
+
+        let created = repo
+            .create(&new_site("good", "good.example.com"))
+            .await
+            .expect("site is created");
+        for url in [
+            "https://tracker.example/?passkey=secret",
+            "https://tracker.example/#fragment",
+        ] {
+            let error = repo
+                .update(
+                    created.id,
+                    &SitePatch {
+                        url: Some(url.to_owned()),
+                        ..SitePatch::default()
+                    },
+                )
+                .await
+                .expect_err("url query/fragment must be rejected on update");
+            assert!(
+                matches!(error, StorageError::InvalidData(ref message) if message.contains("must not contain query or fragment")),
+                "unexpected error: {error:?}"
+            );
+            let unchanged = repo
+                .get_by_id(created.id)
+                .await
+                .expect("lookup works")
+                .expect("site exists");
+            assert_eq!(unchanged.url, created.url);
+        }
+
+        for index in 0..70 {
+            let mut site = new_site(
+                &format!("limited-{index}"),
+                &format!("limited-{index}.example.com"),
+            );
+            site.pri = i64::from(index);
+            repo.create(&site).await.expect("site is created");
+        }
+        assert!(
+            repo.list_active_limited(0)
+                .await
+                .expect("zero limit works")
+                .is_empty()
+        );
+        let limited = repo
+            .list_active_limited(64)
+            .await
+            .expect("limited list works");
+        assert_eq!(limited.len(), 64);
+        let names: Vec<&str> = limited.iter().map(|site| site.name.as_str()).collect();
+        assert_eq!(names.first().copied(), Some("limited-0"));
+        assert_eq!(names.last().copied(), Some("limited-62"));
+        let all = repo.list_active().await.expect("active list works");
+        assert_eq!(all.len(), 71);
+        assert_eq!(
+            limited.iter().map(|site| site.id).collect::<Vec<_>>(),
+            all.iter().take(64).map(|site| site.id).collect::<Vec<_>>()
+        );
+        database.close().await;
     }
 
     #[tokio::test]

@@ -174,6 +174,46 @@ fn extract_cookie_map_groups_folds_domains_and_filters() {
 }
 
 #[test]
+fn extract_cookie_map_folds_www_and_respects_second_level_public_suffixes() {
+    let payload = json!({
+        "cookie_data": {
+            "www.example.co.uk": [
+                {"domain": "www.example.co.uk", "name": "sid", "value": "uk1"}
+            ],
+            "sub.www.example.co.uk": [
+                {"domain": "sub.www.example.co.uk", "name": "sub", "value": "uk2"}
+            ],
+            "example.co.uk": [
+                {"domain": "example.co.uk", "name": "base", "value": "uk3"}
+            ],
+            "www.example.com.au": [
+                {"domain": "www.example.com.au", "name": "sid", "value": "au1"}
+            ],
+            "www.example.com": [
+                {"domain": "www.example.com", "name": "sid", "value": "com1"}
+            ]
+        }
+    });
+    let sync =
+        extract_cookie_map(payload.to_string().as_bytes(), &[], 1000).expect("extract succeeds");
+    assert_eq!(
+        sync.cookies.get("example.co.uk").map(String::as_str),
+        Some("base=uk3; sub=uk2; sid=uk1")
+    );
+    assert_eq!(
+        sync.cookies.get("example.com.au").map(String::as_str),
+        Some("sid=au1")
+    );
+    assert_eq!(
+        sync.cookies.get("example.com").map(String::as_str),
+        Some("sid=com1")
+    );
+    assert!(!sync.cookies.contains_key("co.uk"));
+    assert!(!sync.cookies.contains_key("com.au"));
+    assert_eq!(sync.cookies.len(), 3);
+}
+
+#[test]
 fn extract_cookie_map_blacklist_counts_but_keeps_cookies() {
     let payload = json!({
         "cookie_data": {

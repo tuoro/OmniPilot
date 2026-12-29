@@ -735,6 +735,23 @@ async fn media_source_filter_search_type_and_request_limits() {
         .await;
     assert_eq!(status, 422, "custom_words line limit body: {body}");
 
+    // A trailing newline must not turn exactly 128 lines into 129.
+    let trailing_newline_lines = format!(
+        "{}\n",
+        (0..128)
+            .map(|index| format!("w{index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let encoded_lines = url_encode(&trailing_newline_lines);
+    let (status, _, body) = server
+        .get(
+            &token,
+            &format!("/api/v1/media/recognize?title=Test&custom_words={encoded_lines}"),
+        )
+        .await;
+    assert_eq!(status, 200, "128 lines with trailing newline body: {body}");
+
     server.stop().await;
 }
 
@@ -815,6 +832,27 @@ async fn tmdb_optional_pagination_contract() {
         assert_eq!(status, 422, "path {path} body: {body}");
         assert_eq!(body["success"], false);
     }
+
+    // episode_group is part of the upstream query contract but not implemented in
+    // Phase 2: non-empty values must fail loudly with 501 instead of being ignored.
+    for path in [
+        "/api/v1/tmdb/seasons/1396?episode_group=abc",
+        "/api/v1/tmdb/1396/1?episode_group=abc",
+        "/api/v1/tmdb/seasons/1396?episode_group=abc&page=0",
+    ] {
+        let (status, _, body) = server.get(&token, path).await;
+        assert_eq!(status, 501, "path {path} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+    // Empty/whitespace-only episode_group is treated as absent.
+    let (status, _, body) = server
+        .get(&token, "/api/v1/tmdb/seasons/1396?episode_group=")
+        .await;
+    assert_eq!(status, 200, "empty episode_group body: {body}");
+    let (status, _, body) = server
+        .get(&token, "/api/v1/tmdb/1396/1?episode_group=%20%20")
+        .await;
+    assert_eq!(status, 200, "whitespace episode_group body: {body}");
 
     server.stop().await;
 }

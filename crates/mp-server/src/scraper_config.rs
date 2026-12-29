@@ -80,9 +80,15 @@ fn normalize_base_url(
     if value.chars().any(char::is_control) {
         return Err("base_url 不能包含控制字符".to_owned());
     }
-    let with_scheme = if value.starts_with("http://") || value.starts_with("https://") {
-        value.to_owned()
-    } else if value.contains("://") {
+    let lower = value.to_ascii_lowercase();
+    let with_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
+        // Scheme is case-insensitive per RFC 3986; normalize it to lowercase so
+        // `HTTP://` / `HTTPS://` are accepted and the TMDB `/3` check still works.
+        match value.split_once("://") {
+            Some((scheme, rest)) => format!("{}://{}", scheme.to_ascii_lowercase(), rest),
+            None => value.to_owned(),
+        }
+    } else if lower.contains("://") {
         return Err("base_url 仅支持 http/https 协议".to_owned());
     } else {
         format!("https://{value}")
@@ -288,4 +294,24 @@ pub(crate) fn is_scraper_setting(key: &str) -> bool {
             | "DOUBAN_ENABLED"
             | "TMDB_LANGUAGE"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_base_url;
+
+    #[test]
+    fn base_url_scheme_is_case_insensitive() {
+        assert_eq!(
+            normalize_base_url(Some("HTTP://example.com/api/"), "https://default", false)
+                .expect("uppercase http scheme is accepted"),
+            "http://example.com/api"
+        );
+        assert_eq!(
+            normalize_base_url(Some("HTTPS://api.themoviedb.org"), "https://default", true)
+                .expect("uppercase https scheme is accepted"),
+            "https://api.themoviedb.org/3"
+        );
+        assert!(normalize_base_url(Some("FTP://example.com"), "https://default", false).is_err());
+    }
 }

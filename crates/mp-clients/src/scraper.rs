@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use moka::future::Cache;
 use mp_storage::MetadataCacheRepo;
@@ -105,7 +105,7 @@ pub struct ScraperConfig {
     pub l1_max_bytes: u64,
     /// 单条缓存负载的最大字节数（默认 512 KiB）；超过时不写入 L1/L2。
     pub l1_max_entry_bytes: usize,
-    /// L2 SQLite 缓存条目软上限（默认 512）。
+    /// L2 SQLite 缓存条目软上限（默认 256）。
     pub l2_max_entries: usize,
     /// 全局网络并发上限（默认 16）。
     pub global_concurrency: usize,
@@ -181,9 +181,52 @@ impl ScraperState {
     }
 }
 
+/// L1 缓存条目：负载 + 绝对过期时刻。
+///
+/// 仅靠 moka 的全局 TTL 无法表达“从 L2 命中时只继承剩余寿命”，因此把绝对
+/// 过期时间随值保存，读取时显式判断，避免 L2→L1 回填把剩余 TTL 重置为完整 TTL。
+#[derive(Clone, Debug)]
+struct L1Entry {
+    payload: String,
+    expires_at: Instant,
+}
+
+impl L1Entry {
+    fn new(payload: String, ttl: Duration) -> Self {
+        let now = Instant::now();
+        let expires_at = now
+            .checked_add(ttl)
+            .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 24 * 60 * 60));
+        Self {
+            payload,
+            expires_at,
+        }
+    }
+
+    /// 按 L2 的绝对过期时间（unix 秒）计算实际剩余寿命，保留亚秒精度。
+    fn with_remaining(payload: String, expires_at_unix_seconds: i64) -> Option<Self> {
+        let expires_at_unix = u64::try_from(expires_at_unix_seconds).ok()?;
+        let expiry = UNIX_EPOCH.checked_add(Duration::from_secs(expires_at_unix))?;
+        let remaining = expiry.duration_since(SystemTime::now()).ok()?;
+        if remaining.is_zero() {
+            return None;
+        }
+        Instant::now()
+            .checked_add(remaining)
+            .map(|expires_at| Self {
+                payload,
+                expires_at,
+            })
+    }
+
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires_at
+    }
+}
+
 struct ScraperRuntime {
     state: ScraperState,
-    l1: Arc<Cache<String, String>>,
+    l1: Arc<Cache<String, L1Entry>>,
     generation: u64,
 }
 
@@ -197,9 +240,18 @@ impl ScraperInner {
     /// 仅当调用方捕获的 generation 仍是当前代时才返回 L1 句柄。
     ///
     /// 旧的在途 flight 完成后 generation 已变化，不得写入新一代 L1。
-    fn l1_for_generation(&self, generation: u64) -> Option<Arc<Cache<String, String>>> {
+    fn l1_for_generation(&self, generation: u64) -> Option<Arc<Cache<String, L1Entry>>> {
         let runtime = self.runtime.read().unwrap_or_else(PoisonError::into_inner);
         (runtime.generation == generation).then(|| Arc::clone(&runtime.l1))
+    }
+
+    /// 当前配置代是否仍与调用方捕获的一致；旧 leader 不得再写 L2。
+    fn is_generation_current(&self, generation: u64) -> bool {
+        self.runtime
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation
+            == generation
     }
 }
 
@@ -737,32 +789,45 @@ impl MediaScraper {
             )
         };
         let l1_key = cache_key.to_owned();
-        if let Some(payload) = l1.get(&l1_key).await {
-            match serde_json::from_str::<T>(&payload) {
-                Ok(value) => return Ok(value),
-                Err(error) => {
-                    eprintln!(
-                        "mp-clients: dropping undecodable L1 cache entry {}: {error}",
-                        sanitize_for_log(cache_key)
-                    );
-                    l1.invalidate(&l1_key).await;
+        if let Some(entry) = l1.get(&l1_key).await {
+            if entry.is_expired() {
+                l1.invalidate(&l1_key).await;
+            } else {
+                match serde_json::from_str::<T>(&entry.payload) {
+                    Ok(value) => return Ok(value),
+                    Err(error) => {
+                        eprintln!(
+                            "mp-clients: dropping undecodable L1 cache entry {}: {error}",
+                            sanitize_for_log(cache_key)
+                        );
+                        l1.invalidate(&l1_key).await;
+                    }
                 }
             }
         }
 
         match self.inner.repo.get(cache_key).await {
-            Ok(Some(payload)) => match serde_json::from_str::<T>(&payload) {
-                Ok(value) => {
-                    l1.insert(l1_key.clone(), payload).await;
-                    return Ok(value);
+            Ok(Some((payload, expires_at))) => {
+                let remaining_seconds = expires_at.saturating_sub(unix_now_seconds());
+                if remaining_seconds > 0 {
+                    match serde_json::from_str::<T>(&payload) {
+                        Ok(value) => {
+                            if payload.len() <= max_entry_bytes {
+                                if let Some(entry) = L1Entry::with_remaining(payload, expires_at) {
+                                    l1.insert(l1_key.clone(), entry).await;
+                                }
+                            }
+                            return Ok(value);
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "mp-clients: ignoring undecodable L2 cache entry {}: {error}",
+                                sanitize_for_log(cache_key)
+                            );
+                        }
+                    }
                 }
-                Err(error) => {
-                    eprintln!(
-                        "mp-clients: ignoring undecodable L2 cache entry {}: {error}",
-                        sanitize_for_log(cache_key)
-                    );
-                }
-            },
+            }
             Ok(None) => {}
             Err(error) => {
                 eprintln!(
@@ -787,7 +852,7 @@ impl MediaScraper {
                         "serialize {provider_name} cache payload: {error}"
                     ))
                 })?);
-                if payload.len() <= max_entry_bytes {
+                if payload.len() <= max_entry_bytes && inner.is_generation_current(generation) {
                     if let Err(error) = repo
                         .put_with_limit(
                             &loader_key,
@@ -804,7 +869,9 @@ impl MediaScraper {
                         );
                     }
                     if let Some(target) = inner.l1_for_generation(generation) {
-                        target.insert(loader_key, payload.as_ref().clone()).await;
+                        target
+                            .insert(loader_key, L1Entry::new(payload.as_ref().clone(), ttl))
+                            .await;
                     }
                 }
                 Ok::<Arc<String>, ClientError>(payload)
@@ -818,13 +885,13 @@ impl MediaScraper {
     }
 }
 
-fn build_l1(config: &ScraperConfig) -> Cache<String, String> {
+fn build_l1(config: &ScraperConfig) -> Cache<String, L1Entry> {
     Cache::builder()
         .max_capacity(config.l1_max_bytes.max(1))
-        .weigher(|key: &String, value: &String| -> u32 {
+        .weigher(|key: &String, value: &L1Entry| -> u32 {
             let weight = key
                 .len()
-                .saturating_add(value.len())
+                .saturating_add(value.payload.len())
                 .saturating_add(L1_ENTRY_OVERHEAD_BYTES);
             u32::try_from(weight).unwrap_or(u32::MAX)
         })
@@ -875,6 +942,13 @@ impl SearchKind {
             _ => Self::Any,
         }
     }
+}
+
+fn unix_now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 fn fingerprint(text: &str) -> u64 {
@@ -954,12 +1028,12 @@ fn title_matches(info: &MediaInfo, names: &[&str]) -> bool {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use mp_storage::{Database, MetadataCacheRepo};
 
     use super::{
-        DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, MediaScraper, MediaSources,
+        DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, L1Entry, MediaScraper, MediaSources,
         ScraperConfig, build_l1, l1_should_rebuild,
     };
     use crate::douban::DoubanConfig;
@@ -1062,7 +1136,15 @@ mod tests {
             .expect("test runtime builds");
         runtime.block_on(async {
             for index in 0..10 {
-                cache.insert(format!("key-{index}"), "x".repeat(300)).await;
+                cache
+                    .insert(
+                        format!("key-{index}"),
+                        L1Entry {
+                            payload: "x".repeat(300),
+                            expires_at: Instant::now() + Duration::from_secs(60),
+                        },
+                    )
+                    .await;
             }
             cache.run_pending_tasks().await;
             assert!(

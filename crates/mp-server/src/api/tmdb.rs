@@ -30,6 +30,24 @@ pub(crate) struct PageQuery {
     page: Option<u32>,
     #[serde(default)]
     count: Option<u32>,
+    /// TMDB episode group 过滤；Phase 2 尚未实现，非空时明确返回 501。
+    #[serde(default)]
+    episode_group: Option<String>,
+}
+
+/// `episode_group` 是上游契约字段，但 Phase 2 尚未实现 `/tv/episode_group/{id}`
+/// 聚合语义；非空时必须明确拒绝，不能静默忽略后返回普通季/集列表。
+fn reject_episode_group(query: &PageQuery) -> Result<(), ApiError> {
+    if query
+        .episode_group
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(ApiError::not_implemented(
+            "episode_group 暂未实现（Phase 2 不支持 episode group 聚合）",
+        ));
+    }
+    Ok(())
 }
 
 type PageMeta = (u64, u32, u32);
@@ -77,6 +95,7 @@ pub(crate) async fn seasons(
 ) -> Result<Response, ApiError> {
     let Path(tmdb_id) = path.map_err(|_| path_rejection())?;
     let Query(query) = query.map_err(|_| query_rejection())?;
+    reject_episode_group(&query)?;
     // Validate pagination before touching the upstream provider.
     let _ = paginate(Vec::<()>::new(), &query)?;
     let seasons = state.scraper.tmdb_seasons(tmdb_id).await.map_err(|error| {
@@ -95,6 +114,7 @@ pub(crate) async fn season_episodes(
 ) -> Result<Response, ApiError> {
     let Path((tmdb_id, season)) = path.map_err(|_| path_rejection())?;
     let Query(query) = query.map_err(|_| query_rejection())?;
+    reject_episode_group(&query)?;
     let _ = paginate(Vec::<()>::new(), &query)?;
     let episodes: Vec<EpisodeInfo> = state
         .scraper
@@ -119,6 +139,7 @@ mod tests {
             &PageQuery {
                 page: None,
                 count: None,
+                episode_group: None,
             },
         )
         .expect("full list");
@@ -130,6 +151,7 @@ mod tests {
             &PageQuery {
                 page: Some(2),
                 count: Some(2),
+                episode_group: None,
             },
         )
         .expect("sliced list");
@@ -141,6 +163,7 @@ mod tests {
             &PageQuery {
                 page: None,
                 count: Some(3),
+                episode_group: None,
             },
         )
         .expect("default page");
@@ -153,6 +176,7 @@ mod tests {
                 &PageQuery {
                     page: Some(0),
                     count: None,
+                    episode_group: None,
                 }
             )
             .is_err()
@@ -163,6 +187,7 @@ mod tests {
                 &PageQuery {
                     page: None,
                     count: Some(0),
+                    episode_group: None,
                 }
             )
             .is_err()
@@ -173,6 +198,7 @@ mod tests {
                 &PageQuery {
                     page: None,
                     count: Some(201),
+                    episode_group: None,
                 }
             )
             .is_err()

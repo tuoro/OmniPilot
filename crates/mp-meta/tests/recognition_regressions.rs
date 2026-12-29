@@ -454,6 +454,22 @@ fn alternating_long_pattern_stays_bounded_and_fast() {
 }
 
 #[test]
+fn dolby_vision_is_effect_not_roman_numeral() {
+    let meta = recognize_title("Movie DV 2024 1080p", "", &empty());
+    assert_eq!(meta.en_name, "Movie");
+    assert_eq!(meta.resource_effect, "DV");
+    assert_eq!(meta.year, "2024");
+    assert_eq!(meta.resource_pix, "1080p");
+}
+
+#[test]
+fn single_token_roman_numeral_is_flushed() {
+    let meta = recognize_title("II", "", &empty());
+    assert_eq!(meta.en_name, "Ii");
+    assert_eq!(meta.year, "");
+}
+
+#[test]
 fn roman_numerals_are_preserved() {
     let meta = recognize_title("教父 II 1972 1080p", "", &empty());
     assert_eq!(meta.cn_name, "教父 II");

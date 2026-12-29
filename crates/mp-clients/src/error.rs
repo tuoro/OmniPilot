@@ -73,6 +73,30 @@ impl ClientError {
         }
     }
 
+    /// 对错误文本中实际配置的凭据（原始值与 URL 编码形式）做精确脱敏。
+    pub(crate) fn redact_known_secrets(self, secrets: &[&str]) -> Self {
+        let redact = |text: String| crate::redact::redact_known_secrets(&text, secrets);
+        match self {
+            Self::Http(message) => Self::Http(redact(message)),
+            Self::Timeout(message) => Self::Timeout(redact(message)),
+            Self::ResponseTooLarge { limit } => Self::ResponseTooLarge { limit },
+            Self::Config(message) => Self::Config(redact(message)),
+            Self::InvalidResponse(message) => Self::InvalidResponse(redact(message)),
+            Self::Status { status, message } => Self::Status {
+                status,
+                message: redact(message),
+            },
+            Self::NotFound(message) => Self::NotFound(redact(message)),
+            Self::CircuitOpen(message) => Self::CircuitOpen(redact(message)),
+            Self::Busy(message) => Self::Busy(redact(message)),
+            Self::NoProvider => Self::NoProvider,
+            Self::ProvidersFailed(message) => Self::ProvidersFailed(redact(message)),
+            Self::Recognition(message) => Self::Recognition(redact(message)),
+            Self::Serialization(message) => Self::Serialization(redact(message)),
+            Self::Cache(message) => Self::Cache(redact(message)),
+        }
+    }
+
     /// 是否属于应计入数据源熔断失败的错误。
     ///
     /// 只有网络层错误、5xx、响应超限与非法响应计入失败；4xx 业务未命中

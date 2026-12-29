@@ -1,4 +1,4 @@
-# Phase 2：极致性能媒体识别引擎与 Single-Flight 多源元数据刮削（Fix Round 1 后）
+# Phase 2：极致性能媒体识别引擎与 Single-Flight 多源元数据刮削（Fix Round 2 后）
 
 ## 范围
 
@@ -16,11 +16,14 @@
   `SingleFlight<K,V>`（RAII Drop Guard，MediaScraper 内以 `Arc<String>` 零克隆
   共享，仅 leader 写 L1/L2）；按数据源 `CircuitBreaker`（epoch + RAII permit，
   连续 5 次网络/5xx → 30s 熔断，半开单探测，4xx 不计失败）；per-source 优先的
-  全局/单源并发信号量；TMDB 与豆瓣双源客户端（错误脱敏、配置 Debug 脱敏、
-  base_url 校验、豆瓣 ID 纯数字校验）；统一
+  全局/单源并发信号量；TMDB 与豆瓣双源客户端（错误脱敏——除参数名正则外，还按
+  实际配置的 `api_key`/`bearer_token` 原始值与 URL 编码形式精确替换；配置 Debug
+  脱敏；base_url 校验；豆瓣 ID 纯数字校验）；统一
   `MediaInfo`/`SeasonInfo`/`EpisodeInfo` 领域模型；`MediaScraper` 实现
-  L1 moka（byte weigher）→ L2 SQLite → SingleFlight → 严格按 `media_source`
-  选择 TMDB/豆瓣 → L1/L2 回写。
+  L1 moka（byte weigher，值内保存绝对过期时刻）→ L2 SQLite（`get` 返回
+  `(payload, expires_at)`）→ SingleFlight → 严格按 `media_source`
+  选择 TMDB/豆瓣 → L1/L2 回写；L2 命中回填 L1 时继承剩余 TTL（且校验单条字节上限），
+  leader 写 L2 前校验 generation 仍是当前配置。
   默认缓存上限：**L1 1 MiB（weigher 计 key+value+64B 开销）/ 单条 512 KiB；
   L2 256 条 / 单条 payload 512 KiB**，均带 TTL。L1 默认取 1 MiB 而非 8 MiB，
   是因为 8 MiB 在 120 轮唯一标题压测下实测峰值 RSS 22.83 MB，突破 20 MB 门禁；
@@ -43,8 +46,8 @@
 | `GET /api/v1/media/recognize_file` | 文件路径识别 + 刮削，返回 `RecognizeContext`；支持 `media_source` |
 | `GET /api/v1/media/search` | 多源搜索，严格 `type` 枚举与 `media_source` 过滤；带 `X-Total-Count`/`X-Result-Count`/`X-Page`/`X-Page-Size` |
 | `GET /api/v1/media/{mediaid}` | 解析 `tmdb:<id>` / `douban:<id>`（或裸 id + `media_source`）返回 `MediaInfo`；`type_name` 非法 422 |
-| `GET /api/v1/tmdb/seasons/{tmdbid}` | TMDB 剧集季列表；可选分页（page/count 全省略返回完整列表且无分页头；任一出现才切片并写分页头） |
-| `GET /api/v1/tmdb/{tmdbid}/{season}` | TMDB 单季分集列表；同上可选分页 |
+| `GET /api/v1/tmdb/seasons/{tmdbid}` | TMDB 剧集季列表；可选分页（page/count 全省略返回完整列表且无分页头；任一出现才切片并写分页头）；`episode_group` 非空明确 501 |
+| `GET /api/v1/tmdb/{tmdbid}/{season}` | TMDB 单季分集列表；同上可选分页；`episode_group` 非空明确 501 |
 | `GET /api/v1/douban/{doubanid}` | 豆瓣媒体详情；`type_name` 非法 422 |
 
 配置键：`TMDB_API_KEY`、`TMDB_API_TOKEN`、`TMDB_API_DOMAIN`、`TMDB_LANGUAGE`、
@@ -62,6 +65,7 @@
 | `NoProvider`（未配置或显式禁用）/ `CircuitOpen` / `Busy` / `Config` | 503 |
 | 网络/超时/5xx/响应超限/双源均失败 `ProvidersFailed` | 502 |
 | `type=music/collection/person`（Phase 2 未实现） | 501 |
+| `episode_group` 非空（Phase 2 未实现 `/tv/episode_group/{id}` 聚合；空串/空白视作缺省） | 501 |
 | 参数/类型/长度/非法 `media_source`/非法 `type_name` | 422 `ValidationIssue[]` |
 
 `/media/search` 不再把上游故障伪装为 `200 []`；`/douban/{id}` 与
@@ -79,13 +83,13 @@
 | --- | --- |
 | `cargo fmt --all -- --check` | 通过（零差异） |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过（零警告） |
-| `cargo test --workspace` | **253 passed, 0 failed, 0 ignored** |
+| `cargo test --workspace` | **261 passed, 0 failed, 0 ignored** |
 | 黄金 `titles-*` 核心字段准确率 | **975/975 = 100.00%**（81 条；含 `part`/`media_source`/`media_id`，精确断言 `matched == asserted`） |
 | 黄金 `tags-*` 字段准确率 | **459/459 = 100.00%**（83 条，含 32 条 `is_anime` 断言，精确断言） |
-| `mp-meta` release 单核吞吐 | **201,507 条/秒**（200,000 次解析，0.9925s；高于 50,000 门禁） |
+| `mp-meta` release 单核吞吐 | **204,323 条/秒**（200,000 次解析，0.9788s；高于 50,000 门禁） |
 | release 二进制大小 | 7.4 MB（`target/release/omnipilot`） |
-| release 稳态 RSS（默认脚本：40 轮预热 + 6 轮采样，每轮 120 请求） | **19,712 KB ≈ 19.25 MB** 峰值；采样 19696→19712 KB，round 1→last +16 KB 平台抖动 |
-| 长稳压测（冷启动 120 轮 × 120 请求，唯一标题） | 峰值 **19,280 KB ≈ 18.83 MB**，填充期 17.8→19.28 MB 后进入平台期（L1 1 MiB / L2 256 条有界缓存填满） |
+| release 稳态 RSS（默认脚本：40 轮预热 + 6 轮采样，每轮 120 请求） | **19,584 KB ≈ 19.12 MB** 峰值；采样 19584→19584 KB，round 1→last **0 KB** 增长 |
+| 长稳压测（冷启动 120 轮 × 120 请求，唯一标题） | 峰值 **19,248 KB ≈ 18.80 MB**，填充期约 17.9→19.25 MB 后进入平台期（L1 1 MiB / L2 256 条有界缓存填满） |
 
 ### 黄金语料与吞吐
 
@@ -100,13 +104,28 @@
   集偏移/组合规则/反向引用/算术偏移、动漫识别、trace 可选性、畸形输入、
   120k 字符病态输入线性耗时、有界列表、编译规则缓存淘汰、C1 放大预算、
   空匹配规则拒绝、128 条/512B 规则上限、`(?:.*b|a) => x` 长输入、`教父 II`
-  罗马数字、倒序范围不产生负数/反向集数。
+  罗马数字、`Movie DV 2024 1080p`（`en_name == "Movie"`、`resource_effect == "DV"`）、
+  单 token `II` flush、倒序范围不产生负数/反向集数。
 - `crates/mp-meta/tests/throughput.rs` 使用夹具中 304 条真实非路径标题，预热后
-  在 release 下解析 200,000 次，实测 **201,507 条/秒**（单核），高于
+  在 release 下解析 200,000 次，实测 **204,323 条/秒**（单核），高于
   50,000 条/秒门禁；debug 构建不执行吞吐断言。
 - 静态正则：`rx()` 编译失败直接 panic；四个模块均新增 `all_static_regexes_compile`
-  单测强制所有 `LazyLock` 正则求值；`RE_ROMAN` 改为无 lookahead 的 DFA 正则，
-  `教父 II 1972 1080p` 保留 `教父 II`。
+  单测强制所有 `LazyLock` 正则求值；`RE_ROMAN` 限定合理影视续集罗马数字
+  `I..=X`（不再匹配 `DV`/`DL`/`DD`/`DC` 等缩写），并在判定罗马数字前排除资源/
+  特效词；`教父 II 1972 1080p` 保留 `教父 II`，`Movie DV 2024 1080p` 保留
+  `resource_effect = "DV"`。
+
+### Fix Round 2 红队修复对照
+
+| 项 | 修复与回归证据 |
+| --- | --- |
+| **DV 被 `RE_ROMAN` 误识别** | `RE_ROMAN` 收窄为 `I..=X` 并在判定前排除资源/特效词，`DV` 不再进入罗马数字分支；`parse_video` 结束时 flush `pending_name`（跳过已识别为年份的 token，避免 `2024` 变英文名）；`Movie DV 2024 1080p` 断言 `en_name == "Movie"`、`resource_effect == "DV"`、`year == "2024"`，单 token `II` 断言 `en_name == "Ii"`；黄金集仍 **975/975 + 459/459** |
+| **`episode_group` 静默忽略** | `PageQuery` 新增 `episode_group: Option<String>`；`seasons` 与 `season_episodes` 在访问上游/分页前检查，非空（trim 后）明确返回 `501 Not Implemented`，空串/空白视作缺省；`tmdb_optional_pagination_contract` 覆盖两端口非空 501 与空值 200，本文件登记该限制 |
+| **L2 剩余 TTL / entry-cap / generation** | `MetadataCacheRepo::get` 返回 `Option<(String, i64)>`（payload, expires_at unix 秒）；`MediaScraper` L2 命中先校验 `payload.len() <= l1_max_entry_bytes` 且剩余 TTL > 0，L1 条目保存绝对 `Instant` 过期时刻（`L1Entry`），回填继承剩余寿命；leader 写 L2 前调用 `is_generation_current(generation)`，配置更新后旧 flight 跳过 L2/L1 写入；新增 `l2_hit_inherits_remaining_ttl_into_l1`、`oversized_l2_payload_is_returned_but_not_backfilled_into_l1`、`stale_generation_leader_skips_l2_write` |
+| **精确凭据脱敏** | `redact_known_secrets` 按实际配置的 `api_key`/`bearer_token` 原始值、URL 编码值及 `%XX` 大小写/全小写变体做精确替换；`TmdbClient` 对 HTTP 结果统一套用；新增 `configured_secrets_are_redacted_even_without_parameter_name` 与 `redacts_exact_configured_secrets_including_url_encoded_forms` |
+| **`custom_words` 行数** | `parse_custom_words` 改用 `.lines().count()`；128 行带尾换行不再被误判 129；`media_source_filter_search_type_and_request_limits` 增加 128 行尾换行 200 回归 |
+| **URL scheme 大小写** | `normalize_base_url` 对 scheme 做大小写不敏感识别并归一化为小写，`HTTP://`/`HTTPS://` 可用；`base_url_scheme_is_case_insensitive` 覆盖 |
+| **注释过时** | `ScraperConfig.l2_max_entries` 注释由默认 512 修正为默认 256 |
 
 ### Fix Round 1 红队修复对照
 
@@ -118,7 +137,7 @@
 | **M3 按字节有界内存** | L1 moka byte weigher（key+value+64B）+ `l1_max_bytes`（默认 1 MiB）+ `l1_max_entry_bytes`（512 KiB）；超限响应不写 L1/L2；SingleFlight 以 `Arc<String>` 零克隆共享，仅 leader 写 L2/L1，generation 防止旧 flight 覆写新 L1；L2 单条 payload 512 KiB、`updated_at` 毫秒、淘汰排除当前 key、过期删除条件化；测试 `l1_weigher_evicts_over_byte_capacity`、`oversized_payload_is_not_cached_in_l1_or_l2`、`concurrent_searches_write_cache_once_from_leader_only`（32 并发 SQLite 写触发器计数=1）、`fresh_key_is_not_evicted_by_its_own_write`、`stale_get_does_not_delete_refreshed_row` |
 | **M4 性能/线性** | `replace_digits` 改 ASCII 数字扫描（循环内零 Regex 编译），offset/替换全部有步数/匹配预算；`init_name` 预计算小写并 `String::push_str`；回归 `alternating_long_pattern_stays_bounded_and_fast` |
 | **M5 季/集分页契约** | `tmdb.rs` 可选分页：全省略完整列表且无分页头；任一出现默认 page=1/count=50 并写四个分页头；page=0/count=0/count=201 返回 422；`tmdb_optional_pagination_contract` 覆盖两端口 |
-| **M6 `media_source` 生效** | `recognize`/`recognize_file`/`search` 从原始 query 解析重复/逗号分隔的 `media_source`（tmdb/douban，非法 422）；`MediaSources` 贯穿 `MediaScraper::search_with_sources`/`recognize_media_with_sources`，严格不调用未选中源；缓存键包含来源选择；`media_source_filter_search_type_and_request_limits` + `hardening.rs` 20 项测试 |
+| **M6 `media_source` 生效** | `recognize`/`recognize_file`/`search` 从原始 query 解析重复/逗号分隔的 `media_source`（tmdb/douban，非法 422）；`MediaSources` 贯穿 `MediaScraper::search_with_sources`/`recognize_media_with_sources`，严格不调用未选中源；缓存键包含来源选择；`media_source_filter_search_type_and_request_limits` + `hardening.rs` 24 项测试 |
 | **M7 `/media/search` type** | 严格枚举 `media/movie/tv/music/collection/person`，非法 422；`music/collection/person` 明确返回 501，不静默当普通媒体 |
 | **M8 统一错误语义** | 404/503/502/501/422 映射表见上；`/media/search` 上游故障不再 `200 []`；`/douban/{id}` 与 `/media/douban:{id}` 共用映射；`error_semantics_douban_consistency_and_disabled_fallback` 覆盖 NotFound/5xx/NoProvider 与显式禁用 |
 | **M9 热重载原子** | 默认配置全禁用；`DOUBAN_ENABLED` 三态（显式 false 强制禁用）；`set_setting` 落库前校验类型/URL，非法 422 不写脏数据；`scraper_config_lock` 串行化写库+失效缓存+重载；`update_config` 在单写锁内原子替换 `(state,l1,generation)`，凭据/域名/语言/开关变化重建 L1；`scraper_setting_validation_and_hot_reload`、`update_config_swaps_l1_and_generation_atomically`、`l1_rebuild_only_on_relevant_config_changes` |
@@ -171,5 +190,6 @@
 - 上游 407 条夹具中的非核心扩展入口（如 `content_variant`、完整 `snapshot` 语义）
   未强行 1:1 复刻 Python 历史实现；Rust 引擎按结构化标签扫描 + 线性规则实现。
 - 搜索 `count > 20` 时仅按请求页向 TMDB 取一页后截断，不做多页扇出补足。
+- `episode_group` 查询参数在 Phase 2 未实现：非空明确返回 501；空串/空白视作缺省。
 - Phase 2 端点使用 `AuthUser` 已认证校验；细粒度 operation token/RBAC 延后。
 - 当前分支 `feat/m2-meta-scrape`，未推送远程。

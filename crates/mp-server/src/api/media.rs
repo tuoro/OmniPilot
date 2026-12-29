@@ -134,7 +134,7 @@ fn parse_custom_words(raw: Option<&str>) -> Result<Vec<String>, ApiError> {
             "custom_words 总大小不能超过 16 KiB",
         ));
     }
-    if text.split('\n').count() > MAX_CUSTOM_WORDS_LINES {
+    if text.lines().count() > MAX_CUSTOM_WORDS_LINES {
         return Err(validation(
             "query",
             "custom_words",

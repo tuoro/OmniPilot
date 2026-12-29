@@ -254,10 +254,12 @@ impl TmdbClient {
         let Some(permit) = self.breaker.try_acquire() else {
             return Err(ClientError::CircuitOpen(SOURCE.to_owned()));
         };
+        let secret_values: Vec<&str> = [api_key, bearer].into_iter().flatten().collect();
         let result = self
             .http
             .get_json(ProviderKind::Tmdb, &url, &headers, self.config.timeout)
-            .await;
+            .await
+            .map_err(|error| error.redact_known_secrets(&secret_values));
         match &result {
             Ok(_) => permit.record_success(),
             Err(error) if error.counts_as_provider_failure() => permit.record_failure(),

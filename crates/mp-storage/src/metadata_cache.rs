@@ -68,10 +68,12 @@ impl MetadataCacheRepo {
         }
     }
 
-    /// 读取未过期的缓存负载。
+    /// 读取未过期的缓存负载与绝对过期时间（unix 秒）。
     ///
-    /// 命中过期行时按条件删除该行（`expires_at <= now`）并返回 `None`。
-    pub async fn get(&self, cache_key: &str) -> Result<Option<String>, StorageError> {
+    /// 返回 `(payload, expires_at)`，调用方据此计算实际剩余 TTL，避免二级缓存
+    /// 回填一级缓存时把剩余寿命延长。命中过期行时按条件删除该行
+    /// （`expires_at <= now`）并返回 `None`。
+    pub async fn get(&self, cache_key: &str) -> Result<Option<(String, i64)>, StorageError> {
         let now = unix_now_seconds();
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT payload, expires_at FROM metadata_cache WHERE cache_key = ?1")
@@ -79,7 +81,7 @@ impl MetadataCacheRepo {
                 .fetch_optional(&self.pool)
                 .await?;
         match row {
-            Some((payload, expires_at)) if expires_at > now => Ok(Some(payload)),
+            Some((payload, expires_at)) if expires_at > now => Ok(Some((payload, expires_at))),
             Some(_) => {
                 self.delete_if_expired(cache_key, now).await?;
                 Ok(None)
@@ -262,10 +264,12 @@ mod tests {
             .await
             .expect("put succeeds");
 
-        assert_eq!(
-            repo.get("key").await.expect("get is queryable").as_deref(),
-            Some("{\"ok\":true}")
-        );
+        let (payload, expires_at) = repo
+            .get("key")
+            .await
+            .expect("get is queryable")
+            .expect("fresh row exists");
+        assert_eq!(payload, "{\"ok\":true}");
         let raw = repo
             .get_raw("key")
             .await
@@ -274,6 +278,7 @@ mod tests {
         assert_eq!(raw.cache_key, "key");
         assert_eq!(raw.provider, "tmdb");
         assert_eq!(raw.payload, "{\"ok\":true}");
+        assert_eq!(expires_at, raw.expires_at);
         let now_seconds = unix_now_seconds();
         assert!(raw.expires_at > now_seconds, "expires_at is unix seconds");
         assert!(
@@ -303,8 +308,11 @@ mod tests {
         assert_eq!(raw.provider, "douban");
         assert_eq!(raw.payload, "second");
         assert_eq!(
-            repo.get("key").await.expect("get is queryable").as_deref(),
-            Some("second")
+            repo.get("key")
+                .await
+                .expect("get is queryable")
+                .map(|(payload, _)| payload),
+            Some("second".to_owned())
         );
     }
 
@@ -369,8 +377,11 @@ mod tests {
                 .is_some()
         );
         assert_eq!(
-            repo.get("key").await.expect("get is queryable").as_deref(),
-            Some("payload")
+            repo.get("key")
+                .await
+                .expect("get is queryable")
+                .map(|(payload, _)| payload),
+            Some("payload".to_owned())
         );
 
         // 真正过期时条件删除生效。
@@ -408,8 +419,8 @@ mod tests {
             repo.get("fresh")
                 .await
                 .expect("get is queryable")
-                .as_deref(),
-            Some("new")
+                .map(|(payload, _)| payload),
+            Some("new".to_owned())
         );
         assert_eq!(repo.purge_expired().await.expect("purge succeeds"), 0);
     }

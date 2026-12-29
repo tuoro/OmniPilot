@@ -44,8 +44,9 @@ static RE_EXPLICIT_EPISODE: LazyLock<Regex> =
 static RE_PART: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?i)^(?:PART[0-9ABI]{0,2}|CD[0-9]{0,2}|DVD[0-9]{0,2}|DISK[0-9]{0,2}|DISC[0-9]{0,2})$")
 });
-static RE_ROMAN: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$"));
+// 仅保留合理影视续集罗马数字（I..=X）；避免把 DV（Dolby Vision，恰为 505）、
+// DL（WEB-DL）、DD/DC 等资源/特效缩写误判为罗马数字。
+static RE_ROMAN: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:I|II|III|IV|V|VI|VII|VIII|IX|X)$"));
 static RE_EFFECT: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?i)^(?:SDR|HDR\d*|HDRVIVID|DOLBY|DOVI|DV|3D|REPACK|HLG|HDR10P|VIVID|EDR|HQ)$")
 });
@@ -578,6 +579,24 @@ fn init_part(state: &mut VideoState, token: &str, tokens: &mut Tokens) -> bool {
     true
 }
 
+/// 循环结束时 flush 仍在 `pending_name` 中的名称 token（如单独的 `II`）。
+/// 若它已被识别为年份则不得写入名称，避免把 `2024` 当作英文名。
+fn flush_pending_name_at_end(state: &mut VideoState) {
+    if state.pending_name.is_empty() {
+        return;
+    }
+    if state.cn_name.is_empty() && state.pending_name != state.year {
+        if state.en_name.is_empty() {
+            state.en_name = state.pending_name.clone();
+        } else {
+            state.en_name.push(' ');
+            state.en_name.push_str(&state.pending_name);
+        }
+        state.last_kind = Kind::EnglishName;
+    }
+    state.pending_name.clear();
+}
+
 fn init_name(state: &mut VideoState, token: &str, tokens: &mut Tokens) -> bool {
     if token.is_empty() {
         return false;
@@ -622,7 +641,7 @@ fn init_name(state: &mut VideoState, token: &str, tokens: &mut Tokens) -> bool {
             state.stop_cn_name = true;
         }
     } else {
-        let is_roman = RE_ROMAN.is_match(token);
+        let is_roman = !RE_RESOURCES_TYPE.is_match(token) && RE_ROMAN.is_match(token);
         if all_digits(token) || is_roman {
             if state.last_kind == Kind::NameSeasonWord {
                 return false;
@@ -1191,6 +1210,7 @@ fn parse_video(title: &str, subtitle: &str, isfile: bool, tracer: &mut Tracer) -
         }
         token = tokens.get_next();
     }
+    flush_pending_name_at_end(&mut state);
 
     if !state.effects.is_empty() {
         meta.resource_effect = state

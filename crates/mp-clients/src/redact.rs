@@ -34,6 +34,63 @@ pub(crate) fn sanitize_for_log(text: &str) -> String {
     output
 }
 
+/// 对实际配置的凭据做精确脱敏：同时替换原始值、URL 编码值（含 `%XX` 大小写
+/// 两种形式）。用于响应体未带 `api_key=` 参数名、但仍回显密钥的场景。
+pub(crate) fn redact_known_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut variants: Vec<String> = Vec::new();
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+        let space_percent = encoded.replace('+', "%20");
+        for variant in [
+            trimmed.to_owned(),
+            encoded.clone(),
+            lowercase_percent_hex(&encoded),
+            encoded.to_ascii_lowercase(),
+            space_percent.clone(),
+            lowercase_percent_hex(&space_percent),
+            space_percent.to_ascii_lowercase(),
+        ] {
+            if !variant.is_empty() && !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+    }
+    variants.sort_by_key(|variant| std::cmp::Reverse(variant.len()));
+    let mut output = text.to_owned();
+    for secret in variants {
+        if output.contains(&secret) {
+            output = output.replace(&secret, "[REDACTED]");
+        }
+    }
+    output
+}
+
+fn lowercase_percent_hex(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            output.push('%');
+            output.push(char::from(bytes[index + 1]).to_ascii_lowercase());
+            output.push(char::from(bytes[index + 2]).to_ascii_lowercase());
+            index += 3;
+        } else {
+            output.push(char::from(bytes[index]));
+            index += 1;
+        }
+    }
+    output
+}
+
 /// 从任意文本（错误信息、响应体摘要）中抹掉常见凭据参数的值。
 ///
 /// 例：`...?api_key=SECRET&language=zh-CN` → `...?api_key=[REDACTED]&language=zh-CN`。
@@ -132,7 +189,7 @@ fn is_secret_delimiter(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_secrets_in_text, sanitize_for_log};
+    use super::{redact_known_secrets, redact_secrets_in_text, sanitize_for_log};
 
     #[test]
     fn redacts_query_parameters_in_text() {
@@ -150,6 +207,21 @@ mod tests {
             redact_secrets_in_text("{\"token\": \"abc\"} Authorization: Bearer SECRET_BEARER");
         assert!(!redacted.contains("abc"));
         assert!(!redacted.contains("SECRET_BEARER"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_exact_configured_secrets_including_url_encoded_forms() {
+        let secret = "SECRET/KEY+VAL";
+        let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+        let lower_encoded = encoded.to_ascii_lowercase();
+        let redacted = redact_known_secrets(
+            &format!("raw {secret} encoded {encoded} lower {lower_encoded}"),
+            &[secret],
+        );
+        assert!(!redacted.contains(secret));
+        assert!(!redacted.contains(&encoded));
+        assert!(!redacted.contains(&lower_encoded));
         assert!(redacted.contains("[REDACTED]"));
     }
 

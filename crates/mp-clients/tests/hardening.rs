@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mp_clients::{
     ClientError, DoubanClient, DoubanConfig, HttpClient, MAX_RESPONSE_BYTES, MediaScraper,
@@ -551,6 +551,36 @@ async fn provider_error_message_redacts_echoed_api_key() {
 }
 
 #[tokio::test]
+async fn configured_secrets_are_redacted_even_without_parameter_name() {
+    let body = "bad key SECRET/KEY+VAL encoded SECRET%2FKEY%2BVAL bearer SECRET_BEARER/TOKEN+1 bearer_encoded SECRET_BEARER%2FTOKEN%2B1";
+    let server = MockServer::start(move |_request| MockResponse::text(500, body)).await;
+    let client = TmdbClient::new(TmdbConfig {
+        base_url: server.base_url(),
+        api_key: Some("SECRET/KEY+VAL".to_owned()),
+        bearer_token: Some("SECRET_BEARER/TOKEN+1".to_owned()),
+        ..TmdbConfig::default()
+    })
+    .expect("client builds");
+    let error = client
+        .search_multi("Fight Club", 1)
+        .await
+        .expect_err("500 is an error");
+    let rendered = format!("{error} {error:?}");
+    for secret in [
+        "SECRET/KEY+VAL",
+        "SECRET%2FKEY%2BVAL",
+        "SECRET_BEARER/TOKEN+1",
+        "SECRET_BEARER%2FTOKEN%2B1",
+    ] {
+        assert!(!rendered.contains(secret), "secret leaked: {rendered}");
+    }
+    assert!(
+        rendered.contains("[REDACTED]"),
+        "redaction marker missing: {rendered}"
+    );
+}
+
+#[tokio::test]
 async fn oversized_payload_is_not_cached_in_l1_or_l2() {
     let server = MockServer::start(|request| match request.path.as_str() {
         "/search/multi" => MockResponse::json(200, tmdb_search_payload()),
@@ -719,6 +749,201 @@ async fn concurrent_searches_write_cache_once_from_leader_only() {
         .await
         .expect("log readable");
     assert_eq!(writes_after, 1, "cache hits must not write");
+}
+
+#[tokio::test]
+async fn l2_hit_inherits_remaining_ttl_into_l1() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/search/multi" => MockResponse::json(200, tmdb_search_payload()),
+        _ => MockResponse::text(404, "unexpected path"),
+    })
+    .await;
+    let dir = TempDir::new("l2-remaining-ttl");
+    let database = Database::init(
+        &format!("sqlite://{}", dir.path().join("cache.db").display()),
+        2,
+    )
+    .await
+    .expect("database initializes");
+    let pool = database.pool().clone();
+    let repo = MetadataCacheRepo::new(pool.clone());
+    let config = ScraperConfig {
+        tmdb: Some(tmdb_search_config(&server)),
+        douban: DoubanConfig {
+            enabled: false,
+            ..DoubanConfig::default()
+        },
+        cache_ttl: Duration::from_secs(60),
+        l2_max_entries: 64,
+        ..ScraperConfig::default()
+    };
+    let writer = MediaScraper::new(config.clone(), repo.clone()).expect("scraper builds");
+    writer
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("initial search populates L2");
+    assert_eq!(server.request_count(), 1);
+    let key: String = sqlx::query_scalar("SELECT cache_key FROM metadata_cache")
+        .fetch_one(&pool)
+        .await
+        .expect("cache key readable");
+
+    // 将 L2 剩余 TTL 缩短为约 2 秒；随后用全新实例（空 L1）触发 L2 回填。
+    let now_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after epoch")
+        .as_secs();
+    let expires_at = i64::try_from(now_seconds).expect("timestamp fits") + 2;
+    sqlx::query("UPDATE metadata_cache SET expires_at = ?1 WHERE cache_key = ?2")
+        .bind(expires_at)
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .expect("expires_at updated");
+
+    let reader = MediaScraper::new(config, repo.clone()).expect("scraper builds");
+    let page = reader
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("L2 hit returns cached payload");
+    assert_eq!(page.results.len(), 1);
+    assert_eq!(
+        server.request_count(),
+        1,
+        "fresh L2 hit must not call the network"
+    );
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let page = reader
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("expired entry is refetched");
+    assert_eq!(page.results.len(), 1);
+    assert_eq!(
+        server.request_count(),
+        2,
+        "L1 backfill must inherit the remaining L2 TTL instead of extending it"
+    );
+}
+
+#[tokio::test]
+async fn oversized_l2_payload_is_returned_but_not_backfilled_into_l1() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/search/multi" => MockResponse::json(200, tmdb_search_payload()),
+        _ => MockResponse::text(404, "unexpected path"),
+    })
+    .await;
+    let dir = TempDir::new("l2-oversized-backfill");
+    let database = Database::init(
+        &format!("sqlite://{}", dir.path().join("cache.db").display()),
+        2,
+    )
+    .await
+    .expect("database initializes");
+    let pool = database.pool().clone();
+    let repo = MetadataCacheRepo::new(pool.clone());
+    let config = ScraperConfig {
+        tmdb: Some(tmdb_search_config(&server)),
+        douban: DoubanConfig {
+            enabled: false,
+            ..DoubanConfig::default()
+        },
+        cache_ttl: Duration::from_secs(60),
+        l2_max_entries: 64,
+        ..ScraperConfig::default()
+    };
+    let writer = MediaScraper::new(config.clone(), repo.clone()).expect("scraper builds");
+    writer
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("initial search populates L2");
+    let key: String = sqlx::query_scalar("SELECT cache_key FROM metadata_cache")
+        .fetch_one(&pool)
+        .await
+        .expect("cache key readable");
+
+    // 新实例的空 L1 + 极小单条上限：L2 命中仍应返回，但不得回填 L1。
+    let reader = MediaScraper::new(
+        ScraperConfig {
+            l1_max_entry_bytes: 32,
+            ..config
+        },
+        repo.clone(),
+    )
+    .expect("scraper builds");
+    let page = reader
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("oversized L2 entry still returns");
+    assert_eq!(page.results.len(), 1);
+    assert_eq!(server.request_count(), 1);
+
+    sqlx::query("DELETE FROM metadata_cache WHERE cache_key = ?1")
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .expect("L2 row deleted");
+    reader
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("refetch after L2 removal");
+    assert_eq!(
+        server.request_count(),
+        2,
+        "oversized L2 hit must not be backfilled into L1"
+    );
+}
+
+#[tokio::test]
+async fn stale_generation_leader_skips_l2_write() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/search/multi" => {
+            MockResponse::json(200, tmdb_search_payload()).delay(Duration::from_millis(150))
+        }
+        _ => MockResponse::text(404, "unexpected path"),
+    })
+    .await;
+    let (repo, _dir) = test_repo("stale-generation").await;
+    let config = ScraperConfig {
+        tmdb: Some(tmdb_search_config(&server)),
+        douban: DoubanConfig {
+            enabled: false,
+            ..DoubanConfig::default()
+        },
+        cache_ttl: Duration::from_secs(60),
+        l2_max_entries: 64,
+        ..ScraperConfig::default()
+    };
+    let scraper = MediaScraper::new(config.clone(), repo.clone()).expect("scraper builds");
+    let search_scraper = scraper.clone();
+    let handle = tokio::spawn(async move { search_scraper.search("Fight Club", None, 1, 8).await });
+    for _ in 0..100 {
+        if server.request_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(server.request_count(), 1, "loader is in flight");
+    scraper.update_config(ScraperConfig {
+        global_concurrency: 4,
+        ..config
+    });
+    let page = handle.await.expect("task joins").expect("search completes");
+    assert_eq!(page.results.len(), 1);
+    assert_eq!(
+        repo.count().await.expect("count"),
+        0,
+        "stale leader must skip the L2 write"
+    );
+    scraper
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("second search refetches");
+    assert_eq!(
+        server.request_count(),
+        2,
+        "stale generation must not write L2 or L1"
+    );
 }
 
 #[tokio::test]

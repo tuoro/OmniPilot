@@ -279,7 +279,7 @@ impl TransmissionClient {
             .and_then(Value::as_str)
             .map(|value| sanitize_output(value, &secrets, 512));
         let remote_id = entry.get("id").and_then(Value::as_i64);
-        if request.download_limit.is_some() || request.upload_limit.is_some() {
+        if !duplicate && (request.download_limit.is_some() || request.upload_limit.is_some()) {
             if let Some(id) = remote_id {
                 let mut set_args = Map::new();
                 set_args.insert("ids".to_owned(), json!([id]));
@@ -398,12 +398,12 @@ impl TransmissionClient {
                 completion_on: item.done_date.filter(|value| *value > 0),
                 error,
                 download_limit: if item.download_limited && item.download_limit > 0 {
-                    Some(item.download_limit as u64)
+                    Some((item.download_limit as u64).saturating_mul(1024))
                 } else {
                     None
                 },
                 upload_limit: if item.upload_limited && item.upload_limit > 0 {
-                    Some(item.upload_limit as u64)
+                    Some((item.upload_limit as u64).saturating_mul(1024))
                 } else {
                     None
                 },
@@ -493,6 +493,11 @@ impl TransmissionClient {
     }
 }
 
+/// API 契约单位为 bytes/s，Transmission RPC 单位为 KB/s（向上取整，至少 1 KB/s）。
+fn bytes_to_kilobytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1024).max(1)
+}
+
 fn apply_limit_args(
     arguments: &mut Map<String, Value>,
     download_limit: Option<u64>,
@@ -504,7 +509,7 @@ fn apply_limit_args(
         }
         Some(limit) => {
             arguments.insert("downloadLimited".to_owned(), Value::Bool(true));
-            arguments.insert("downloadLimit".to_owned(), json!(limit));
+            arguments.insert("downloadLimit".to_owned(), json!(bytes_to_kilobytes(limit)));
         }
         None => {}
     }
@@ -514,7 +519,7 @@ fn apply_limit_args(
         }
         Some(limit) => {
             arguments.insert("uploadLimited".to_owned(), Value::Bool(true));
-            arguments.insert("uploadLimit".to_owned(), json!(limit));
+            arguments.insert("uploadLimit".to_owned(), json!(bytes_to_kilobytes(limit)));
         }
         None => {}
     }
@@ -614,6 +619,12 @@ mod tests {
         apply_limit_args(&mut args, Some(0), Some(1024));
         assert_eq!(args.get("downloadLimited"), Some(&Value::Bool(false)));
         assert_eq!(args.get("uploadLimited"), Some(&Value::Bool(true)));
-        assert_eq!(args.get("uploadLimit"), Some(&json!(1024)));
+        assert_eq!(args.get("uploadLimit"), Some(&json!(1)));
+        let mut args = Map::new();
+        apply_limit_args(&mut args, Some(1_048_576), Some(1));
+        assert_eq!(args.get("downloadLimited"), Some(&Value::Bool(true)));
+        assert_eq!(args.get("downloadLimit"), Some(&json!(1024)));
+        assert_eq!(args.get("uploadLimit"), Some(&json!(1)));
+        assert_eq!(bytes_to_kilobytes(1_048_576), 1024);
     }
 }

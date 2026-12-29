@@ -494,6 +494,54 @@ async fn qbittorrent_relogins_once_on_403_and_never_leaks_secrets() {
 }
 
 #[tokio::test]
+async fn qbittorrent_concurrent_login_is_single_flight() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let (a, b, c, d) = tokio::join!(
+        client.test_connection(),
+        client.test_connection(),
+        client.test_connection(),
+        client.test_connection()
+    );
+    assert_eq!(a.expect("a"), "v4.6.0");
+    assert_eq!(b.expect("b"), "v4.6.0");
+    assert_eq!(c.expect("c"), "v4.6.0");
+    assert_eq!(d.expect("d"), "v4.6.0");
+    assert_eq!(
+        state.lock().expect("state").login_count,
+        1,
+        "concurrent cold-start must log in once"
+    );
+
+    state.lock().expect("state").sid = "sid-2".to_owned();
+    let (a, b, c, d) = tokio::join!(
+        client.test_connection(),
+        client.test_connection(),
+        client.test_connection(),
+        client.test_connection()
+    );
+    assert_eq!(a.expect("a"), "v4.6.0");
+    assert_eq!(b.expect("b"), "v4.6.0");
+    assert_eq!(c.expect("c"), "v4.6.0");
+    assert_eq!(d.expect("d"), "v4.6.0");
+    assert_eq!(
+        state.lock().expect("state").login_count,
+        2,
+        "concurrent 403 must relogin once"
+    );
+}
+
+#[tokio::test]
 async fn qbittorrent_v5_stop_start_fallback() {
     let state = Arc::new(Mutex::new(QbState {
         password: QB_PASSWORD.to_owned(),
@@ -756,8 +804,53 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         added.info_hash.as_deref(),
         Some("0123456789abcdef0123456789abcdef01234567")
     );
-    let duplicate = client.add_torrent(&magnet).await.expect("duplicate add");
+    let raw_limit = state
+        .lock()
+        .expect("state")
+        .torrents
+        .iter()
+        .find(|item| {
+            item["hashString"].as_str() == Some("0123456789abcdef0123456789abcdef01234567")
+        })
+        .map(|item| {
+            (
+                item["downloadLimited"].as_bool(),
+                item["downloadLimit"].as_i64(),
+            )
+        })
+        .expect("magnet stored");
+    assert_eq!(raw_limit, (Some(true), Some(1)));
+    let duplicate_request = AddTorrentRequest {
+        download_limit: Some(1_048_576),
+        upload_limit: Some(1_048_576),
+        ..magnet.clone()
+    };
+    let duplicate = client
+        .add_torrent(&duplicate_request)
+        .await
+        .expect("duplicate add");
     assert!(duplicate.duplicate);
+    let raw_after = state
+        .lock()
+        .expect("state")
+        .torrents
+        .iter()
+        .find(|item| {
+            item["hashString"].as_str() == Some("0123456789abcdef0123456789abcdef01234567")
+        })
+        .map(|item| {
+            (
+                item["downloadLimited"].as_bool(),
+                item["downloadLimit"].as_i64(),
+                item["uploadLimited"].as_bool(),
+            )
+        })
+        .expect("magnet stored");
+    assert_eq!(
+        raw_after,
+        (Some(true), Some(1), Some(false)),
+        "duplicate add must not touch existing limits"
+    );
 
     let bytes = torrent_bytes("Test.Show.S01");
     let meta = parse_torrent(&bytes).expect("parse");
@@ -768,11 +861,33 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         }),
         paused: true,
         tags: vec!["anime".to_owned()],
+        download_limit: Some(1_048_576),
+        upload_limit: Some(1024),
         ..AddTorrentRequest::default()
     };
     let added = client.add_torrent(&file_request).await.expect("file add");
     assert!(!added.duplicate);
     assert_eq!(added.info_hash.as_deref(), Some(meta.info_hash.as_str()));
+    let raw_file_limits = state
+        .lock()
+        .expect("state")
+        .torrents
+        .iter()
+        .find(|item| item["hashString"].as_str() == Some(meta.info_hash.as_str()))
+        .map(|item| {
+            (
+                item["downloadLimited"].as_bool(),
+                item["downloadLimit"].as_i64(),
+                item["uploadLimited"].as_bool(),
+                item["uploadLimit"].as_i64(),
+            )
+        })
+        .expect("file torrent stored");
+    assert_eq!(
+        raw_file_limits,
+        (Some(true), Some(1024), Some(true), Some(1)),
+        "RPC limits are KB/s"
+    );
 
     let torrents = client.list_torrents().await.expect("list");
     assert_eq!(torrents.len(), 2);
@@ -782,6 +897,8 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         .expect("show listed");
     assert_eq!(show.status, omni_storage::DownloadStatus::Paused);
     assert_eq!(show.tags, vec!["anime".to_owned()]);
+    assert_eq!(show.download_limit, Some(1_048_576));
+    assert_eq!(show.upload_limit, Some(1024));
 
     client.pause(&meta.info_hash).await.expect("pause");
     client.resume(&meta.info_hash).await.expect("resume");

@@ -213,59 +213,94 @@ impl DownloadTaskRepo {
 
     /// 按 `(downloader_id, info_hash)` 幂等写入任务并返回落库后的记录。
     ///
-    /// 冲突时更新内容字段与 `updated_at`，但绝不改写首次写入者的 `user_id` 与
-    /// `created_at`。
+    /// 冲突时仅允许同一用户更新内容字段与 `updated_at`；若任务属于其他用户，
+    /// 返回 [`StorageError::Conflict`] 且**不执行任何写入**（`created_at` 始终保留）。
     pub async fn upsert(&self, task: &NewDownloadTask) -> Result<DownloadTaskRecord, StorageError> {
+        self.upsert_owned(task, false).await
+    }
+
+    /// 原子 upsert：`allow_takeover = true` 时允许超级管理员显式接管其他用户的
+    /// 同键任务（写入 `user_id`）；否则归属不同立即返回 [`StorageError::Conflict`]，
+    /// 并在 `BEGIN IMMEDIATE` 事务内保证零写入与零元数据覆盖。
+    pub async fn upsert_owned(
+        &self,
+        task: &NewDownloadTask,
+        allow_takeover: bool,
+    ) -> Result<DownloadTaskRecord, StorageError> {
         validate_info_hash(&task.info_hash)?;
         validate_media_source(task.media_source.as_deref())?;
         let tags = encode_tags(&task.tags)?;
         let now = unix_now();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query(
-            "INSERT INTO download_tasks (downloader_id, user_id, info_hash, title, site_id, \
-             site_name, media_type, media_source, media_id, season, episodes, save_path, \
-             category, tags, size_bytes, status, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(downloader_id, info_hash) DO UPDATE SET \
-                title = excluded.title, \
-                site_id = excluded.site_id, \
-                site_name = excluded.site_name, \
-                media_type = excluded.media_type, \
-                media_source = excluded.media_source, \
-                media_id = excluded.media_id, \
-                season = excluded.season, \
-                episodes = excluded.episodes, \
-                save_path = excluded.save_path, \
-                category = excluded.category, \
-                tags = excluded.tags, \
-                size_bytes = excluded.size_bytes, \
-                status = excluded.status, \
-                updated_at = excluded.updated_at",
-        )
-        .bind(task.downloader_id)
-        .bind(task.user_id)
-        .bind(&task.info_hash)
-        .bind(&task.title)
-        .bind(task.site_id)
-        .bind(task.site_name.as_deref())
-        .bind(task.media_type.as_str())
-        .bind(task.media_source.as_deref())
-        .bind(task.media_id.as_deref())
-        .bind(task.season)
-        .bind(task.episodes.as_deref())
-        .bind(task.save_path.as_deref())
-        .bind(task.category.as_deref())
-        .bind(&tags)
-        .bind(task.size_bytes)
-        .bind(task.status.as_str())
-        .bind(now)
-        .bind(now)
-        .execute(&mut *transaction)
-        .await?;
-        let sql = format!(
+        let select_sql = format!(
             "SELECT {TASK_COLUMNS} FROM download_tasks WHERE downloader_id = ? AND info_hash = ?"
         );
-        let row = sqlx::query(&sql)
+        let existing = sqlx::query(&select_sql)
+            .bind(task.downloader_id)
+            .bind(&task.info_hash)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        if let Some(row) = existing.as_ref() {
+            let existing_record = task_from_row(row)?;
+            if existing_record.user_id != task.user_id && !allow_takeover {
+                transaction.rollback().await?;
+                return Err(StorageError::Conflict(
+                    "download task belongs to another user".to_owned(),
+                ));
+            }
+            sqlx::query(
+                "UPDATE download_tasks SET user_id = ?, title = ?, site_id = ?, site_name = ?, \
+                 media_type = ?, media_source = ?, media_id = ?, season = ?, episodes = ?, \
+                 save_path = ?, category = ?, tags = ?, size_bytes = ?, status = ?, \
+                 updated_at = ? WHERE id = ?",
+            )
+            .bind(task.user_id)
+            .bind(&task.title)
+            .bind(task.site_id)
+            .bind(task.site_name.as_deref())
+            .bind(task.media_type.as_str())
+            .bind(task.media_source.as_deref())
+            .bind(task.media_id.as_deref())
+            .bind(task.season)
+            .bind(task.episodes.as_deref())
+            .bind(task.save_path.as_deref())
+            .bind(task.category.as_deref())
+            .bind(&tags)
+            .bind(task.size_bytes)
+            .bind(task.status.as_str())
+            .bind(now)
+            .bind(existing_record.id)
+            .execute(&mut *transaction)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO download_tasks (downloader_id, user_id, info_hash, title, site_id, \
+                 site_name, media_type, media_source, media_id, season, episodes, save_path, \
+                 category, tags, size_bytes, status, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(task.downloader_id)
+            .bind(task.user_id)
+            .bind(&task.info_hash)
+            .bind(&task.title)
+            .bind(task.site_id)
+            .bind(task.site_name.as_deref())
+            .bind(task.media_type.as_str())
+            .bind(task.media_source.as_deref())
+            .bind(task.media_id.as_deref())
+            .bind(task.season)
+            .bind(task.episodes.as_deref())
+            .bind(task.save_path.as_deref())
+            .bind(task.category.as_deref())
+            .bind(&tags)
+            .bind(task.size_bytes)
+            .bind(task.status.as_str())
+            .bind(now)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        let row = sqlx::query(&select_sql)
             .bind(task.downloader_id)
             .bind(&task.info_hash)
             .fetch_one(&mut *transaction)

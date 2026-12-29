@@ -182,6 +182,26 @@ impl<'a> Parser<'a> {
         Ok(content)
     }
 
+    /// 解析并校验 `files[*].path`：非空列表，每段为非空合法 UTF-8 且不得包含
+    /// 路径分隔符、NUL/控制字符、`.` 或 `..`。
+    fn parse_path_list(&mut self) -> Result<(), String> {
+        if self.peek() != Some(b'l') {
+            return Err("torrent file path must be a list".to_owned());
+        }
+        self.pos += 1;
+        let mut count = 0usize;
+        while self.peek() != Some(b'e') {
+            let segment = self.parse_bytes()?;
+            validate_path_segment(segment)?;
+            count += 1;
+        }
+        self.pos += 1;
+        if count == 0 {
+            return Err("torrent file path must not be empty".to_owned());
+        }
+        Ok(())
+    }
+
     /// 在已校验的 `info` 字典内遍历 `files` 列表（位于第 3 层）并累加长度。
     fn parse_files(&mut self) -> Result<u64, String> {
         if self.peek() != Some(b'l') {
@@ -195,16 +215,25 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let mut length: Option<i64> = None;
+            let mut has_path = false;
             while self.peek() != Some(b'e') {
                 let key = self.parse_bytes()?;
                 if key == b"length" {
                     length = Some(self.parse_integer()?);
+                } else if key == b"path" {
+                    self.parse_path_list()?;
+                    has_path = true;
+                } else if key == b"path.utf-8" {
+                    self.parse_path_list()?;
                 } else {
                     // 文件条目字典位于第 4 层，其值位于第 5 层。
                     self.parse_value(5)?;
                 }
             }
             self.pos += 1;
+            if !has_path {
+                return Err("torrent file entry is missing path".to_owned());
+            }
             let length = length.ok_or_else(|| "torrent file entry is missing length".to_owned())?;
             let length = u64::try_from(length)
                 .map_err(|_| "torrent file length must not be negative".to_owned())?;
@@ -217,6 +246,34 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn validate_path_segment(segment: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(segment)
+        .map_err(|_| "torrent path segment is not valid UTF-8".to_owned())?;
+    if text.is_empty() || text == "." || text == ".." {
+        return Err("torrent path segment is invalid".to_owned());
+    }
+    if text
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch == '\0' || ch.is_control())
+    {
+        return Err("torrent path segment contains forbidden characters".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_root_name(name: &str) -> Result<(), String> {
+    if name == "." || name == ".." {
+        return Err("torrent name is invalid".to_owned());
+    }
+    if name
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch == '\0' || ch.is_control())
+    {
+        return Err("torrent name contains forbidden path characters".to_owned());
+    }
+    Ok(())
+}
+
 /// `info` 字典中与 [`TorrentMeta`] 相关的字段（均为可选，交由调用方判定）。
 struct InfoFields<'a> {
     name: Option<&'a [u8]>,
@@ -224,7 +281,7 @@ struct InfoFields<'a> {
     length: Option<i64>,
     files_size: Option<u64>,
     meta_version: Option<i64>,
-    has_pieces: bool,
+    pieces_len: Option<usize>,
 }
 
 /// 在已经过完整校验的 `info` 字典上二次遍历，提取名称、大小与版本字段。
@@ -237,7 +294,7 @@ fn parse_info(info: &[u8]) -> Result<InfoFields<'_>, String> {
         length: None,
         files_size: None,
         meta_version: None,
-        has_pieces: false,
+        pieces_len: None,
     };
     while parser.peek() != Some(b'e') {
         let key = parser.parse_bytes()?;
@@ -248,10 +305,18 @@ fn parse_info(info: &[u8]) -> Result<InfoFields<'_>, String> {
             b"meta version" => fields.meta_version = Some(parser.parse_integer()?),
             b"files" => fields.files_size = Some(parser.parse_files()?),
             b"pieces" => {
-                fields.has_pieces = true;
-                parser.parse_value(3)?;
+                let pieces = parser.parse_bytes()?;
+                if pieces.len() % 20 != 0 {
+                    return Err("torrent pieces length must be a multiple of 20".to_owned());
+                }
+                fields.pieces_len = Some(pieces.len());
             }
             _ => parser.parse_value(3)?,
+        }
+    }
+    if let Some(version) = fields.meta_version {
+        if version != 1 && version != 2 {
+            return Err("unsupported torrent meta version".to_owned());
         }
     }
     Ok(fields)
@@ -297,6 +362,7 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, String> {
     }
     let name = String::from_utf8(name_bytes.to_vec())
         .map_err(|_| "torrent name is not valid UTF-8".to_owned())?;
+    validate_root_name(&name)?;
     let size_bytes = match (fields.length, fields.files_size) {
         (Some(_), Some(_)) => {
             return Err("torrent info must not contain both length and files".to_owned());
@@ -309,7 +375,7 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, String> {
             return Err("torrent info has neither length nor files".to_owned());
         }
     };
-    let v2_only = fields.meta_version == Some(2) && !fields.has_pieces;
+    let v2_only = fields.meta_version == Some(2) && fields.pieces_len.is_none();
     let info_hash = if v2_only {
         let digest = Sha256::digest(info);
         hex_lower(digest.as_slice())
@@ -508,6 +574,24 @@ mod tests {
         assert_eq!(meta.name, "preferred.bin");
         assert_eq!(meta.size_bytes, 42);
         assert_eq!(meta.info_hash, "0a48dd662d440216188a9d62c7bc2695b2e2e5fd");
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_pieces_and_meta_versions() {
+        let traversal_files = b"d5:filesld6:lengthi1e4:pathl2:..4:evileee4:name8:test.dir12:piece lengthi16384e6:pieces20:0123456789abcdefghije";
+        expect_err(&wrap_info(traversal_files), "path segment");
+        let traversal_name =
+            b"d6:lengthi1e4:name7:../evil12:piece lengthi16384e6:pieces20:0123456789abcdefghije";
+        expect_err(&wrap_info(traversal_name), "name");
+        let missing_path = b"d5:filesld6:lengthi1eee4:name4:test12:piece lengthi16384e6:pieces20:0123456789abcdefghije";
+        expect_err(&wrap_info(missing_path), "missing path");
+        let v2_int_pieces = b"d6:lengthi1e12:meta versioni2e4:name4:test6:piecesi0ee";
+        expect_err(&wrap_info(v2_int_pieces), "byte-string");
+        let bad_pieces_len =
+            b"d6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces19:0123456789abcdefghie";
+        expect_err(&wrap_info(bad_pieces_len), "multiple of 20");
+        let bad_version = b"d6:lengthi1e12:meta versioni3e4:name4:teste";
+        expect_err(&wrap_info(bad_version), "meta version");
     }
 
     #[test]
@@ -730,7 +814,7 @@ mod tests {
             );
         }
 
-        let overflow = b"d5:filesld6:lengthi9223372036854775807eed6:lengthi9223372036854775807eed6:lengthi9223372036854775807eee4:name1:xe";
+        let overflow = b"d5:filesld6:lengthi9223372036854775807e4:pathl1:aeed6:lengthi9223372036854775807e4:pathl1:aeed6:lengthi9223372036854775807e4:pathl1:aeee4:name1:xe";
         expect_err(&wrap_info(overflow), "size overflows u64");
     }
 

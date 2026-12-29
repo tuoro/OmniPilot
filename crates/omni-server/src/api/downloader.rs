@@ -223,6 +223,9 @@ fn map_downloader_storage_error(error: StorageError) -> ApiError {
         StorageError::DownloaderNameConflict(_) => {
             ApiError::conflict("downloader_name_conflict", "下载器名称已存在")
         }
+        StorageError::InvalidData(message) => {
+            ApiError::field("body", "request", message, "value_error")
+        }
         other => ApiError::internal(other),
     }
 }
@@ -472,6 +475,9 @@ pub(crate) fn map_download_error(error: omni_engine::DownloadError) -> ApiError 
         DownloadError::NotFound(message) => ApiError::not_found(message),
         DownloadError::Conflict(code, message) => ApiError::conflict(code, message),
         DownloadError::Upstream(code, message) => ApiError::bad_gateway(code, message),
+        DownloadError::Storage(StorageError::InvalidData(message)) => {
+            ApiError::field("body", "request", message, "value_error")
+        }
         DownloadError::Storage(other) => ApiError::internal(other),
     }
 }

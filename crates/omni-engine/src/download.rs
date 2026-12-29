@@ -478,10 +478,38 @@ impl DownloadService {
             .await
             .map_err(|error| map_client_error(&error, "downloader_error", "下载器"))?;
 
+        let canonical_hash = outcome
+            .info_hash
+            .clone()
+            .unwrap_or_else(|| info_hash.clone());
+        let canonical_existing = if canonical_hash == info_hash {
+            existing
+        } else {
+            self.tasks
+                .get_by_key(downloader.id, &canonical_hash)
+                .await
+                .map_err(DownloadError::Storage)?
+        };
+        if !actor.is_superuser {
+            if let Some(record) = canonical_existing.as_ref() {
+                if record.user_id != actor.id {
+                    return Err(DownloadError::Conflict(
+                        "download_task_exists",
+                        "该下载任务已被其他用户提交".to_owned(),
+                    ));
+                }
+            }
+            if outcome.duplicate && canonical_existing.is_none() {
+                return Err(DownloadError::Conflict(
+                    "torrent_already_exists",
+                    "下载器中已存在该种子，无法认领".to_owned(),
+                ));
+            }
+        }
         let new_task = NewDownloadTask {
             downloader_id: downloader.id,
             user_id: actor.id,
-            info_hash: info_hash.clone(),
+            info_hash: canonical_hash,
             title,
             site_id,
             site_name,
@@ -502,15 +530,15 @@ impl DownloadService {
         };
         let record = self
             .tasks
-            .upsert(&new_task)
+            .upsert_owned(&new_task, actor.is_superuser)
             .await
-            .map_err(DownloadError::Storage)?;
-        if !actor.is_superuser && record.user_id != actor.id {
-            return Err(DownloadError::Conflict(
-                "download_task_exists",
-                "该下载任务已被其他用户提交".to_owned(),
-            ));
-        }
+            .map_err(|error| match error {
+                StorageError::Conflict(_) => DownloadError::Conflict(
+                    "download_task_exists",
+                    "该下载任务已被其他用户提交".to_owned(),
+                ),
+                other => DownloadError::Storage(other),
+            })?;
         let _ = self.events.publish(Event::download_added(
             record.downloader_id,
             record.info_hash.clone(),
@@ -601,7 +629,16 @@ impl DownloadService {
             })?
             .to_owned();
         let site = if let Some(site_id) = requested_site_id {
-            self.load_site(actor, Some(site_id)).await?
+            let site = self.load_site(actor, Some(site_id)).await?;
+            if let Some(site) = site.as_ref() {
+                if !site.domain.eq_ignore_ascii_case(item.domain.trim()) {
+                    return Err(DownloadError::InvalidInput {
+                        field: "site_id",
+                        message: "site_id 与缓存项所属站点不匹配".to_owned(),
+                    });
+                }
+            }
+            site
         } else {
             let site = self
                 .sites
@@ -1022,10 +1059,14 @@ impl DownloadService {
             .pause(&info_hash)
             .await
             .map_err(|error| map_control_error(&error, "暂停"))?;
-        self.tasks
+        let updated = self
+            .tasks
             .update_status(downloader_id, &info_hash, DownloadStatus::Paused)
             .await
             .map_err(DownloadError::Storage)?;
+        if updated.is_none() {
+            return Err(DownloadError::NotFound("下载任务不存在".to_owned()));
+        }
         let _ = self.events.publish(Event::download_updated(
             downloader_id,
             info_hash,
@@ -1052,10 +1093,14 @@ impl DownloadService {
             .resume(&info_hash)
             .await
             .map_err(|error| map_control_error(&error, "恢复"))?;
-        self.tasks
+        let updated = self
+            .tasks
             .update_status(downloader_id, &info_hash, DownloadStatus::Queued)
             .await
             .map_err(DownloadError::Storage)?;
+        if updated.is_none() {
+            return Err(DownloadError::NotFound("下载任务不存在".to_owned()));
+        }
         let _ = self.events.publish(Event::download_updated(
             downloader_id,
             info_hash,

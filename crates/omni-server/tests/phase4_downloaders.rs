@@ -336,6 +336,7 @@ struct TrInner {
     next_id: i64,
     torrents: Vec<Value>,
     last_delete_local: Option<bool>,
+    canonical_v2_hash: Option<String>,
 }
 
 impl TrMock {
@@ -346,6 +347,7 @@ impl TrMock {
                 next_id: 0,
                 torrents: Vec::new(),
                 last_delete_local: None,
+                canonical_v2_hash: None,
             })),
         }
     }
@@ -400,7 +402,7 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
     match method {
         "session-get" => success(json!({"version": "4.0.6"})),
         "torrent-add" => {
-            let (hash, name) =
+            let (mut hash, name) =
                 if let Some(metainfo) = arguments.get("metainfo").and_then(Value::as_str) {
                     let bytes = STANDARD.decode(metainfo).expect("metainfo base64");
                     let meta = parse_torrent(&bytes).expect("metainfo torrent");
@@ -415,6 +417,11 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
                         "Magnet Title".to_owned(),
                     )
                 };
+            if hash.len() == 64 {
+                if let Some(canonical) = inner.canonical_v2_hash.clone() {
+                    hash = canonical;
+                }
+            }
             if let Some(existing) = inner
                 .torrents
                 .iter()
@@ -1027,6 +1034,26 @@ async fn downloader_management_crud_redaction_validation_and_roles() {
             response.status
         );
     }
+    let control_url = app
+        .request(
+            Method::POST,
+            "/api/v1/downloaders",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "control-url",
+                "kind": "qbittorrent",
+                "base_url": "http://example.com/\nfoo"
+            })),
+        )
+        .await;
+    assert_eq!(
+        control_url.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        control_url.text()
+    );
+    assert_eq!(control_url.json()["code"], "validation_error");
+
     let duplicate = create_downloader(
         &app,
         &admin.access_token,
@@ -1273,6 +1300,66 @@ async fn p0_end_to_end_search_scrape_torrent_push_track_and_control() {
     let expected_hash = parse_torrent(&torrent_bytes(&title))
         .expect("parse torrent")
         .info_hash;
+
+    // torrent_cache 必须与指定 site_id 的域名一致，否则 422 且不产生任务。
+    let other_site_id = create_site(
+        &app,
+        &admin.access_token,
+        "OtherPT",
+        pt_addr,
+        Some("session=pt-secret"),
+        true,
+    )
+    .await;
+    let cache = app
+        .request(
+            Method::GET,
+            "/api/v1/torrents/cache?page=1&page_size=10",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(cache.status, StatusCode::OK, "{}", cache.text());
+    let cache_body = cache.json();
+    let cache_hash = cache_body["items"]
+        .as_array()
+        .expect("cache items")
+        .iter()
+        .find(|item| {
+            item["domain"]
+                .as_str()
+                .is_some_and(|domain| domain.eq_ignore_ascii_case("MockPT.example"))
+        })
+        .and_then(|item| item["hash"].as_str())
+        .expect("MockPT cache hash")
+        .to_owned();
+    let mismatch = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({
+                "torrent_cache": cache_hash,
+                "site_id": other_site_id
+            })),
+        )
+        .await;
+    assert_eq!(
+        mismatch.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        mismatch.text()
+    );
+    assert_eq!(mismatch.json()["code"], "validation_error");
+    let before_submit = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(before_submit.json()["total"], 0);
 
     // 下：带加密站点 Cookie 拉取 .torrent，算 infohash，推送 qBittorrent，写任务表。
     let created = app
@@ -1832,10 +1919,23 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
         )
         .await
         .json();
-    assert_eq!(alice_live["total"], 1);
-    assert_eq!(alice_live["items"][0]["user_id"], alice_id);
+    assert_eq!(
+        alice_live["total"], 0,
+        "superuser duplicate submission explicitly takes over ownership"
+    );
+    let admin_live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(admin_live["total"], 1);
+    assert_eq!(admin_live["items"][0]["user_id"], admin.user["id"]);
 
-    // 超管可操作他人任务。
+    // 超管接管后可操作该任务。
     let admin_pause = app
         .request(
             Method::POST,
@@ -1856,7 +1956,7 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
         .request(
             Method::GET,
             "/api/v1/downloads",
-            Auth::Bearer(&alice.access_token),
+            Auth::Bearer(&admin.access_token),
             None,
         )
         .await;
@@ -1864,6 +1964,7 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
     let live = live.json();
     assert_eq!(live["total"], 1);
     assert_eq!(live["items"][0]["downloader_id"], qb_id);
+    assert_eq!(live["items"][0]["user_id"], admin.user["id"]);
     let warnings = live["warnings"].as_array().expect("warnings");
     assert!(
         warnings
@@ -1905,4 +2006,540 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
         inactive.text()
     );
     assert_eq!(internal_hits.load(Ordering::SeqCst), hits_before);
+}
+
+#[tokio::test]
+async fn regular_user_cannot_claim_or_control_remote_qb_torrent() {
+    let app = TestApp::new("p4-c1-qb").await;
+    let (admin, _) = app.bootstrap_admin("p4-c1-qb").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let hash = "1111111111111111111111111111111111111111";
+    qb.inner.lock().expect("qb lock").torrents.push(qb_torrent(
+        hash,
+        "Native.Task",
+        "/native",
+        "native-cat",
+        "native-tag",
+        "downloading",
+    ));
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let _ = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let denied = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({
+                "enclosure": magnet,
+                "title": "Claimed.Title",
+                "save_path": "/claimed",
+                "category": "claimed",
+                "tags": ["claimed"]
+            })),
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::CONFLICT, "{}", denied.text());
+    assert_eq!(denied.json()["code"], "torrent_already_exists");
+
+    let list = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(list.json()["total"], 0);
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        history.json()["total"],
+        0,
+        "denied claim must not insert a row"
+    );
+
+    let pause = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{qb_id}/{hash}/pause"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(pause.status, StatusCode::NOT_FOUND, "{}", pause.text());
+    let patch = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloads/{qb_id}/{hash}"),
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({"category": "hijack"})),
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::NOT_FOUND, "{}", patch.text());
+    let delete = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/downloads/{qb_id}/{hash}"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(delete.status, StatusCode::NOT_FOUND, "{}", delete.text());
+
+    let remote = qb.torrents();
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0]["name"], "Native.Task");
+    assert_eq!(remote[0]["save_path"], "/native");
+    assert_eq!(remote[0]["category"], "native-cat");
+    assert_eq!(remote[0]["tags"], "native-tag");
+    assert_eq!(remote[0]["state"], "downloading");
+
+    let adopted = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"enclosure": magnet, "title": "Admin.Adopted"})),
+        )
+        .await;
+    assert_eq!(adopted.status, StatusCode::CREATED, "{}", adopted.text());
+    let adopted = adopted.json();
+    assert_eq!(adopted["duplicate"], true);
+    assert_eq!(adopted["user_id"], admin.user["id"]);
+    assert_eq!(adopted["info_hash"], hash);
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["user_id"], admin.user["id"]);
+    let remote = qb.torrents();
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0]["name"], "Native.Task");
+    assert_eq!(remote[0]["category"], "native-cat");
+}
+
+#[tokio::test]
+async fn regular_user_cannot_claim_remote_transmission_torrent_or_change_limits() {
+    let app = TestApp::new("p4-c1-tr").await;
+    let (admin, _) = app.bootstrap_admin("p4-c1-tr").await;
+    let tr = TrMock::new();
+    let hash = "3333333333333333333333333333333333333333";
+    tr.inner.lock().expect("tr lock").torrents.push(json!({
+        "id": 99,
+        "hashString": hash,
+        "name": "Native.Task",
+        "status": 4,
+        "percentDone": 0.25,
+        "rateDownload": 1000,
+        "rateUpload": 200,
+        "eta": 60,
+        "totalSize": 2048,
+        "downloadDir": "/native",
+        "labels": ["native-tag"],
+        "uploadRatio": 0.5,
+        "error": 0,
+        "errorString": "",
+        "addedDate": 1_700_000_000,
+        "doneDate": 0,
+        "downloadLimit": 2048,
+        "uploadLimit": 1024,
+        "downloadLimited": true,
+        "uploadLimited": true,
+        "peersSendingToUs": 2,
+        "peersGettingFromUs": 1,
+        "isFinished": false
+    }));
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let tr_id = created.json()["id"].as_i64().expect("tr id");
+    let _ = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let denied = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({
+                "enclosure": magnet,
+                "title": "Claimed.Title",
+                "download_limit": 1_048_576,
+                "upload_limit": 1024
+            })),
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::CONFLICT, "{}", denied.text());
+    assert_eq!(denied.json()["code"], "torrent_already_exists");
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(history.json()["total"], 0);
+
+    let pause = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{tr_id}/{hash}/pause"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(pause.status, StatusCode::NOT_FOUND);
+    let patch = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloads/{tr_id}/{hash}"),
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({"download_limit": 1024})),
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::NOT_FOUND);
+    let delete = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/downloads/{tr_id}/{hash}"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(delete.status, StatusCode::NOT_FOUND);
+
+    let remote = tr.torrents();
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0]["downloadLimit"], 2048);
+    assert_eq!(remote[0]["uploadLimit"], 1024);
+    assert_eq!(remote[0]["downloadLimited"], true);
+    assert_eq!(remote[0]["uploadLimited"], true);
+    assert_eq!(remote[0]["labels"], json!(["native-tag"]));
+    assert_eq!(remote[0]["downloadDir"], "/native");
+    assert_eq!(remote[0]["name"], "Native.Task");
+
+    let adopted = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": magnet,
+                "title": "Admin.Adopted",
+                "download_limit": 999_999,
+                "upload_limit": 2048
+            })),
+        )
+        .await;
+    assert_eq!(adopted.status, StatusCode::CREATED, "{}", adopted.text());
+    let adopted = adopted.json();
+    assert_eq!(adopted["duplicate"], true);
+    assert_eq!(adopted["user_id"], admin.user["id"]);
+    assert_eq!(adopted["info_hash"], hash);
+    let remote = tr.torrents();
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0]["downloadLimit"], 2048);
+    assert_eq!(remote[0]["uploadLimit"], 1024);
+    assert_eq!(remote[0]["downloadLimited"], true);
+    assert_eq!(remote[0]["uploadLimited"], true);
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["user_id"], admin.user["id"]);
+}
+
+#[tokio::test]
+async fn concurrent_same_hash_submissions_keep_only_winners_metadata() {
+    let app = TestApp::new("p4-c2-race").await;
+    let (admin, _) = app.bootstrap_admin("p4-c2-race").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let bob_id = create_user(&app, &admin.access_token, "bob", BOB_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let bob = app.login("bob", BOB_PASSWORD).await;
+    let hash = "4444444444444444444444444444444444444444";
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let alice_body = json!({
+        "enclosure": magnet,
+        "title": "Alice.Title",
+        "save_path": "/alice",
+        "category": "alice",
+        "tags": ["alice"]
+    });
+    let bob_body = json!({
+        "enclosure": magnet,
+        "title": "Bob.Title",
+        "save_path": "/bob",
+        "category": "bob",
+        "tags": ["bob"]
+    });
+    let (alice_res, bob_res) = tokio::join!(
+        app.request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&alice_body),
+        ),
+        app.request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&bob.access_token),
+            Some(&bob_body),
+        )
+    );
+    let alice_created = alice_res.status == StatusCode::CREATED;
+    let bob_created = bob_res.status == StatusCode::CREATED;
+    assert!(
+        alice_created ^ bob_created,
+        "alice={} {}; bob={} {}",
+        alice_res.status,
+        alice_res.text(),
+        bob_res.status,
+        bob_res.text()
+    );
+    let loser = if alice_created { &bob_res } else { &alice_res };
+    assert_eq!(loser.status, StatusCode::CONFLICT, "{}", loser.text());
+    assert!(matches!(
+        loser.json()["code"].as_str(),
+        Some("download_task_exists" | "torrent_already_exists")
+    ));
+
+    let (winner_user_id, expected_title, expected_save, expected_cat, expected_tag) =
+        if alice_created {
+            (alice_id, "Alice.Title", "/alice", "alice", "alice")
+        } else {
+            (bob_id, "Bob.Title", "/bob", "bob", "bob")
+        };
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    let row = &history["items"][0];
+    assert_eq!(row["info_hash"], hash);
+    assert_eq!(row["user_id"], winner_user_id);
+    assert_eq!(row["title"], expected_title);
+    assert_eq!(row["save_path"], expected_save);
+    assert_eq!(row["category"], expected_cat);
+    assert_eq!(row["tags"], json!([expected_tag]));
+    assert_eq!(row["status"], "queued");
+
+    let live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(live["total"], 1);
+    let item = &live["items"][0];
+    assert_eq!(item["info_hash"], hash);
+    assert_eq!(item["user_id"], winner_user_id);
+    assert_eq!(item["title"], expected_title);
+    assert_eq!(item["save_path"], expected_save);
+    assert_eq!(item["category"], expected_cat);
+    assert_eq!(item["tags"], json!([expected_tag]));
+    assert_eq!(item["status"], "downloading");
+    assert!(item["task_id"].is_i64());
+    let remote = qb.torrents();
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote[0]["save_path"], expected_save);
+    assert_eq!(remote[0]["category"], expected_cat);
+    assert_eq!(remote[0]["tags"], expected_tag);
+}
+
+#[tokio::test]
+async fn engine_adopts_canonical_v2_hash_from_downloader() {
+    let app = TestApp::new("p4-canonical").await;
+    let (admin, _) = app.bootstrap_admin("p4-canonical").await;
+    let tr = TrMock::new();
+    let canonical = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    tr.inner.lock().expect("tr lock").canonical_v2_hash = Some(canonical.to_owned());
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let tr_id = created.json()["id"].as_i64().expect("tr id");
+    let alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let v2 = "ab".repeat(32);
+    let magnet = format!("magnet:?xt=urn:btmh:{v2}&dn=V2.Release");
+    let response = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({"enclosure": magnet, "title": "V2.Release"})),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    let response = response.json();
+    assert_eq!(response["info_hash"], canonical);
+    assert_eq!(response["user_id"], alice_id);
+
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["info_hash"], canonical);
+
+    let live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(live["total"], 1);
+    assert_eq!(live["items"][0]["info_hash"], canonical);
+    assert_eq!(live["items"][0]["status"], "downloading");
+    assert_eq!(live["items"][0]["title"], "V2.Release");
+
+    let pause = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{tr_id}/{canonical}/pause"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(pause.status, StatusCode::NO_CONTENT, "{}", pause.text());
+    let live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(live["items"][0]["status"], "paused");
+
+    let _ = create_user(&app, &admin.access_token, "bob", BOB_PASSWORD).await;
+    let bob = app.login("bob", BOB_PASSWORD).await;
+    let denied = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&bob.access_token),
+            Some(&json!({"enclosure": magnet})),
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::CONFLICT, "{}", denied.text());
+    assert_eq!(denied.json()["code"], "download_task_exists");
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["user_id"], alice_id);
+
+    let delete = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/downloads/{tr_id}/{canonical}?delete_files=true"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(delete.status, StatusCode::NO_CONTENT, "{}", delete.text());
+    assert!(tr.torrents().is_empty());
+    assert_eq!(tr.last_delete_local(), Some(true));
+    let live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(live["total"], 0);
 }

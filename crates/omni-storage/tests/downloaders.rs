@@ -1041,9 +1041,23 @@ async fn download_task_upsert_is_idempotent_and_keeps_first_owner_and_created_at
     second.tags = vec!["flac".to_owned()];
     second.size_bytes = 4096;
     second.status = DownloadStatus::Seeding;
-    let updated = tasks.upsert(&second).await.expect("second upsert");
+    let conflict = tasks
+        .upsert(&second)
+        .await
+        .expect_err("foreign upsert must conflict");
+    assert!(matches!(conflict, StorageError::Conflict(_)));
+    let unchanged = tasks
+        .get_by_key(downloader.id, &hash)
+        .await
+        .expect("read task")
+        .expect("task exists");
+    assert_eq!(unchanged.title, "First.Title");
+    assert_eq!(unchanged.user_id, alice);
+    assert_eq!(unchanged.updated_at, 111, "conflict must be zero-write");
+    second.user_id = alice;
+    let updated = tasks.upsert(&second).await.expect("same-owner upsert");
     assert_eq!(updated.id, created.id, "same key must reuse the row");
-    assert_eq!(updated.user_id, alice, "first owner must win");
+    assert_eq!(updated.user_id, alice, "owner must be preserved");
     assert_eq!(updated.created_at, 111, "created_at must be preserved");
     assert!(updated.updated_at > 111);
     assert_eq!(updated.title, "Second.Title");
@@ -1079,6 +1093,21 @@ async fn download_task_upsert_is_idempotent_and_keeps_first_owner_and_created_at
         .await
         .expect("task count");
     assert_eq!(count, 2);
+
+    let mut takeover = new_task(downloader.id, bob, &hash);
+    takeover.title = "Takeover.Title".to_owned();
+    let taken = tasks
+        .upsert_owned(&takeover, true)
+        .await
+        .expect("explicit takeover");
+    assert_eq!(taken.user_id, bob);
+    assert_eq!(taken.title, "Takeover.Title");
+    assert_eq!(taken.created_at, 111, "takeover preserves created_at");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM download_tasks")
+        .fetch_one(database.pool())
+        .await
+        .expect("task count");
+    assert_eq!(count, 2, "takeover must not insert a duplicate row");
 
     let invalid_hashes = vec![
         "abc".to_owned(),
@@ -1120,6 +1149,73 @@ async fn download_task_upsert_is_idempotent_and_keeps_first_owner_and_created_at
         Err(StorageError::InvalidData(_))
     ));
     database.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_foreign_upsert_keeps_only_winner_and_never_overwrites_metadata() {
+    let (database, _dir, _db_path) = test_database("task-upsert-race").await;
+    let alice = insert_user(&database, "alice").await;
+    let bob = insert_user(&database, "bob").await;
+    let downloaders = DownloaderRepo::new(database.pool().clone(), test_vault(0x63));
+    let downloader = downloaders
+        .create(&new_downloader("Race"))
+        .await
+        .expect("downloader");
+    let tasks = DownloadTaskRepo::new(database.pool().clone());
+    let hash = info_hash('b');
+    let mut alice_task = new_task(downloader.id, alice, &hash);
+    alice_task.title = "Alice.Title".to_owned();
+    alice_task.save_path = Some("/alice".to_owned());
+    alice_task.category = Some("alice".to_owned());
+    alice_task.tags = vec!["alice".to_owned()];
+    alice_task.status = DownloadStatus::Downloading;
+    let mut bob_task = new_task(downloader.id, bob, &hash);
+    bob_task.title = "Bob.Title".to_owned();
+    bob_task.save_path = Some("/bob".to_owned());
+    bob_task.category = Some("bob".to_owned());
+    bob_task.tags = vec!["bob".to_owned()];
+    bob_task.status = DownloadStatus::Seeding;
+
+    let (alice_result, bob_result) =
+        tokio::join!(tasks.upsert(&alice_task), tasks.upsert(&bob_task));
+    let alice_won = match (alice_result, bob_result) {
+        (Ok(record), Err(StorageError::Conflict(_))) => {
+            assert_eq!(record.user_id, alice);
+            true
+        }
+        (Err(StorageError::Conflict(_)), Ok(record)) => {
+            assert_eq!(record.user_id, bob);
+            false
+        }
+        (alice_result, bob_result) => panic!(
+            "expected exactly one winner and one conflict: alice={alice_result:?} bob={bob_result:?}"
+        ),
+    };
+    let stored = tasks
+        .get_by_key(downloader.id, &hash)
+        .await
+        .expect("read task")
+        .expect("task exists");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM download_tasks")
+        .fetch_one(database.pool())
+        .await
+        .expect("task count");
+    assert_eq!(count, 1);
+    if alice_won {
+        assert_eq!(stored.user_id, alice);
+        assert_eq!(stored.title, "Alice.Title");
+        assert_eq!(stored.save_path.as_deref(), Some("/alice"));
+        assert_eq!(stored.category.as_deref(), Some("alice"));
+        assert_eq!(stored.tags, ["alice"]);
+        assert_eq!(stored.status, DownloadStatus::Downloading);
+    } else {
+        assert_eq!(stored.user_id, bob);
+        assert_eq!(stored.title, "Bob.Title");
+        assert_eq!(stored.save_path.as_deref(), Some("/bob"));
+        assert_eq!(stored.category.as_deref(), Some("bob"));
+        assert_eq!(stored.tags, ["bob"]);
+        assert_eq!(stored.status, DownloadStatus::Seeding);
+    }
 }
 
 #[tokio::test]

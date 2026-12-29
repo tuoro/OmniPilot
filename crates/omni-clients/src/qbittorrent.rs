@@ -99,7 +99,7 @@ impl QBittorrentClient {
         endpoint_url(&self.base_url, path)
     }
 
-    async fn login(&self) -> Result<(), ClientError> {
+    async fn login_locked(&self) -> Result<(), ClientError> {
         let url = self.endpoint("/api/v2/auth/login")?;
         let form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("username", &self.username)
@@ -166,6 +166,28 @@ impl QBittorrentClient {
         Ok(())
     }
 
+    async fn ensure_login(&self, failed_cookie: Option<&str>) -> Result<(), ClientError> {
+        let state = self.controls.state(self.downloader_id);
+        let _guard = state.lock_qb_login().await;
+        let current = state.qb_cookie();
+        match failed_cookie {
+            Some(failed) => {
+                if current.as_deref().is_some_and(|cookie| cookie != failed) {
+                    return Ok(());
+                }
+                state.clear_qb_cookie();
+                self.login_locked().await
+            }
+            None => {
+                if current.is_some() {
+                    Ok(())
+                } else {
+                    self.login_locked().await
+                }
+            }
+        }
+    }
+
     async fn send(
         &self,
         method: HttpMethod,
@@ -183,7 +205,7 @@ impl QBittorrentClient {
                 .qb_cookie()
                 .is_none()
             {
-                self.login().await?;
+                self.ensure_login(None).await?;
             }
             let cookie = self
                 .controls
@@ -233,8 +255,7 @@ impl QBittorrentClient {
                 .map_err(|error| error.redact_secrets(&secrets))?;
             if matches!(response.status, 401 | 403) && relogin_attempts == 0 {
                 relogin_attempts = relogin_attempts.saturating_add(1);
-                self.controls.state(self.downloader_id).clear_qb_cookie();
-                self.login().await?;
+                self.ensure_login(Some(&cookie)).await?;
                 continue;
             }
             return Ok(response);

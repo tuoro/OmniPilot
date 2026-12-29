@@ -67,6 +67,7 @@ pub struct DownloaderControlState {
     /// 单下载器并发信号量（容量 4）。
     pub semaphore: Arc<Semaphore>,
     sessions: Mutex<DownloaderSessions>,
+    login_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for DownloaderControlState {
@@ -102,6 +103,7 @@ impl DownloaderControlState {
             breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
             semaphore: Arc::new(Semaphore::new(DOWNLOADER_PER_CONCURRENCY)),
             sessions: Mutex::new(DownloaderSessions::default()),
+            login_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -133,6 +135,11 @@ impl DownloaderControlState {
     /// 清除 qBittorrent Cookie（403/401 或配置变更时）。
     pub fn clear_qb_cookie(&self) {
         self.lock_sessions().qb_cookie = None;
+    }
+
+    /// 获取 qBittorrent 登录互斥锁（按 `downloader_id` 隔离，异步 single-flight）。
+    pub async fn lock_qb_login(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.login_lock).lock_owned().await
     }
 
     /// 读取有效的 Transmission `X-Transmission-Session-Id`。

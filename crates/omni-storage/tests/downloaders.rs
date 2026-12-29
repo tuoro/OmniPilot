@@ -1650,6 +1650,131 @@ async fn download_task_update_status_fields_and_delete_round_trip() {
 }
 
 #[tokio::test]
+async fn download_task_migrate_info_hash_is_atomic_and_preserves_identity() {
+    let (database, _dir, _db_path) = test_database("task-migrate").await;
+    let alice = insert_user(&database, "alice").await;
+    let bob = insert_user(&database, "bob").await;
+    let downloaders = DownloaderRepo::new(database.pool().clone(), test_vault(0x65));
+    let downloader = downloaders
+        .create(&new_downloader("Primary"))
+        .await
+        .expect("downloader");
+    let tasks = DownloadTaskRepo::new(database.pool().clone());
+    let old_hash = info_hash('a');
+    let new_hash = info_hash('b');
+    let created = tasks
+        .upsert(&new_task(downloader.id, alice, &old_hash))
+        .await
+        .expect("task");
+    sqlx::query("UPDATE download_tasks SET created_at = 123, updated_at = 123 WHERE id = ?")
+        .bind(created.id)
+        .execute(database.pool())
+        .await
+        .expect("pin timestamps");
+
+    assert!(
+        tasks
+            .migrate_info_hash(downloader.id, &old_hash, &new_hash, bob, created.id)
+            .await
+            .expect("wrong owner lookup")
+            .is_none(),
+        "wrong owner must not migrate"
+    );
+    assert!(
+        tasks
+            .migrate_info_hash(downloader.id, &old_hash, &new_hash, alice, created.id + 1)
+            .await
+            .expect("wrong task lookup")
+            .is_none(),
+        "wrong task id must not migrate"
+    );
+    let unchanged = tasks
+        .get_by_key(downloader.id, &old_hash)
+        .await
+        .expect("read old")
+        .expect("old row remains");
+    assert_eq!(unchanged.info_hash, old_hash);
+    assert_eq!(unchanged.updated_at, 123);
+
+    let migrated = tasks
+        .migrate_info_hash(downloader.id, &old_hash, &new_hash, alice, created.id)
+        .await
+        .expect("migrate")
+        .expect("migrated row");
+    assert_eq!(migrated.id, created.id);
+    assert_eq!(migrated.user_id, alice);
+    assert_eq!(migrated.info_hash, new_hash);
+    assert_eq!(migrated.created_at, 123, "created_at must be preserved");
+    assert!(migrated.updated_at > 123);
+    assert!(
+        tasks
+            .get_by_key(downloader.id, &old_hash)
+            .await
+            .expect("read old key")
+            .is_none()
+    );
+    assert_eq!(
+        tasks
+            .get_by_key(downloader.id, &new_hash)
+            .await
+            .expect("read new key")
+            .expect("new row")
+            .id,
+        created.id
+    );
+
+    let other_old = info_hash('c');
+    let other = tasks
+        .upsert(&new_task(downloader.id, bob, &other_old))
+        .await
+        .expect("other owner task");
+    let conflict = tasks
+        .migrate_info_hash(downloader.id, &new_hash, &other_old, alice, created.id)
+        .await
+        .expect_err("occupied target must conflict");
+    assert!(matches!(conflict, StorageError::Conflict(_)));
+    assert_eq!(
+        tasks
+            .get_by_key(downloader.id, &new_hash)
+            .await
+            .expect("read source")
+            .expect("source remains")
+            .id,
+        created.id
+    );
+    assert_eq!(
+        tasks
+            .get_by_key(downloader.id, &other_old)
+            .await
+            .expect("read target")
+            .expect("target remains")
+            .id,
+        other.id
+    );
+
+    let same_user_old = info_hash('d');
+    let second = tasks
+        .upsert(&new_task(downloader.id, alice, &same_user_old))
+        .await
+        .expect("second own task");
+    let conflict = tasks
+        .migrate_info_hash(downloader.id, &new_hash, &same_user_old, alice, created.id)
+        .await
+        .expect_err("same-owner occupied target must conflict");
+    assert!(matches!(conflict, StorageError::Conflict(_)));
+    assert_eq!(
+        tasks
+            .get_by_key(downloader.id, &same_user_old)
+            .await
+            .expect("read second")
+            .expect("second remains")
+            .id,
+        second.id
+    );
+    database.close().await;
+}
+
+#[tokio::test]
 async fn download_task_cascades_with_downloader_and_user_and_nulls_site() {
     let (database, _dir, _db_path) = test_database("task-cascade").await;
     let alice = insert_user(&database, "alice").await;

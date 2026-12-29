@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use omni_storage::{DownloadStatus, DownloaderKind, DownloaderRecord};
 use serde::Deserialize;
+use serde::Deserializer as _;
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use url::Url;
 
 use crate::bencode::{parse_magnet_infohashes, parse_torrent};
@@ -386,7 +388,7 @@ impl QBittorrentClient {
         let accepted = is_success(&response) && !trimmed.eq_ignore_ascii_case("Fails.");
         if accepted {
             if !expected_hashes.is_empty() {
-                if let Ok(Some(added)) = self.find_torrent_unfiltered(&expected_hashes).await {
+                if let Some(added) = self.find_torrent_unfiltered(&expected_hashes).await? {
                     return Ok(DownloaderAddOutcome {
                         info_hash: Some(added.info_hash),
                         duplicate: false,
@@ -408,18 +410,13 @@ impl QBittorrentClient {
                 "qBittorrent add",
             ));
         }
-        if !expected_hashes.is_empty() {
-            if let Ok(torrents) = self.list_torrents().await {
-                if let Some(existing) = torrents
-                    .iter()
-                    .find(|item| torrent_matches_hashes(item, &expected_hashes))
-                {
-                    return Ok(DownloaderAddOutcome {
-                        info_hash: Some(existing.info_hash.clone()),
-                        duplicate: true,
-                        name: Some(existing.name.clone()),
-                    });
-                }
+        if is_success(&response) && !expected_hashes.is_empty() {
+            if let Some(existing) = self.find_torrent_unfiltered(&expected_hashes).await? {
+                return Ok(DownloaderAddOutcome {
+                    info_hash: Some(existing.info_hash),
+                    duplicate: true,
+                    name: Some(existing.name),
+                });
             }
         }
         if is_success(&response) {
@@ -443,7 +440,7 @@ impl QBittorrentClient {
     async fn find_torrent_by_hashes(
         &self,
         info_hashes: &[String],
-    ) -> Result<Option<DownloaderTorrent>, ClientError> {
+    ) -> Result<Option<QbTorrentIdentity>, ClientError> {
         let mut normalized: Vec<String> = Vec::new();
         for raw in info_hashes {
             let Some(hash) = normalize_hash(raw) else {
@@ -496,26 +493,81 @@ impl QBittorrentClient {
     async fn find_torrent_unfiltered(
         &self,
         hashes: &[String],
-    ) -> Result<Option<DownloaderTorrent>, ClientError> {
-        let torrents = self.list_torrents().await?;
-        Ok(torrents
-            .into_iter()
-            .find(|item| torrent_matches_hashes(item, hashes)))
+    ) -> Result<Option<QbTorrentIdentity>, ClientError> {
+        self.scan_torrents_at("/api/v2/torrents/info", hashes).await
     }
 
     async fn query_torrents_by_hashes(
         &self,
         hashes: &[String],
-    ) -> Result<Option<DownloaderTorrent>, ClientError> {
+    ) -> Result<Option<QbTorrentIdentity>, ClientError> {
         let joined = hashes.join("|");
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("hashes", &joined)
             .finish();
         let path = format!("/api/v2/torrents/info?{query}");
-        let torrents = self.list_torrents_at(&path).await?;
-        Ok(torrents
-            .into_iter()
-            .find(|item| torrent_matches_hashes(item, hashes)))
+        self.scan_torrents_at(&path, hashes).await
+    }
+
+    /// 解析远端当前 TorrentID。
+    ///
+    /// qBittorrent 5.x 对 hybrid 种子在 metadata 到达后可能把 TorrentID 从 v1 迁移为
+    /// 截断 40 位 v2；先按传入 hash 过滤查询，未命中且为 40 位时再用流式全量扫描定位。
+    pub async fn resolve_torrent_id(&self, info_hash: &str) -> Result<String, ClientError> {
+        let Some(hash) = normalize_hash(info_hash) else {
+            return Err(ClientError::Config(
+                "invalid info hash for qBittorrent lookup".to_owned(),
+            ));
+        };
+        match self
+            .find_torrent_by_hashes(std::slice::from_ref(&hash))
+            .await?
+        {
+            Some(existing) => Ok(existing.info_hash),
+            None => Ok(hash),
+        }
+    }
+
+    /// 流式扫描完整列表响应，逐元素仅保留匹配所需的 4 个轻量字段；
+    /// 命中后仅保留唯一匹配项，其余元素以 `IgnoredAny` 跳过，内存 O(1) 于种子数量。
+    async fn scan_torrents_at(
+        &self,
+        path: &str,
+        hashes: &[String],
+    ) -> Result<Option<QbTorrentIdentity>, ClientError> {
+        let response = self.send(HttpMethod::Get, path, None, None, &[]).await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        if !is_success(&response) {
+            return Err(status_error(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent list",
+            ));
+        }
+        let mut deserializer = serde_json::Deserializer::from_slice(&response.body);
+        let matched = deserializer
+            .deserialize_seq(QbTorrentScan { hashes })
+            .map_err(|error| {
+                ClientError::InvalidResponse(format!("qBittorrent returned invalid json: {error}"))
+            })?;
+        deserializer.end().map_err(|error| {
+            ClientError::InvalidResponse(format!("qBittorrent returned invalid json: {error}"))
+        })?;
+        let Some(probe) = matched else {
+            return Ok(None);
+        };
+        let Some(info_hash) = normalize_hash(&probe.hash)
+            .or_else(|| normalize_hash(&probe.infohash_v1))
+            .or_else(|| normalize_hash(&probe.infohash_v2))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(QbTorrentIdentity {
+            info_hash,
+            name: sanitize_output(&probe.name, &secrets, 512),
+        }))
     }
 
     /// `GET /api/v2/torrents/info`：归一化列表。
@@ -860,15 +912,56 @@ fn hashes_match(left: &str, right: &str) -> bool {
         || (right.len() == 64 && left.len() == 40 && right.starts_with(&left))
 }
 
-fn torrent_matches_hashes(item: &DownloaderTorrent, hashes: &[String]) -> bool {
+struct QbTorrentIdentity {
+    info_hash: String,
+    name: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct QbTorrentProbe {
+    hash: String,
+    infohash_v1: String,
+    infohash_v2: String,
+    name: String,
+}
+
+struct QbTorrentScan<'a> {
+    hashes: &'a [String],
+}
+
+impl<'de> Visitor<'de> for QbTorrentScan<'_> {
+    type Value = Option<QbTorrentProbe>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON array of qBittorrent torrent objects")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut matched = None;
+        while let Some(probe) = seq.next_element::<QbTorrentProbe>()? {
+            if matched.is_none() && probe_matches_hashes(&probe, self.hashes) {
+                matched = Some(probe);
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                break;
+            }
+        }
+        Ok(matched)
+    }
+}
+
+fn probe_matches_hashes(probe: &QbTorrentProbe, hashes: &[String]) -> bool {
     [
-        Some(item.info_hash.as_str()),
-        item.info_hash_v1.as_deref(),
-        item.info_hash_v2.as_deref(),
+        probe.hash.as_str(),
+        probe.infohash_v1.as_str(),
+        probe.infohash_v2.as_str(),
     ]
     .into_iter()
-    .flatten()
-    .any(|existing| hashes.iter().any(|hash| hashes_match(hash, existing)))
+    .filter_map(normalize_hash)
+    .any(|existing| hashes.iter().any(|hash| hashes_match(hash, &existing)))
 }
 
 #[derive(Debug, Deserialize, Default)]

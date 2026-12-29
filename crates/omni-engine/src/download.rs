@@ -506,10 +506,46 @@ impl DownloadService {
         let canonical_existing = if canonical_hash == info_hash {
             existing
         } else {
-            self.tasks
+            let by_canonical = self
+                .tasks
                 .get_by_key(downloader.id, &canonical_hash)
                 .await
-                .map_err(DownloadError::Storage)?
+                .map_err(DownloadError::Storage)?;
+            if by_canonical.is_none() {
+                if let Some(legacy) = existing.as_ref() {
+                    if !actor.is_superuser && legacy.user_id != actor.id {
+                        return Err(DownloadError::Conflict(
+                            "download_task_exists",
+                            "该下载任务已被其他用户提交".to_owned(),
+                        ));
+                    }
+                    let migrated = self
+                        .tasks
+                        .migrate_info_hash(
+                            downloader.id,
+                            &legacy.info_hash,
+                            &canonical_hash,
+                            legacy.user_id,
+                            legacy.id,
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            StorageError::Conflict(_) => DownloadError::Conflict(
+                                "download_task_exists",
+                                "该下载任务已被其他用户提交".to_owned(),
+                            ),
+                            other => DownloadError::Storage(other),
+                        })?;
+                    let Some(migrated) = migrated else {
+                        return Err(DownloadError::NotFound("下载任务不存在".to_owned()));
+                    };
+                    Some(migrated)
+                } else {
+                    None
+                }
+            } else {
+                by_canonical
+            }
         };
         if !actor.is_superuser {
             if let Some(record) = canonical_existing.as_ref() {
@@ -914,8 +950,45 @@ impl DownloadService {
                         if merged.len() >= MAX_LIVE_ITEMS {
                             break;
                         }
-                        let key = (downloader_id, torrent.info_hash.clone());
-                        let task = task_map.get(&key);
+                        let mut task = task_map.get(&(downloader_id, torrent.info_hash.clone()));
+                        if task.is_none() {
+                            for alias in [
+                                torrent.info_hash_v1.as_deref(),
+                                torrent.info_hash_v2.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                task = task_map.get(&(downloader_id, alias.to_owned()));
+                                if task.is_none() && alias.len() == 64 {
+                                    if let Some(prefix) = alias.get(..40) {
+                                        task = task_map.get(&(downloader_id, prefix.to_owned()));
+                                    }
+                                }
+                                if task.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        if task.is_none() && torrent.info_hash.len() == 64 {
+                            if let Some(prefix) = torrent.info_hash.get(..40) {
+                                task = task_map.get(&(downloader_id, prefix.to_owned()));
+                            }
+                        }
+                        if let Some(record) = task {
+                            if record.info_hash != torrent.info_hash {
+                                let _ = self
+                                    .tasks
+                                    .migrate_info_hash(
+                                        downloader_id,
+                                        &record.info_hash,
+                                        &torrent.info_hash,
+                                        record.user_id,
+                                        record.id,
+                                    )
+                                    .await;
+                            }
+                        }
                         if !actor.is_superuser
                             && !task.is_some_and(|record| record.user_id == actor.id)
                         {
@@ -1078,6 +1151,42 @@ impl DownloadService {
             .map_err(|error| map_client_error(&error, "downloader_unavailable", "下载器"))
     }
 
+    /// 控制操作前解析远端当前 TorrentID；若与本地任务键不同则先原子迁移 DB 键。
+    async fn resolve_control_hash(
+        &self,
+        driver: &DownloaderDriver,
+        task: &DownloadTaskRecord,
+        label: &str,
+    ) -> Result<String, DownloadError> {
+        let current_hash = driver
+            .resolve_info_hash(&task.info_hash)
+            .await
+            .map_err(|error| map_control_error(&error, label))?;
+        if current_hash == task.info_hash {
+            return Ok(current_hash);
+        }
+        let migrated = self
+            .tasks
+            .migrate_info_hash(
+                task.downloader_id,
+                &task.info_hash,
+                &current_hash,
+                task.user_id,
+                task.id,
+            )
+            .await
+            .map_err(|error| match error {
+                StorageError::Conflict(_) => DownloadError::Conflict(
+                    "download_task_exists",
+                    "该下载任务已被其他用户提交".to_owned(),
+                ),
+                other => DownloadError::Storage(other),
+            })?;
+        migrated
+            .map(|record| record.info_hash)
+            .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))
+    }
+
     /// 暂停任务。
     pub async fn pause_task(
         &self,
@@ -1091,6 +1200,7 @@ impl DownloadService {
             .await?;
         let record = self.active_downloader(downloader_id).await?;
         let driver = self.driver(&record)?;
+        let info_hash = self.resolve_control_hash(&driver, &task, "暂停").await?;
         driver
             .pause(&info_hash)
             .await
@@ -1131,6 +1241,7 @@ impl DownloadService {
             .await?;
         let record = self.active_downloader(downloader_id).await?;
         let driver = self.driver(&record)?;
+        let info_hash = self.resolve_control_hash(&driver, &task, "恢复").await?;
         driver
             .resume(&info_hash)
             .await
@@ -1181,6 +1292,7 @@ impl DownloadService {
             ratio_limit: input.ratio_limit,
             seeding_time_limit: input.seeding_time_limit,
         };
+        let info_hash = self.resolve_control_hash(&driver, &task, "更新").await?;
         driver
             .update(&info_hash, &update)
             .await
@@ -1223,7 +1335,7 @@ impl DownloadService {
         raw_hash: &str,
         delete_files: bool,
     ) -> Result<(), DownloadError> {
-        let info_hash = require_hash(raw_hash)?;
+        let mut info_hash = require_hash(raw_hash)?;
         let task = self
             .load_task_for_actor(actor, downloader_id, &info_hash)
             .await?;
@@ -1234,6 +1346,7 @@ impl DownloadService {
             .map_err(DownloadError::Storage)?;
         if let Some(record) = record.as_ref().filter(|record| record.is_active) {
             let driver = self.driver(record)?;
+            info_hash = self.resolve_control_hash(&driver, &task, "删除").await?;
             match driver.delete(&info_hash, delete_files).await {
                 Ok(()) | Err(ClientError::NotFound(_)) => {}
                 Err(error) => return Err(map_control_error(&error, "删除")),

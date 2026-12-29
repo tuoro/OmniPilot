@@ -564,6 +564,71 @@ impl DownloadTaskRepo {
         Ok(updated)
     }
 
+    /// 原子迁移任务的 info_hash 键（保留 id / created_at）。
+    ///
+    /// 目标键已被其他任务占用时返回 `Conflict`；源键、所有者或任务 id
+    /// 不匹配时返回 `Ok(None)` 且不写入。
+    pub async fn migrate_info_hash(
+        &self,
+        downloader_id: i64,
+        old_hash: &str,
+        new_hash: &str,
+        user_id: i64,
+        task_id: i64,
+    ) -> Result<Option<DownloadTaskRecord>, StorageError> {
+        validate_info_hash(old_hash)?;
+        validate_info_hash(new_hash)?;
+        let now = unix_now();
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let select_sql = format!(
+            "SELECT {TASK_COLUMNS} FROM download_tasks \
+             WHERE downloader_id = ? AND info_hash = ?"
+        );
+        let target_row = sqlx::query(&select_sql)
+            .bind(downloader_id)
+            .bind(new_hash)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        if let Some(row) = target_row.as_ref() {
+            let existing = task_from_row(row)?;
+            if existing.id == task_id && existing.user_id == user_id {
+                transaction.commit().await?;
+                return Ok(Some(existing));
+            }
+            transaction.rollback().await?;
+            return Err(StorageError::Conflict(
+                "download task already exists for target info_hash".to_owned(),
+            ));
+        }
+        let result = sqlx::query(
+            "UPDATE download_tasks SET info_hash = ?, updated_at = ? \
+             WHERE id = ? AND downloader_id = ? AND info_hash = ? AND user_id = ?",
+        )
+        .bind(new_hash)
+        .bind(now)
+        .bind(task_id)
+        .bind(downloader_id)
+        .bind(old_hash)
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let updated_row = sqlx::query(&select_sql)
+            .bind(downloader_id)
+            .bind(new_hash)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match updated_row.as_ref() {
+            Some(row) => task_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
     /// 按 `(downloader_id, info_hash)` 删除任务，返回是否确实删除了记录。
     pub async fn delete_by_key(
         &self,

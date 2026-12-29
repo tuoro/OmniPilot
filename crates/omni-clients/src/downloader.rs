@@ -415,6 +415,14 @@ impl DownloaderDriver {
         }
     }
 
+    /// 解析远端当前 TorrentID；qBittorrent 在 hybrid metadata 到达后可能迁移 TorrentID。
+    pub async fn resolve_info_hash(&self, info_hash: &str) -> Result<String, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.resolve_torrent_id(info_hash).await,
+            Self::Transmission(_) => Ok(info_hash.to_owned()),
+        }
+    }
+
     /// 暂停种子。
     pub async fn pause(&self, info_hash: &str) -> Result<(), ClientError> {
         match self {

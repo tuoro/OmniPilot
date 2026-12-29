@@ -107,6 +107,7 @@ struct QbState {
     rotate_once: bool,
     always_ok_add: bool,
     truncate_v2_hash: bool,
+    fail_info_after_add: bool,
     v5: bool,
     torrents: Vec<Value>,
     last_delete_files: Option<String>,
@@ -222,6 +223,9 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                 MockResponse::text(200, "Ok.")
             }
             "/api/v2/torrents/info" => {
+                if state.fail_info_after_add && !state.torrents.is_empty() {
+                    return MockResponse::text(500, "list failure");
+                }
                 let torrents = match request.query_param("hashes") {
                     Some(raw) => {
                         let wanted: Vec<String> = raw
@@ -894,12 +898,114 @@ async fn qbittorrent_btih_only_hybrid_metadata_migration_returns_current_torrent
         .expect("post-metadata duplicate");
     assert!(second.duplicate);
     assert_eq!(second.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    assert_eq!(
+        client
+            .resolve_info_hash(&v2)
+            .await
+            .expect("resolve 64-bit v2 key"),
+        truncated_v2,
+        "64-bit v2 key must resolve to qB's truncated TorrentID"
+    );
     let add_posts = server
         .requests()
         .iter()
         .filter(|item| item.path == "/api/v2/torrents/add")
         .count();
     assert_eq!(add_posts, 1, "duplicate must not POST add again");
+}
+
+#[tokio::test]
+async fn qbittorrent_preflight_scans_full_response_beyond_display_limit() {
+    let bytes = hybrid_torrent_bytes("Hybrid.2005");
+    let meta = parse_torrent(&bytes).expect("hybrid parse");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2 hash");
+    let truncated_v2 = v2[..40].to_owned();
+    let mut torrents: Vec<Value> = (0..2_000)
+        .map(|index| {
+            let hash = format!("{:040x}", index + 1);
+            qb_torrent(&hash, "Filler", "/downloads", "", "")
+        })
+        .collect();
+    let mut target = qb_torrent(&truncated_v2, "Hybrid.Deep", "/downloads", "", "");
+    target["infohash_v1"] = json!(v1);
+    target["infohash_v2"] = json!(v2);
+    torrents.push(target);
+    torrents.extend((2_001..2_005).map(|index| {
+        let hash = format!("{:040x}", index);
+        qb_torrent(&hash, "Trailing", "/downloads", "", "")
+    }));
+    assert_eq!(torrents.len(), 2_005);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents,
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!(
+            "magnet:?xt=urn:btih:{v1}&dn=Hybrid.Deep"
+        ))),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client
+        .add_torrent(&request)
+        .await
+        .expect("full response scan");
+    assert!(outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    assert_eq!(outcome.name.as_deref(), Some("Hybrid.Deep"));
+    let add_posts = server
+        .requests()
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/add")
+        .count();
+    assert_eq!(
+        add_posts, 0,
+        "preflight must find target beyond display cap"
+    );
+}
+
+#[tokio::test]
+async fn qbittorrent_accepted_add_propagates_post_add_lookup_error() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        fail_info_after_add: true,
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        ..AddTorrentRequest::default()
+    };
+    let error = client
+        .add_torrent(&request)
+        .await
+        .expect_err("post-add lookup error must propagate");
+    assert!(
+        matches!(error, omni_clients::ClientError::Status { status: 500, .. }),
+        "unexpected error: {error:?}"
+    );
+    let add_posts = server
+        .requests()
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/add")
+        .count();
+    assert_eq!(add_posts, 1, "add happened before lookup failed");
 }
 
 #[tokio::test]

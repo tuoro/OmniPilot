@@ -86,7 +86,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p omni-meta --release --test throughput -- --nocapture
-python3 scripts/rss_benchmark.py
+cargo build --release -p omni-server && cargo run --release -p omni-server --example rss_benchmark -- --rounds 6 --warmup-rounds 2
 ```
 
 当前环境（macOS arm64，release，thin LTO）实测：
@@ -100,7 +100,7 @@ python3 scripts/rss_benchmark.py
 | 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **26.00 MB**（≤ 32 MB） |
 | 恶意轮结束 RSS | **26.05 MB** |
 
-> 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 5 里程碑](docs/milestones/phase-5.md)、[Phase 4 里程碑](docs/milestones/phase-4.md)、[PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md) 与 [P0 地基加固里程碑](docs/milestones/p0-hardening.md)。
+> 基准示例（`crates/omni-server/examples/rss_benchmark.rs`，纯 Rust，零 Python 依赖）使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。支持 `--rounds`、`--warmup-rounds`、`--steady-budget-mb`、`--peak-budget-mb`、`--growth-budget-mb` 与 `--server-bin` 参数；RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 5 里程碑](docs/milestones/phase-5.md)、[Phase 4 里程碑](docs/milestones/phase-4.md)、[PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md) 与 [P0 地基加固里程碑](docs/milestones/p0-hardening.md)。
 
 ## 文档
 

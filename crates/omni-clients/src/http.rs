@@ -40,6 +40,8 @@ pub enum ProviderKind {
     Site,
     /// 下载器（qBittorrent / Transmission RPC 共用同一并发信号量）。
     Downloader,
+    /// 媒体服务器（Emby / Jellyfin / Plex 共用同一并发信号量）。
+    MediaServer,
 }
 
 impl ProviderKind {
@@ -51,6 +53,7 @@ impl ProviderKind {
             Self::Douban => "douban",
             Self::Site => "site",
             Self::Downloader => "downloader",
+            Self::MediaServer => "media_server",
         }
     }
 
@@ -60,6 +63,7 @@ impl ProviderKind {
             Self::Douban => 1,
             Self::Site => 2,
             Self::Downloader => 3,
+            Self::MediaServer => 4,
         }
     }
 }
@@ -142,9 +146,10 @@ pub struct HttpClient {
 struct HttpClientInner {
     client: Client,
     global: Arc<Semaphore>,
-    per_source: [Arc<Semaphore>; 4],
+    per_source: [Arc<Semaphore>; 5],
     controls: Arc<SiteControlRegistry>,
     downloader_controls: Arc<crate::downloader::DownloaderControlRegistry>,
+    media_server_controls: Arc<crate::media_server::MediaServerControlRegistry>,
     max_response_bytes: usize,
 }
 
@@ -279,6 +284,39 @@ impl fmt::Debug for DownloaderHttpRequest<'_> {
     }
 }
 
+/// 媒体服务器请求。
+///
+/// `Debug` 只输出方法、服务器 ID、请求头名称与超时；URL（可能含敏感查询串）、
+/// 请求头值与 `secrets` 一律不输出。认证头必须通过 `headers` 传入，绝不放进 URL。
+pub struct MediaServerHttpRequest<'a> {
+    /// 媒体服务器主键（隔离并发与熔断）。
+    pub server_id: i64,
+    /// 请求方法。
+    pub method: HttpMethod,
+    /// 目标 URL（同源重定向由共享客户端强制）。
+    pub url: &'a Url,
+    /// 请求头（`X-Emby-Token` / `X-Plex-Token` 等会自动纳入错误脱敏）。
+    pub headers: &'a [(&'a str, &'a str)],
+    /// 本次请求的总超时预算（含单服务器/数据源/全局信号量等待）。
+    pub timeout: Duration,
+    /// 额外需要脱敏的凭据（API Key 等）。
+    pub secrets: &'a [&'a str],
+}
+
+impl fmt::Debug for MediaServerHttpRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.headers.iter().map(|(name, _)| *name).collect();
+        f.debug_struct("MediaServerHttpRequest")
+            .field("server_id", &self.server_id)
+            .field("method", &self.method)
+            .field("url", &"[REDACTED")
+            .field("header_names", &header_names)
+            .field("timeout", &self.timeout)
+            .field("secret_count", &self.secrets.len())
+            .finish()
+    }
+}
+
 /// 下载器 HTTP 响应（任意 HTTP 状态码都会返回，传输层失败才是 `Err`）。
 #[derive(Clone)]
 pub struct DownloaderHttpResponse {
@@ -368,9 +406,13 @@ impl HttpClient {
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
                 ],
                 controls: Arc::new(SiteControlRegistry::new()),
                 downloader_controls: Arc::new(crate::downloader::DownloaderControlRegistry::new()),
+                media_server_controls: Arc::new(
+                    crate::media_server::MediaServerControlRegistry::new(),
+                ),
                 max_response_bytes: MAX_RESPONSE_BYTES,
             }),
         })
@@ -478,6 +520,109 @@ impl HttpClient {
         })
     }
 
+    /// 媒体服务器控制状态注册表（按 `server_id` 隔离熔断与并发）。
+    #[must_use]
+    pub fn media_server_controls(&self) -> Arc<crate::media_server::MediaServerControlRegistry> {
+        Arc::clone(&self.inner.media_server_controls)
+    }
+
+    /// 淘汰单个媒体服务器的熔断/并发状态（配置变更或删除后调用）。
+    pub fn evict_media_server(&self, server_id: i64) {
+        self.inner.media_server_controls.evict(server_id);
+    }
+
+    /// 媒体服务器请求：单服务器并发（4）→ `ProviderKind::MediaServer` 数据源并发 →
+    /// 全局并发，独立熔断器、严格同源重定向与 4 MiB 流式响应上限。
+    ///
+    /// 2xx 返回响应体；非 2xx 返回已精确脱敏并截断的 [`ClientError::Status`]
+    /// （404 映射为 [`ClientError::NotFound`]）。所有错误都会用 `request.secrets`
+    /// 与敏感请求头的值做精确脱敏。
+    pub async fn media_server_request(
+        &self,
+        request: MediaServerHttpRequest<'_>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let state = self.inner.media_server_controls.state(request.server_id);
+        let Some(permit) = state.breaker.try_acquire() else {
+            return Err(ClientError::CircuitOpen(format!(
+                "media_server:{}",
+                request.server_id
+            )));
+        };
+        let secrets = collect_media_server_secrets(&request);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let deadline = Instant::now() + request.timeout;
+        let outcome = self
+            .media_server_request_inner(&state, &request, deadline, &secret_refs)
+            .await;
+        match &outcome {
+            Ok(_) => permit.record_success(),
+            Err(error) if error.counts_as_provider_failure() => permit.record_failure(),
+            Err(_) => {}
+        }
+        outcome.map_err(|error| error.redact_secrets(&secret_refs))
+    }
+
+    async fn media_server_request_inner(
+        &self,
+        state: &crate::media_server::MediaServerControlState,
+        request: &MediaServerHttpRequest<'_>,
+        deadline: Instant,
+        secrets: &[&str],
+    ) -> Result<Vec<u8>, ClientError> {
+        let server_permit =
+            acquire_owned_until(&state.semaphore, deadline, "media server concurrency").await?;
+        let source_permit = acquire_owned_until(
+            &self.inner.per_source[ProviderKind::MediaServer.index()],
+            deadline,
+            "media server provider concurrency",
+        )
+        .await?;
+        let global_permit =
+            acquire_owned_until(&self.inner.global, deadline, "global http concurrency").await?;
+        let _permits = SitePermits {
+            _global: global_permit,
+            _source: source_permit,
+            _site: server_permit,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "media server request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
+        let builder = match request.method {
+            HttpMethod::Get => self.inner.client.get(request.url.clone()),
+            HttpMethod::Post => self.inner.client.post(request.url.clone()),
+        };
+        let mut builder = builder.timeout(remaining);
+        for (name, value) in request.headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = builder.send().await.map_err(ClientError::from_reqwest)?;
+        let status = response.status();
+        let limit = self.inner.max_response_bytes;
+        if status.is_success() {
+            if let Some(length) = response.content_length() {
+                if length > limit as u64 {
+                    return Err(ClientError::ResponseTooLarge { limit });
+                }
+            }
+            read_limited(response, limit).await
+        } else {
+            let body = read_limited(response, limit).await.unwrap_or_default();
+            let message = truncate_for_message(&body, secrets);
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(ClientError::NotFound(format!(
+                    "media server returned 404: {message}"
+                )));
+            }
+            Err(ClientError::Status {
+                status: status.as_u16(),
+                message,
+            })
+        }
+    }
+
     /// GET 请求并返回 JSON（响应体大小受 4 MiB 上限约束）。
     pub async fn get_json(
         &self,
@@ -512,6 +657,47 @@ impl HttpClient {
             .await
     }
 
+    /// GET 请求并返回原始响应体，使用预解析并固定的地址建立连接且禁止任何重定向。
+    ///
+    /// 专用于封面下载：调用方先完成公网地址校验，再把通过校验的 `host` +
+    /// `addrs` 死锁到本次临时客户端，杜绝 DNS Rebinding 与 302 跳转内网。
+    /// 临时客户端随请求结束释放；并发许可与响应体上限仍复用共享传输层。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_bytes_pinned(
+        &self,
+        provider: ProviderKind,
+        url: &Url,
+        host: Option<&str>,
+        addrs: &[std::net::SocketAddr],
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        secrets: &[&str],
+    ) -> Result<Vec<u8>, ClientError> {
+        let permits = self.acquire(provider).await?;
+        let mut builder = Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .gzip(true)
+            .brotli(true);
+        if let Some(host) = host {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let client = builder.build().map_err(ClientError::from_reqwest)?;
+        self.send_get_bytes_with_client(
+            provider.as_str(),
+            permits,
+            &client,
+            url,
+            headers,
+            timeout,
+            secrets,
+        )
+        .await
+    }
+
     /// 仅受全局并发信号量约束的 GET（供 CookieCloud 等非数据源调用复用同一传输层）。
     pub(crate) async fn get_bytes_global(
         &self,
@@ -542,13 +728,36 @@ impl HttpClient {
     async fn send_get_bytes(
         &self,
         provider_label: &str,
-        _permits: HttpPermits,
+        permits: HttpPermits,
         url: &Url,
         headers: &[(&str, &str)],
         timeout: Duration,
         secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
-        let mut request = self.inner.client.get(url.clone()).timeout(timeout);
+        self.send_get_bytes_with_client(
+            provider_label,
+            permits,
+            &self.inner.client,
+            url,
+            headers,
+            timeout,
+            secrets,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_get_bytes_with_client(
+        &self,
+        provider_label: &str,
+        _permits: HttpPermits,
+        client: &Client,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        secrets: &[&str],
+    ) -> Result<Vec<u8>, ClientError> {
+        let mut request = client.get(url.clone()).timeout(timeout);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -822,8 +1031,29 @@ async fn acquire_owned_until(
 fn is_sensitive_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "cookie" | "authorization" | "x-api-key" | "x-auth-token" | "proxy-authorization"
+        "cookie"
+            | "authorization"
+            | "x-api-key"
+            | "x-auth-token"
+            | "proxy-authorization"
+            | "x-emby-token"
+            | "x-plex-token"
     )
+}
+
+fn collect_media_server_secrets(request: &MediaServerHttpRequest<'_>) -> Vec<String> {
+    let mut secrets: Vec<String> = request
+        .secrets
+        .iter()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| (*value).to_owned())
+        .collect();
+    for (name, value) in request.headers {
+        if is_sensitive_header(name) && !value.trim().is_empty() {
+            secrets.push((*value).to_owned());
+        }
+    }
+    secrets
 }
 
 fn collect_site_secrets(request: &SiteHttpRequest<'_>) -> Vec<String> {
@@ -873,9 +1103,15 @@ async fn read_limited(
 /// 窗口既保留该不变式（窗口远大于 256 字符），又杜绝 4 MiB 响应体在摘要路径上的
 /// 内存与 CPU 放大。
 fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
-    let window = bounded_utf8_prefix(body, MAX_REDACT_WINDOW_BYTES);
+    // 先零分配按 UTF-8 字符跳过全部前导 Unicode 空白（含 VT/NBSP/全角空格），
+    // 避免任何空白把完整凭据挤出窗口；后续只做 trim_end，绝不再裁掉开头，
+    // 否则被窗口截断的 secret 会以“前缀”形式残留。
+    let body = &body[skip_leading_unicode_whitespace(body)..];
+    let max_secret = secrets.iter().map(|secret| secret.len()).max().unwrap_or(0);
+    let window_limit = MAX_REDACT_WINDOW_BYTES.saturating_add(max_secret);
+    let window = bounded_utf8_prefix(body, window_limit);
     let text = String::from_utf8_lossy(window);
-    let trimmed = text.trim();
+    let trimmed = text.trim_end();
     let exact = redact_exact_secrets(trimmed, secrets);
     let redacted = redact_secrets_in_text(&exact);
     let mut message: String = redacted.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
@@ -883,6 +1119,40 @@ fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
         message.push('…');
     }
     message
+}
+
+/// 跳过前导 Unicode `White_Space`，返回首个非空白字节偏移。
+///
+/// 逐字符解码合法 UTF-8；遇到非空白字符或非法 UTF-8 立即停止，全程零分配。
+fn skip_leading_unicode_whitespace(body: &[u8]) -> usize {
+    let mut index = 0;
+    while index < body.len() {
+        let first = body[index];
+        let width = match first {
+            0x00..=0x7F => 1,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => break,
+        };
+        let Some(end) = index.checked_add(width) else {
+            break;
+        };
+        let Some(slice) = body.get(index..end) else {
+            break;
+        };
+        let Ok(decoded) = std::str::from_utf8(slice) else {
+            break;
+        };
+        let Some(ch) = decoded.chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        index = end;
+    }
+    index
 }
 
 /// 返回 `body` 中不超过 `limit` 字节的最长 UTF-8 合法前缀。
@@ -1004,6 +1274,50 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn truncate_for_message_skips_leading_whitespace_before_window_and_redacts() {
+        let secret = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+        let body = format!("{}{secret}", " ".repeat(MAX_REDACT_WINDOW_BYTES - 31));
+        let message = truncate_for_message(body.as_bytes(), &[secret]);
+        assert!(
+            !message.contains("A1B2C3D4E5F60718293A4B5C6D7E8F90"),
+            "secret prefix leaked: {message}"
+        );
+        assert!(
+            !message.contains("A1B2C3D4E5F60718293A4B5C6D7E8F"),
+            "secret partial leaked: {message}"
+        );
+        assert!(
+            message.contains("[REDACTED"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn truncate_for_message_skips_unicode_whitespace_variants_before_window() {
+        let secret = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+        for pad in ["\u{000B}", "\u{00A0}", "\u{3000}"] {
+            let fill = pad.repeat(MAX_REDACT_WINDOW_BYTES);
+            let body = format!("{fill}{secret}");
+            let message = truncate_for_message(body.as_bytes(), &[secret]);
+            for needle in [
+                secret,
+                "A1B2C3D4E5F60718293A4B5C6D7E8F",
+                "A1B2C3D4E5F60718293A4B5C6D7E8",
+            ] {
+                assert!(
+                    !message.contains(needle),
+                    "secret leaked for pad {pad:?}: {message}"
+                );
+            }
+            assert!(
+                message.contains("[REDACTED"),
+                "unexpected message for pad {pad:?}: {message}"
+            );
+            assert!(message.chars().count() <= 257);
+        }
+    }
+
     #[test]
     fn truncate_for_message_redacts_boundary_secrets_before_truncating() {
         let secret = "BOUNDARY-SECRET-0123456789";

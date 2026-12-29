@@ -377,6 +377,21 @@ async fn validate_all_credentials(
         require_ciphertext(&raw, &format!("downloaders.password[{id}]"))?;
         vault.decrypt_field("downloaders", "password", id, &raw)?;
     }
+
+    // Phase 5：媒体服务器 API Key 在 0007 迁移时即为新表，不存在历史明文，
+    // 因此只做严格校验：非 `enc:v1:` 值或篡改密文一律 fail-closed。
+    let media_server_rows = sqlx::query("SELECT id, api_key FROM media_servers ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+    for row in media_server_rows {
+        let id: i64 = row.try_get("id")?;
+        let raw: Option<String> = row.try_get("api_key")?;
+        let Some(raw) = raw else {
+            continue;
+        };
+        require_ciphertext(&raw, &format!("media_servers.api_key[{id}]"))?;
+        vault.decrypt_field("media_servers", "api_key", id, &raw)?;
+    }
     Ok(())
 }
 

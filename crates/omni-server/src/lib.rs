@@ -172,6 +172,70 @@ pub fn build_app(state: AppState) -> Router {
             &path("/torrents/cache/{domain}/{hash}/reidentify"),
             post(api::torrent::reidentify_torrent),
         )
+        // 媒体服务器
+        .route(
+            &path("/media-servers"),
+            get(api::media_server::list_media_servers).post(api::media_server::create_media_server),
+        )
+        .route(
+            &path("/media-servers/{id}"),
+            get(api::media_server::get_media_server)
+                .patch(api::media_server::patch_media_server)
+                .delete(api::media_server::delete_media_server),
+        )
+        .route(
+            &path("/media-servers/{id}/test"),
+            post(api::media_server::test_media_server),
+        )
+        .route(
+            &path("/media-servers/{id}/refresh"),
+            post(api::media_server::refresh_media_server),
+        )
+        // 监控目录（超管）
+        .route(
+            &path("/watchers"),
+            get(api::watcher::list_watchers).post(api::watcher::create_watcher),
+        )
+        .route(
+            &path("/watchers/{id}"),
+            get(api::watcher::get_watcher)
+                .patch(api::watcher::patch_watcher)
+                .delete(api::watcher::delete_watcher),
+        )
+        .route(
+            &path("/watchers/{id}/scan"),
+            post(api::watcher::scan_watcher),
+        )
+        // 转移记录与手动转移
+        .route(&path("/transfers"), get(api::transfer::list_transfers))
+        .route(&path("/transfers/run"), post(api::transfer::run_transfer))
+        .route(
+            &path("/transfers/{id}/rollback"),
+            post(api::transfer::rollback_transfer),
+        )
+        // 订阅管理
+        .route(
+            &path("/subscriptions"),
+            get(api::subscription::list_subscriptions).post(api::subscription::create_subscription),
+        )
+        .route(
+            &path("/subscriptions/{id}"),
+            get(api::subscription::get_subscription)
+                .patch(api::subscription::patch_subscription)
+                .delete(api::subscription::delete_subscription),
+        )
+        .route(
+            &path("/subscriptions/{id}/pause"),
+            post(api::subscription::pause_subscription),
+        )
+        .route(
+            &path("/subscriptions/{id}/resume"),
+            post(api::subscription::resume_subscription),
+        )
+        .route(
+            &path("/subscriptions/{id}/check"),
+            post(api::subscription::check_subscription),
+        )
         .fallback(error::route_not_found)
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(middleware::from_fn_with_state(
@@ -198,6 +262,8 @@ pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await;
+    state.subscription_scheduler.shutdown().await;
+    state.watcher.shutdown().await;
     state.db.close().await;
     result.map_err(ServerError::from)
 }

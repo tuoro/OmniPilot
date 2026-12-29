@@ -1,0 +1,1188 @@
+//! 订阅管理器与有界定时调度器。
+//!
+//! 单次检查流程：有界进程内重入守卫 → 活跃媒体服务器 `has_item` 判重（离线优雅
+//! 降级）→ [`SearchEngine`] 搜索 → 画质/分辨率过滤与 [`omni_engine::score_context`]
+//! 评分优选 → 以订阅所有者身份调用 [`DownloadService::submit_download`] →
+//! 更新已下载集数/检查时间/错误摘要/完结状态并发布事件。
+//!
+//! 调度器是单个 `tokio::spawn` 循环：每 60 秒拉取 `next_check_at <= now` 的前 16 条
+//! `active` 订阅，经 `Semaphore(2)` 有界并发执行检查，绝不无界 spawn。
+
+use std::collections::HashSet;
+use std::fmt::{self, Debug};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use omni_clients::{HttpClient, MediaLibraryQuery, MediaServerClient};
+use omni_core::{Event, EventBus, MediaType};
+use omni_storage::{
+    CheckStateUpdate, DownloaderRepo, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
+    MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription, StorageError, SubscriptionPatch,
+    SubscriptionRecord, SubscriptionRepo, SubscriptionStatus, User, UserRepo, unix_now,
+};
+use serde::Serialize;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::download::{DownloadService, SubmitDownloadInput};
+use crate::search::{MediaSearchQuery, SearchContext, SearchEngine, SearchQuery};
+
+/// 默认调度节拍（60 秒）。
+pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(60);
+/// 默认单批拉取上限。
+pub const DEFAULT_SCHEDULER_BATCH: usize = 16;
+/// 默认调度并发上限。
+pub const DEFAULT_SCHEDULER_CONCURRENCY: usize = 2;
+/// 同时进行的订阅检查上限。
+const MAX_CHECK_IN_FLIGHT: usize = 64;
+/// 订阅检查结果消息最大字符数。
+const MAX_MESSAGE_CHARS: usize = 512;
+
+/// 订阅服务错误。
+#[derive(Debug, thiserror::Error)]
+pub enum SubscribeError {
+    /// 订阅不存在或对当前用户不可见。
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// 状态冲突（例如暂停中检查、并发重入）。
+    #[error("conflict: {0}")]
+    Conflict(String),
+    /// 输入不合法。
+    #[error("invalid {field}: {message}")]
+    InvalidInput {
+        /// 字段名。
+        field: &'static str,
+        /// 安全摘要。
+        message: String,
+    },
+    /// 存储层错误。
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    /// 内部错误。
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+fn conflict(message: impl Into<String>) -> SubscribeError {
+    SubscribeError::Conflict(message.into())
+}
+
+fn map_storage_error(error: StorageError) -> SubscribeError {
+    match error {
+        StorageError::Conflict(message) => SubscribeError::Conflict(message),
+        other => SubscribeError::Storage(other),
+    }
+}
+
+fn invalid(field: &'static str, message: impl Into<String>) -> SubscribeError {
+    SubscribeError::InvalidInput {
+        field,
+        message: message.into(),
+    }
+}
+
+/// 单次订阅检查结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct SubscriptionCheckResult {
+    /// 检查后的订阅记录（已落库）。
+    pub subscription: SubscriptionRecord,
+    /// 是否实际执行了检查（已完结的订阅为 `false`）。
+    pub checked: bool,
+    /// 是否命中媒体库已有条目（命中后自动完结并跳过推种）。
+    pub library_hit: bool,
+    /// 是否成功提交了下载。
+    pub submitted: bool,
+    /// 被选中种子的标题（若提交成功）。
+    pub torrent_title: Option<String>,
+    /// 被选中种子的 info hash（若提交成功）。
+    pub info_hash: Option<String>,
+    /// 本次新覆盖的集号。
+    pub new_episodes: Vec<u32>,
+    /// 订阅是否已完结。
+    pub completed: bool,
+    /// 人类可读的结果摘要（`submitted` / `no_candidates` / `library_present` 等）。
+    pub message: String,
+}
+
+/// 订阅服务：权限隔离、检查闭环与调度共享。
+#[derive(Clone)]
+pub struct SubscriptionService {
+    subscriptions: SubscriptionRepo,
+    users: UserRepo,
+    downloaders: DownloaderRepo,
+    media_servers: MediaServerRepo,
+    search: SearchEngine,
+    downloads: DownloadService,
+    http: HttpClient,
+    events: EventBus,
+    in_flight: Arc<Mutex<HashSet<i64>>>,
+}
+
+impl Debug for SubscriptionService {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SubscriptionService")
+            .field(
+                "in_flight",
+                &self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+            )
+            .finish()
+    }
+}
+
+impl SubscriptionService {
+    /// 构造订阅服务。
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        subscriptions: SubscriptionRepo,
+        users: UserRepo,
+        downloaders: DownloaderRepo,
+        media_servers: MediaServerRepo,
+        search: SearchEngine,
+        downloads: DownloadService,
+        http: HttpClient,
+        events: EventBus,
+    ) -> Self {
+        Self {
+            subscriptions,
+            users,
+            downloaders,
+            media_servers,
+            search,
+            downloads,
+            http,
+            events,
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    fn owner_filter(actor: &User) -> Option<i64> {
+        if actor.is_superuser {
+            None
+        } else {
+            Some(actor.id)
+        }
+    }
+
+    fn visible_to(actor: &User, record: &SubscriptionRecord) -> bool {
+        actor.is_superuser || record.user_id == actor.id
+    }
+
+    /// 分页列出当前用户可见的订阅（普通用户仅自己的，超管全量）。
+    pub async fn list(
+        &self,
+        actor: &User,
+        status: Option<SubscriptionStatus>,
+        media_type: Option<MediaType>,
+        page: u32,
+        page_size: u32,
+    ) -> Result<(Vec<SubscriptionRecord>, u64), SubscribeError> {
+        let (items, total) = self
+            .subscriptions
+            .list_page(
+                Self::owner_filter(actor),
+                status,
+                media_type,
+                page,
+                page_size,
+            )
+            .await?;
+        Ok((items, total))
+    }
+
+    /// 按主键读取当前用户可见的订阅。
+    pub async fn get(&self, actor: &User, id: i64) -> Result<SubscriptionRecord, SubscribeError> {
+        let record = self
+            .subscriptions
+            .get_by_id(id)
+            .await?
+            .ok_or_else(|| SubscribeError::NotFound("subscription not found".to_owned()))?;
+        if !Self::visible_to(actor, &record) {
+            return Err(SubscribeError::NotFound(
+                "subscription not found".to_owned(),
+            ));
+        }
+        Ok(record)
+    }
+
+    /// 创建属于当前用户的订阅。
+    pub async fn create(
+        &self,
+        actor: &User,
+        mut input: NewSubscription,
+    ) -> Result<SubscriptionRecord, SubscribeError> {
+        if input.status == SubscriptionStatus::Completed {
+            return Err(invalid(
+                "status",
+                "a new subscription cannot be created as completed",
+            ));
+        }
+        input.user_id = actor.id;
+        self.validate_downloader(input.downloader_id).await?;
+        self.subscriptions
+            .create(&input)
+            .await
+            .map_err(SubscribeError::from)
+    }
+
+    /// 更新当前用户可见的订阅（`id + user_id` 原子隔离）。
+    pub async fn update(
+        &self,
+        actor: &User,
+        id: i64,
+        patch: &SubscriptionPatch,
+    ) -> Result<SubscriptionRecord, SubscribeError> {
+        if let Some(Some(downloader_id)) = patch.downloader_id {
+            self.validate_downloader(Some(downloader_id)).await?;
+        }
+        self.subscriptions
+            .update(id, Self::owner_filter(actor), patch)
+            .await
+            .map_err(map_storage_error)?
+            .ok_or_else(|| SubscribeError::NotFound("subscription not found".to_owned()))
+    }
+
+    /// 删除当前用户可见的订阅（`id + user_id` 原子隔离）。
+    pub async fn delete(&self, actor: &User, id: i64) -> Result<(), SubscribeError> {
+        let deleted = self
+            .subscriptions
+            .delete(id, Self::owner_filter(actor))
+            .await?;
+        if deleted {
+            Ok(())
+        } else {
+            Err(SubscribeError::NotFound(
+                "subscription not found".to_owned(),
+            ))
+        }
+    }
+
+    /// 暂停订阅（幂等）。
+    pub async fn pause(&self, actor: &User, id: i64) -> Result<(), SubscribeError> {
+        let updated = self
+            .subscriptions
+            .pause(id, Self::owner_filter(actor))
+            .await
+            .map_err(map_storage_error)?;
+        if updated.is_none() {
+            return Err(SubscribeError::NotFound(
+                "subscription not found".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 恢复订阅（重新激活并立即进入调度窗口）；已完成订阅拒绝恢复。
+    pub async fn resume(&self, actor: &User, id: i64) -> Result<(), SubscribeError> {
+        let updated = self
+            .subscriptions
+            .resume(id, Self::owner_filter(actor))
+            .await
+            .map_err(map_storage_error)?;
+        if updated.is_some() {
+            return Ok(());
+        }
+        let existing = self.subscriptions.get_by_id(id).await?;
+        match existing {
+            Some(record) if Self::visible_to(actor, &record) => {
+                Err(conflict("completed subscription cannot be resumed"))
+            }
+            _ => Err(SubscribeError::NotFound(
+                "subscription not found".to_owned(),
+            )),
+        }
+    }
+
+    async fn validate_downloader(&self, downloader_id: Option<i64>) -> Result<(), SubscribeError> {
+        let Some(downloader_id) = downloader_id else {
+            return Ok(());
+        };
+        let Some(downloader) = self.downloaders.get_by_id(downloader_id).await? else {
+            return Err(invalid("downloader_id", "downloader does not exist"));
+        };
+        if !downloader.is_active {
+            return Err(invalid("downloader_id", "downloader is not active"));
+        }
+        Ok(())
+    }
+
+    /// 立即执行一次订阅检查（权限：仅所有者或超级管理员）。
+    pub async fn check_subscription(
+        &self,
+        actor: &User,
+        id: i64,
+    ) -> Result<SubscriptionCheckResult, SubscribeError> {
+        let record = self.get(actor, id).await?;
+        self.run_check(record, None).await
+    }
+
+    /// 调度器入口：按主键检查（仅处理仍为 `active` 的订阅）。
+    pub async fn check_due(&self, id: i64) -> Result<(), SubscribeError> {
+        self.check_due_with_cancel(id, None).await
+    }
+
+    async fn check_due_with_cancel(
+        &self,
+        id: i64,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), SubscribeError> {
+        let Some(record) = self.subscriptions.get_by_id(id).await? else {
+            return Ok(());
+        };
+        if record.status != SubscriptionStatus::Active {
+            return Ok(());
+        }
+        self.run_check(record, cancel).await.map(|_| ())
+    }
+
+    async fn run_check(
+        &self,
+        record: SubscriptionRecord,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<SubscriptionCheckResult, SubscribeError> {
+        let _guard = CheckGuard::try_enter(Arc::clone(&self.in_flight), record.id)?;
+        if record.status == SubscriptionStatus::Completed {
+            return Ok(SubscriptionCheckResult {
+                subscription: record,
+                checked: false,
+                library_hit: false,
+                submitted: false,
+                torrent_title: None,
+                info_hash: None,
+                new_episodes: Vec::new(),
+                completed: true,
+                message: "already_completed".to_owned(),
+            });
+        }
+        if record.status == SubscriptionStatus::Paused {
+            return Err(conflict("subscription is paused"));
+        }
+        let owner = match self.users.get_by_id(record.user_id).await? {
+            Some(owner) if owner.is_active => owner,
+            _ => {
+                let message = "owner_inactive";
+                return self
+                    .finish(
+                        record.clone(),
+                        record.downloaded_episodes.clone(),
+                        CheckOutcome {
+                            library_hit: false,
+                            submitted: false,
+                            torrent_title: None,
+                            info_hash: None,
+                            new_episodes: Vec::new(),
+                            message: message.to_owned(),
+                            status: SubscriptionStatus::Active,
+                            last_error: Some(message.to_owned()),
+                        },
+                    )
+                    .await;
+            }
+        };
+
+        // 1. 活跃媒体服务器快速判重（离线优雅降级）。
+        let library_hit = self.library_contains(&record).await;
+        if library_hit {
+            return self
+                .finish(
+                    record.clone(),
+                    record.downloaded_episodes.clone(),
+                    CheckOutcome {
+                        library_hit: true,
+                        submitted: false,
+                        torrent_title: None,
+                        info_hash: None,
+                        new_episodes: Vec::new(),
+                        message: "library_present".to_owned(),
+                        status: SubscriptionStatus::Completed,
+                        last_error: None,
+                    },
+                )
+                .await;
+        }
+
+        // 2. 搜索（优先按媒体 ID，失败或缺失时回退标题搜索）。
+        let site_ids = if record.site_ids.is_empty() {
+            None
+        } else {
+            Some(record.site_ids.clone())
+        };
+        let mut outcome = None;
+        if !record.media_id.trim().is_empty() {
+            let query = MediaSearchQuery {
+                media_id: record.media_id.clone(),
+                media_source: record.media_source.clone(),
+                media_type: Some(record.media_type),
+                area: None,
+                season: record.season.and_then(|value| u32::try_from(value).ok()),
+                site_ids: site_ids.clone(),
+                site_page: 0,
+                user_id: Some(record.user_id),
+                include_candidates: true,
+            };
+            match self.search.search_media(query).await {
+                Ok(result) => outcome = Some(result),
+                Err(error) => {
+                    tracing::debug!(
+                        subscription_id = record.id,
+                        "media search failed; falling back to title search: {error}"
+                    );
+                }
+            }
+        }
+        if outcome.is_none() {
+            let query = SearchQuery {
+                keyword: record.title.clone(),
+                media_type: Some(record.media_type),
+                site_page: 0,
+                site_ids,
+                user_id: Some(record.user_id),
+                include_candidates: true,
+            };
+            match self.search.search_title(query).await {
+                Ok(result) => outcome = Some(result),
+                Err(error) => {
+                    let message = truncate_message(&format!("search_failed: {error}"));
+                    return self
+                        .finish(
+                            record.clone(),
+                            record.downloaded_episodes.clone(),
+                            CheckOutcome {
+                                library_hit: false,
+                                submitted: false,
+                                torrent_title: None,
+                                info_hash: None,
+                                new_episodes: Vec::new(),
+                                message: message.clone(),
+                                status: SubscriptionStatus::Active,
+                                last_error: Some(message),
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+        let Some(outcome) = outcome else {
+            return Err(SubscribeError::Internal(
+                "search produced no outcome".to_owned(),
+            ));
+        };
+
+        // 3. 过滤 + 评分优选。
+        let mut best: Option<CandidatePlan> = None;
+        for context in &outcome.results {
+            let Some(plan) = plan_candidate(context, &record) else {
+                continue;
+            };
+            let better = match &best {
+                None => true,
+                Some(current) => {
+                    (plan.score, plan.seeders, plan.size)
+                        > (current.score, current.seeders, current.size)
+                }
+            };
+            if better {
+                best = Some(plan);
+            }
+        }
+        let Some(plan) = best else {
+            return self
+                .finish(
+                    record.clone(),
+                    record.downloaded_episodes.clone(),
+                    CheckOutcome {
+                        library_hit: false,
+                        submitted: false,
+                        torrent_title: None,
+                        info_hash: None,
+                        new_episodes: Vec::new(),
+                        message: "no_candidates".to_owned(),
+                        status: SubscriptionStatus::Active,
+                        last_error: None,
+                    },
+                )
+                .await;
+        };
+
+        // 4. 提交前校验合并后的集数上限，并重新确认订阅仍为 active（未被暂停/删除/修改）。
+        let mut episodes = record.downloaded_episodes.clone();
+        episodes.extend(plan.new_episodes.iter().copied());
+        episodes.sort_unstable();
+        episodes.dedup();
+        if episodes.len() > MAX_DOWNLOADED_EPISODES {
+            let message = "episode_limit";
+            return self
+                .finish(
+                    record.clone(),
+                    record.downloaded_episodes.clone(),
+                    CheckOutcome {
+                        library_hit: false,
+                        submitted: false,
+                        torrent_title: None,
+                        info_hash: None,
+                        new_episodes: Vec::new(),
+                        message: message.to_owned(),
+                        status: SubscriptionStatus::Active,
+                        last_error: Some(message.to_owned()),
+                    },
+                )
+                .await;
+        }
+        let current = self
+            .subscriptions
+            .get_by_id(record.id)
+            .await?
+            .ok_or_else(|| SubscribeError::NotFound("subscription not found".to_owned()))?;
+        if current.status != SubscriptionStatus::Active
+            || current.user_id != record.user_id
+            || current.updated_at != record.updated_at
+        {
+            return Err(conflict("subscription changed during check"));
+        }
+
+        // 5. 以订阅所有者身份提交下载。进入外部副作用前检查调度器取消信号：
+        // 已取消则零副作用安全早退；一旦进入 submit_download，scheduler 停机
+        // 不再中途 drop 本次检查，而是在宽限期内等待 upsert/CAS 落盘完成。
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(conflict("subscription check cancelled before submission"));
+        }
+        let input = SubmitDownloadInput {
+            enclosure: Some(plan.enclosure.clone()),
+            torrent_cache_hash: None,
+            site_id: plan.site_id,
+            downloader_id: record.downloader_id,
+            media_type: Some(record.media_type),
+            media_source: Some(record.media_source.clone()),
+            media_id: Some(record.media_id.clone()),
+            season: record.season,
+            episodes: plan.episodes_text.clone(),
+            title: Some(plan.torrent_title.clone()),
+            save_path: record.save_path.clone(),
+            category: None,
+            tags: None,
+            paused: false,
+            ratio_limit: None,
+            seeding_time_limit: None,
+            download_limit: None,
+            upload_limit: None,
+        };
+        match self.downloads.submit_download(&owner, input).await {
+            Ok(submission) => {
+                let season_pack = record.media_type == MediaType::Tv
+                    && record.total_episodes.is_none()
+                    && plan.new_episodes.is_empty();
+                let completed = is_completed(record.media_type, &episodes, record.total_episodes)
+                    || season_pack;
+                let status = if completed {
+                    SubscriptionStatus::Completed
+                } else {
+                    SubscriptionStatus::Active
+                };
+                self.finish(
+                    record,
+                    episodes,
+                    CheckOutcome {
+                        library_hit: false,
+                        submitted: true,
+                        torrent_title: Some(plan.torrent_title),
+                        info_hash: Some(submission.task.info_hash),
+                        new_episodes: plan.new_episodes,
+                        message: "submitted".to_owned(),
+                        status,
+                        last_error: None,
+                    },
+                )
+                .await
+            }
+            Err(error) => {
+                let message = truncate_message(&format!("submit_failed: {error}"));
+                self.finish(
+                    record.clone(),
+                    record.downloaded_episodes.clone(),
+                    CheckOutcome {
+                        library_hit: false,
+                        submitted: false,
+                        torrent_title: Some(plan.torrent_title),
+                        info_hash: None,
+                        new_episodes: Vec::new(),
+                        message: message.clone(),
+                        status: SubscriptionStatus::Active,
+                        last_error: Some(message),
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn library_contains(&self, record: &SubscriptionRecord) -> bool {
+        let servers = match self.media_servers.list_active_limited(64).await {
+            Ok(servers) => servers,
+            Err(error) => {
+                tracing::debug!(
+                    subscription_id = record.id,
+                    "media server list failed: {error}"
+                );
+                return false;
+            }
+        };
+        let query = MediaLibraryQuery::new(
+            record.title.clone(),
+            record.year,
+            record.media_type,
+            record.media_source.clone(),
+            record.media_id.clone(),
+        );
+        for server in servers {
+            let client = match MediaServerClient::from_record(self.http.clone(), &server) {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::debug!(
+                        server_id = server.id,
+                        "media server client invalid: {error}"
+                    );
+                    continue;
+                }
+            };
+            match client.has_item(&query).await {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(server_id = server.id, "media server lookup failed: {error}");
+                }
+            }
+        }
+        false
+    }
+
+    async fn finish(
+        &self,
+        record: SubscriptionRecord,
+        episodes: Vec<u32>,
+        outcome: CheckOutcome,
+    ) -> Result<SubscriptionCheckResult, SubscribeError> {
+        let now = unix_now();
+        let next_check_at = now.saturating_add(record.check_interval_secs);
+        let updated = self
+            .subscriptions
+            .update_check_state(
+                record.id,
+                record.user_id,
+                record.updated_at,
+                &CheckStateUpdate {
+                    downloaded_episodes: &episodes,
+                    status: outcome.status,
+                    last_checked_at: now,
+                    next_check_at,
+                    last_error: outcome.last_error.as_deref(),
+                },
+            )
+            .await?;
+        let Some(updated) = updated else {
+            let still_exists = self.subscriptions.get_by_id(record.id).await?.is_some();
+            return Err(if still_exists {
+                conflict("subscription changed during check")
+            } else {
+                SubscribeError::NotFound("subscription not found".to_owned())
+            });
+        };
+        let completed = outcome.status == SubscriptionStatus::Completed;
+        self.events.publish(Event::subscription_checked(
+            record.id,
+            record.user_id,
+            outcome.status.as_str(),
+            outcome.submitted,
+            completed,
+        ));
+        Ok(SubscriptionCheckResult {
+            subscription: updated,
+            checked: true,
+            library_hit: outcome.library_hit,
+            submitted: outcome.submitted,
+            torrent_title: outcome.torrent_title,
+            info_hash: outcome.info_hash,
+            new_episodes: outcome.new_episodes,
+            completed,
+            message: outcome.message,
+        })
+    }
+}
+
+struct CheckOutcome {
+    library_hit: bool,
+    submitted: bool,
+    torrent_title: Option<String>,
+    info_hash: Option<String>,
+    new_episodes: Vec<u32>,
+    message: String,
+    status: SubscriptionStatus,
+    last_error: Option<String>,
+}
+
+struct CheckGuard {
+    set: Arc<Mutex<HashSet<i64>>>,
+    id: i64,
+}
+
+impl CheckGuard {
+    fn try_enter(set: Arc<Mutex<HashSet<i64>>>, id: i64) -> Result<Self, SubscribeError> {
+        let mut guard = set.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.contains(&id) {
+            return Err(conflict("subscription check already in progress"));
+        }
+        if guard.len() >= MAX_CHECK_IN_FLIGHT {
+            return Err(conflict("too many subscription checks in progress"));
+        }
+        guard.insert(id);
+        drop(guard);
+        Ok(Self { set, id })
+    }
+}
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&self.id);
+    }
+}
+
+struct CandidatePlan {
+    torrent_title: String,
+    enclosure: String,
+    site_id: Option<i64>,
+    episodes_text: Option<String>,
+    new_episodes: Vec<u32>,
+    score: i64,
+    seeders: u32,
+    size: u64,
+}
+
+fn truncate_message(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(MAX_MESSAGE_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn normalize_filter_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn resolution_alternatives(token: &str) -> &'static [&'static str] {
+    match token {
+        "4k" | "uhd" | "2160" => &["2160p", "4k"],
+        "2160p" => &["4k"],
+        "fhd" => &["1080p"],
+        _ => &[],
+    }
+}
+
+fn filter_matches(filter: Option<&str>, text: &str, resolution: bool) -> bool {
+    let Some(filter) = filter.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    let tokens: Vec<&str> = filter
+        .split([',', ' ', ';', '|', '/'])
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().any(|token| {
+        let normalized = normalize_filter_text(token);
+        if normalized.is_empty() {
+            return false;
+        }
+        if text.contains(&normalized) {
+            return true;
+        }
+        resolution
+            && resolution_alternatives(&normalized)
+                .iter()
+                .any(|alternative| text.contains(alternative))
+    })
+}
+
+fn join_episodes(episodes: &[u32]) -> Option<String> {
+    let joined = episodes
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if joined.is_empty() || joined.len() > 200 {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn is_completed(media_type: MediaType, episodes: &[u32], total_episodes: Option<i64>) -> bool {
+    match media_type {
+        MediaType::Movie => true,
+        MediaType::Tv => {
+            let Some(total) = total_episodes.and_then(|value| u32::try_from(value).ok()) else {
+                return false;
+            };
+            if total == 0 {
+                return false;
+            }
+            let covered = episodes
+                .iter()
+                .filter(|episode| **episode >= 1 && **episode <= total)
+                .count();
+            covered == usize::try_from(total).unwrap_or(usize::MAX)
+        }
+        _ => false,
+    }
+}
+
+fn plan_candidate(context: &SearchContext, record: &SubscriptionRecord) -> Option<CandidatePlan> {
+    let torrent = context.torrent_info.as_ref()?;
+    let enclosure = torrent
+        .enclosure
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_owned();
+    let meta = context.meta_info.as_ref();
+    if let Some(meta) = meta {
+        if matches!(meta.media_type, MediaType::Movie | MediaType::Tv)
+            && meta.media_type != record.media_type
+        {
+            return None;
+        }
+    }
+    let mut text = String::new();
+    if let Some(meta) = meta {
+        for part in [
+            meta.name.as_str(),
+            meta.en_name.as_str(),
+            meta.cn_name.as_str(),
+            meta.title.as_str(),
+            meta.resource_type.as_str(),
+            meta.resource_effect.as_str(),
+            meta.resource_pix.as_str(),
+            meta.video_encode.as_str(),
+            meta.audio_encode.as_str(),
+            meta.web_source.as_str(),
+        ] {
+            text.push(' ');
+            text.push_str(part);
+        }
+    }
+    text.push(' ');
+    text.push_str(torrent.title.as_deref().unwrap_or(""));
+    text.push(' ');
+    text.push_str(torrent.description.as_deref().unwrap_or(""));
+    let normalized_text = normalize_filter_text(&text);
+    if !filter_matches(record.quality_filter.as_deref(), &normalized_text, false) {
+        return None;
+    }
+    if !filter_matches(record.resolution_filter.as_deref(), &normalized_text, true) {
+        return None;
+    }
+
+    let mut new_episodes: Vec<u32> = Vec::new();
+    let mut episodes_text = None;
+    if record.media_type == MediaType::Tv {
+        let downloaded: HashSet<u32> = record.downloaded_episodes.iter().copied().collect();
+        let candidate_season = meta.and_then(|meta| meta.begin_season);
+        if let (Some(wanted), Some(found)) = (record.season, candidate_season) {
+            if wanted != found {
+                return None;
+            }
+        }
+        let begin = meta.and_then(|meta| meta.begin_episode);
+        let end = meta.and_then(|meta| meta.end_episode);
+        if let Some(begin) = begin {
+            if !(1..=MAX_EPISODE_NUMBER).contains(&begin) {
+                return None;
+            }
+            let end = end.unwrap_or(begin);
+            if end < begin
+                || end > MAX_EPISODE_NUMBER
+                || end - begin >= MAX_DOWNLOADED_EPISODES as i64
+            {
+                return None;
+            }
+            for episode in begin..=end {
+                let episode = u32::try_from(episode).ok()?;
+                if !downloaded.contains(&episode) {
+                    new_episodes.push(episode);
+                }
+            }
+            if new_episodes.is_empty() {
+                return None;
+            }
+            episodes_text = join_episodes(&new_episodes);
+        } else {
+            match record.total_episodes {
+                Some(total) if (1..=MAX_TOTAL_EPISODES).contains(&total) => {
+                    for episode in 1..=total {
+                        let episode = u32::try_from(episode).ok()?;
+                        if !downloaded.contains(&episode) {
+                            new_episodes.push(episode);
+                        }
+                    }
+                    if new_episodes.is_empty() {
+                        return None;
+                    }
+                    episodes_text = join_episodes(&new_episodes);
+                }
+                _ => {
+                    // 覆盖率未知的整季包：仅在尚未记录任何集时提交一次，避免重复推种。
+                    if !downloaded.is_empty() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    if record
+        .downloaded_episodes
+        .len()
+        .saturating_add(new_episodes.len())
+        > MAX_DOWNLOADED_EPISODES
+    {
+        return None;
+    }
+    let torrent_title = torrent
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| record.title.clone());
+    Some(CandidatePlan {
+        torrent_title,
+        enclosure,
+        site_id: torrent.site,
+        episodes_text,
+        new_episodes,
+        score: context.score(),
+        seeders: torrent.seeders,
+        size: torrent.size,
+    })
+}
+
+/// 调度器默认停机等待上限（5 秒）。
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 有界后台定时调度器（`Clone` 仅增引用计数，共享同一后台循环）。
+#[derive(Clone)]
+pub struct SubscriptionScheduler {
+    inner: Arc<SchedulerInner>,
+}
+
+struct SchedulerInner {
+    service: SubscriptionService,
+    tick: Duration,
+    batch: usize,
+    concurrency: usize,
+    shutdown_timeout: Duration,
+    shutdown: CancellationToken,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Debug for SubscriptionScheduler {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SubscriptionScheduler")
+            .field("tick", &self.inner.tick)
+            .field("batch", &self.inner.batch)
+            .field("concurrency", &self.inner.concurrency)
+            .field("shutdown", &self.inner.shutdown.is_cancelled())
+            .finish()
+    }
+}
+
+impl SubscriptionScheduler {
+    /// 构造调度器（不会自动启动；调用 [`Self::start`]）。
+    #[must_use]
+    pub fn new(
+        service: SubscriptionService,
+        tick: Duration,
+        batch: usize,
+        concurrency: usize,
+    ) -> Self {
+        Self::with_shutdown_timeout(service, tick, batch, concurrency, DEFAULT_SHUTDOWN_TIMEOUT)
+    }
+
+    /// 构造调度器并自定义停机等待上限（用于测试/特殊部署）。
+    #[must_use]
+    pub fn with_shutdown_timeout(
+        service: SubscriptionService,
+        tick: Duration,
+        batch: usize,
+        concurrency: usize,
+        shutdown_timeout: Duration,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SchedulerInner {
+                service,
+                tick: tick.max(Duration::from_millis(10)),
+                batch: batch.clamp(1, 64),
+                concurrency: concurrency.clamp(1, 8),
+                shutdown_timeout: shutdown_timeout.max(Duration::from_millis(10)),
+                shutdown: CancellationToken::new(),
+                handle: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// 启动单个调度循环（幂等：已运行时直接返回）。
+    pub fn start(&self) {
+        self.inner.start();
+    }
+
+    /// 优雅停机：取消循环并在有界超时内等待在途检查结束；超时后显式 abort。
+    pub async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+
+    /// 是否已取消。
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.inner.shutdown.is_cancelled()
+    }
+}
+
+impl SchedulerInner {
+    fn start(&self) {
+        let mut guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        if guard.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let token = self.shutdown.child_token();
+        let service = self.service.clone();
+        let tick = self.tick;
+        let batch = self.batch;
+        let concurrency = self.concurrency;
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
+                let due = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    due = service.subscriptions.list_due(unix_now(), batch as u32) => match due {
+                        Ok(due) => due,
+                        Err(error) => {
+                            tracing::debug!("subscription due query failed: {error}");
+                            continue;
+                        }
+                    }
+                };
+                if due.is_empty() {
+                    continue;
+                }
+                if token.is_cancelled() {
+                    break;
+                }
+                let semaphore = Arc::new(Semaphore::new(concurrency));
+                let mut tasks = FuturesUnordered::new();
+                for record in due {
+                    let service = service.clone();
+                    let semaphore = Arc::clone(&semaphore);
+                    let task_token = token.clone();
+                    tasks.push(async move {
+                        let permit = tokio::select! {
+                            biased;
+                            _ = task_token.cancelled() => return,
+                            permit = semaphore.acquire_owned() => permit,
+                        };
+                        let Ok(_permit) = permit else {
+                            return;
+                        };
+                        // 不在此处 select! 取消 check_due：已进入 submit_download 的
+                        // 检查必须跑完 upsert + CAS 写回；尚未提交的检查会在
+                        // run_check 的取消检查点安全早退。
+                        if let Err(error) = service
+                            .check_due_with_cancel(record.id, Some(&task_token))
+                            .await
+                        {
+                            tracing::debug!(
+                                subscription_id = record.id,
+                                "scheduled check skipped: {error}"
+                            );
+                        }
+                    });
+                }
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {
+                            // 停机宽限期：等待所有在途检查自然结束（已提交的会写完
+                            // 数据库，未提交的会在取消检查点零副作用退出）。
+                            while tasks.next().await.is_some() {}
+                            break;
+                        }
+                        next = tasks.next() => {
+                            if next.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        *guard = Some(handle);
+    }
+
+    async fn shutdown(&self) {
+        self.shutdown.cancel();
+        let handle = {
+            let mut guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.take()
+        };
+        let Some(mut handle) = handle else {
+            return;
+        };
+        if tokio::time::timeout(self.shutdown_timeout, &mut handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_ms = u64::try_from(self.shutdown_timeout.as_millis()).unwrap_or(u64::MAX),
+                "subscription scheduler shutdown timed out; aborting task"
+            );
+            handle.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+        }
+    }
+}
+
+impl Drop for SchedulerInner {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        let handle = {
+            let mut guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.take()
+        };
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+}

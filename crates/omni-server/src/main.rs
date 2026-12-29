@@ -47,7 +47,7 @@ fn main() -> ExitCode {
         Command::Serve(options) => {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .max_blocking_threads(8)
+                .max_blocking_threads(16)
                 .build()
             {
                 Ok(runtime) => runtime,

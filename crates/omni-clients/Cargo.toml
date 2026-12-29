@@ -30,7 +30,7 @@ url = "2"
 
 [dev-dependencies]
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
-tokio = { workspace = true, features = ["macros", "rt", "net", "sync", "time", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time", "test-util"] }
 
 [lints]
 workspace = true

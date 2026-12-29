@@ -20,6 +20,14 @@ pub enum OmniEvent {
     DownloadUpdated,
     /// 下载任务已删除（标记 deleted）。
     DownloadDeleted,
+    /// 一次文件转移已完成。
+    TransferCompleted,
+    /// 一次文件转移失败。
+    TransferFailed,
+    /// 一次文件转移已回滚。
+    TransferRolledBack,
+    /// 一次订阅检查已完成（含跳过、推种、完成与失败）。
+    SubscriptionChecked,
 }
 
 impl OmniEvent {
@@ -34,6 +42,10 @@ impl OmniEvent {
             Self::DownloadAdded => "download_added",
             Self::DownloadUpdated => "download_updated",
             Self::DownloadDeleted => "download_deleted",
+            Self::TransferCompleted => "transfer_completed",
+            Self::TransferFailed => "transfer_failed",
+            Self::TransferRolledBack => "transfer_rolled_back",
+            Self::SubscriptionChecked => "subscription_checked",
         }
     }
 }
@@ -142,6 +154,63 @@ impl Event {
                 "info_hash": info_hash.into(),
                 "user_id": user_id,
                 "delete_files": delete_files,
+            }),
+        )
+    }
+
+    /// 构造转移完成事件（绝不携带宿主机路径与凭据）。
+    #[must_use]
+    pub fn transfer_completed(record_id: i64, watch_directory_id: Option<i64>) -> Self {
+        Self::new(
+            OmniEvent::TransferCompleted,
+            json!({
+                "record_id": record_id,
+                "watch_directory_id": watch_directory_id,
+            }),
+        )
+    }
+
+    /// 构造转移失败事件（仅携带记录 ID 与监控目录 ID，不携带原始错误文本）。
+    #[must_use]
+    pub fn transfer_failed(record_id: i64, watch_directory_id: Option<i64>) -> Self {
+        Self::new(
+            OmniEvent::TransferFailed,
+            json!({
+                "record_id": record_id,
+                "watch_directory_id": watch_directory_id,
+            }),
+        )
+    }
+
+    /// 构造转移回滚事件。
+    #[must_use]
+    pub fn transfer_rolled_back(record_id: i64, watch_directory_id: Option<i64>) -> Self {
+        Self::new(
+            OmniEvent::TransferRolledBack,
+            json!({
+                "record_id": record_id,
+                "watch_directory_id": watch_directory_id,
+            }),
+        )
+    }
+
+    /// 构造订阅检查事件（仅携带状态摘要，不携带凭据或种子链接）。
+    #[must_use]
+    pub fn subscription_checked(
+        subscription_id: i64,
+        user_id: i64,
+        status: impl Into<String>,
+        submitted: bool,
+        completed: bool,
+    ) -> Self {
+        Self::new(
+            OmniEvent::SubscriptionChecked,
+            json!({
+                "subscription_id": subscription_id,
+                "user_id": user_id,
+                "status": status.into(),
+                "submitted": submitted,
+                "completed": completed,
             }),
         )
     }

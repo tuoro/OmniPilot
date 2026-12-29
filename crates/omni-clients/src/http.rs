@@ -40,6 +40,8 @@ pub enum ProviderKind {
     Site,
     /// 下载器（qBittorrent / Transmission RPC 共用同一并发信号量）。
     Downloader,
+    /// 媒体服务器（Emby / Jellyfin / Plex 共用同一并发信号量）。
+    MediaServer,
 }
 
 impl ProviderKind {
@@ -51,6 +53,7 @@ impl ProviderKind {
             Self::Douban => "douban",
             Self::Site => "site",
             Self::Downloader => "downloader",
+            Self::MediaServer => "media_server",
         }
     }
 
@@ -60,6 +63,7 @@ impl ProviderKind {
             Self::Douban => 1,
             Self::Site => 2,
             Self::Downloader => 3,
+            Self::MediaServer => 4,
         }
     }
 }
@@ -142,9 +146,10 @@ pub struct HttpClient {
 struct HttpClientInner {
     client: Client,
     global: Arc<Semaphore>,
-    per_source: [Arc<Semaphore>; 4],
+    per_source: [Arc<Semaphore>; 5],
     controls: Arc<SiteControlRegistry>,
     downloader_controls: Arc<crate::downloader::DownloaderControlRegistry>,
+    media_server_controls: Arc<crate::media_server::MediaServerControlRegistry>,
     max_response_bytes: usize,
 }
 
@@ -279,6 +284,39 @@ impl fmt::Debug for DownloaderHttpRequest<'_> {
     }
 }
 
+/// 媒体服务器请求。
+///
+/// `Debug` 只输出方法、服务器 ID、请求头名称与超时；URL（可能含敏感查询串）、
+/// 请求头值与 `secrets` 一律不输出。认证头必须通过 `headers` 传入，绝不放进 URL。
+pub struct MediaServerHttpRequest<'a> {
+    /// 媒体服务器主键（隔离并发与熔断）。
+    pub server_id: i64,
+    /// 请求方法。
+    pub method: HttpMethod,
+    /// 目标 URL（同源重定向由共享客户端强制）。
+    pub url: &'a Url,
+    /// 请求头（`X-Emby-Token` / `X-Plex-Token` 等会自动纳入错误脱敏）。
+    pub headers: &'a [(&'a str, &'a str)],
+    /// 本次请求的总超时预算（含单服务器/数据源/全局信号量等待）。
+    pub timeout: Duration,
+    /// 额外需要脱敏的凭据（API Key 等）。
+    pub secrets: &'a [&'a str],
+}
+
+impl fmt::Debug for MediaServerHttpRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.headers.iter().map(|(name, _)| *name).collect();
+        f.debug_struct("MediaServerHttpRequest")
+            .field("server_id", &self.server_id)
+            .field("method", &self.method)
+            .field("url", &"[REDACTED")
+            .field("header_names", &header_names)
+            .field("timeout", &self.timeout)
+            .field("secret_count", &self.secrets.len())
+            .finish()
+    }
+}
+
 /// 下载器 HTTP 响应（任意 HTTP 状态码都会返回，传输层失败才是 `Err`）。
 #[derive(Clone)]
 pub struct DownloaderHttpResponse {
@@ -368,9 +406,13 @@ impl HttpClient {
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
                 ],
                 controls: Arc::new(SiteControlRegistry::new()),
                 downloader_controls: Arc::new(crate::downloader::DownloaderControlRegistry::new()),
+                media_server_controls: Arc::new(
+                    crate::media_server::MediaServerControlRegistry::new(),
+                ),
                 max_response_bytes: MAX_RESPONSE_BYTES,
             }),
         })
@@ -476,6 +518,109 @@ impl HttpClient {
             headers,
             body,
         })
+    }
+
+    /// 媒体服务器控制状态注册表（按 `server_id` 隔离熔断与并发）。
+    #[must_use]
+    pub fn media_server_controls(&self) -> Arc<crate::media_server::MediaServerControlRegistry> {
+        Arc::clone(&self.inner.media_server_controls)
+    }
+
+    /// 淘汰单个媒体服务器的熔断/并发状态（配置变更或删除后调用）。
+    pub fn evict_media_server(&self, server_id: i64) {
+        self.inner.media_server_controls.evict(server_id);
+    }
+
+    /// 媒体服务器请求：单服务器并发（4）→ `ProviderKind::MediaServer` 数据源并发 →
+    /// 全局并发，独立熔断器、严格同源重定向与 4 MiB 流式响应上限。
+    ///
+    /// 2xx 返回响应体；非 2xx 返回已精确脱敏并截断的 [`ClientError::Status`]
+    /// （404 映射为 [`ClientError::NotFound`]）。所有错误都会用 `request.secrets`
+    /// 与敏感请求头的值做精确脱敏。
+    pub async fn media_server_request(
+        &self,
+        request: MediaServerHttpRequest<'_>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let state = self.inner.media_server_controls.state(request.server_id);
+        let Some(permit) = state.breaker.try_acquire() else {
+            return Err(ClientError::CircuitOpen(format!(
+                "media_server:{}",
+                request.server_id
+            )));
+        };
+        let secrets = collect_media_server_secrets(&request);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let deadline = Instant::now() + request.timeout;
+        let outcome = self
+            .media_server_request_inner(&state, &request, deadline, &secret_refs)
+            .await;
+        match &outcome {
+            Ok(_) => permit.record_success(),
+            Err(error) if error.counts_as_provider_failure() => permit.record_failure(),
+            Err(_) => {}
+        }
+        outcome.map_err(|error| error.redact_secrets(&secret_refs))
+    }
+
+    async fn media_server_request_inner(
+        &self,
+        state: &crate::media_server::MediaServerControlState,
+        request: &MediaServerHttpRequest<'_>,
+        deadline: Instant,
+        secrets: &[&str],
+    ) -> Result<Vec<u8>, ClientError> {
+        let server_permit =
+            acquire_owned_until(&state.semaphore, deadline, "media server concurrency").await?;
+        let source_permit = acquire_owned_until(
+            &self.inner.per_source[ProviderKind::MediaServer.index()],
+            deadline,
+            "media server provider concurrency",
+        )
+        .await?;
+        let global_permit =
+            acquire_owned_until(&self.inner.global, deadline, "global http concurrency").await?;
+        let _permits = SitePermits {
+            _global: global_permit,
+            _source: source_permit,
+            _site: server_permit,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "media server request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
+        let builder = match request.method {
+            HttpMethod::Get => self.inner.client.get(request.url.clone()),
+            HttpMethod::Post => self.inner.client.post(request.url.clone()),
+        };
+        let mut builder = builder.timeout(remaining);
+        for (name, value) in request.headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = builder.send().await.map_err(ClientError::from_reqwest)?;
+        let status = response.status();
+        let limit = self.inner.max_response_bytes;
+        if status.is_success() {
+            if let Some(length) = response.content_length() {
+                if length > limit as u64 {
+                    return Err(ClientError::ResponseTooLarge { limit });
+                }
+            }
+            read_limited(response, limit).await
+        } else {
+            let body = read_limited(response, limit).await.unwrap_or_default();
+            let message = truncate_for_message(&body, secrets);
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(ClientError::NotFound(format!(
+                    "media server returned 404: {message}"
+                )));
+            }
+            Err(ClientError::Status {
+                status: status.as_u16(),
+                message,
+            })
+        }
     }
 
     /// GET 请求并返回 JSON（响应体大小受 4 MiB 上限约束）。
@@ -822,8 +967,29 @@ async fn acquire_owned_until(
 fn is_sensitive_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "cookie" | "authorization" | "x-api-key" | "x-auth-token" | "proxy-authorization"
+        "cookie"
+            | "authorization"
+            | "x-api-key"
+            | "x-auth-token"
+            | "proxy-authorization"
+            | "x-emby-token"
+            | "x-plex-token"
     )
+}
+
+fn collect_media_server_secrets(request: &MediaServerHttpRequest<'_>) -> Vec<String> {
+    let mut secrets: Vec<String> = request
+        .secrets
+        .iter()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| (*value).to_owned())
+        .collect();
+    for (name, value) in request.headers {
+        if is_sensitive_header(name) && !value.trim().is_empty() {
+            secrets.push((*value).to_owned());
+        }
+    }
+    secrets
 }
 
 fn collect_site_secrets(request: &SiteHttpRequest<'_>) -> Vec<String> {

@@ -10,6 +10,7 @@
 - **媒体**：`/api/v1/media/recognize`、`/api/v1/media/recognize-path`、`/api/v1/media/search`、`/api/v1/media/{source}/{id}`、`/api/v1/media/tmdb/{id}/seasons` 与 `/seasons/{season}`。`MetaInfo.media_source` 规范输出 `tmdb`/`douban`；动漫路径标签仍被动识别为 `bangumi`/`anilist`。
 - **站点**：`/api/v1/sites` 增删改查、`PUT /sites/priorities`、`PUT /sites/{id}/cookie`、`POST /sites/{id}/test`、`GET /sites/{id}/resources`、`POST /sites/cookiecloud/sync`、`GET /sites/statistics` 与 `/sites/statistics/{domain}`。`GET /api/v1/sites` 按角色投影：超级管理员返回完整 `SiteRecord`（凭据字段脱敏），普通用户仅返回启用站点的 `SiteOption`（公开选项，不含凭据）。
 - **下载器与下载闭环**：`/api/v1/downloaders` 增删改查与 `/downloaders/{id}/test`（超管管理，凭据 AEAD 加密落盘且响应脱敏；普通用户仅见启用选项）；`/api/v1/downloads` 实时进度聚合、`/downloads/history` 持久化历史、`POST /downloads` 推送（magnet 或 `torrent_cache`，HTTP(S) 种子链接强制站点同源 + 启用校验，普通用户禁止裸链接）、任务暂停/恢复/更新/删除。原生支持 qBittorrent WebUI v2 与 Transmission JSON-RPC（`FuturesUnordered` 并发聚合、单下载器超时隔离、有界会话缓存与 30 分钟 TTL、403/409 单次重试），纯 Rust Bencode 解析器提取精确 SHA-1/SHA-256 info hash。
+- **媒体服务器、整理转移与订阅（Phase 5）**：`/api/v1/media-servers` 增删改查与 `/test`、`/refresh`（Emby/Jellyfin/Plex 原生客户端；API Key AEAD 加密落盘且响应脱敏，普通用户仅见启用选项）；`/api/v1/watchers`（超管）与 `/scan`、`/api/v1/transfers`（列表/`run`/`rollback`）支持硬链接/符号链接/复制/移动、模板重命名、覆盖策略、NFO 与封面、完成后刷新媒体服务器；`/api/v1/subscriptions` 增删改查、暂停/恢复、立即检查，后台调度器按到期时间检查并按集补全、媒体库已存在自动跳过，普通用户按 `user_id` 隔离。
 - **搜索**：`GET /api/v1/search/title`、`/search/title/stream`、`/search/media/{source}/{id}`、`/search/media/{source}/{id}/stream`、`/search/last`、`/search/last/context`。
 - **种子缓存**：`GET/DELETE /api/v1/torrents/cache`、`DELETE /torrents/cache/{domain}/{hash}`、`POST /torrents/cache/{domain}/{hash}/reidentify`。
 - **健康检查**：根路径 `GET /health/live`、`GET /health/ready`。
@@ -30,9 +31,9 @@
 | --- | --- |
 | `omni-core` | 配置、统一错误、`MediaType`、`Page`、有界事件总线 `EventBus`/`OmniEvent` |
 | `omni-meta` | 零回溯媒体识别（正则 + Aho-Corasick），标题/路径识别与自定义词规则 |
-| `omni-storage` | SQLite WAL 仓储、0004 规范化迁移、全凭据 AEAD 保管库、启动期凭据迁移与明文清理 |
-| `omni-clients` | TMDB/豆瓣/站点 HTTP 客户端、NexusPHP/JSON/Torznab 站点索引、CookieCloud、缓存与熔断 |
-| `omni-engine` | 标题/媒体聚合搜索、SSE 事件流、确定性评分、种子缓存与重新识别 |
+| `omni-storage` | SQLite WAL 仓储、0004 规范化迁移与 0007 整理订阅迁移、全凭据 AEAD 保管库、启动期凭据迁移与明文清理 |
+| `omni-clients` | TMDB/豆瓣/站点 HTTP 客户端、NexusPHP/JSON/Torznab 站点索引、Emby/Jellyfin/Plex 媒体服务器客户端、CookieCloud、缓存与熔断 |
+| `omni-engine` | 标题/媒体聚合搜索、SSE 事件流、确定性评分、种子缓存与重新识别、NFO 生成、整理转移与回滚、目录监控、订阅检查与调度 |
 | `omni-server` | Axum REST/SSE 服务、认证/授权、统一错误、限流与优雅停机；二进制名 `omnipilot` |
 
 ## 安全与资源边界
@@ -40,11 +41,15 @@
 - 工作区禁止 `unsafe`，`clippy::unwrap_used` 与 `clippy::mem_forget` 为 deny；全局分配器为 mimalloc；许可证 GPL-3.0-only。
 - 用户密码使用 Argon2id（全局并发信号量 2），登录失败指数退避；`LoginThrottle` 为 64-shard 有界结构。
 - 站点凭据、用户 OTP、系统敏感设置全部 AEAD 加密；AAD 绑定表/列/行主键，篡改或跨行搬运 fail-closed。旧 JWT claim 被防御性拒绝。启动期凭据迁移分三阶段：只读 preflight 验证全部已有密文（错 key 不改库）、单事务回填、`secure_delete + VACUUM + WAL TRUNCATE`（checkpoint `busy == 0`，checkpoint 总墙钟硬限 3 秒且专用连接临时 `busy_timeout=100` 后恢复）全部成功后才写 `schema_meta.credential_backfill_v1=done`。仅当本次启动刚应用 0004 迁移或 data_dir 中存在外部 `.credential_backfill_pending` 崩溃恢复标记（由程序以 `0600` 创建）时允许一次明文回填；执行前写 pending，全部成功后删除 pending。常态启动即使 `schema_meta` 行被删除或篡改也绝不进入明文回填，只做严格 `validate_all_credentials`，明文/旧 AAD 篡改 fail-closed。0004 迁移丢弃 `BANGUMI_*`、`*_IMAGE_DOMAIN`、`WALLPAPER_*` 废键，归一化域名小写并保留 `users`/`sites`/`site_statistics` 的 `sqlite_sequence` 高水位；0001/0003 仅清理了历史品牌头部注释（0002 未改动），升级旧库时按精确旧 SHA-384 校验和对齐，其他漂移仍 fail-closed。
+- 媒体服务器 API Key 经 AEAD 加密（AAD 绑定 `media_servers.api_key` 与行主键），读取非 `enc:v1:` fail-closed，列表选项不解密；Key 仅走 `X-Emby-Token`/`X-Plex-Token` 请求头，不进入 URL；PATCH 缺省或 `"[REDACTED"` 保留旧密文、`null` 清空；每个服务器独立熔断与 `Semaphore(4)`，注册表容量 64、空闲 30 分钟过期，变更后立即驱逐。
+- 整理转移：源/目标根 canonicalize 后校验边界，拒绝 `..`、绝对路径、非媒体/临时后缀、符号链接源与父链符号链接；模板变量清洗 + 逐段校验（空段/点段/Windows 保留名/尾点）；`Move` 跨文件系统使用临时文件 + `sync_all` + 原子重命名；回滚仅允许 `completed` 记录并再次校验目标位于 `target_dir` 内。
+- 目录监控：notify 回调只 `try_send` 有界通道（256）；单 dispatcher 去抖（pending 上限 1024、最长 600 秒、同路径同大小 10 秒去重窗口）+ 任务队列 64 + 2 个 worker；`scan` 不跟随符号链接、深度 ≤ 16、单次 ≤ 2000 条；`reload/shutdown` 等待旧任务退出。
+- 订阅：`update/delete` 在 SQL 中同时绑定 `id + user_id` 原子隔离，越权返回 404；`CheckGuard` 防止同一订阅并发检查重复推种；已完成订阅不再搜索/推种，暂停检查返回 409；调度器单循环 + `FuturesUnordered` + `Semaphore(并发上限)`，默认 60 秒 tick、批量 16、并发 2，优雅停机等待退出。
 - HTML 解析在调用 html5ever 前做线性、引号感知的属性预扫描（单标签 ≤ 64、整页 ≤ 100,000 属性），并感知 HTML5 注释关闭形态（`<!-->`/`<!--->`/`-->`/`--!>`）与 raw-text/RCDATA 元素（script/style/textarea/title/xmp/iframe/noembed/noframes/noscript）；JSON 解析对保留节点（≤ 20,000）与估算字节（≤ 8 MiB）设置全局预算；上游响应上限 4 MiB；重定向仅允许同源。
 - SSE 在轻量参数校验后立即记录 wall-clock deadline 并 acquire 并发许可（上限 16，满载直接 `429` 且不触发上游），再在剩余预算内准备数据；`site_ids` 去重后先截断到 64 再查库解密；SSE 使用绝对 deadline 与预留终态槽，防止慢消费者阻塞终态。
 - 缓存锁边界：`SearchResultCache` 槽位持有 `Arc<SearchLastContext>`，`get` 锁内仅 Arc clone，权重用轻量字段长度估算（含 episode_type 与 trace）；`TorrentCache::list/update_identity` 锁内只读写 `Arc<str>`，JSON 编解码在锁外完成；`update_identity` 带 generation CAS，删除/清空后绝不复活。
 - 精确缓存边界：`SearchResultCache` 总量 4 MiB、单条 256 KiB、64 条、TTL 15 分钟（超过 256 条结果直接跳过）；`TorrentCache` 总量 4 MiB、2000 条、TTL 1 小时（按 JSON 载荷+固定常驻开销计重）；`SiteFilterCache` 128 条 FIFO、模式长度 ≤ 64 KiB、正则 size/dfa 上限各 1 MiB、无 TTL；`BoundedCache` 为 moka 容量上限（`OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY`，默认 2048）+ TTL 300 秒。搜索最多 64 个站点、并发 8 个站点请求。
-- `EventBus` 为有界事件总线，当前仅内部发布设置/站点/搜索事件；保留供后续下载/整理/Webhook 模块消费，当前没有这些模块。
+- `EventBus` 为有界事件总线，当前内部发布设置/站点/搜索/下载/转移/订阅事件；仍保留供后续 Webhook 等模块消费。
 
 ## 快速开始
 
@@ -88,17 +93,18 @@ python3 scripts/rss_benchmark.py
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | **587 passed, 0 failed**（35 个测试目标，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、P0 端到端闭环、安全测试与 P0 加固回归） |
+| 工作区测试 | **619 passed, 0 failed**（34 个测试二进制 + 6 组文档测试，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、P0 端到端闭环与安全回归） |
 | `omni-meta` release 单核吞吐 | **227,001 标题/秒**（200,000 次解析，0.881s） |
-| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **26.00 MB**（≤ 26 MB） |
-| 稳态首末增长 | **1024 KB**（< 2 MB） |
-| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **26.22 MB**（≤ 29 MB） |
-| 恶意轮结束 RSS | **26.25 MB** |
+| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **25.75 MB**（≤ 28 MB） |
+| 稳态首末增长 | **800 KB**（< 2 MB） |
+| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **26.00 MB**（≤ 32 MB） |
+| 恶意轮结束 RSS | **26.05 MB** |
 
-> 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 4 里程碑](docs/milestones/phase-4.md)、[PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md) 与 [P0 地基加固里程碑](docs/milestones/p0-hardening.md)。
+> 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 5 里程碑](docs/milestones/phase-5.md)、[Phase 4 里程碑](docs/milestones/phase-4.md)、[PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md) 与 [P0 地基加固里程碑](docs/milestones/p0-hardening.md)。
 
 ## 文档
 
+- [Phase 5 媒体服务器、整理转移、目录监控与订阅调度里程碑](docs/milestones/phase-5.md)
 - [Phase 4 下载器与「搜・刮・下」闭环里程碑](docs/milestones/phase-4.md)
 - [PR #5 Route A 里程碑与验收](docs/milestones/pr5-route-a.md)
 - [P0 地基加固里程碑](docs/milestones/p0-hardening.md)

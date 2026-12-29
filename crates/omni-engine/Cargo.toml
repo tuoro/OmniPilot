@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 omni-core = { path = "../omni-core" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom.workspace = true
+notify = "8"
+quick-xml = "0.37"
 omni-clients = { path = "../omni-clients" }
 omni-meta = { path = "../omni-meta" }
 omni-storage = { path = "../omni-storage" }
@@ -17,12 +20,13 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
+tokio-util = "0.7"
 tracing = "0.1"
 url = "2"
 
 [dev-dependencies]
-axum = { workspace = true, features = ["http1", "tokio"] }
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 

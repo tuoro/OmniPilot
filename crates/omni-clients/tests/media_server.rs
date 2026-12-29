@@ -1,0 +1,417 @@
+//! Emby / Jellyfin / Plex 媒体服务器驱动测试：鉴权头、连接测试、刷新、判存、上限与脱敏。
+
+mod support;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use omni_clients::{
+    HttpClient, HttpMethod, MAX_RESPONSE_BYTES, MediaLibraryQuery, MediaServerClient,
+    MediaServerControlRegistry, MediaServerHttpRequest, ProviderKind,
+};
+use omni_core::MediaType;
+use omni_storage::{MediaServerKind, MediaServerRecord};
+use serde_json::json;
+use support::{MockRequest, MockResponse, MockServer};
+use url::Url;
+
+const API_KEY: &str = "emby-secret-token-123456";
+
+fn record(kind: MediaServerKind, base_url: &str) -> MediaServerRecord {
+    MediaServerRecord {
+        id: 7,
+        name: "mock".to_owned(),
+        kind,
+        base_url: base_url.to_owned(),
+        api_key: Some(API_KEY.to_owned()),
+        is_active: true,
+        timeout_secs: 5,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+fn client(kind: MediaServerKind, base_url: &str) -> MediaServerClient {
+    let http = HttpClient::new(16, 8).expect("http client");
+    MediaServerClient::from_record(http, &record(kind, base_url)).expect("media client")
+}
+
+fn query_param(request: &MockRequest, name: &str) -> Option<String> {
+    request.query_param(name)
+}
+
+#[tokio::test]
+async fn emby_auth_header_test_refresh_and_has_item() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/System/Info" => MockResponse::json(
+            200,
+            json!({ "ServerName": "Emby Home", "Version": "4.8.0.0" }),
+        ),
+        "/Library/Refresh" if request.method == "POST" => MockResponse::new(204),
+        "/Items" => {
+            if query_param(request, "AnyProviderIdEquals").as_deref() == Some("tmdb.42") {
+                MockResponse::json(
+                    200,
+                    json!({ "Items": [{
+                        "Name": "Different Name",
+                        "Type": "Movie",
+                        "ProductionYear": 2020,
+                        "ProviderIds": { "Tmdb": "42" }
+                    }] }),
+                )
+            } else {
+                let term = query_param(request, "SearchTerm").unwrap_or_default();
+                let items = match term.as_str() {
+                    "Exact Movie" => json!([{
+                        "Name": "exact   movie",
+                        "Type": "Movie",
+                        "ProductionYear": 2020,
+                        "ProviderIds": {}
+                    }]),
+                    "Exact Show" => json!([{
+                        "Name": "Exact Show",
+                        "Type": "Series",
+                        "ProductionYear": 2019,
+                        "ProviderIds": {}
+                    }]),
+                    "Wrong Year" => json!([{
+                        "Name": "Wrong Year",
+                        "Type": "Movie",
+                        "ProductionYear": 1999,
+                        "ProviderIds": {}
+                    }]),
+                    _ => json!([]),
+                };
+                MockResponse::json(200, json!({ "Items": items }))
+            }
+        }
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let base = server.base_url();
+    let media = client(MediaServerKind::Emby, &base);
+
+    let identity = media.test_connection().await.expect("test connection");
+    assert_eq!(identity.name, "Emby Home");
+    assert_eq!(identity.version.as_deref(), Some("4.8.0.0"));
+
+    media.refresh_library().await.expect("refresh");
+    let requests = server.requests();
+    let info = requests
+        .iter()
+        .find(|request| request.path == "/System/Info")
+        .expect("info request");
+    assert_eq!(
+        info.headers.get("x-emby-token").map(String::as_str),
+        Some(API_KEY)
+    );
+    assert!(!info.target.contains(API_KEY), "api key must not be in URL");
+    assert_eq!(
+        info.headers.get("accept").map(String::as_str),
+        Some("application/json")
+    );
+    let refresh = requests
+        .iter()
+        .find(|request| request.path == "/Library/Refresh")
+        .expect("refresh request");
+    assert_eq!(refresh.method, "POST");
+    assert_eq!(
+        refresh.headers.get("x-emby-token").map(String::as_str),
+        Some(API_KEY)
+    );
+
+    // provider id 精确判存（标题不一致也命中）。
+    let by_id = MediaLibraryQuery::new("Anything", Some(2020), MediaType::Movie, "tmdb", "42");
+    assert!(media.has_item(&by_id).await.expect("has item"));
+    let id_request = server
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.path == "/Items")
+        .expect("items request");
+    assert_eq!(
+        query_param(&id_request, "AnyProviderIdEquals").as_deref(),
+        Some("tmdb.42")
+    );
+    assert_eq!(
+        query_param(&id_request, "IncludeItemTypes").as_deref(),
+        Some("Movie|Series")
+    );
+
+    // 标题 + 年份回退。
+    let exact = MediaLibraryQuery::new("Exact Movie", Some(2020), MediaType::Movie, "douban", "1");
+    assert!(media.has_item(&exact).await.expect("exact title"));
+    let wrong_year =
+        MediaLibraryQuery::new("Exact Movie", Some(2021), MediaType::Movie, "douban", "1");
+    assert!(!media.has_item(&wrong_year).await.expect("wrong year"));
+    let show = MediaLibraryQuery::new("Exact Show", Some(2019), MediaType::Tv, "douban", "2");
+    assert!(media.has_item(&show).await.expect("series"));
+    let wrong_type =
+        MediaLibraryQuery::new("Exact Show", Some(2019), MediaType::Movie, "douban", "2");
+    assert!(!media.has_item(&wrong_type).await.expect("wrong type"));
+    // 非 TMDB 数据源不会发 provider id 查询。
+    let before = server.request_count();
+    let _ = media.has_item(&exact).await.expect("douban");
+    let new_requests = &server.requests()[before..];
+    assert!(
+        new_requests
+            .iter()
+            .all(|request| query_param(request, "AnyProviderIdEquals").is_none())
+    );
+}
+
+#[tokio::test]
+async fn jellyfin_uses_emby_token_header_and_same_endpoints() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/System/Info" => MockResponse::json(
+            200,
+            json!({ "ServerName": "Jellyfin Home", "Version": "10.9.0" }),
+        ),
+        "/Library/Refresh" if request.method == "POST" => MockResponse::new(204),
+        "/Items" => MockResponse::json(
+            200,
+            json!({ "Items": [{
+                "Name": "Jelly Movie",
+                "Type": "Movie",
+                "ProductionYear": 2018,
+                "ProviderIds": { "tmdb": "55" }
+            }] }),
+        ),
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let media = client(MediaServerKind::Jellyfin, &server.base_url());
+    let identity = media.test_connection().await.expect("test connection");
+    assert_eq!(identity.name, "Jellyfin Home");
+    assert_eq!(identity.version.as_deref(), Some("10.9.0"));
+    media.refresh_library().await.expect("refresh");
+    let by_id = MediaLibraryQuery::new("Jelly Movie", Some(2018), MediaType::Movie, "tmdb", "55");
+    assert!(media.has_item(&by_id).await.expect("has item"));
+    for request in server.requests() {
+        assert_eq!(
+            request.headers.get("x-emby-token").map(String::as_str),
+            Some(API_KEY)
+        );
+        assert!(!request.target.contains(API_KEY));
+        assert!(!request.headers.contains_key("x-plex-token"));
+    }
+}
+
+#[tokio::test]
+async fn plex_auth_headers_identity_refresh_and_has_item_fallbacks() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/identity" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "version": "1.40.0", "machineIdentifier": "machine-1" } }),
+        ),
+        "/" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "friendlyName": "Plex Home", "version": "1.40.0" } }),
+        ),
+        "/library/sections/all/refresh" if request.method == "GET" => MockResponse::new(200),
+        "/library/all" => MockResponse::new(404),
+        "/hubs/search" => {
+            let term = query_param(request, "query").unwrap_or_default();
+            let hubs = match term.as_str() {
+                "Plex Movie" | "Plex Show" => json!([
+                    { "type": "movie", "Metadata": [{
+                        "type": "movie", "title": "Plex Movie", "year": 2021, "guid": "plex://movie/abc"
+                    }] },
+                    { "type": "show", "Metadata": [{
+                        "type": "show", "title": "Plex Show", "year": 2020, "guid": "plex://show/xyz"
+                    }] }
+                ]),
+                "Other" => json!([
+                    { "type": "movie", "Metadata": [{
+                        "type": "movie", "title": "Other", "year": 2001, "guid": "com.plexapp.agents.themoviedb://77?lang=en"
+                    }] }
+                ]),
+                _ => json!([]),
+            };
+            MockResponse::json(200, json!({ "MediaContainer": { "Hub": hubs } }))
+        }
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let media = client(MediaServerKind::Plex, &server.base_url());
+    let identity = media.test_connection().await.expect("test connection");
+    assert_eq!(identity.name, "Plex Home");
+    assert_eq!(identity.version.as_deref(), Some("1.40.0"));
+    media.refresh_library().await.expect("refresh");
+    assert_eq!(
+        server.paths(),
+        vec![
+            "/identity".to_owned(),
+            "/".to_owned(),
+            "/library/sections/all/refresh".to_owned()
+        ]
+    );
+
+    let movie = MediaLibraryQuery::new("Plex Movie", Some(2021), MediaType::Movie, "douban", "1");
+    assert!(media.has_item(&movie).await.expect("movie"));
+    let wrong_year =
+        MediaLibraryQuery::new("Plex Movie", Some(2022), MediaType::Movie, "douban", "1");
+    assert!(!media.has_item(&wrong_year).await.expect("wrong year"));
+    let show = MediaLibraryQuery::new("Plex Show", Some(2020), MediaType::Tv, "douban", "2");
+    assert!(media.has_item(&show).await.expect("show"));
+    let guid = MediaLibraryQuery::new("Other", None, MediaType::Movie, "tmdb", "77");
+    assert!(media.has_item(&guid).await.expect("guid match"));
+
+    let requests = server.requests();
+    let identity_request = requests
+        .iter()
+        .find(|request| request.path == "/identity")
+        .expect("identity request");
+    assert_eq!(
+        identity_request
+            .headers
+            .get("x-plex-token")
+            .map(String::as_str),
+        Some(API_KEY)
+    );
+    assert_eq!(
+        identity_request.headers.get("accept").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        identity_request
+            .headers
+            .get("x-plex-product")
+            .map(String::as_str),
+        Some("OmniPilot")
+    );
+    for request in &requests {
+        assert!(
+            !request.target.contains(API_KEY),
+            "token must not be in URL"
+        );
+        assert!(request.query_param("api_key").is_none());
+        assert!(request.query_param("X-Plex-Token").is_none());
+    }
+    let refresh = requests
+        .iter()
+        .find(|request| request.path == "/library/sections/all/refresh")
+        .expect("refresh request");
+    assert_eq!(refresh.method, "GET");
+}
+
+#[tokio::test]
+async fn rejects_unsafe_base_url_and_redacts_debug_and_errors() {
+    let http = HttpClient::new(4, 4).expect("http");
+    for bad in [
+        "http://user:pass@127.0.0.1:8096",
+        "http://127.0.0.1:8096/?api_key=leak",
+        "http://127.0.0.1:8096/#frag",
+        "file:///etc/passwd",
+        "not a url",
+    ] {
+        let error =
+            MediaServerClient::from_record(http.clone(), &record(MediaServerKind::Emby, bad))
+                .expect_err("unsafe base url");
+        assert!(!error.to_string().contains("leak"));
+    }
+    let media = client(MediaServerKind::Emby, "http://127.0.0.1:1");
+    let debug = format!("{media:?}");
+    assert!(debug.contains("[REDACTED"));
+    assert!(!debug.contains(API_KEY));
+
+    // 错误响应体包含密钥：错误信息必须脱敏且截断。
+    let long_secret_body = format!("invalid token {API_KEY} {}", "x".repeat(10_000));
+    let server = MockServer::start(move |_| MockResponse::text(500, &long_secret_body)).await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let error = media.test_connection().await.expect_err("500");
+    let text = error.to_string();
+    assert!(!text.contains(API_KEY), "api key leaked: {text}");
+    assert!(text.contains("[REDACTED"));
+    assert!(
+        text.chars().count() < 600,
+        "error must be truncated: {text}"
+    );
+
+    // Debug for the request type never echoes URL/headers/secrets.
+    let url = Url::parse("http://127.0.0.1/Items?api_key=secret").expect("url");
+    let headers = [("X-Emby-Token", API_KEY)];
+    let request = MediaServerHttpRequest {
+        server_id: 1,
+        method: HttpMethod::Get,
+        url: &url,
+        headers: &headers,
+        timeout: Duration::from_secs(1),
+        secrets: &[API_KEY],
+    };
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("api_key=secret"));
+    assert!(!debug.contains(API_KEY));
+    assert!(debug.contains("X-Emby-Token"));
+}
+
+#[tokio::test]
+async fn enforces_four_mib_response_cap() {
+    let big = vec![b'a'; MAX_RESPONSE_BYTES + 1];
+    let server = MockServer::start(move |_| MockResponse::new(200).body(big.clone())).await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let error = media
+        .test_connection()
+        .await
+        .expect_err("oversized response");
+    assert!(
+        matches!(
+            error,
+            omni_clients::ClientError::ResponseTooLarge { limit } if limit == MAX_RESPONSE_BYTES
+        ),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn control_registry_is_bounded_and_evicts_breaker_state() {
+    let registry = MediaServerControlRegistry::new();
+    for id in 1..=200 {
+        let _ = registry.state(id);
+    }
+    assert!(
+        registry.len() <= 64,
+        "registry exceeded bound: {}",
+        registry.len()
+    );
+    let first = registry.state(9_999);
+    registry.evict(9_999);
+    let second = registry.state(9_999);
+    assert!(!Arc::ptr_eq(&first, &second), "evict must drop old state");
+
+    let http = HttpClient::new(4, 4).expect("http");
+    let before = http.media_server_controls().state(7);
+    http.evict_media_server(7);
+    let after = http.media_server_controls().state(7);
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(ProviderKind::MediaServer.as_str(), "media_server");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_server_concurrency_is_capped_at_four() {
+    let current = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let handler_current = Arc::clone(&current);
+    let handler_peak = Arc::clone(&peak);
+    let server = MockServer::start(move |_| {
+        let now = handler_current.fetch_add(1, Ordering::SeqCst) + 1;
+        handler_peak.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        handler_current.fetch_sub(1, Ordering::SeqCst);
+        MockResponse::json(200, json!({ "ServerName": "Slow", "Version": "1" }))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let media = media.clone();
+        handles.push(tokio::spawn(async move { media.test_connection().await }));
+    }
+    for handle in handles {
+        handle.await.expect("join").expect("connection");
+    }
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(peak <= 4, "per-server concurrency exceeded 4: {peak}");
+    assert!(peak >= 2, "requests should still run concurrently: {peak}");
+}

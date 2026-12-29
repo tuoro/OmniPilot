@@ -1,0 +1,649 @@
+//! Emby / Jellyfin / Plex 异步媒体服务器驱动。
+//!
+//! 安全边界：
+//! - `base_url` 复用 [`validate_base_url`]（拒绝 userinfo/query/fragment/控制字符）；
+//! - 认证头只通过请求头传递（`X-Emby-Token` / `X-Plex-Token`），绝不放进 URL query；
+//! - 每个请求都受 `MediaServerControlRegistry` 有界缓存（moka 容量 64）、单服务器
+//!   `Semaphore(4)`、`ProviderKind::MediaServer` 数据源并发与独立熔断器约束；
+//! - 响应体受共享客户端 4 MiB 硬上限保护；错误文本在截断前完成 API Key 精确脱敏；
+//! - `Debug` 绝不输出 API Key。
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use moka::sync::Cache;
+use omni_core::MediaType;
+use omni_storage::{MediaServerKind, MediaServerRecord};
+use serde_json::Value;
+use tokio::sync::Semaphore;
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::circuit::{CircuitBreaker, CircuitBreakerConfig};
+use crate::error::ClientError;
+use crate::http::{HttpClient, HttpMethod, MediaServerHttpRequest, validate_base_url};
+
+/// 媒体服务器控制状态缓存容量上限（moka）。
+pub const MEDIA_SERVER_CONTROL_MAX_CAPACITY: u64 = 64;
+/// 单个媒体服务器并发上限。
+pub const MEDIA_SERVER_PER_CONCURRENCY: usize = 4;
+/// 控制状态空闲淘汰时间。
+const MEDIA_SERVER_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(30 * 60);
+/// 判存查询最多返回的候选条目数。
+const LIBRARY_QUERY_LIMIT: usize = 50;
+/// Plex 搜索最多返回的候选条目数。
+const PLEX_SEARCH_LIMIT: usize = 25;
+
+/// 单个媒体服务器的有界控制状态：独立熔断器 + 单服务器并发信号量。
+#[derive(Debug)]
+pub struct MediaServerControlState {
+    /// 服务器级熔断器。
+    pub breaker: CircuitBreaker,
+    /// 单服务器并发信号量（容量 4）。
+    pub semaphore: Arc<Semaphore>,
+}
+
+impl MediaServerControlState {
+    fn new() -> Self {
+        Self {
+            breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
+            semaphore: Arc::new(Semaphore::new(MEDIA_SERVER_PER_CONCURRENCY)),
+        }
+    }
+}
+
+/// 有界媒体服务器控制状态注册表（moka，容量上限 64，空闲 30 分钟淘汰）。
+#[derive(Clone)]
+pub struct MediaServerControlRegistry {
+    cache: Cache<i64, Arc<MediaServerControlState>>,
+}
+
+impl fmt::Debug for MediaServerControlRegistry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MediaServerControlRegistry")
+            .field("capacity", &MEDIA_SERVER_CONTROL_MAX_CAPACITY)
+            .finish()
+    }
+}
+
+impl MediaServerControlRegistry {
+    /// 创建空注册表。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cache: Cache::builder()
+                .max_capacity(MEDIA_SERVER_CONTROL_MAX_CAPACITY)
+                .time_to_idle(MEDIA_SERVER_CONTROL_TIME_TO_IDLE)
+                .build(),
+        }
+    }
+
+    /// 取得（或创建）指定媒体服务器的控制状态。
+    #[must_use]
+    pub fn state(&self, server_id: i64) -> Arc<MediaServerControlState> {
+        self.cache
+            .get_with(server_id, || Arc::new(MediaServerControlState::new()))
+    }
+
+    /// 淘汰单个服务器的控制状态（熔断器与并发状态）。
+    pub fn evict(&self, server_id: i64) {
+        self.cache.invalidate(&server_id);
+    }
+
+    /// 清空全部控制状态。
+    pub fn clear(&self) {
+        self.cache.invalidate_all();
+    }
+
+    /// 当前缓存条目数（先结算 moka 待处理任务）。
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.cache.run_pending_tasks();
+        self.cache.entry_count()
+    }
+
+    /// 缓存是否为空。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for MediaServerControlRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 连接测试返回的服务器身份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaServerIdentity {
+    /// 服务器名称。
+    pub name: String,
+    /// 服务器版本（若上游返回）。
+    pub version: Option<String>,
+}
+
+/// 媒体库判存查询。
+#[derive(Debug, Clone)]
+pub struct MediaLibraryQuery {
+    /// 标题（用于精确标题回退匹配）。
+    pub title: String,
+    /// 年份（可选；提供时要求候选年份精确一致）。
+    pub year: Option<i64>,
+    /// 媒体类型（仅 `movie` / `tv`）。
+    pub media_type: MediaType,
+    /// 数据源（`tmdb` / `douban`）。
+    pub media_source: String,
+    /// 数据源原生 ID。
+    pub media_id: String,
+}
+
+impl MediaLibraryQuery {
+    /// 构造媒体库判存查询。
+    #[must_use]
+    pub fn new(
+        title: impl Into<String>,
+        year: Option<i64>,
+        media_type: MediaType,
+        media_source: impl Into<String>,
+        media_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            year,
+            media_type,
+            media_source: media_source.into(),
+            media_id: media_id.into(),
+        }
+    }
+
+    /// 当数据源为 TMDB 且 ID 为纯数字时返回该 ID（用于 provider id 精确判存）。
+    fn tmdb_id(&self) -> Option<&str> {
+        if self.media_source.trim().eq_ignore_ascii_case("tmdb")
+            && !self.media_id.is_empty()
+            && self.media_id.chars().all(|ch| ch.is_ascii_digit())
+        {
+            Some(self.media_id.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+/// Emby / Jellyfin / Plex 统一媒体服务器客户端。
+#[derive(Clone)]
+pub struct MediaServerClient {
+    http: HttpClient,
+    server_id: i64,
+    kind: MediaServerKind,
+    base_url: Url,
+    api_key: Option<Zeroizing<String>>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for MediaServerClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MediaServerClient")
+            .field("server_id", &self.server_id)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url.as_str())
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED"))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl MediaServerClient {
+    /// 从存储记录构造客户端：校验 `base_url`，API Key 放入 `Zeroizing`。
+    ///
+    /// # Errors
+    ///
+    /// `base_url` 不合法或无法解析时返回 [`ClientError::Config`]。
+    pub fn from_record(http: HttpClient, record: &MediaServerRecord) -> Result<Self, ClientError> {
+        validate_base_url(&record.base_url)?;
+        let base_url = Url::parse(record.base_url.trim())
+            .map_err(|error| ClientError::Config(format!("invalid base_url: {error}")))?;
+        let api_key = record
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Zeroizing::new(value.to_owned()));
+        let timeout_secs = record.timeout_secs.clamp(1, 120);
+        let timeout = Duration::from_secs(u64::try_from(timeout_secs).unwrap_or(15));
+        Ok(Self {
+            http,
+            server_id: record.id,
+            kind: record.kind,
+            base_url,
+            api_key,
+            timeout,
+        })
+    }
+
+    /// 服务器类型。
+    #[must_use]
+    pub fn kind(&self) -> MediaServerKind {
+        self.kind
+    }
+
+    /// 测试连接并返回服务器名与版本。
+    ///
+    /// Emby / Jellyfin：`GET /System/Info`；Plex：`GET /identity`（名称缺失时回退
+    /// `GET /` 读取 `friendlyName`）。
+    pub async fn test_connection(&self) -> Result<MediaServerIdentity, ClientError> {
+        match self.kind {
+            MediaServerKind::Emby | MediaServerKind::Jellyfin => self.test_emby_like().await,
+            MediaServerKind::Plex => self.test_plex().await,
+        }
+    }
+
+    /// 触发媒体库刷新。
+    ///
+    /// Emby / Jellyfin：`POST /Library/Refresh`；Plex：`GET /library/sections/all/refresh`。
+    pub async fn refresh_library(&self) -> Result<(), ClientError> {
+        match self.kind {
+            MediaServerKind::Emby | MediaServerKind::Jellyfin => {
+                let url = self.endpoint("/Library/Refresh")?;
+                self.send(HttpMethod::Post, &url).await.map(|_| ())
+            }
+            MediaServerKind::Plex => {
+                let url = self.endpoint("/library/sections/all/refresh")?;
+                self.send(HttpMethod::Get, &url).await.map(|_| ())
+            }
+        }
+    }
+
+    /// 判断媒体库中是否已存在目标电影/剧集。
+    ///
+    /// Emby / Jellyfin 优先按 TMDB provider id 精确查询，未命中或非 TMDB 数据源
+    /// 时回退到标题（+年份）精确匹配；Plex 先查 `/library/all`，不可用时回退
+    /// `/hubs/search`，支持 `tmdb://<id>` / `com.plexapp.agents.themoviedb://<id>`
+    /// 的 guid 精确匹配与标题（+年份）匹配。
+    pub async fn has_item(&self, query: &MediaLibraryQuery) -> Result<bool, ClientError> {
+        if query.title.trim().is_empty() && query.tmdb_id().is_none() {
+            return Ok(false);
+        }
+        match self.kind {
+            MediaServerKind::Emby | MediaServerKind::Jellyfin => {
+                self.has_item_emby_like(query).await
+            }
+            MediaServerKind::Plex => self.has_item_plex(query).await,
+        }
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url, ClientError> {
+        let base = self.base_url.as_str().trim_end_matches('/');
+        Url::parse(&format!("{base}{path}"))
+            .map_err(|error| ClientError::Config(format!("invalid media server endpoint: {error}")))
+    }
+
+    fn api_key(&self) -> Result<&str, ClientError> {
+        self.api_key
+            .as_ref()
+            .map(|key| key.as_str())
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| ClientError::Config("media server api key is not configured".to_owned()))
+    }
+
+    fn headers<'a>(&self, api_key: &'a str) -> Vec<(&'static str, &'a str)> {
+        match self.kind {
+            MediaServerKind::Emby | MediaServerKind::Jellyfin => {
+                vec![("X-Emby-Token", api_key), ("Accept", "application/json")]
+            }
+            MediaServerKind::Plex => vec![
+                ("X-Plex-Token", api_key),
+                ("Accept", "application/json"),
+                ("X-Plex-Product", "OmniPilot"),
+                ("X-Plex-Version", env!("CARGO_PKG_VERSION")),
+                ("X-Plex-Client-Identifier", "omnipilot"),
+            ],
+        }
+    }
+
+    async fn send(&self, method: HttpMethod, url: &Url) -> Result<Vec<u8>, ClientError> {
+        let api_key = self.api_key()?;
+        let headers = self.headers(api_key);
+        let header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, *value))
+            .collect();
+        self.http
+            .media_server_request(MediaServerHttpRequest {
+                server_id: self.server_id,
+                method,
+                url,
+                headers: &header_refs,
+                timeout: self.timeout,
+                secrets: &[api_key],
+            })
+            .await
+    }
+
+    async fn get_json(&self, url: &Url) -> Result<Value, ClientError> {
+        let bytes = self.send(HttpMethod::Get, url).await?;
+        serde_json::from_slice(&bytes).map_err(|error| {
+            ClientError::InvalidResponse(format!("{} returned invalid json: {error}", self.kind))
+        })
+    }
+
+    async fn test_emby_like(&self) -> Result<MediaServerIdentity, ClientError> {
+        let url = self.endpoint("/System/Info")?;
+        let value = self.get_json(&url).await?;
+        let name = value
+            .get("ServerName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                ClientError::InvalidResponse(format!(
+                    "{} System/Info response is missing ServerName",
+                    self.kind
+                ))
+            })?
+            .to_owned();
+        let version = value
+            .get("Version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+            .map(str::to_owned);
+        Ok(MediaServerIdentity { name, version })
+    }
+
+    async fn test_plex(&self) -> Result<MediaServerIdentity, ClientError> {
+        let identity_url = self.endpoint("/identity")?;
+        let identity = self.get_json(&identity_url).await?;
+        let container = plex_container(&identity).ok_or_else(|| {
+            ClientError::InvalidResponse(
+                "plex /identity response is missing MediaContainer".to_owned(),
+            )
+        })?;
+        let version = container
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+            .map(str::to_owned);
+        let friendly = container
+            .get("friendlyName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        if let Some(name) = friendly {
+            return Ok(MediaServerIdentity { name, version });
+        }
+        // `/identity` 通常不包含 friendlyName，回退 `GET /` 读取服务器名称。
+        let root_url = self.endpoint("/")?;
+        match self.get_json(&root_url).await {
+            Ok(root) => {
+                let root_container = plex_container(&root);
+                let name = root_container
+                    .and_then(|container| container.get("friendlyName"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        container
+                            .get("machineIdentifier")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "Plex".to_owned());
+                let version = version.or_else(|| {
+                    root_container
+                        .and_then(|container| container.get("version"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                });
+                Ok(MediaServerIdentity { name, version })
+            }
+            Err(_) => {
+                let name = container
+                    .get("machineIdentifier")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Plex".to_owned());
+                Ok(MediaServerIdentity { name, version })
+            }
+        }
+    }
+
+    async fn has_item_emby_like(&self, query: &MediaLibraryQuery) -> Result<bool, ClientError> {
+        if let Some(tmdb_id) = query.tmdb_id() {
+            let mut url = self.endpoint("/Items")?;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("Recursive", "true");
+                pairs.append_pair("IncludeItemTypes", "Movie|Series");
+                pairs.append_pair("Fields", "ProviderIds,ProductionYear");
+                pairs.append_pair("AnyProviderIdEquals", &format!("tmdb.{tmdb_id}"));
+                pairs.append_pair("Limit", &LIBRARY_QUERY_LIMIT.to_string());
+            }
+            let value = self.get_json(&url).await?;
+            if let Some(items) = value.get("Items").and_then(Value::as_array) {
+                if items
+                    .iter()
+                    .any(|item| emby_item_matches(item, query, true))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        // 标题（+年份）回退。
+        let mut url = self.endpoint("/Items")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("Recursive", "true");
+            pairs.append_pair("IncludeItemTypes", "Movie|Series");
+            pairs.append_pair("Fields", "ProviderIds,ProductionYear");
+            pairs.append_pair("SearchTerm", query.title.trim());
+            pairs.append_pair("Limit", &LIBRARY_QUERY_LIMIT.to_string());
+        }
+        let value = self.get_json(&url).await?;
+        let items = value
+            .get("Items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ClientError::InvalidResponse(format!(
+                    "{} Items response is missing Items",
+                    self.kind
+                ))
+            })?;
+        Ok(items
+            .iter()
+            .any(|item| emby_item_matches(item, query, false)))
+    }
+
+    async fn has_item_plex(&self, query: &MediaLibraryQuery) -> Result<bool, ClientError> {
+        let mut url = self.endpoint("/library/all")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("title", query.title.trim());
+            pairs.append_pair("limit", &LIBRARY_QUERY_LIMIT.to_string());
+        }
+        let library_result = self.get_json(&url).await;
+        match library_result {
+            Ok(value) => {
+                if plex_matches(&value, query) {
+                    return Ok(true);
+                }
+                if !query.title.trim().is_empty() {
+                    return self.search_plex_hubs(query).await;
+                }
+                Ok(false)
+            }
+            Err(error) if plex_fallback_allowed(&error) => self.search_plex_hubs(query).await,
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn search_plex_hubs(&self, query: &MediaLibraryQuery) -> Result<bool, ClientError> {
+        let mut url = self.endpoint("/hubs/search")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("query", query.title.trim());
+            pairs.append_pair("limit", &PLEX_SEARCH_LIMIT.to_string());
+        }
+        let value = self.get_json(&url).await?;
+        Ok(plex_matches(&value, query))
+    }
+}
+
+fn plex_fallback_allowed(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::NotFound(_)
+            | ClientError::Status {
+                status: 400 | 404 | 405,
+                ..
+            }
+    )
+}
+
+fn plex_container(value: &Value) -> Option<&serde_json::Map<String, Value>> {
+    value.get("MediaContainer").and_then(Value::as_object)
+}
+
+fn normalize_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn emby_item_type_matches(item: &Value, media_type: MediaType) -> bool {
+    let expected = match media_type {
+        MediaType::Movie => "movie",
+        MediaType::Tv => "series",
+        _ => return false,
+    };
+    item.get("Type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case(expected))
+}
+
+fn emby_item_matches(item: &Value, query: &MediaLibraryQuery, used_provider_id: bool) -> bool {
+    if !emby_item_type_matches(item, query.media_type) {
+        return false;
+    }
+    let tmdb_id = query.tmdb_id();
+    if used_provider_id {
+        if let Some(expected) = tmdb_id {
+            if let Some(providers) = item.get("ProviderIds").and_then(Value::as_object) {
+                let matched = providers.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("tmdb")
+                        && value.as_str().is_some_and(|value| value == expected)
+                });
+                if matched {
+                    return true;
+                }
+            }
+        }
+    }
+    let title_matches = item
+        .get("Name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| normalize_title(name) == normalize_title(&query.title));
+    if !title_matches {
+        return false;
+    }
+    match query.year {
+        Some(year) => item
+            .get("ProductionYear")
+            .and_then(Value::as_i64)
+            .is_some_and(|item_year| item_year == year),
+        None => true,
+    }
+}
+
+fn plex_item_type_matches(item: &Value, media_type: MediaType) -> bool {
+    let Some(kind) = item.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match media_type {
+        MediaType::Movie => kind.eq_ignore_ascii_case("movie"),
+        MediaType::Tv => kind.eq_ignore_ascii_case("show") || kind.eq_ignore_ascii_case("series"),
+        _ => false,
+    }
+}
+
+fn plex_guid_matches(item: &Value, media_source: &str, media_id: &str) -> bool {
+    if !media_source.trim().eq_ignore_ascii_case("tmdb") {
+        return false;
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(guid) = item.get("guid").and_then(Value::as_str) {
+        candidates.push(guid);
+    }
+    if let Some(guids) = item.get("Guid").and_then(Value::as_array) {
+        for guid in guids {
+            if let Some(id) = guid.get("id").and_then(Value::as_str) {
+                candidates.push(id);
+            }
+        }
+    }
+    candidates.into_iter().any(|guid| {
+        let trimmed = guid.split('?').next().unwrap_or(guid);
+        trimmed
+            .strip_prefix("tmdb://")
+            .or_else(|| trimmed.strip_prefix("com.plexapp.agents.themoviedb://"))
+            .is_some_and(|id| id == media_id)
+    })
+}
+
+fn plex_item_matches(item: &Value, query: &MediaLibraryQuery) -> bool {
+    if !plex_item_type_matches(item, query.media_type) {
+        return false;
+    }
+    if plex_guid_matches(item, &query.media_source, &query.media_id) {
+        return true;
+    }
+    let title_matches = item
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|title| normalize_title(title) == normalize_title(&query.title));
+    if !title_matches {
+        return false;
+    }
+    match query.year {
+        Some(year) => item
+            .get("year")
+            .and_then(Value::as_i64)
+            .is_some_and(|item_year| item_year == year),
+        None => true,
+    }
+}
+
+fn plex_matches(value: &Value, query: &MediaLibraryQuery) -> bool {
+    let Some(container) = plex_container(value) else {
+        return false;
+    };
+    if let Some(items) = container.get("Metadata").and_then(Value::as_array) {
+        if items.iter().any(|item| plex_item_matches(item, query)) {
+            return true;
+        }
+    }
+    if let Some(hubs) = container.get("Hub").and_then(Value::as_array) {
+        for hub in hubs {
+            if let Some(items) = hub.get("Metadata").and_then(Value::as_array) {
+                if items.iter().any(|item| plex_item_matches(item, query)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

@@ -6,10 +6,15 @@ use std::time::Duration;
 
 use omni_clients::{HttpClient, MediaScraper, ScraperConfig};
 use omni_core::{AppConfig, Error as CoreError, EventBus};
-use omni_engine::{DownloadService, SearchEngine};
+use omni_engine::{
+    DEFAULT_DEBOUNCE, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY,
+    DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, SearchEngine, SubscriptionScheduler,
+    SubscriptionService, TransferService,
+};
 use omni_storage::{
-    BoundedCache, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo, MetadataCacheRepo,
-    SiteRepo, SiteStatisticRepo, StorageError, SystemSettingsRepo, UserRepo,
+    BoundedCache, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo, MediaServerRepo,
+    MetadataCacheRepo, SiteRepo, SiteStatisticRepo, StorageError, SubscriptionRepo,
+    SystemSettingsRepo, TransferRecordRepo, UserRepo, WatchDirectoryRepo,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -113,6 +118,22 @@ pub struct AppState {
     pub download_tasks: DownloadTaskRepo,
     /// 下载服务（安全拉取 .torrent、推送下载器、实时进度聚合与任务控制）。
     pub downloads: DownloadService,
+    /// 媒体服务器配置仓储（API Key AEAD 加密落盘）。
+    pub media_servers: MediaServerRepo,
+    /// 监控目录配置仓储。
+    pub watch_directories: WatchDirectoryRepo,
+    /// 转移记录仓储。
+    pub transfer_records: TransferRecordRepo,
+    /// 订阅仓储。
+    pub subscriptions: SubscriptionRepo,
+    /// 安全原子文件转移服务。
+    pub transfers: TransferService,
+    /// 有界去抖目录监控。
+    pub watcher: DirectoryWatcher,
+    /// 订阅管理服务。
+    pub subscription_service: SubscriptionService,
+    /// 有界订阅定时调度器。
+    pub subscription_scheduler: SubscriptionScheduler,
     /// 全局 SSE 并发信号量（上限 16）；满载时流式端点返回 429。
     pub sse_semaphore: Arc<Semaphore>,
     /// SSE 固定墙钟超时（毫秒，默认 120000）；测试可注入较短值验证资源释放。
@@ -318,7 +339,11 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let users = UserRepo::new(pool.clone(), vault.clone());
     let system_settings = SystemSettingsRepo::new(pool.clone(), vault.clone());
     let sites = SiteRepo::new(pool.clone(), vault.clone());
-    let downloaders = DownloaderRepo::new(pool.clone(), vault);
+    let downloaders = DownloaderRepo::new(pool.clone(), vault.clone());
+    let media_servers = MediaServerRepo::new(pool.clone(), vault);
+    let watch_directories = WatchDirectoryRepo::new(pool.clone());
+    let transfer_records = TransferRecordRepo::new(pool.clone());
+    let subscriptions = SubscriptionRepo::new(pool.clone());
     let download_tasks = DownloadTaskRepo::new(pool.clone());
     let site_stats = SiteStatisticRepo::new(pool.clone());
     let metadata_cache = MetadataCacheRepo::new(pool);
@@ -339,6 +364,35 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         sites.clone(),
         search.torrent_cache().clone(),
         events.clone(),
+    );
+    let transfers = TransferService::new(
+        watch_directories.clone(),
+        transfer_records.clone(),
+        media_servers.clone(),
+        scraper.clone(),
+        http.clone(),
+        events.clone(),
+    );
+    let watcher = DirectoryWatcher::new(
+        watch_directories.clone(),
+        transfers.clone(),
+        DEFAULT_DEBOUNCE,
+    );
+    let subscription_service = SubscriptionService::new(
+        subscriptions.clone(),
+        users.clone(),
+        downloaders.clone(),
+        media_servers.clone(),
+        search.clone(),
+        downloads.clone(),
+        http.clone(),
+        events.clone(),
+    );
+    let subscription_scheduler = SubscriptionScheduler::new(
+        subscription_service.clone(),
+        DEFAULT_SCHEDULER_TICK,
+        DEFAULT_SCHEDULER_BATCH,
+        DEFAULT_SCHEDULER_CONCURRENCY,
     );
     let secret_key = config.secret_key.clone().ok_or_else(|| {
         CoreError::Config("secret_key was not resolved by ensure_secrets".to_owned())
@@ -381,6 +435,14 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         downloaders,
         download_tasks,
         downloads,
+        media_servers,
+        watch_directories,
+        transfer_records,
+        subscriptions,
+        transfers,
+        watcher,
+        subscription_service,
+        subscription_scheduler,
         sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
         sse_absolute_timeout_ms: Arc::new(AtomicU64::new(120_000)),
         scraper_config_lock: Arc::new(Mutex::new(())),
@@ -397,6 +459,10 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         dummy_password_hash: Arc::new(dummy_password_hash),
     };
     crate::scraper_config::reload_scraper_config(&state).await;
+    if let Err(error) = state.watcher.reload().await {
+        tracing::warn!("watcher initial reload failed: {error}");
+    }
+    state.subscription_scheduler.start();
     Ok(state)
 }
 

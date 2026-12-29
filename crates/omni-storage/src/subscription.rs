@@ -1,0 +1,930 @@
+//! 订阅仓储：按用户隔离的媒体订阅、去重集与到期调度查询。
+//!
+//! 同一 `(user_id, media_source, media_id, COALESCE(season, -1))` 在
+//! `status != 'completed'` 时唯一；创建与更新在 `BEGIN IMMEDIATE` 事务内原子
+//! 查重，并由部分唯一索引作为最后防线，冲突统一返回 [`StorageError::Conflict`]。
+
+use std::fmt;
+use std::str::FromStr;
+
+use omni_core::MediaType;
+use serde::{Deserialize, Serialize};
+use sqlx::Row as _;
+use sqlx::sqlite::{SqlitePool, SqliteRow};
+
+use crate::clock::unix_now;
+use crate::error::StorageError;
+
+const SUBSCRIPTION_COLUMNS: &str = "id, user_id, title, media_type, media_source, media_id, year, \
+    season, total_episodes, downloaded_episodes_json, quality_filter, resolution_filter, \
+    site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
+    next_check_at, last_error, created_at, updated_at";
+
+/// 已下载集数 JSON 数组的硬上限。
+pub const MAX_DOWNLOADED_EPISODES: usize = 1_000;
+/// 站点 ID 列表的硬上限。
+pub const MAX_SUBSCRIPTION_SITE_IDS: usize = 200;
+/// 订阅检查间隔下限（秒）。
+pub const MIN_CHECK_INTERVAL_SECS: i64 = 300;
+/// 订阅检查间隔上限（秒）。
+pub const MAX_CHECK_INTERVAL_SECS: i64 = 604_800;
+/// 总集数上限。
+pub const MAX_TOTAL_EPISODES: i64 = 10_000;
+/// 单集集号上限。
+pub const MAX_EPISODE_NUMBER: i64 = 10_000;
+/// 标题最大字符数。
+const MAX_TITLE_CHARS: usize = 256;
+/// 媒体 ID 最大字节数。
+const MAX_MEDIA_ID_BYTES: usize = 128;
+/// 过滤表达式最大字符数。
+const MAX_FILTER_CHARS: usize = 128;
+/// 保存路径最大字节数。
+const MAX_SAVE_PATH_BYTES: usize = 1_024;
+/// 错误摘要最大字符数。
+const MAX_ERROR_CHARS: usize = 512;
+
+/// 订阅状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionStatus {
+    /// 活跃（参与调度）。
+    Active,
+    /// 已暂停。
+    Paused,
+    /// 已完成（电影已推种、剧集已覆盖全部集数或媒体库已存在）。
+    Completed,
+}
+
+impl SubscriptionStatus {
+    /// 全部取值。
+    pub const ALL: [Self; 3] = [Self::Active, Self::Paused, Self::Completed];
+
+    /// 返回数据库与线上契约使用的稳定英文值。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+impl fmt::Display for SubscriptionStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SubscriptionStatus {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| format!("unknown subscription status: {value}"))
+    }
+}
+
+/// 订阅记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubscriptionRecord {
+    /// 数据库自增主键。
+    pub id: i64,
+    /// 所属用户主键。
+    pub user_id: i64,
+    /// 媒体标题。
+    pub title: String,
+    /// 媒体类型（`movie` / `tv`）。
+    pub media_type: MediaType,
+    /// 媒体数据源（`tmdb` / `douban`）。
+    pub media_source: String,
+    /// 数据源原生 ID。
+    pub media_id: String,
+    /// 年份。
+    pub year: Option<i64>,
+    /// 季号（电影为 `None`）。
+    pub season: Option<i64>,
+    /// 可选总集数（用于判断剧集自动完结）。
+    pub total_episodes: Option<i64>,
+    /// 已下载集数（去重、升序）。
+    pub downloaded_episodes: Vec<u32>,
+    /// 画质过滤表达式（可选）。
+    pub quality_filter: Option<String>,
+    /// 分辨率过滤表达式（可选）。
+    pub resolution_filter: Option<String>,
+    /// 限定站点 ID（空表示全部启用站点）。
+    pub site_ids: Vec<i64>,
+    /// 指定下载器（`None` 使用默认启用下载器）。
+    pub downloader_id: Option<i64>,
+    /// 保存路径。
+    pub save_path: Option<String>,
+    /// 当前状态。
+    pub status: SubscriptionStatus,
+    /// 检查间隔（秒，300..=604800）。
+    pub check_interval_secs: i64,
+    /// 上次检查时间（Unix 秒）。
+    pub last_checked_at: Option<i64>,
+    /// 下次检查时间（Unix 秒）。
+    pub next_check_at: i64,
+    /// 上次检查的安全错误摘要。
+    pub last_error: Option<String>,
+    /// 创建时间（Unix 秒）。
+    pub created_at: i64,
+    /// 最近修改时间（Unix 秒）。
+    pub updated_at: i64,
+}
+
+/// 创建订阅所需的字段集合。
+#[derive(Debug, Clone)]
+pub struct NewSubscription {
+    /// 所属用户。
+    pub user_id: i64,
+    /// 媒体标题。
+    pub title: String,
+    /// 媒体类型（仅 `movie` / `tv`）。
+    pub media_type: MediaType,
+    /// 媒体数据源（`tmdb` / `douban`）。
+    pub media_source: String,
+    /// 数据源原生 ID。
+    pub media_id: String,
+    /// 年份。
+    pub year: Option<i64>,
+    /// 季号。
+    pub season: Option<i64>,
+    /// 可选总集数。
+    pub total_episodes: Option<i64>,
+    /// 已下载集数。
+    pub downloaded_episodes: Vec<u32>,
+    /// 画质过滤表达式。
+    pub quality_filter: Option<String>,
+    /// 分辨率过滤表达式。
+    pub resolution_filter: Option<String>,
+    /// 限定站点 ID。
+    pub site_ids: Vec<i64>,
+    /// 指定下载器。
+    pub downloader_id: Option<i64>,
+    /// 保存路径。
+    pub save_path: Option<String>,
+    /// 初始状态。
+    pub status: SubscriptionStatus,
+    /// 检查间隔（秒）。
+    pub check_interval_secs: i64,
+    /// 下次检查时间；`None` 使用当前时间。
+    pub next_check_at: Option<i64>,
+}
+
+/// 订阅部分更新补丁。
+///
+/// 可空字段遵循 `None` = 保留、`Some(None)` = 清空、`Some(Some(v))` = 设置。
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionPatch {
+    /// 新标题。
+    pub title: Option<String>,
+    /// 新媒体类型。
+    pub media_type: Option<MediaType>,
+    /// 新数据源。
+    pub media_source: Option<String>,
+    /// 新数据源原生 ID。
+    pub media_id: Option<String>,
+    /// 新年份。
+    pub year: Option<Option<i64>>,
+    /// 新季号。
+    pub season: Option<Option<i64>>,
+    /// 新总集数。
+    pub total_episodes: Option<Option<i64>>,
+    /// 新已下载集数。
+    pub downloaded_episodes: Option<Vec<u32>>,
+    /// 新画质过滤。
+    pub quality_filter: Option<Option<String>>,
+    /// 新分辨率过滤。
+    pub resolution_filter: Option<Option<String>>,
+    /// 新站点 ID 列表。
+    pub site_ids: Option<Vec<i64>>,
+    /// 新下载器（或清空使用默认）。
+    pub downloader_id: Option<Option<i64>>,
+    /// 新保存路径。
+    pub save_path: Option<Option<String>>,
+    /// 新状态。
+    pub status: Option<SubscriptionStatus>,
+    /// 新检查间隔（秒）。
+    pub check_interval_secs: Option<i64>,
+    /// 新上次检查时间。
+    pub last_checked_at: Option<Option<i64>>,
+    /// 新下次检查时间。
+    pub next_check_at: Option<i64>,
+    /// 新错误摘要。
+    pub last_error: Option<Option<String>>,
+}
+
+fn validate_title(raw: &str) -> Result<String, StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::InvalidData(
+            "subscription title must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_TITLE_CHARS {
+        return Err(StorageError::InvalidData(format!(
+            "subscription title exceeds {MAX_TITLE_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(StorageError::InvalidData(
+            "subscription title must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_media_type(media_type: MediaType) -> Result<MediaType, StorageError> {
+    match media_type {
+        MediaType::Movie | MediaType::Tv => Ok(media_type),
+        other => Err(StorageError::InvalidData(format!(
+            "subscription media_type must be movie or tv, got {other}"
+        ))),
+    }
+}
+
+fn validate_media_source(raw: &str) -> Result<String, StorageError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "tmdb" | "douban" => Ok(normalized),
+        _ => Err(StorageError::InvalidData(
+            "subscription media_source must be tmdb or douban".to_owned(),
+        )),
+    }
+}
+
+fn validate_media_id(raw: &str) -> Result<String, StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::InvalidData(
+            "subscription media_id must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_MEDIA_ID_BYTES {
+        return Err(StorageError::InvalidData(format!(
+            "subscription media_id exceeds {MAX_MEDIA_ID_BYTES} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(StorageError::InvalidData(
+            "subscription media_id must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_year(year: Option<i64>) -> Result<Option<i64>, StorageError> {
+    match year {
+        None => Ok(None),
+        Some(value) if (1888..=2200).contains(&value) => Ok(Some(value)),
+        Some(_) => Err(StorageError::InvalidData(
+            "subscription year must be between 1888 and 2200".to_owned(),
+        )),
+    }
+}
+
+fn validate_season(
+    media_type: MediaType,
+    season: Option<i64>,
+) -> Result<Option<i64>, StorageError> {
+    match (media_type, season) {
+        (MediaType::Movie, Some(_)) => Err(StorageError::InvalidData(
+            "movie subscription must not specify a season".to_owned(),
+        )),
+        (MediaType::Tv, Some(value)) if !(0..=10_000).contains(&value) => Err(
+            StorageError::InvalidData("subscription season must be between 0 and 10000".to_owned()),
+        ),
+        (_, value) => Ok(value),
+    }
+}
+
+fn validate_total_episodes(total: Option<i64>) -> Result<Option<i64>, StorageError> {
+    match total {
+        None => Ok(None),
+        Some(value) if (1..=MAX_TOTAL_EPISODES).contains(&value) => Ok(Some(value)),
+        Some(_) => Err(StorageError::InvalidData(format!(
+            "subscription total_episodes must be between 1 and {MAX_TOTAL_EPISODES}"
+        ))),
+    }
+}
+
+fn validate_episodes(episodes: &[u32]) -> Result<Vec<u32>, StorageError> {
+    if episodes.len() > MAX_DOWNLOADED_EPISODES {
+        return Err(StorageError::InvalidData(format!(
+            "downloaded_episodes exceeds {MAX_DOWNLOADED_EPISODES} entries"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(episodes.len());
+    for episode in episodes {
+        let value = i64::from(*episode);
+        if !(1..=MAX_EPISODE_NUMBER).contains(&value) {
+            return Err(StorageError::InvalidData(format!(
+                "episode number must be between 1 and {MAX_EPISODE_NUMBER}"
+            )));
+        }
+        normalized.push(*episode);
+    }
+    normalized.sort_unstable();
+    normalized.dedup();
+    Ok(normalized)
+}
+
+fn validate_filter(raw: Option<&str>, field: &str) -> Result<Option<String>, StorageError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_FILTER_CHARS {
+        return Err(StorageError::InvalidData(format!(
+            "subscription {field} exceeds {MAX_FILTER_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(StorageError::InvalidData(format!(
+            "subscription {field} must not contain control characters"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_site_ids(site_ids: &[i64]) -> Result<Vec<i64>, StorageError> {
+    if site_ids.len() > MAX_SUBSCRIPTION_SITE_IDS {
+        return Err(StorageError::InvalidData(format!(
+            "subscription site_ids exceeds {MAX_SUBSCRIPTION_SITE_IDS} entries"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(site_ids.len());
+    for id in site_ids {
+        if *id <= 0 {
+            return Err(StorageError::InvalidData(
+                "subscription site_ids must be positive integers".to_owned(),
+            ));
+        }
+        normalized.push(*id);
+    }
+    normalized.sort_unstable();
+    normalized.dedup();
+    Ok(normalized)
+}
+
+fn validate_save_path(raw: Option<&str>) -> Result<Option<String>, StorageError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_SAVE_PATH_BYTES {
+        return Err(StorageError::InvalidData(format!(
+            "subscription save_path exceeds {MAX_SAVE_PATH_BYTES} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(StorageError::InvalidData(
+            "subscription save_path must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_interval(value: i64) -> Result<i64, StorageError> {
+    if !(MIN_CHECK_INTERVAL_SECS..=MAX_CHECK_INTERVAL_SECS).contains(&value) {
+        return Err(StorageError::InvalidData(format!(
+            "check_interval_secs must be between {MIN_CHECK_INTERVAL_SECS} and {MAX_CHECK_INTERVAL_SECS}"
+        )));
+    }
+    Ok(value)
+}
+
+fn sanitize_error(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(MAX_ERROR_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn encode_episodes(episodes: &[u32]) -> Result<String, StorageError> {
+    serde_json::to_string(episodes)
+        .map_err(|error| StorageError::InvalidData(format!("invalid episodes JSON: {error}")))
+}
+
+fn encode_site_ids(site_ids: &[i64]) -> Result<String, StorageError> {
+    serde_json::to_string(site_ids)
+        .map_err(|error| StorageError::InvalidData(format!("invalid site_ids JSON: {error}")))
+}
+
+fn decode_episodes(raw: &str) -> Result<Vec<u32>, StorageError> {
+    let parsed: Vec<u32> = serde_json::from_str(raw).map_err(|error| {
+        StorageError::InvalidData(format!(
+            "invalid subscriptions.downloaded_episodes_json: {error}"
+        ))
+    })?;
+    validate_episodes(&parsed)
+}
+
+fn decode_site_ids(raw: &str) -> Result<Vec<i64>, StorageError> {
+    let parsed: Vec<i64> = serde_json::from_str(raw).map_err(|error| {
+        StorageError::InvalidData(format!("invalid subscriptions.site_ids_json: {error}"))
+    })?;
+    validate_site_ids(&parsed)
+}
+
+/// 订阅仓储，对应 `subscriptions` 表。
+#[derive(Debug, Clone)]
+pub struct SubscriptionRepo {
+    pool: SqlitePool,
+}
+
+impl SubscriptionRepo {
+    /// 使用现有连接池构造仓储。
+    #[must_use]
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    /// 创建订阅；同一用户对同一媒体的活跃/暂停项冲突时返回 [`StorageError::Conflict`]。
+    pub async fn create(
+        &self,
+        subscription: &NewSubscription,
+    ) -> Result<SubscriptionRecord, StorageError> {
+        let title = validate_title(&subscription.title)?;
+        let media_type = validate_media_type(subscription.media_type)?;
+        let media_source = validate_media_source(&subscription.media_source)?;
+        let media_id = validate_media_id(&subscription.media_id)?;
+        let year = validate_year(subscription.year)?;
+        let season = validate_season(media_type, subscription.season)?;
+        let total_episodes = validate_total_episodes(subscription.total_episodes)?;
+        let downloaded_episodes = validate_episodes(&subscription.downloaded_episodes)?;
+        let quality_filter =
+            validate_filter(subscription.quality_filter.as_deref(), "quality_filter")?;
+        let resolution_filter = validate_filter(
+            subscription.resolution_filter.as_deref(),
+            "resolution_filter",
+        )?;
+        let site_ids = validate_site_ids(&subscription.site_ids)?;
+        let save_path = validate_save_path(subscription.save_path.as_deref())?;
+        let check_interval_secs = validate_interval(subscription.check_interval_secs)?;
+        let now = unix_now();
+        let next_check_at = subscription.next_check_at.unwrap_or(now);
+        let downloaded_json = encode_episodes(&downloaded_episodes)?;
+        let site_ids_json = encode_site_ids(&site_ids)?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let duplicate: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM subscriptions \
+             WHERE user_id = ? AND media_source = ? AND media_id = ? \
+               AND COALESCE(season, -1) = COALESCE(?, -1) AND status <> 'completed')",
+        )
+        .bind(subscription.user_id)
+        .bind(&media_source)
+        .bind(&media_id)
+        .bind(season)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if duplicate != 0 {
+            transaction.rollback().await?;
+            return Err(StorageError::Conflict(
+                "active subscription already exists for this media".to_owned(),
+            ));
+        }
+        let result = sqlx::query(
+            "INSERT INTO subscriptions (user_id, title, media_type, media_source, media_id, year, \
+             season, total_episodes, downloaded_episodes_json, quality_filter, resolution_filter, \
+             site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
+             next_check_at, last_error, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)",
+        )
+        .bind(subscription.user_id)
+        .bind(&title)
+        .bind(media_type.as_str())
+        .bind(&media_source)
+        .bind(&media_id)
+        .bind(year)
+        .bind(season)
+        .bind(total_episodes)
+        .bind(&downloaded_json)
+        .bind(quality_filter.as_deref())
+        .bind(resolution_filter.as_deref())
+        .bind(&site_ids_json)
+        .bind(subscription.downloader_id)
+        .bind(save_path.as_deref())
+        .bind(subscription.status.as_str())
+        .bind(check_interval_secs)
+        .bind(next_check_at)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_conflict_error)?;
+        let row_id = result.last_insert_rowid();
+        let sql = format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(row_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let created = subscription_from_row(&row)?;
+        transaction.commit().await?;
+        Ok(created)
+    }
+
+    /// 按主键查询订阅。
+    pub async fn get_by_id(&self, id: i64) -> Result<Option<SubscriptionRecord>, StorageError> {
+        let sql = format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(subscription_from_row).transpose()
+    }
+
+    /// 原子地部分更新订阅。
+    ///
+    /// `owner = Some(user_id)` 时仅在记录属于该用户时更新（`WHERE id = ? AND user_id = ?`），
+    /// 防止权限检查后的 TOCTOU；`owner = None` 表示超级管理员全权操作。
+    pub async fn update(
+        &self,
+        id: i64,
+        owner: Option<i64>,
+        patch: &SubscriptionPatch,
+    ) -> Result<Option<SubscriptionRecord>, StorageError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let sql = match owner {
+            Some(_) => format!(
+                "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ? AND user_id = ?"
+            ),
+            None => format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?"),
+        };
+        let mut query = sqlx::query(&sql).bind(id);
+        if let Some(user_id) = owner {
+            query = query.bind(user_id);
+        }
+        let row = query.fetch_optional(&mut *transaction).await?;
+        let Some(row) = row else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+        let existing = subscription_from_row(&row)?;
+        let merged = merge_patch(existing, patch)?;
+        if merged.status != SubscriptionStatus::Completed {
+            let duplicate: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM subscriptions \
+                 WHERE id <> ? AND user_id = ? AND media_source = ? AND media_id = ? \
+                   AND COALESCE(season, -1) = COALESCE(?, -1) AND status <> 'completed')",
+            )
+            .bind(id)
+            .bind(merged.user_id)
+            .bind(&merged.media_source)
+            .bind(&merged.media_id)
+            .bind(merged.season)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if duplicate != 0 {
+                transaction.rollback().await?;
+                return Err(StorageError::Conflict(
+                    "active subscription already exists for this media".to_owned(),
+                ));
+            }
+        }
+        let downloaded_json = encode_episodes(&merged.downloaded_episodes)?;
+        let site_ids_json = encode_site_ids(&merged.site_ids)?;
+        let now = unix_now();
+        let result = sqlx::query(
+            "UPDATE subscriptions SET \
+                title = ?, media_type = ?, media_source = ?, media_id = ?, year = ?, season = ?, \
+                total_episodes = ?, downloaded_episodes_json = ?, quality_filter = ?, \
+                resolution_filter = ?, site_ids_json = ?, downloader_id = ?, save_path = ?, \
+                status = ?, check_interval_secs = ?, last_checked_at = ?, next_check_at = ?, \
+                last_error = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&merged.title)
+        .bind(merged.media_type.as_str())
+        .bind(&merged.media_source)
+        .bind(&merged.media_id)
+        .bind(merged.year)
+        .bind(merged.season)
+        .bind(merged.total_episodes)
+        .bind(&downloaded_json)
+        .bind(merged.quality_filter.as_deref())
+        .bind(merged.resolution_filter.as_deref())
+        .bind(&site_ids_json)
+        .bind(merged.downloader_id)
+        .bind(merged.save_path.as_deref())
+        .bind(merged.status.as_str())
+        .bind(merged.check_interval_secs)
+        .bind(merged.last_checked_at)
+        .bind(merged.next_check_at)
+        .bind(merged.last_error.as_deref())
+        .bind(now)
+        .bind(id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_conflict_error)?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => subscription_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
+    /// 按主键删除订阅。
+    ///
+    /// `owner = Some(user_id)` 时仅删除属于该用户的记录；`None` 表示超级管理员全权。
+    pub async fn delete(&self, id: i64, owner: Option<i64>) -> Result<bool, StorageError> {
+        let result = match owner {
+            Some(user_id) => {
+                sqlx::query("DELETE FROM subscriptions WHERE id = ? AND user_id = ?")
+                    .bind(id)
+                    .bind(user_id)
+                    .execute(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query("DELETE FROM subscriptions WHERE id = ?")
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?
+            }
+        };
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 1-based 分页返回订阅与总数。
+    ///
+    /// `user_id = Some(id)` 仅返回该用户的订阅；`None` 表示全量（超级管理员）。
+    pub async fn list_page(
+        &self,
+        user_id: Option<i64>,
+        status: Option<SubscriptionStatus>,
+        media_type: Option<MediaType>,
+        page: u32,
+        page_size: u32,
+    ) -> Result<(Vec<SubscriptionRecord>, u64), StorageError> {
+        let page = u64::from(page.max(1));
+        let page_size = u64::from(page_size.max(1));
+        let offset = (page - 1).saturating_mul(page_size);
+        let limit = i64::try_from(page_size)
+            .map_err(|_| StorageError::InvalidData("page_size out of range".to_owned()))?;
+        let offset = i64::try_from(offset)
+            .map_err(|_| StorageError::InvalidData("pagination offset out of range".to_owned()))?;
+        let status_raw = status.map(SubscriptionStatus::as_str);
+        let media_type_raw = media_type.map(MediaType::as_str);
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM subscriptions \
+             WHERE (? IS NULL OR user_id = ?) AND (? IS NULL OR status = ?) \
+               AND (? IS NULL OR media_type = ?)",
+        )
+        .bind(user_id)
+        .bind(user_id)
+        .bind(status_raw)
+        .bind(status_raw)
+        .bind(media_type_raw)
+        .bind(media_type_raw)
+        .fetch_one(&self.pool)
+        .await?;
+        let sql = format!(
+            "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions \
+             WHERE (? IS NULL OR user_id = ?) AND (? IS NULL OR status = ?) \
+               AND (? IS NULL OR media_type = ?) \
+             ORDER BY id DESC LIMIT ? OFFSET ?"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(user_id)
+            .bind(user_id)
+            .bind(status_raw)
+            .bind(status_raw)
+            .bind(media_type_raw)
+            .bind(media_type_raw)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        let items = rows
+            .iter()
+            .map(subscription_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((items, u64::try_from(total).unwrap_or(0)))
+    }
+
+    /// 返回最多 `limit`（钳制 1..=64）条到期的活跃订阅，按 `next_check_at` 升序。
+    pub async fn list_due(
+        &self,
+        now: i64,
+        limit: u32,
+    ) -> Result<Vec<SubscriptionRecord>, StorageError> {
+        let limit = i64::from(limit.clamp(1, 64));
+        let sql = format!(
+            "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions \
+             WHERE status = 'active' AND next_check_at <= ? \
+             ORDER BY next_check_at ASC, id ASC LIMIT ?"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(now)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(subscription_from_row).collect()
+    }
+
+    /// 原子更新一次检查的结果状态。
+    pub async fn update_check_state(
+        &self,
+        id: i64,
+        downloaded_episodes: &[u32],
+        status: SubscriptionStatus,
+        last_checked_at: i64,
+        next_check_at: i64,
+        last_error: Option<&str>,
+    ) -> Result<Option<SubscriptionRecord>, StorageError> {
+        let episodes = validate_episodes(downloaded_episodes)?;
+        let episodes_json = encode_episodes(&episodes)?;
+        let error = sanitize_error(last_error);
+        let now = unix_now();
+        let result = sqlx::query(
+            "UPDATE subscriptions SET downloaded_episodes_json = ?, status = ?, last_checked_at = ?, \
+             next_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&episodes_json)
+        .bind(status.as_str())
+        .bind(last_checked_at)
+        .bind(next_check_at)
+        .bind(error.as_deref())
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_by_id(id).await
+    }
+}
+
+fn merge_patch(
+    existing: SubscriptionRecord,
+    patch: &SubscriptionPatch,
+) -> Result<SubscriptionRecord, StorageError> {
+    let title = match &patch.title {
+        Some(raw) => validate_title(raw)?,
+        None => existing.title,
+    };
+    let media_type = match patch.media_type {
+        Some(value) => validate_media_type(value)?,
+        None => existing.media_type,
+    };
+    let media_source = match &patch.media_source {
+        Some(raw) => validate_media_source(raw)?,
+        None => existing.media_source,
+    };
+    let media_id = match &patch.media_id {
+        Some(raw) => validate_media_id(raw)?,
+        None => existing.media_id,
+    };
+    let year = match patch.year {
+        Some(value) => validate_year(value)?,
+        None => existing.year,
+    };
+    let season = match patch.season {
+        Some(value) => validate_season(media_type, value)?,
+        None => validate_season(media_type, existing.season)?,
+    };
+    let total_episodes = match patch.total_episodes {
+        Some(value) => validate_total_episodes(value)?,
+        None => existing.total_episodes,
+    };
+    let downloaded_episodes = match &patch.downloaded_episodes {
+        Some(value) => validate_episodes(value)?,
+        None => existing.downloaded_episodes,
+    };
+    let quality_filter = match &patch.quality_filter {
+        Some(value) => validate_filter(value.as_deref(), "quality_filter")?,
+        None => existing.quality_filter,
+    };
+    let resolution_filter = match &patch.resolution_filter {
+        Some(value) => validate_filter(value.as_deref(), "resolution_filter")?,
+        None => existing.resolution_filter,
+    };
+    let site_ids = match &patch.site_ids {
+        Some(value) => validate_site_ids(value)?,
+        None => existing.site_ids,
+    };
+    let downloader_id = match patch.downloader_id {
+        Some(value) => value,
+        None => existing.downloader_id,
+    };
+    let save_path = match &patch.save_path {
+        Some(value) => validate_save_path(value.as_deref())?,
+        None => existing.save_path,
+    };
+    let status = patch.status.unwrap_or(existing.status);
+    let check_interval_secs = match patch.check_interval_secs {
+        Some(value) => validate_interval(value)?,
+        None => existing.check_interval_secs,
+    };
+    let last_checked_at = match patch.last_checked_at {
+        Some(value) => value,
+        None => existing.last_checked_at,
+    };
+    let next_check_at = patch.next_check_at.unwrap_or(existing.next_check_at);
+    let last_error = match &patch.last_error {
+        Some(value) => sanitize_error(value.as_deref()),
+        None => existing.last_error,
+    };
+    Ok(SubscriptionRecord {
+        id: existing.id,
+        user_id: existing.user_id,
+        title,
+        media_type,
+        media_source,
+        media_id,
+        year,
+        season,
+        total_episodes,
+        downloaded_episodes,
+        quality_filter,
+        resolution_filter,
+        site_ids,
+        downloader_id,
+        save_path,
+        status,
+        check_interval_secs,
+        last_checked_at,
+        next_check_at,
+        last_error,
+        created_at: existing.created_at,
+        updated_at: existing.updated_at,
+    })
+}
+
+fn map_conflict_error(error: sqlx::Error) -> StorageError {
+    if matches!(&error, sqlx::Error::Database(database_error) if database_error.is_unique_violation())
+    {
+        StorageError::Conflict("active subscription already exists for this media".to_owned())
+    } else {
+        StorageError::Database(error)
+    }
+}
+
+fn subscription_from_row(row: &SqliteRow) -> Result<SubscriptionRecord, StorageError> {
+    let media_type_raw: String = row.try_get("media_type")?;
+    let media_type =
+        validate_media_type(media_type_raw.parse::<MediaType>().map_err(|error| {
+            StorageError::InvalidData(format!("invalid subscriptions.media_type: {error}"))
+        })?)?;
+    let status_raw: String = row.try_get("status")?;
+    let status = status_raw.parse::<SubscriptionStatus>().map_err(|error| {
+        StorageError::InvalidData(format!("invalid subscriptions.status: {error}"))
+    })?;
+    let episodes_json: String = row.try_get("downloaded_episodes_json")?;
+    let site_ids_json: String = row.try_get("site_ids_json")?;
+    Ok(SubscriptionRecord {
+        id: row.try_get("id")?,
+        user_id: row.try_get("user_id")?,
+        title: row.try_get("title")?,
+        media_type,
+        media_source: row.try_get("media_source")?,
+        media_id: row.try_get("media_id")?,
+        year: row.try_get("year")?,
+        season: row.try_get("season")?,
+        total_episodes: row.try_get("total_episodes")?,
+        downloaded_episodes: decode_episodes(&episodes_json)?,
+        quality_filter: row.try_get("quality_filter")?,
+        resolution_filter: row.try_get("resolution_filter")?,
+        site_ids: decode_site_ids(&site_ids_json)?,
+        downloader_id: row.try_get("downloader_id")?,
+        save_path: row.try_get("save_path")?,
+        status,
+        check_interval_secs: row.try_get("check_interval_secs")?,
+        last_checked_at: row.try_get("last_checked_at")?,
+        next_check_at: row.try_get("next_check_at")?,
+        last_error: row.try_get("last_error")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}

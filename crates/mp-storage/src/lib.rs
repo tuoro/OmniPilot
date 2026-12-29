@@ -4,10 +4,13 @@
 //! 基于 `moka` 的有界缓存封装。所有数据库访问均通过参数绑定，不拼接外部输入。
 
 mod cache;
+mod clock;
 mod database;
 mod error;
 mod metadata_cache;
 mod password;
+mod site;
+mod site_statistic;
 mod system_config;
 #[cfg(test)]
 mod test_support;
@@ -21,5 +24,7 @@ pub use metadata_cache::{
     MetadataCacheRepo,
 };
 pub use password::{hash_password, verify_password};
+pub use site::{NewSite, SitePatch, SiteRecord, SiteRepo, normalize_domain};
+pub use site_statistic::{MAX_STAT_SAMPLES, SiteStatisticRecord, SiteStatisticRepo};
 pub use system_config::SystemConfigRepo;
 pub use user::{InitializationOutcome, NewUser, User, UserList, UserPatch, UserRepo};

@@ -17,10 +17,12 @@ path = "src/main.rs"
 [dependencies]
 axum = { workspace = true, features = ["form", "http1", "json", "query", "tokio"] }
 base64.workspace = true
+futures-util = "0.3"
 hmac.workspace = true
 mimalloc.workspace = true
 mp-clients = { path = "../mp-clients" }
 mp-core = { path = "../mp-core" }
+mp-engine = { path = "../mp-engine" }
 mp-meta = { path = "../mp-meta" }
 mp-storage = { path = "../mp-storage" }
 serde.workspace = true

@@ -41,6 +41,12 @@ pub enum ClientError {
     /// 并发限制器不可用。
     #[error("concurrency limiter is unavailable: {0}")]
     Busy(String),
+    /// 站点本地限流器在请求超时预算内无法获得许可。
+    #[error("rate limited; retry after {retry_after_ms} ms")]
+    RateLimited {
+        /// 距离下一次可用许可的等待毫秒数。
+        retry_after_ms: u64,
+    },
     /// 没有可用的媒体数据源（未配置或已禁用）。
     #[error("no media provider is configured")]
     NoProvider,
@@ -74,7 +80,8 @@ impl ClientError {
     }
 
     /// 对错误文本中实际配置的凭据（原始值与 URL 编码形式）做精确脱敏。
-    pub(crate) fn redact_known_secrets(self, secrets: &[&str]) -> Self {
+    #[must_use]
+    pub fn redact_secrets(self, secrets: &[&str]) -> Self {
         let redact = |text: String| crate::redact::redact_known_secrets(&text, secrets);
         match self {
             Self::Http(message) => Self::Http(redact(message)),
@@ -89,6 +96,7 @@ impl ClientError {
             Self::NotFound(message) => Self::NotFound(redact(message)),
             Self::CircuitOpen(message) => Self::CircuitOpen(redact(message)),
             Self::Busy(message) => Self::Busy(redact(message)),
+            Self::RateLimited { retry_after_ms } => Self::RateLimited { retry_after_ms },
             Self::NoProvider => Self::NoProvider,
             Self::ProvidersFailed(message) => Self::ProvidersFailed(redact(message)),
             Self::Recognition(message) => Self::Recognition(redact(message)),
@@ -97,10 +105,16 @@ impl ClientError {
         }
     }
 
+    /// [`ClientError::redact_secrets`] 的兼容别名（旧调用点使用）。
+    pub(crate) fn redact_known_secrets(self, secrets: &[&str]) -> Self {
+        self.redact_secrets(secrets)
+    }
+
     /// 是否属于应计入数据源熔断失败的错误。
     ///
     /// 只有网络层错误、5xx、响应超限与非法响应计入失败；4xx 业务未命中
-    /// （包括 404）与本地配置/并发错误都视为数据源健康。
+    /// （包括 404）、本地配置/并发错误与本地限流等待（[`ClientError::RateLimited`]）
+    /// 都视为数据源健康。
     #[must_use]
     pub fn counts_as_provider_failure(&self) -> bool {
         match self {

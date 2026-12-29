@@ -6,5 +6,24 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+moka = { workspace = true, features = ["sync"] }
+mp-clients = { path = "../mp-clients" }
+mp-meta = { path = "../mp-meta" }
+mp-storage = { path = "../mp-storage" }
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
 [lints]
 workspace = true

@@ -32,6 +32,13 @@ pub fn build_app(state: AppState) -> Router {
     let user_collection: MethodRouter<AppState> = get(api::user::list_users)
         .post(api::user::create_user)
         .put(api::user::update_user);
+    let site_collection: MethodRouter<AppState> = get(api::site::list_sites)
+        .post(api::site::create_site)
+        .put(api::site::update_site);
+    let torrent_cache: MethodRouter<AppState> =
+        get(api::torrent::list_torrent_cache).delete(api::torrent::clear_torrent_cache);
+    let cookiecloud: MethodRouter<AppState> =
+        get(api::site::sync_cookiecloud).post(api::site::sync_cookiecloud);
 
     let login_initialization = path("/login/initialization");
     let login_access_token = path("/login/access-token");
@@ -72,6 +79,63 @@ pub fn build_app(state: AppState) -> Router {
             get(api::tmdb::season_episodes),
         )
         .route(&path("/douban/{doubanid}"), get(api::douban::detail))
+        .route(&path("/site/"), site_collection.clone())
+        .route(&path("/site"), site_collection)
+        .route(&path("/site/rss"), get(api::site::list_rss_sites))
+        .route(&path("/site/statistic"), get(api::site::list_statistics))
+        .route(
+            &path("/site/statistic/{*site_url}"),
+            get(api::site::get_statistic),
+        )
+        .route(
+            &path("/site/domain/{site_url}"),
+            get(api::site::get_site_by_domain),
+        )
+        .route(&path("/site/test/{site_id}"), get(api::site::test_site))
+        .route(
+            &path("/site/resource/{site_id}"),
+            get(api::site::browse_site_resources),
+        )
+        .route(
+            &path("/site/{site_id}"),
+            get(api::site::get_site).delete(api::site::delete_site),
+        )
+        .route(
+            &path("/site/priorities"),
+            post(api::site::update_priorities),
+        )
+        .route(
+            &path("/site/cookie/{site_id}/set"),
+            post(api::site::set_site_cookie),
+        )
+        .route(&path("/site/cookiecloud"), cookiecloud)
+        .route(&path("/search/title"), get(api::search::search_title))
+        .route(
+            &path("/search/title/stream"),
+            get(api::search::stream_title),
+        )
+        .route(
+            &path("/search/media/{media_id}"),
+            get(api::search::search_media),
+        )
+        .route(
+            &path("/search/media/{media_id}/stream"),
+            get(api::search::stream_media),
+        )
+        .route(&path("/search/last"), get(api::search::last_results))
+        .route(
+            &path("/search/last/context"),
+            get(api::search::last_context),
+        )
+        .route(&path("/torrent/cache"), torrent_cache)
+        .route(
+            &path("/torrent/cache/{domain}/{torrent_hash}"),
+            delete(api::torrent::delete_torrent_cache_entry),
+        )
+        .route(
+            &path("/torrent/cache/reidentify/{domain}/{torrent_hash}"),
+            post(api::torrent::reidentify_torrent),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::refresh_resource_cookie,

@@ -180,14 +180,21 @@ mod tests {
         assert_eq!(busy_timeout, 5_000);
 
         let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('user', 'systemconfig', '_sqlx_migrations', 'metadata_cache') ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('user', 'systemconfig', '_sqlx_migrations', 'metadata_cache', 'site', 'sitestatistic') ORDER BY name",
         )
         .fetch_all(database.pool())
         .await
         .expect("schema tables are queryable");
         assert_eq!(
             tables,
-            ["_sqlx_migrations", "metadata_cache", "systemconfig", "user"]
+            [
+                "_sqlx_migrations",
+                "metadata_cache",
+                "site",
+                "sitestatistic",
+                "systemconfig",
+                "user"
+            ]
         );
 
         let migrations: Vec<i64> =
@@ -195,7 +202,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions are queryable");
-        assert_eq!(migrations, [1, 2]);
+        assert_eq!(migrations, [1, 2, 3]);
 
         let cache_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('metadata_cache') ORDER BY cid")
@@ -228,6 +235,103 @@ mod tests {
         .await
         .expect("user columns are queryable");
         assert_eq!(extra_columns, ["account_type", "notification_identity"]);
+
+        let site_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('site') ORDER BY cid")
+                .fetch_all(database.pool())
+                .await
+                .expect("site columns are queryable");
+        assert_eq!(
+            site_columns,
+            [
+                "id",
+                "name",
+                "domain",
+                "url",
+                "pri",
+                "rss",
+                "cookie",
+                "ua",
+                "apikey",
+                "token",
+                "proxy",
+                "filter",
+                "render",
+                "public",
+                "note",
+                "limit_interval",
+                "limit_count",
+                "limit_seconds",
+                "timeout",
+                "is_active",
+                "lst_mod_date",
+                "downloader"
+            ]
+        );
+
+        let site_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'site' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("site indexes are queryable");
+        assert_eq!(site_indexes, ["ix_site_active_pri", "ix_site_domain"]);
+
+        let site_defaults: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT name, dflt_value FROM pragma_table_info('site') WHERE name IN ('pri', 'timeout', 'is_active', 'proxy', 'render', 'public') ORDER BY name",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("site column defaults are queryable");
+        assert_eq!(
+            site_defaults,
+            [
+                ("is_active".to_owned(), Some("1".to_owned())),
+                ("pri".to_owned(), Some("1".to_owned())),
+                ("proxy".to_owned(), Some("0".to_owned())),
+                ("public".to_owned(), Some("0".to_owned())),
+                ("render".to_owned(), Some("0".to_owned())),
+                ("timeout".to_owned(), Some("15".to_owned()))
+            ]
+        );
+
+        let statistic_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('sitestatistic') ORDER BY cid")
+                .fetch_all(database.pool())
+                .await
+                .expect("sitestatistic columns are queryable");
+        assert_eq!(
+            statistic_columns,
+            [
+                "id",
+                "domain",
+                "success",
+                "fail",
+                "seconds",
+                "lst_state",
+                "lst_mod_date",
+                "note"
+            ]
+        );
+
+        let statistic_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sitestatistic' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("sitestatistic indexes are queryable");
+        assert_eq!(statistic_indexes, ["ux_sitestatistic_domain"]);
+
+        let statistic_domain_index: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT name, \"unique\" FROM pragma_index_list('sitestatistic') WHERE name = 'ux_sitestatistic_domain'",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("sitestatistic index metadata is queryable");
+        assert_eq!(
+            statistic_domain_index,
+            [("ux_sitestatistic_domain".to_owned(), 1)]
+        );
 
         #[cfg(unix)]
         {
@@ -283,5 +387,71 @@ mod tests {
             .expect("database initializes");
         database.close().await;
         assert!(database.health_check().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn phase2_database_upgrades_to_phase3_and_preserves_data() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        let dir = temp_dir("upgrade-phase2");
+        let db_path = dir.path().join("omnipilot.db");
+        let legacy_migrations = temp_dir("upgrade-phase2-migrations");
+        let source_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for file in ["0001_initial.sql", "0002_metadata_cache.sql"] {
+            fs::copy(source_dir.join(file), legacy_migrations.path().join(file))
+                .expect("legacy migration is copied");
+        }
+
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("legacy database connects");
+        sqlx::migrate::Migrator::new(legacy_migrations.path())
+            .await
+            .expect("legacy migrator loads")
+            .run(&pool)
+            .await
+            .expect("legacy migrations apply");
+        sqlx::query("INSERT INTO \"user\" (name) VALUES ('legacy-user')")
+            .execute(&pool)
+            .await
+            .expect("legacy user is inserted");
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .expect("legacy migration versions are queryable");
+        assert_eq!(versions, [1, 2]);
+        pool.close().await;
+
+        let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
+            .await
+            .expect("phase 3 migration applies");
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(database.pool())
+                .await
+                .expect("migration versions are queryable");
+        assert_eq!(versions, [1, 2, 3]);
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('site', 'sitestatistic') ORDER BY name",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("phase 3 tables are queryable");
+        assert_eq!(tables, ["site", "sitestatistic"]);
+        let legacy_users: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM \"user\" WHERE name = 'legacy-user'")
+                .fetch_one(database.pool())
+                .await
+                .expect("legacy data is queryable");
+        assert_eq!(legacy_users, 1, "upgrade must preserve existing rows");
+        database.close().await;
     }
 }

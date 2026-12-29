@@ -1,13 +1,16 @@
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use url::Url;
 
 use crate::error::ClientError;
 use crate::redact::redact_secrets_in_text;
+use crate::site_control::{SiteControlRegistry, SiteControlState, SiteRateLimits};
 
 /// 单个响应体允许的最大字节数（4 MiB）。
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -29,6 +32,8 @@ pub enum ProviderKind {
     Tmdb,
     /// 豆瓣。
     Douban,
+    /// 站点（站点 GET 请求共用同一并发信号量）。
+    Site,
 }
 
 impl ProviderKind {
@@ -38,6 +43,7 @@ impl ProviderKind {
         match self {
             Self::Tmdb => "tmdb",
             Self::Douban => "douban",
+            Self::Site => "site",
         }
     }
 
@@ -45,6 +51,7 @@ impl ProviderKind {
         match self {
             Self::Tmdb => 0,
             Self::Douban => 1,
+            Self::Site => 2,
         }
     }
 }
@@ -129,14 +136,95 @@ pub struct HttpClient {
 struct HttpClientInner {
     client: Client,
     global: Arc<Semaphore>,
-    per_source: [Arc<Semaphore>; 2],
+    per_source: [Arc<Semaphore>; 3],
+    controls: Arc<SiteControlRegistry>,
     max_response_bytes: usize,
 }
 
 /// 一次请求持有的许可；字段按声明顺序析构（先还全局、再还按数据源）。
 struct HttpPermits {
     _global: OwnedSemaphorePermit,
+    _source: Option<OwnedSemaphorePermit>,
+}
+
+/// 一次站点请求持有的许可；字段按声明顺序析构（全局 → 站点数据源 → 单站点）。
+struct SitePermits {
+    _global: OwnedSemaphorePermit,
     _source: OwnedSemaphorePermit,
+    _site: OwnedSemaphorePermit,
+}
+
+/// 站点 GET 请求参数。
+///
+/// 凭据字段既用于组装请求头，也会与 `secrets` 一起用于错误信息精确脱敏。
+#[derive(Clone)]
+pub struct SiteHttpRequest<'a> {
+    /// 站点 ID（熔断器、限流器与信号量按它隔离）。
+    pub site_id: i64,
+    /// 已校验的绝对 `http`/`https` 地址。
+    pub url: &'a Url,
+    /// 站点 Cookie 请求头。
+    pub cookie: Option<&'a str>,
+    /// 站点 User-Agent。
+    pub user_agent: Option<&'a str>,
+    /// 站点 API Key（`X-API-Key` 请求头）。
+    pub apikey: Option<&'a str>,
+    /// 站点 Token（`Authorization: Bearer <token>` 请求头）。
+    pub token: Option<&'a str>,
+    /// 额外请求头。
+    pub extra_headers: &'a [(&'a str, &'a str)],
+    /// 本次请求的总超时预算（包含限流等待与信号量等待）。
+    pub timeout: Duration,
+    /// 站点流控配置。
+    pub limits: SiteRateLimits,
+    /// 额外需要脱敏的凭据（例如 RSS 地址中的 token）。
+    pub secrets: &'a [&'a str],
+}
+
+impl fmt::Debug for SiteHttpRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // URL 查询串可能携带 RSS passkey，额外请求头也可能携带凭据，Debug 一律不输出原文。
+        let redacted_presence = |value: Option<&str>| value.map(|_| "[REDACTED]");
+        let header_keys: Vec<&str> = self.extra_headers.iter().map(|(key, _)| *key).collect();
+        let secret_count = self.secrets.len();
+        f.debug_struct("SiteHttpRequest")
+            .field("site_id", &self.site_id)
+            .field("url", &"[REDACTED]")
+            .field("cookie", &redacted_presence(self.cookie))
+            .field("user_agent", &redacted_presence(self.user_agent))
+            .field("apikey", &redacted_presence(self.apikey))
+            .field("token", &redacted_presence(self.token))
+            .field("extra_header_keys", &header_keys)
+            .field("timeout", &self.timeout)
+            .field("limits", &self.limits)
+            .field("secret_count", &secret_count)
+            .finish()
+    }
+}
+
+/// 站点 GET 的成功响应（仅 2xx 会返回）。
+#[derive(Clone)]
+pub struct SiteHttpResponse {
+    /// HTTP 状态码。
+    pub status: u16,
+    /// 跟随重定向后的最终 URL。
+    pub final_url: Url,
+    /// 响应 `Content-Type` 头。
+    pub content_type: Option<String>,
+    /// 响应体（受 4 MiB 流式上限约束）。
+    pub body: Vec<u8>,
+}
+
+impl fmt::Debug for SiteHttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 最终 URL 的查询串可能携带 RSS passkey，响应体也可能回显登录凭据。
+        f.debug_struct("SiteHttpResponse")
+            .field("status", &self.status)
+            .field("final_url", &"[REDACTED]")
+            .field("content_type", &self.content_type)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl HttpClient {
@@ -177,7 +265,9 @@ impl HttpClient {
                 per_source: [
                     Arc::new(Semaphore::new(per_source_limit)),
                     Arc::new(Semaphore::new(per_source_limit)),
+                    Arc::new(Semaphore::new(per_source_limit)),
                 ],
+                controls: Arc::new(SiteControlRegistry::new()),
                 max_response_bytes: MAX_RESPONSE_BYTES,
             }),
         })
@@ -208,7 +298,44 @@ impl HttpClient {
         headers: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<Vec<u8>, ClientError> {
-        let _permits = self.acquire(provider).await?;
+        let permits = self.acquire(provider).await?;
+        self.send_get_bytes(provider.as_str(), permits, url, headers, timeout)
+            .await
+    }
+
+    /// 仅受全局并发信号量约束的 GET（供 CookieCloud 等非数据源调用复用同一传输层）。
+    pub(crate) async fn get_bytes_global(
+        &self,
+        label: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ClientError> {
+        let global_permit = Arc::clone(&self.inner.global)
+            .acquire_owned()
+            .await
+            .map_err(|_| ClientError::Busy("global http semaphore is closed".to_owned()))?;
+        self.send_get_bytes(
+            label,
+            HttpPermits {
+                _global: global_permit,
+                _source: None,
+            },
+            url,
+            headers,
+            timeout,
+        )
+        .await
+    }
+
+    async fn send_get_bytes(
+        &self,
+        provider_label: &str,
+        _permits: HttpPermits,
+        url: &Url,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ClientError> {
         let mut request = self.inner.client.get(url.clone()).timeout(timeout);
         for (name, value) in headers {
             request = request.header(*name, *value);
@@ -229,13 +356,142 @@ impl HttpClient {
             let message = truncate_for_message(&body);
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(ClientError::NotFound(format!(
-                    "{} returned 404: {message}",
-                    provider.as_str()
+                    "{provider_label} returned 404: {message}"
                 )));
             }
             Err(ClientError::Status {
                 status: status.as_u16(),
                 message,
+            })
+        }
+    }
+
+    /// 站点控制状态注册表（站点被修改/删除后可调用 [`Self::evict_site`] 淘汰）。
+    #[must_use]
+    pub fn controls(&self) -> Arc<SiteControlRegistry> {
+        Arc::clone(&self.inner.controls)
+    }
+
+    /// 淘汰单个站点的熔断/限流/并发状态。
+    pub fn evict_site(&self, site_id: i64) {
+        self.inner.controls.evict(site_id);
+    }
+
+    /// 站点 GET 请求。
+    ///
+    /// 顺序：熔断许可 → 站点限流（在 `timeout` 预算内等待）→ 单站点并发（4）→
+    /// 站点数据源并发 → 全局并发 → 发送请求。请求带 Cookie / User-Agent /
+    /// `X-API-Key` / `Authorization: Bearer <token>` 与额外请求头，沿用同主机且
+    /// 禁止 HTTPS 降级的重定向策略与 4 MiB 流式响应上限。
+    ///
+    /// 非 2xx 返回 [`ClientError::Status`]（消息截断并脱敏）。所有错误都会用
+    /// `request.secrets` 与凭据类请求头的值做精确脱敏。熔断结算：2xx 与 4xx 记为
+    /// 成功（站点健康）；网络错误、5xx、超时、响应超限与非法响应记为失败；本地
+    /// 限流等待超时（[`ClientError::RateLimited`]）与并发等待超时不改变熔断状态。
+    pub async fn site_get(
+        &self,
+        request: SiteHttpRequest<'_>,
+    ) -> Result<SiteHttpResponse, ClientError> {
+        let state = self
+            .inner
+            .controls
+            .state(request.site_id, request.limits.clone());
+        let Some(permit) = state.breaker.try_acquire() else {
+            return Err(ClientError::CircuitOpen(format!(
+                "site:{}",
+                request.site_id
+            )));
+        };
+        let secrets = collect_site_secrets(&request);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let deadline = Instant::now() + request.timeout;
+        let result = self
+            .site_get_inner(&state, &request, deadline)
+            .await
+            .map_err(|error| error.redact_secrets(&secret_refs));
+        match &result {
+            Ok(_) => permit.record_success(),
+            Err(error) if error.counts_as_provider_failure() => permit.record_failure(),
+            Err(ClientError::Status { status, .. }) if (400..500).contains(status) => {
+                permit.record_success();
+            }
+            // 本地限流/并发等待失败或 3xx 等边缘响应不结算，直接释放许可。
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn site_get_inner(
+        &self,
+        state: &SiteControlState,
+        request: &SiteHttpRequest<'_>,
+        deadline: Instant,
+    ) -> Result<SiteHttpResponse, ClientError> {
+        state.limiter.acquire(&request.limits, deadline).await?;
+        let site_permit =
+            acquire_owned_until(&state.semaphore, deadline, "site concurrency").await?;
+        let source_permit = acquire_owned_until(
+            &self.inner.per_source[ProviderKind::Site.index()],
+            deadline,
+            "site provider concurrency",
+        )
+        .await?;
+        let global_permit =
+            acquire_owned_until(&self.inner.global, deadline, "global http concurrency").await?;
+        let _permits = SitePermits {
+            _global: global_permit,
+            _source: source_permit,
+            _site: site_permit,
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout(
+                "site request exceeded its timeout budget before sending".to_owned(),
+            ));
+        }
+        let mut builder = self
+            .inner
+            .client
+            .get(request.url.clone())
+            .timeout(remaining);
+        if let Some(cookie) = request.cookie {
+            builder = builder.header(reqwest::header::COOKIE, cookie);
+        }
+        if let Some(user_agent) = request.user_agent {
+            builder = builder.header(reqwest::header::USER_AGENT, user_agent);
+        }
+        if let Some(apikey) = request.apikey {
+            builder = builder.header("X-API-Key", apikey);
+        }
+        if let Some(token) = request.token {
+            builder = builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        for (name, value) in request.extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = builder.send().await.map_err(ClientError::from_reqwest)?;
+        let status = response.status();
+        let final_url = response.url().clone();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let limit = self.inner.max_response_bytes;
+        if status.is_success() {
+            let body = read_limited(response, limit).await?;
+            Ok(SiteHttpResponse {
+                status: status.as_u16(),
+                final_url,
+                content_type,
+                body,
+            })
+        } else {
+            let body = read_limited(response, limit).await.unwrap_or_default();
+            Err(ClientError::Status {
+                status: status.as_u16(),
+                message: truncate_for_message(&body),
             })
         }
     }
@@ -256,9 +512,53 @@ impl HttpClient {
             .map_err(|_| ClientError::Busy("global http semaphore is closed".to_owned()))?;
         Ok(HttpPermits {
             _global: global_permit,
-            _source: source_permit,
+            _source: Some(source_permit),
         })
     }
+}
+
+async fn acquire_owned_until(
+    semaphore: &Arc<Semaphore>,
+    deadline: Instant,
+    what: &str,
+) -> Result<OwnedSemaphorePermit, ClientError> {
+    match tokio::time::timeout_at(deadline, Arc::clone(semaphore).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_closed)) => Err(ClientError::Busy(format!("{what} semaphore is closed"))),
+        Err(_elapsed) => Err(ClientError::Busy(format!(
+            "timed out waiting for {what} semaphore"
+        ))),
+    }
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cookie" | "authorization" | "x-api-key" | "x-auth-token" | "proxy-authorization"
+    )
+}
+
+fn collect_site_secrets(request: &SiteHttpRequest<'_>) -> Vec<String> {
+    let mut secrets: Vec<String> = request
+        .secrets
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect();
+    for value in [request.cookie, request.apikey, request.token]
+        .into_iter()
+        .flatten()
+    {
+        secrets.push(value.to_owned());
+    }
+    if let Some(token) = request.token {
+        secrets.push(format!("Bearer {token}"));
+    }
+    for (name, value) in request.extra_headers {
+        if is_sensitive_header(name) {
+            secrets.push((*value).to_owned());
+        }
+    }
+    secrets
 }
 
 async fn read_limited(

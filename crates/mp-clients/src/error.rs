@@ -60,11 +60,16 @@ pub enum ClientError {
 
 impl ClientError {
     /// 将 `reqwest::Error` 转为可克隆的错误（超时单独归类）。
+    ///
+    /// 使用 `without_url()` 去掉 URL（其中可能包含 `api_key` 查询参数），并对
+    /// 文本再做一次凭据参数脱敏。
     pub(crate) fn from_reqwest(error: reqwest::Error) -> Self {
+        let error = error.without_url();
+        let message = crate::redact::redact_secrets_in_text(&error.to_string());
         if error.is_timeout() {
-            Self::Timeout(error.to_string())
+            Self::Timeout(message)
         } else {
-            Self::Http(error.to_string())
+            Self::Http(message)
         }
     }
 

@@ -24,7 +24,6 @@ fn tmdb_only(server: &MockServer, ttl: Duration) -> ScraperConfig {
             ..DoubanConfig::default()
         },
         cache_ttl: ttl,
-        l1_capacity: 64,
         l2_max_entries: 64,
         ..ScraperConfig::default()
     }
@@ -35,10 +34,10 @@ fn tmdb_and_douban(server: &MockServer, ttl: Duration) -> ScraperConfig {
         tmdb: Some(tmdb_config(server)),
         douban: DoubanConfig {
             base_url: server.base_url(),
+            enabled: true,
             ..DoubanConfig::default()
         },
         cache_ttl: ttl,
-        l1_capacity: 64,
         l2_max_entries: 64,
         ..ScraperConfig::default()
     }
@@ -493,10 +492,10 @@ async fn douban_detail_is_cached_with_type_hint_in_key() {
         tmdb: None,
         douban: DoubanConfig {
             base_url: server.base_url(),
+            enabled: true,
             ..DoubanConfig::default()
         },
         cache_ttl: Duration::from_secs(60),
-        l1_capacity: 64,
         l2_max_entries: 64,
         ..ScraperConfig::default()
     };

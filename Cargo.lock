@@ -1126,6 +1126,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror",
  "tokio",
  "url",
@@ -1184,6 +1185,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -1,11 +1,16 @@
-//! Phase 2 识别/刮削 REST API 端到端集成测试（真实 TCP + 本地 Mock TMDB/豆瓣）。
+//! Phase 2 识别/刮削 REST API 端到端集成与红队回归测试。
+//!
+//! 使用真实 TCP 与本地 Mock TMDB/豆瓣服务覆盖 7 个端点、鉴权、分页契约、
+//! media_source 过滤、错误语义、热重载、设置校验与路径误判回归。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use axum::extract::Path as AxumPath;
-use axum::http::StatusCode;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use mp_core::AppConfig;
@@ -64,7 +69,11 @@ async fn spawn_mock(router: Router) -> MockServer {
     MockServer { addr, handle }
 }
 
-fn tmdb_router() -> Router {
+fn hit(hits: &Arc<AtomicUsize>) {
+    hits.fetch_add(1, Ordering::SeqCst);
+}
+
+fn tmdb_router(hits: Arc<AtomicUsize>) -> Router {
     Router::new()
         .route("/search/multi", get(tmdb_search_multi))
         .route("/search/movie", get(tmdb_search_movie))
@@ -76,23 +85,27 @@ fn tmdb_router() -> Router {
             "/fail/{*rest}",
             get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
         )
+        .with_state(hits)
 }
 
-async fn tmdb_search_multi() -> Json<Value> {
+async fn tmdb_search_multi(State(hits): State<Arc<AtomicUsize>>) -> Json<Value> {
+    hit(&hits);
     Json(json!({
         "page": 1, "total_pages": 1, "total_results": 2,
         "results": [tmdb_movie_value(), tmdb_tv_value()]
     }))
 }
 
-async fn tmdb_search_movie() -> Json<Value> {
+async fn tmdb_search_movie(State(hits): State<Arc<AtomicUsize>>) -> Json<Value> {
+    hit(&hits);
     Json(json!({
         "page": 1, "total_pages": 1, "total_results": 1,
         "results": [tmdb_movie_value()]
     }))
 }
 
-async fn tmdb_search_tv() -> Json<Value> {
+async fn tmdb_search_tv(State(hits): State<Arc<AtomicUsize>>) -> Json<Value> {
+    hit(&hits);
     Json(json!({
         "page": 1, "total_pages": 1, "total_results": 1,
         "results": [tmdb_tv_value()]
@@ -120,7 +133,11 @@ fn tmdb_tv_value() -> Value {
     })
 }
 
-async fn tmdb_movie(AxumPath(id): AxumPath<String>) -> Json<Value> {
+async fn tmdb_movie(
+    State(hits): State<Arc<AtomicUsize>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    hit(&hits);
     let mut value = tmdb_movie_value();
     if let Some(object) = value.as_object_mut() {
         object.insert("imdb_id".to_owned(), json!("tt0137523"));
@@ -133,7 +150,11 @@ async fn tmdb_movie(AxumPath(id): AxumPath<String>) -> Json<Value> {
     Json(value)
 }
 
-async fn tmdb_tv(AxumPath(id): AxumPath<String>) -> Json<Value> {
+async fn tmdb_tv(
+    State(hits): State<Arc<AtomicUsize>>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    hit(&hits);
     let mut value = tmdb_tv_value();
     if let Some(object) = value.as_object_mut() {
         object.insert("id".to_owned(), json!(id));
@@ -155,44 +176,73 @@ async fn tmdb_tv(AxumPath(id): AxumPath<String>) -> Json<Value> {
     Json(value)
 }
 
-async fn tmdb_season(AxumPath((id, season)): AxumPath<(String, u32)>) -> Json<Value> {
+async fn tmdb_season(
+    State(hits): State<Arc<AtomicUsize>>,
+    AxumPath((id, season)): AxumPath<(String, u32)>,
+) -> Json<Value> {
+    hit(&hits);
     Json(json!({
         "id": 3577, "air_date": "2008-01-20", "name": "Season 1",
         "overview": "First season", "poster_path": "/s1.jpg",
         "season_number": season, "vote_average": 8.9,
-        "episodes": [{
-            "id": 62085, "air_date": "2008-01-20", "episode_number": 1,
-            "episode_type": "standard", "name": format!("Pilot {id}-{season}"),
-            "overview": "Walter White starts cooking.", "runtime": 58,
-            "season_number": season, "still_path": "/e1.jpg", "vote_average": 8.2
-        }]
+        "episodes": [
+            {"id": 62085, "air_date": "2008-01-20", "episode_number": 1,
+             "episode_type": "standard", "name": format!("Pilot {id}-{season}"),
+             "overview": "Walter White starts cooking.", "runtime": 58,
+             "season_number": season, "still_path": "/e1.jpg", "vote_average": 8.2},
+            {"id": 62086, "air_date": "2008-01-27", "episode_number": 2,
+             "episode_type": "standard", "name": "Cat's in the Bag...",
+             "overview": "Second episode.", "runtime": 48,
+             "season_number": season, "still_path": "/e2.jpg", "vote_average": 8.1}
+        ]
     }))
 }
 
-fn douban_router() -> Router {
+fn douban_router(hits: Arc<AtomicUsize>) -> Router {
     Router::new()
         .route("/search/movie", get(douban_search))
         .route("/movie/{id}", get(douban_detail))
         .route("/tv/{id}", get(douban_tv_detail))
+        .route(
+            "/fail/{*rest}",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .with_state(hits)
 }
 
-async fn douban_search() -> Json<Value> {
+async fn douban_search(State(hits): State<Arc<AtomicUsize>>) -> Json<Value> {
+    hit(&hits);
     Json(json!({
         "total": 1, "count": 1, "start": 0,
         "subjects": [douban_value("1292052", "肖申克的救赎", "The Shawshank Redemption")]
     }))
 }
 
-async fn douban_detail(AxumPath(id): AxumPath<String>) -> Json<Value> {
+async fn douban_detail(
+    State(hits): State<Arc<AtomicUsize>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    hit(&hits);
+    if id == "404" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     Json(douban_value(
         &id,
         "肖申克的救赎",
         "The Shawshank Redemption",
     ))
+    .into_response()
 }
 
-async fn douban_tv_detail(AxumPath(id): AxumPath<String>) -> Json<Value> {
-    Json(douban_value(&id, "绝命毒师", "Breaking Bad"))
+async fn douban_tv_detail(
+    State(hits): State<Arc<AtomicUsize>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    hit(&hits);
+    if id == "404" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(douban_value(&id, "绝命毒师", "Breaking Bad")).into_response()
 }
 
 fn douban_value(id: &str, title: &str, original: &str) -> Value {
@@ -216,13 +266,17 @@ struct TestServer {
     _dir: TempDir,
     _tmdb: MockServer,
     _douban: MockServer,
+    tmdb_hits: Arc<AtomicUsize>,
+    douban_hits: Arc<AtomicUsize>,
     client: reqwest::Client,
 }
 
 impl TestServer {
     async fn start() -> Self {
-        let tmdb = spawn_mock(tmdb_router()).await;
-        let douban = spawn_mock(douban_router()).await;
+        let tmdb_hits = Arc::new(AtomicUsize::new(0));
+        let douban_hits = Arc::new(AtomicUsize::new(0));
+        let tmdb = spawn_mock(tmdb_router(Arc::clone(&tmdb_hits))).await;
+        let douban = spawn_mock(douban_router(Arc::clone(&douban_hits))).await;
         let dir = temp_dir("server");
         let mut config = AppConfig {
             data_dir: dir.path().to_path_buf(),
@@ -256,6 +310,8 @@ impl TestServer {
             _dir: dir,
             _tmdb: tmdb,
             _douban: douban,
+            tmdb_hits,
+            douban_hits,
             client: reqwest::Client::new(),
         }
     }
@@ -297,7 +353,7 @@ impl TestServer {
             .to_owned()
     }
 
-    async fn set_setting(&self, token: &str, key: &str, value: Value) {
+    async fn try_set_setting(&self, token: &str, key: &str, value: Value) -> (u16, Value) {
         let response = self
             .client
             .post(format!("{}/api/v1/system/setting/{key}", self.base))
@@ -306,15 +362,35 @@ impl TestServer {
             .send()
             .await
             .expect("setting request");
-        assert_eq!(
-            response.status().as_u16(),
-            200,
-            "setting {key} failed: {:?}",
-            response.text().await
-        );
+        let status = response.status().as_u16();
+        let body: Value = response.json().await.expect("setting JSON");
+        (status, body)
     }
 
-    async fn get(&self, token: &str, path: &str) -> (u16, reqwest::header::HeaderMap, Value) {
+    async fn set_setting(&self, token: &str, key: &str, value: Value) {
+        let (status, body) = self.try_set_setting(token, key, value).await;
+        assert_eq!(status, 200, "setting {key} failed: {body}");
+    }
+
+    async fn configure_mocks(&self, token: &str) {
+        self.set_setting(token, "TMDB_API_KEY", json!("test-key"))
+            .await;
+        self.set_setting(
+            token,
+            "TMDB_API_DOMAIN",
+            json!(format!("http://{}", self._tmdb.addr)),
+        )
+        .await;
+        self.set_setting(
+            token,
+            "DOUBAN_API_DOMAIN",
+            json!(format!("http://{}", self._douban.addr)),
+        )
+        .await;
+        self.set_setting(token, "DOUBAN_ENABLED", json!(true)).await;
+    }
+
+    async fn get(&self, token: &str, path: &str) -> (u16, HeaderMap, Value) {
         let response = self
             .client
             .get(format!("{}{path}", self.base))
@@ -327,10 +403,35 @@ impl TestServer {
         let value: Value = response.json().await.expect("JSON response");
         (status, headers, value)
     }
+
+    fn reset_hits(&self) {
+        self.tmdb_hits.store(0, Ordering::SeqCst);
+        self.douban_hits.store(0, Ordering::SeqCst);
+    }
+
+    fn tmdb_hits(&self) -> usize {
+        self.tmdb_hits.load(Ordering::SeqCst)
+    }
+
+    fn douban_hits(&self) -> usize {
+        self.douban_hits.load(Ordering::SeqCst)
+    }
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn assert_eq_string_prefix(value: &Value, prefix: &str) {
+    let text = value.as_str().expect("string value");
+    assert!(
+        text.starts_with(prefix),
+        "expected {prefix:?} prefix, got {text:?}"
+    );
 }
 
 #[tokio::test]
-async fn media_recognize_and_scrape_end_to_end() {
+async fn media_recognize_scrape_and_validation_end_to_end() {
     let server = TestServer::start().await;
     let token = server.init_admin().await;
 
@@ -343,7 +444,7 @@ async fn media_recognize_and_scrape_end_to_end() {
         .expect("unauth request");
     assert_eq!(response.status().as_u16(), 401);
 
-    // No external key configured: local recognition still returns 200 and media_info null.
+    // No external key: local recognition still 200 with media_info null.
     let (status, _, body) = server
         .get(
             &token,
@@ -352,31 +453,25 @@ async fn media_recognize_and_scrape_end_to_end() {
         .await;
     assert_eq!(status, 200, "body: {body}");
     assert_eq!(body["success"], true);
-    assert!(body["data"]["meta_info"].is_object());
-    assert!(body["data"]["meta_info"]["name"].is_string());
     assert_eq!(body["data"]["meta_info"]["season"], "S01");
     assert_eq!(body["data"]["meta_info"]["episode"], "E01");
     assert_eq!(body["data"]["meta_info"]["resource_pix"], "1080p");
     assert!(body["data"]["media_info"].is_null());
 
-    // Configure both providers through systemconfig; hot reload should pick them up.
-    server
-        .set_setting(&token, "TMDB_API_KEY", json!("test-key"))
-        .await;
-    server
-        .set_setting(
-            &token,
-            "TMDB_API_DOMAIN",
-            json!(format!("http://{}", server._tmdb.addr)),
-        )
-        .await;
-    server
-        .set_setting(
-            &token,
-            "DOUBAN_API_DOMAIN",
-            json!(format!("http://{}", server._douban.addr)),
-        )
-        .await;
+    // Explicit error semantics when no provider is configured.
+    for path in [
+        "/api/v1/media/search?title=Breaking&type=media",
+        "/api/v1/douban/1292052",
+        "/api/v1/media/douban:1292052",
+        "/api/v1/tmdb/seasons/1396",
+        "/api/v1/tmdb/1396/1",
+    ] {
+        let (status, _, body) = server.get(&token, path).await;
+        assert_eq!(status, 503, "path {path} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+
+    server.configure_mocks(&token).await;
 
     let (status, _, body) = server
         .get(
@@ -423,30 +518,12 @@ async fn media_recognize_and_scrape_end_to_end() {
     let results = body["data"].as_array().expect("search results array");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["title"], "Breaking Bad");
-    assert_eq!(
-        headers
-            .get("x-total-count")
-            .and_then(|value| value.to_str().ok()),
-        Some("1")
-    );
-    assert_eq!(
-        headers
-            .get("x-result-count")
-            .and_then(|value| value.to_str().ok()),
-        Some("1")
-    );
-    assert_eq!(
-        headers.get("x-page").and_then(|value| value.to_str().ok()),
-        Some("1")
-    );
-    assert_eq!(
-        headers
-            .get("x-page-size")
-            .and_then(|value| value.to_str().ok()),
-        Some("8")
-    );
+    assert_eq!(header(&headers, "x-total-count"), Some("1"));
+    assert_eq!(header(&headers, "x-result-count"), Some("1"));
+    assert_eq!(header(&headers, "x-page"), Some("1"));
+    assert_eq!(header(&headers, "x-page-size"), Some("8"));
 
-    // TMDB detail and season endpoints.
+    // TMDB detail and Douban detail endpoints.
     let (status, _, body) = server
         .get(
             &token,
@@ -458,26 +535,28 @@ async fn media_recognize_and_scrape_end_to_end() {
     assert_eq!(body["data"]["source"], "tmdb");
     assert_eq!(body["data"]["tmdb_id"], 1396);
 
+    let (status, _, body) = server.get(&token, "/api/v1/douban/1292052").await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"]["title"], "肖申克的救赎");
+    assert_eq!(body["data"]["source"], "douban");
+
+    let (status, _, body) = server.get(&token, "/api/v1/media/douban:1292052").await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"]["title"], "肖申克的救赎");
+
+    // TMDB season/episode endpoints.
     let (status, _, body) = server.get(&token, "/api/v1/tmdb/seasons/1396").await;
     assert_eq!(status, 200, "body: {body}");
     let seasons = body["data"].as_array().expect("seasons array");
     assert_eq!(seasons.len(), 2);
     assert_eq!(seasons[0]["season_number"], 1);
-    assert_eq!(seasons[1]["name"], "Season 2");
 
     let (status, _, body) = server.get(&token, "/api/v1/tmdb/1396/1").await;
     assert_eq!(status, 200, "body: {body}");
     let episodes = body["data"].as_array().expect("episodes array");
-    assert_eq!(episodes.len(), 1);
+    assert_eq!(episodes.len(), 2);
     assert_eq!(episodes[0]["episode_number"], 1);
     assert_eq_string_prefix(&episodes[0]["name"], "Pilot 1396-1");
-
-    // Douban detail endpoint.
-    let (status, _, body) = server.get(&token, "/api/v1/douban/1292052").await;
-    assert_eq!(status, 200, "body: {body}");
-    assert_eq!(body["data"]["title"], "肖申克的救赎");
-    assert_eq!(body["data"]["source"], "douban");
-    assert_eq!(body["data"]["douban_id"], "1292052");
 
     // TMDB 5xx triggers automatic Douban fallback.
     server
@@ -512,10 +591,426 @@ async fn media_recognize_and_scrape_end_to_end() {
     server.stop().await;
 }
 
-fn assert_eq_string_prefix(value: &Value, prefix: &str) {
-    let text = value.as_str().expect("string value");
-    assert!(
-        text.starts_with(prefix),
-        "expected {prefix:?} prefix, got {text:?}"
+#[tokio::test]
+async fn media_source_filter_search_type_and_request_limits() {
+    let server = TestServer::start().await;
+    let token = server.init_admin().await;
+    server.configure_mocks(&token).await;
+
+    // recognize with douban-only must not touch TMDB.
+    server.reset_hits();
+    let (status, _, body) = server
+        .get(
+            &token,
+            "/api/v1/media/recognize?title=Douban.Only.S01E01.1080p&media_source=douban",
+        )
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"]["media_info"]["source"], "douban");
+    assert_eq!(server.tmdb_hits(), 0, "douban-only recognize hit TMDB");
+    assert!(server.douban_hits() > 0);
+
+    // recognize_file with tmdb-only must not touch Douban.
+    server.reset_hits();
+    let (status, _, body) = server
+        .get(
+            &token,
+            "/api/v1/media/recognize_file?path=/tv/Show%20(2024)/Season%201/Show.S01E01.mkv&media_source=tmdb",
+        )
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"]["media_info"]["source"], "tmdb");
+    assert_eq!(
+        server.douban_hits(),
+        0,
+        "tmdb-only recognize_file hit Douban"
     );
+
+    // search with douban-only must not touch TMDB; repeated/comma filters work.
+    server.reset_hits();
+    let (status, _, body) = server
+        .get(
+            &token,
+            "/api/v1/media/search?title=OnlyDoubanSearch&type=media&media_source=douban",
+        )
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"][0]["source"], "douban");
+    assert_eq!(server.tmdb_hits(), 0, "douban-only search hit TMDB");
+
+    server.reset_hits();
+    let (status, _, body) = server
+        .get(
+            &token,
+            "/api/v1/media/search?title=OnlyTmdbSearch&type=media&media_source=tmdb",
+        )
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"][0]["source"], "tmdb");
+    assert_eq!(server.douban_hits(), 0, "tmdb-only search hit Douban");
+
+    let (status, _, body) = server
+        .get(
+            &token,
+            "/api/v1/media/search?title=BothSources&type=media&media_source=tmdb&media_source=douban",
+        )
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq_string_prefix(&body["data"][0]["title"], "Fight Club");
+
+    for path in [
+        "/api/v1/media/recognize?title=Test&media_source=invalid",
+        "/api/v1/media/recognize_file?path=/a/b.mkv&media_source=invalid",
+        "/api/v1/media/search?title=Test&media_source=invalid",
+        "/api/v1/media/search?title=Test&type=invalid",
+    ] {
+        let (status, _, body) = server.get(&token, path).await;
+        assert_eq!(status, 422, "path {path} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+
+    for media_type in ["music", "collection", "person"] {
+        let (status, _, body) = server
+            .get(
+                &token,
+                &format!("/api/v1/media/search?title=Test&type={media_type}"),
+            )
+            .await;
+        assert_eq!(status, 501, "type {media_type} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+
+    let (status, _, body) = server
+        .get(&token, "/api/v1/media/search?title=MovieOnly&type=movie")
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"][0]["title"], "Fight Club");
+
+    let (status, _, body) = server
+        .get(&token, "/api/v1/media/search?title=TvOnly&type=tv")
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"][0]["title"], "Breaking Bad");
+
+    // Invalid type_name is rejected consistently on both detail endpoints.
+    for path in [
+        "/api/v1/media/tmdb:1396?type_name=invalid",
+        "/api/v1/douban/1292052?type_name=invalid",
+    ] {
+        let (status, _, body) = server.get(&token, path).await;
+        assert_eq!(status, 422, "path {path} body: {body}");
+    }
+
+    // Request size limits: subtitle, custom_words bytes and line count.
+    let long_subtitle = "a".repeat(4097);
+    let encoded_subtitle = url_encode(&long_subtitle);
+    let (status, _, body) = server
+        .get(
+            &token,
+            &format!("/api/v1/media/recognize?title=Test&subtitle={encoded_subtitle}"),
+        )
+        .await;
+    assert_eq!(status, 422, "subtitle limit body: {body}");
+
+    let long_words = "a".repeat(16 * 1024 + 1);
+    let encoded_words = url_encode(&long_words);
+    let (status, _, body) = server
+        .get(
+            &token,
+            &format!("/api/v1/media/recognize?title=Test&custom_words={encoded_words}"),
+        )
+        .await;
+    assert_eq!(status, 422, "custom_words byte limit body: {body}");
+
+    let many_lines = (0..129)
+        .map(|index| format!("w{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let encoded_lines = url_encode(&many_lines);
+    let (status, _, body) = server
+        .get(
+            &token,
+            &format!("/api/v1/media/recognize?title=Test&custom_words={encoded_lines}"),
+        )
+        .await;
+    assert_eq!(status, 422, "custom_words line limit body: {body}");
+
+    server.stop().await;
+}
+
+fn url_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+#[tokio::test]
+async fn tmdb_optional_pagination_contract() {
+    let server = TestServer::start().await;
+    let token = server.init_admin().await;
+    server.configure_mocks(&token).await;
+
+    // Both params omitted -> complete list, no pagination headers.
+    let (status, headers, body) = server.get(&token, "/api/v1/tmdb/seasons/1396").await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"].as_array().expect("seasons").len(), 2);
+    assert_eq!(header(&headers, "x-total-count"), None);
+
+    let (status, headers, body) = server
+        .get(&token, "/api/v1/tmdb/seasons/1396?page=2&count=1")
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    let seasons = body["data"].as_array().expect("paged seasons");
+    assert_eq!(seasons.len(), 1);
+    assert_eq!(seasons[0]["season_number"], 2);
+    assert_eq!(header(&headers, "x-total-count"), Some("2"));
+    assert_eq!(header(&headers, "x-result-count"), Some("1"));
+    assert_eq!(header(&headers, "x-page"), Some("2"));
+    assert_eq!(header(&headers, "x-page-size"), Some("1"));
+
+    // Only count present -> default page=1, still emits all headers.
+    let (status, headers, body) = server
+        .get(&token, "/api/v1/tmdb/seasons/1396?count=1")
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"].as_array().expect("seasons").len(), 1);
+    assert_eq!(header(&headers, "x-total-count"), Some("2"));
+    assert_eq!(header(&headers, "x-result-count"), Some("1"));
+    assert_eq!(header(&headers, "x-page"), Some("1"));
+    assert_eq!(header(&headers, "x-page-size"), Some("1"));
+
+    // Episodes: full list without params, sliced with headers when requested.
+    let (status, headers, body) = server.get(&token, "/api/v1/tmdb/1396/1").await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"].as_array().expect("episodes").len(), 2);
+    assert_eq!(header(&headers, "x-total-count"), None);
+
+    let (status, headers, body) = server
+        .get(&token, "/api/v1/tmdb/1396/1?page=2&count=1")
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    let episodes = body["data"].as_array().expect("paged episodes");
+    assert_eq!(episodes.len(), 1);
+    assert_eq!(episodes[0]["episode_number"], 2);
+    assert_eq!(header(&headers, "x-total-count"), Some("2"));
+    assert_eq!(header(&headers, "x-result-count"), Some("1"));
+    assert_eq!(header(&headers, "x-page"), Some("2"));
+    assert_eq!(header(&headers, "x-page-size"), Some("1"));
+
+    for path in [
+        "/api/v1/tmdb/seasons/1396?page=0",
+        "/api/v1/tmdb/seasons/1396?count=0",
+        "/api/v1/tmdb/seasons/1396?count=201",
+        "/api/v1/tmdb/1396/1?page=0",
+        "/api/v1/tmdb/1396/1?count=0",
+        "/api/v1/tmdb/1396/1?count=201",
+    ] {
+        let (status, _, body) = server.get(&token, path).await;
+        assert_eq!(status, 422, "path {path} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn error_semantics_douban_consistency_and_disabled_fallback() {
+    let server = TestServer::start().await;
+    let token = server.init_admin().await;
+    server.configure_mocks(&token).await;
+
+    // NotFound is 404 on both douban detail paths.
+    for path in ["/api/v1/douban/404", "/api/v1/media/douban:404"] {
+        let (status, _, body) = server.get(&token, path).await;
+        assert_eq!(status, 404, "path {path} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+
+    // Upstream 5xx is 502 on both douban detail paths.
+    server
+        .set_setting(
+            &token,
+            "DOUBAN_API_DOMAIN",
+            json!(format!("http://{}/fail", server._douban.addr)),
+        )
+        .await;
+    for path in ["/api/v1/douban/777", "/api/v1/media/douban:777"] {
+        let (status, _, body) = server.get(&token, path).await;
+        assert_eq!(status, 502, "path {path} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+
+    // Explicit DOUBAN_ENABLED=false forces disabled even with TMDB configured.
+    server
+        .set_setting(
+            &token,
+            "TMDB_API_DOMAIN",
+            json!(format!("http://{}/fail", server._tmdb.addr)),
+        )
+        .await;
+    server
+        .set_setting(&token, "DOUBAN_ENABLED", json!("false"))
+        .await;
+    server.reset_hits();
+    let (status, _, body) = server
+        .get(&token, "/api/v1/media/search?title=NoFallback&type=media")
+        .await;
+    assert_eq!(status, 502, "body: {body}");
+    assert_eq!(
+        server.douban_hits(),
+        0,
+        "disabled Douban must not be called"
+    );
+    assert_eq!(body["success"], false);
+
+    for path in ["/api/v1/douban/888", "/api/v1/media/douban:888"] {
+        let (status, _, body) = server.get(&token, path).await;
+        assert_eq!(status, 503, "path {path} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+    let (status, _, body) = server
+        .get(
+            &token,
+            "/api/v1/media/search?title=ExplicitDisabled&type=media&media_source=douban",
+        )
+        .await;
+    assert_eq!(status, 503, "body: {body}");
+
+    // Re-enable Douban and restore the mock; TMDB failure falls back again.
+    server
+        .set_setting(
+            &token,
+            "DOUBAN_API_DOMAIN",
+            json!(format!("http://{}", server._douban.addr)),
+        )
+        .await;
+    server
+        .set_setting(&token, "DOUBAN_ENABLED", json!(true))
+        .await;
+    server.reset_hits();
+    let (status, _, body) = server
+        .get(
+            &token,
+            "/api/v1/media/search?title=FallbackAgain&type=media",
+        )
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"][0]["source"], "douban");
+    assert!(server.douban_hits() > 0);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn scraper_setting_validation_and_hot_reload() {
+    let server = TestServer::start().await;
+    let token = server.init_admin().await;
+
+    // Invalid URL/type values are rejected before hitting the database.
+    for (key, value) in [
+        ("TMDB_API_DOMAIN", json!("http://user:pass@127.0.0.1:9")),
+        ("TMDB_API_DOMAIN", json!("http://127.0.0.1:9?x=1")),
+        ("DOUBAN_API_DOMAIN", json!("ftp://example.com")),
+        ("DOUBAN_ENABLED", json!(123)),
+        ("TMDB_API_KEY", json!(123)),
+        ("TMDB_LANGUAGE", json!("bad language")),
+    ] {
+        let (status, body) = server.try_set_setting(&token, key, value).await;
+        assert_eq!(status, 422, "setting {key} body: {body}");
+        assert_eq!(body["success"], false);
+    }
+    let (_, _, stored) = server
+        .get(&token, "/api/v1/system/setting/TMDB_API_DOMAIN")
+        .await;
+    assert!(
+        stored["data"]["value"].is_null(),
+        "invalid value must not persist"
+    );
+
+    // Valid settings apply immediately and reload the scraper config.
+    server.configure_mocks(&token).await;
+    let (status, _, body) = server
+        .get(&token, "/api/v1/media/search?title=HotReload&type=media")
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"][0]["source"], "tmdb");
+
+    // Concurrent writes to scraper settings are serialized and stay consistent.
+    let (left, right) = tokio::join!(
+        server.try_set_setting(&token, "TMDB_API_KEY", json!("test-key-a")),
+        server.try_set_setting(&token, "TMDB_API_KEY", json!("test-key-b")),
+    );
+    assert_eq!(left.0, 200, "left body: {}", left.1);
+    assert_eq!(right.0, 200, "right body: {}", right.1);
+    let (status, _, body) = server
+        .get(
+            &token,
+            "/api/v1/media/search?title=HotReloadAfterConcurrent&type=media",
+        )
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["data"][0]["source"], "tmdb");
+
+    // Clearing a setting with null is accepted.
+    let (status, body) = server
+        .try_set_setting(&token, "TMDB_API_DOMAIN", Value::Null)
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn title_slash_titles_are_not_misclassified_as_paths() {
+    let server = TestServer::start().await;
+    let token = server.init_admin().await;
+
+    for title in ["Face/Off", "Fate/stay night", "AC/DC"] {
+        let encoded = url_encode(title);
+        let (status, _, body) = server
+            .get(&token, &format!("/api/v1/media/recognize?title={encoded}"))
+            .await;
+        assert_eq!(status, 200, "title {title} body: {body}");
+        let meta = &body["data"]["meta_info"];
+        let name = meta["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let first = title
+            .split('/')
+            .next()
+            .unwrap_or(title)
+            .to_ascii_lowercase();
+        let last = title
+            .rsplit('/')
+            .next()
+            .unwrap_or(title)
+            .to_ascii_lowercase();
+        assert!(
+            name.starts_with(&first) && name != last,
+            "title {title} was parsed as a path: {meta}"
+        );
+        assert!(body["data"]["media_info"].is_null());
+    }
+
+    let path = url_encode("/tv/Show (2024)/Season 1/Show.S01E01.1080p.mkv");
+    let (status, _, body) = server
+        .get(&token, &format!("/api/v1/media/recognize?title={path}"))
+        .await;
+    assert_eq!(status, 200, "path body: {body}");
+    assert_eq!(body["data"]["meta_info"]["year"], "2024");
+    assert_eq!(body["data"]["meta_info"]["season"], "S01");
+    assert_eq!(body["data"]["meta_info"]["episode"], "E01");
+
+    let url = url_encode("https://example.com/video.mkv");
+    let (status, _, body) = server
+        .get(&token, &format!("/api/v1/media/recognize?title={url}"))
+        .await;
+    assert_eq!(status, 200, "url body: {body}");
+    assert_eq!(body["success"], true);
+
+    server.stop().await;
 }

@@ -6,12 +6,16 @@ use url::Url;
 
 use crate::circuit::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 use crate::error::ClientError;
-use crate::http::{DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient};
+use crate::http::{
+    DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient, ProviderKind,
+    validate_base_url,
+};
 use crate::json::{
     array_items, f64_value, first_string, non_empty_string, string_list, u32_value, u64_value,
     year_from_date,
 };
 use crate::model::{EpisodeInfo, MediaInfo, SearchPage, SeasonDetail, SeasonInfo};
+use crate::redact::redacted_secret;
 
 const SOURCE: &str = "tmdb";
 const TYPE_MOVIE: &str = "电影";
@@ -21,7 +25,7 @@ const DEFAULT_TMDB_LANGUAGE: &str = "zh-CN";
 const DEFAULT_TMDB_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// TMDB 客户端配置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TmdbConfig {
     /// API 根地址（默认 `https://api.themoviedb.org/3`，尾部斜杠会被裁剪）。
     pub base_url: String,
@@ -33,6 +37,19 @@ pub struct TmdbConfig {
     pub language: String,
     /// 单次请求超时（默认 15 秒）。
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for TmdbConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TmdbConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_secret(&self.api_key))
+            .field("bearer_token", &redacted_secret(&self.bearer_token))
+            .field("language", &self.language)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Default for TmdbConfig {
@@ -79,13 +96,7 @@ impl TmdbClient {
     /// 使用共享的 [`HttpClient`] 创建客户端（刮削器在数据源间共享全局信号量）。
     pub fn with_http(config: TmdbConfig, http: HttpClient) -> Result<Self, ClientError> {
         let base_url = config.base_url.trim().trim_end_matches('/').to_owned();
-        let parsed = Url::parse(&base_url)
-            .map_err(|error| ClientError::Config(format!("invalid tmdb base_url: {error}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(ClientError::Config(
-                "tmdb base_url must use http or https".to_owned(),
-            ));
-        }
+        validate_base_url(&base_url)?;
         let mut config = config;
         config.base_url = base_url;
         Ok(Self {
@@ -245,7 +256,7 @@ impl TmdbClient {
         };
         let result = self
             .http
-            .get_json(SOURCE, &url, &headers, self.config.timeout)
+            .get_json(ProviderKind::Tmdb, &url, &headers, self.config.timeout)
             .await;
         match &result {
             Ok(_) => permit.record_success(),

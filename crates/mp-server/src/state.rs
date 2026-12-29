@@ -85,6 +85,8 @@ pub struct AppState {
     pub metadata_cache: MetadataCacheRepo,
     /// 多源元数据刮削编排器（L1/L2 + SingleFlight + 熔断）。
     pub scraper: MediaScraper,
+    /// 串行化 scraper 配置“写库 + 失效缓存 + 原子重载”。
+    pub(crate) scraper_config_lock: Arc<Mutex<()>>,
     /// 有界异步事件总线。
     pub events: EventBus,
     /// 安全与路由配置。
@@ -221,6 +223,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         system_config,
         metadata_cache,
         scraper,
+        scraper_config_lock: Arc::new(Mutex::new(())),
         events: EventBus::default(),
         security,
         cache,

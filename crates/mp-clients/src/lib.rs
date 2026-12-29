@@ -14,6 +14,7 @@ mod error;
 mod http;
 mod json;
 mod model;
+mod redact;
 mod scraper;
 mod singleflight;
 mod tmdb;
@@ -26,8 +27,11 @@ pub use douban::{DoubanClient, DoubanConfig};
 pub use error::ClientError;
 pub use http::{
     DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient, MAX_RESPONSE_BYTES,
+    ProviderKind, validate_base_url,
 };
 pub use model::{EpisodeInfo, MediaInfo, RecognizeContext, SearchPage, SeasonDetail, SeasonInfo};
-pub use scraper::{MediaScraper, ScraperConfig};
+pub use scraper::{
+    DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, MediaScraper, MediaSources, ScraperConfig,
+};
 pub use singleflight::{DEFAULT_SINGLE_FLIGHT_MAX_ENTRIES, SingleFlight, SingleFlightError};
 pub use tmdb::{TmdbClient, TmdbConfig};

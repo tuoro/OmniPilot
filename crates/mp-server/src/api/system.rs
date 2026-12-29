@@ -101,14 +101,33 @@ pub(crate) async fn set_setting(
     } else {
         value
     };
-    state
-        .system_config
-        .set(&key, &stored)
-        .await
-        .map_err(ApiError::internal)?;
-    invalidate_config_cache(&state, &key).await;
-    if crate::scraper_config::is_scraper_setting(&key) {
+    let scraper_setting = crate::scraper_config::is_scraper_setting(&key);
+    if scraper_setting {
+        if let Err(message) = crate::scraper_config::validate_scraper_setting(&key, &stored) {
+            return Err(ApiError::validation(
+                vec![json!("body"), json!(key)],
+                message,
+                "value_error",
+            ));
+        }
+    }
+
+    if scraper_setting {
+        let _guard = state.scraper_config_lock.lock().await;
+        state
+            .system_config
+            .set(&key, &stored)
+            .await
+            .map_err(ApiError::internal)?;
+        invalidate_config_cache(&state, &key).await;
         crate::scraper_config::reload_scraper_config(&state).await;
+    } else {
+        state
+            .system_config
+            .set(&key, &stored)
+            .await
+            .map_err(ApiError::internal)?;
+        invalidate_config_cache(&state, &key).await;
     }
     let upper = key.to_ascii_uppercase();
     let sensitive = upper.contains("TOKEN")

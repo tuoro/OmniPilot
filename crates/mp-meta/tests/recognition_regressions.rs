@@ -374,3 +374,124 @@ fn anime_recognition_regressions() {
     assert_eq!(live_action.season, "S01");
     assert_eq!(live_action.episode, "E01");
 }
+
+#[test]
+fn custom_word_budget_stops_amplification() {
+    let words = vec!["a => aaaaaaaaaaaaaaaaaaaa".to_string(); 8];
+    let compiled = CustomWordRules::compile(&words);
+    assert_eq!(compiled.len(), 8);
+    let start = Instant::now();
+    let (title, subtitle, applied) = compiled.apply("a", "");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(
+        title.len() + subtitle.len() <= 32_768,
+        "hard budget exceeded"
+    );
+    assert!(
+        title.len() <= 8192,
+        "minimum budget should cap a one-byte input"
+    );
+    assert!(!applied.is_empty());
+
+    let huge = "a".repeat(200_000);
+    let (title, subtitle, _) = compiled.apply(&huge, &huge);
+    assert!(title.len() + subtitle.len() <= 32_768);
+}
+
+#[test]
+fn custom_word_empty_match_patterns_are_rejected() {
+    for rule in ["x* => yyyyyyyyyyyyyyyyyyyyy", ".* => yyyyy", ".*", "x*"] {
+        let compiled = rules(&[rule]);
+        assert_eq!(compiled.len(), 0, "rule {rule:?} must be rejected");
+        let (title, _, applied) = compiled.apply("some x title", "");
+        assert_eq!(title, "some x title");
+        assert!(applied.is_empty());
+    }
+}
+
+#[test]
+fn custom_word_rule_count_and_length_are_bounded() {
+    let words = (0..200)
+        .map(|index| format!("w{index:03} => r{index:03}"))
+        .collect::<Vec<_>>();
+    let compiled = CustomWordRules::compile(&words);
+    assert_eq!(compiled.len(), 128);
+    let title = (0..200)
+        .map(|index| format!("w{index:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (replaced, _, applied) = compiled.apply(&title, "");
+    assert_eq!(applied.len(), 128);
+    assert!(replaced.contains("r127"));
+    assert!(!replaced.contains("r128"));
+    assert!(replaced.contains("w199"));
+
+    let oversized = format!("{} => b", "a".repeat(510));
+    assert!(oversized.len() > 512);
+    let compiled = rules(&[oversized.as_str()]);
+    assert_eq!(compiled.len(), 0);
+    let (title, _, applied) = compiled.apply("aaaa", "");
+    assert_eq!(title, "aaaa");
+    assert!(applied.is_empty());
+}
+
+#[test]
+fn alternating_long_pattern_stays_bounded_and_fast() {
+    let compiled = rules(&["(?:.*b|a) => x"]);
+    let start = Instant::now();
+    let with_b = format!("{}b", "a".repeat(100_000));
+    let (title, _, _) = compiled.apply(&with_b, "");
+    assert!(title.len() <= 32_768);
+    let only_a = "a".repeat(100_000);
+    let (title, _, applied) = compiled.apply(&only_a, "");
+    assert!(title.len() <= 32_768);
+    assert!(!applied.is_empty());
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "long alternating pattern took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn roman_numerals_are_preserved() {
+    let meta = recognize_title("教父 II 1972 1080p", "", &empty());
+    assert_eq!(meta.cn_name, "教父 II");
+    assert_eq!(meta.year, "1972");
+    assert_eq!(meta.episode, "");
+
+    let meta = recognize_title("教父 III 1972 1080p", "", &empty());
+    assert_eq!(meta.cn_name, "教父 III");
+    assert_eq!(meta.year, "1972");
+
+    let meta = recognize_title("Rocky IV 1985 1080p", "", &empty());
+    assert_eq!(meta.en_name, "Rocky Iv");
+    assert_eq!(meta.year, "1985");
+}
+
+#[test]
+fn reverse_ranges_are_never_negative_or_reversed() {
+    let meta = recognize_title("Show S01 2022 1080p", "第10-1集", &empty());
+    assert_eq!(meta.begin_episode, Some(10));
+    assert!(meta.end_episode.is_none());
+    assert_eq!(meta.episode, "E10");
+    assert!(meta.total_episode.unwrap_or(0) >= 0);
+    assert!(!meta.episode.contains("-E01"));
+
+    let meta = recognize_title("[字幕组][某番剧][10-1][1080p]", "", &empty());
+    assert_eq!(meta.begin_episode, Some(10));
+    assert!(meta.end_episode.is_none());
+    assert_eq!(meta.episode, "E10");
+    assert!(meta.total_episode.unwrap_or(0) >= 0);
+
+    let meta = recognize_title("Show 2022 1080p", "第10-1季", &empty());
+    assert_eq!(meta.begin_season, Some(10));
+    assert!(meta.end_season.is_none());
+    assert_eq!(meta.season, "S10");
+    assert!(meta.total_episode.unwrap_or(0) >= 0);
+
+    let meta = recognize_title("Show S01E10-E01 2022 1080p", "", &empty());
+    assert_eq!(meta.begin_episode, Some(10));
+    assert!(meta.end_episode.is_none());
+    assert_eq!(meta.episode, "E10");
+}

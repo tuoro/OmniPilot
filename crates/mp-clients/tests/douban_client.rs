@@ -9,6 +9,7 @@ use support::{MockResponse, MockServer};
 fn config(server: &MockServer) -> DoubanConfig {
     DoubanConfig {
         base_url: server.base_url(),
+        enabled: true,
         ..DoubanConfig::default()
     }
 }

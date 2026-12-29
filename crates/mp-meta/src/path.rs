@@ -10,10 +10,7 @@ use crate::title::parse_title_internal;
 fn rx(pattern: &str) -> Regex {
     match Regex::new(pattern) {
         Ok(regex) => regex,
-        Err(_) => match Regex::new("$^") {
-            Ok(regex) => regex,
-            Err(_) => panic!("the empty static regex must compile"),
-        },
+        Err(error) => panic!("invalid static regex {pattern:?}: {error}"),
     }
 }
 
@@ -363,4 +360,18 @@ pub(crate) fn parse_path_internal(path: &str, tracer: &mut Tracer) -> MetaInfo {
     }
     meta.confidence = if meta.name.is_empty() { 0.4 } else { 0.95 };
     meta
+}
+
+#[cfg(test)]
+mod static_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn all_static_regexes_compile() {
+        let _ = &*RE_TMDB_LIST;
+        let _ = &*RE_BANGUMI_LIST;
+        let _ = &*RE_ANILIST_LIST;
+        let _ = &*RE_SEASON_DIR;
+        let _ = &*RE_EXPLICIT_SEASON;
+    }
 }

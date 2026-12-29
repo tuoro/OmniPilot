@@ -17,10 +17,7 @@ use crate::tags::scan_tags;
 fn rx(pattern: &str) -> Regex {
     match Regex::new(pattern) {
         Ok(regex) => regex,
-        Err(_) => match Regex::new("$^") {
-            Ok(regex) => regex,
-            Err(_) => panic!("the empty static regex must compile"),
-        },
+        Err(error) => panic!("invalid static regex {pattern:?}: {error}"),
     }
 }
 
@@ -48,7 +45,7 @@ static RE_PART: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?i)^(?:PART[0-9ABI]{0,2}|CD[0-9]{0,2}|DVD[0-9]{0,2}|DISK[0-9]{0,2}|DISC[0-9]{0,2})$")
 });
 static RE_ROMAN: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"^(?=[MDCLXVI])M*(C[MD]|D?C{0,3})(X[CL]|L?X{0,3})(I[XV]|V?I{0,3})$"));
+    LazyLock::new(|| rx(r"^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$"));
 static RE_EFFECT: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?i)^(?:SDR|HDR\d*|HDRVIVID|DOLBY|DOVI|DV|3D|REPACK|HLG|HDR10P|VIVID|EDR|HQ)$")
 });
@@ -441,6 +438,7 @@ struct VideoState {
     is_tv: bool,
     isfile: bool,
     org_string: String,
+    org_string_lower: String,
 }
 
 impl VideoState {
@@ -471,6 +469,7 @@ impl VideoState {
             is_tv: false,
             isfile,
             org_string: title.to_string(),
+            org_string_lower: title.to_lowercase(),
         }
     }
 
@@ -588,7 +587,8 @@ fn init_name(state: &mut VideoState, token: &str, tokens: &mut Tokens) -> bool {
             if state.en_name.is_empty() {
                 state.en_name = state.pending_name.clone();
             } else if state.pending_name != state.year {
-                state.en_name = format!("{} {}", state.en_name, state.pending_name);
+                state.en_name.push(' ');
+                state.en_name.push_str(&state.pending_name);
             }
             state.last_kind = Kind::EnglishName;
         }
@@ -616,7 +616,8 @@ fn init_name(state: &mut VideoState, token: &str, tokens: &mut Tokens) -> bool {
             if RE_NAME_MOVIE_WORDS.is_match(token)
                 || (!RE_NAME_NO_CHINESE.is_match(token) && !has_se_word)
             {
-                state.cn_name = format!("{} {}", state.cn_name, token);
+                state.cn_name.push(' ');
+                state.cn_name.push_str(token);
             }
             state.stop_cn_name = true;
         }
@@ -636,9 +637,11 @@ fn init_name(state: &mut VideoState, token: &str, tokens: &mut Tokens) -> bool {
                 }
                 if (all_digits(token) && token.len() < 4) || is_roman {
                     if state.last_kind == Kind::ChineseName {
-                        state.cn_name = format!("{} {}", state.cn_name, token);
+                        state.cn_name.push(' ');
+                        state.cn_name.push_str(token);
                     } else if state.last_kind == Kind::EnglishName {
-                        state.en_name = format!("{} {}", state.en_name, token);
+                        state.en_name.push(' ');
+                        state.en_name.push_str(token);
                     }
                     return true;
                 } else if all_digits(token) && token.len() == 4 && state.pending_name.is_empty() {
@@ -661,13 +664,14 @@ fn init_name(state: &mut VideoState, token: &str, tokens: &mut Tokens) -> bool {
             return false;
         } else {
             let suffix = format!(".{}", token.to_lowercase());
-            if state.org_string.to_lowercase().ends_with(&suffix) {
+            if state.org_string_lower.ends_with(&suffix) {
                 return false;
             }
             if state.en_name.is_empty() {
                 state.en_name = token.to_string();
             } else {
-                state.en_name = format!("{} {}", state.en_name, token);
+                state.en_name.push(' ');
+                state.en_name.push_str(token);
             }
             state.last_kind = Kind::EnglishName;
         }
@@ -1405,7 +1409,9 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
                         meta.begin_season = Some(begin);
                     }
                     if let Some(end) = end.filter(|value| *value > 0 && *value <= 100) {
-                        if meta.end_season.is_none() && meta.begin_season != Some(end) {
+                        if meta.end_season.is_none()
+                            && meta.begin_season.is_some_and(|start| end > start)
+                        {
                             meta.end_season = Some(end);
                         }
                     }
@@ -1423,10 +1429,12 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
                     meta.total_episode = Some(1);
                 }
                 if let Some(end) = end.filter(|value| *value < 10000) {
-                    if meta.end_episode.is_none() && meta.begin_episode != Some(end) {
-                        meta.end_episode = Some(end);
+                    if meta.end_episode.is_none() {
                         if let Some(start) = meta.begin_episode {
-                            meta.total_episode = Some(end - start + 1);
+                            if end > start {
+                                meta.end_episode = Some(end);
+                                meta.total_episode = Some(end - start + 1);
+                            }
                         }
                     }
                 }
@@ -1453,10 +1461,12 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
                         meta.total_episode = Some(1);
                     }
                     if let Some(end) = end.filter(|value| *value > 0 && *value < 10000) {
-                        if meta.end_episode.is_none() && meta.begin_episode != Some(end) {
-                            meta.end_episode = Some(end);
+                        if meta.end_episode.is_none() {
                             if let Some(start) = meta.begin_episode {
-                                meta.total_episode = Some(end - start + 1);
+                                if end > start {
+                                    meta.end_episode = Some(end);
+                                    meta.total_episode = Some(end - start + 1);
+                                }
                             }
                         }
                     }
@@ -1493,8 +1503,12 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
             ) {
                 if meta.begin_episode.is_none() {
                     meta.begin_episode = Some(begin);
-                    meta.end_episode = Some(end);
-                    meta.total_episode = Some(end - begin + 1);
+                    if end > begin {
+                        meta.end_episode = Some(end);
+                        meta.total_episode = Some(end - begin + 1);
+                    } else {
+                        meta.total_episode = Some(1);
+                    }
                     meta.media_type = "电视剧".to_string();
                 }
             }
@@ -1508,8 +1522,12 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
         ) {
             if meta.begin_episode.is_none() {
                 meta.begin_episode = Some(begin);
-                meta.end_episode = Some(end);
-                meta.total_episode = Some(end - begin + 1);
+                if end > begin {
+                    meta.end_episode = Some(end);
+                    meta.total_episode = Some(end - begin + 1);
+                } else {
+                    meta.total_episode = Some(1);
+                }
                 meta.media_type = "电视剧".to_string();
             }
         }
@@ -1750,7 +1768,7 @@ fn anime_episode(title: &str) -> (Option<i64>, Option<i64>) {
                 {
                     continue;
                 }
-                return (Some(begin), end);
+                return (Some(begin), end.filter(|value| *value > begin));
             }
         }
     }
@@ -2056,4 +2074,74 @@ pub(crate) fn parse_title_internal(
         meta.begin_season = None; // finalize defaults to S01
     }
     meta
+}
+
+#[cfg(test)]
+mod static_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn all_static_regexes_compile() {
+        let _ = &*RE_SEASON_FULL;
+        let _ = &*RE_BRACKET_DOT;
+        let _ = &*RE_BRACKET_RESOURCE;
+        let _ = &*RE_YEAR_RANGE;
+        let _ = &*RE_FILE_SIZE;
+        let _ = &*RE_DATE;
+        let _ = &*RE_CRC32;
+        let _ = &*RE_SEASON_SUFFIX;
+        let _ = &*RE_SEASON_TOKEN;
+        let _ = &*RE_EPISODE_TOKEN;
+        let _ = &*RE_EXPLICIT_EPISODE;
+        let _ = &*RE_PART;
+        let _ = &*RE_ROMAN;
+        let _ = &*RE_EFFECT;
+        let _ = &*RE_SOURCE;
+        let _ = &*RE_RESOURCES_TYPE;
+        let _ = &*RE_PIX;
+        let _ = &*RE_PIX_K;
+        let _ = &*RE_VIDEO;
+        let _ = &*RE_AUDIO;
+        let _ = &*RE_FPS;
+        let _ = &*RE_NAME_NO_CHINESE;
+        let _ = &*RE_NAME_MOVIE_WORDS;
+        let _ = &*RE_NAME_NOSTRING;
+        let _ = &*RE_SPACES;
+        let _ = &*RE_TEAM_SUFFIX;
+        let _ = &*RE_SUB_EPISODE_WORD;
+        let _ = &*RE_SUB_SEASON_ALL;
+        let _ = &*RE_SUB_SEASON;
+        let _ = &*RE_SUB_EPISODE_BETWEEN;
+        let _ = &*RE_SUB_EPISODE;
+        let _ = &*RE_SUB_EPISODE_ALL;
+        let _ = &*RE_SUB_RANGE_FIN;
+        let _ = &*RE_SUB_HAS_MARKER;
+        let _ = &*RE_ANIME_DASH_EPISODE;
+        let _ = &*RE_ANIME_VIDEO_SEASON_EPISODE;
+        let _ = &*RE_ANIME_CN_SEASON;
+        let _ = &*RE_ANIME_SEASON_WORD;
+        let _ = &*RE_ANIME_S_SEASON;
+        let _ = &*RE_ANIME_EP_CN;
+        let _ = &*RE_ANIME_TV_EP;
+        let _ = &*RE_ANIME_DASH_EP;
+        let _ = &*RE_ANIME_BRACKET_EP;
+        let _ = &*RE_ANIME_PIX;
+        let _ = &*RE_ANIME_DIM;
+        let _ = &*RE_ANIME_4K;
+        let _ = &*RE_ANIME_CUT_DASH;
+        let _ = &*RE_PAREN_CONTENT;
+        let _ = &*RE_ANIME_CLEAN_CN_SEASON;
+        let _ = &*RE_ANIME_CLEAN_SEASON_WORD;
+        let _ = &*RE_ANIME_CLEAN_S;
+        let _ = &*RE_ANIME_CLEAN_EPISODE;
+        let _ = &*RE_ANIME_TAG_WORD;
+        let _ = &*RE_YEAR_TOKEN;
+        let _ = &*PINYIN;
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid static regex")]
+    fn rx_panics_with_clear_message() {
+        let _ = rx("(");
+    }
 }

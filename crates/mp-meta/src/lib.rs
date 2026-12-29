@@ -27,13 +27,14 @@ pub use rules::CustomWordRules;
 
 use model::Tracer;
 
-static RE_TRACE_YEAR: LazyLock<Regex> = LazyLock::new(|| match Regex::new(r"^\d{4}$") {
-    Ok(regex) => regex,
-    Err(_) => match Regex::new("$^") {
+fn rx(pattern: &str) -> Regex {
+    match Regex::new(pattern) {
         Ok(regex) => regex,
-        Err(_) => panic!("the empty static regex must compile"),
-    },
-});
+        Err(error) => panic!("invalid static regex {pattern:?}: {error}"),
+    }
+}
+
+static RE_TRACE_YEAR: LazyLock<Regex> = LazyLock::new(|| rx(r"^\d{4}$"));
 
 fn add_result_trace(tracer: &mut Tracer, meta: &MetaInfo) {
     if !tracer.is_enabled() {
@@ -161,4 +162,14 @@ fn recognize_path_impl(path: &str, rules: &CustomWordRules, mut tracer: Tracer) 
     meta.trace = tracer.into_trace();
     meta.finalize_display();
     meta
+}
+
+#[cfg(test)]
+mod static_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn all_static_regexes_compile() {
+        let _ = &*RE_TRACE_YEAR;
+    }
 }

@@ -71,11 +71,14 @@ fn check_core(expected: &Value, meta: &MetaInfo) -> (usize, usize, Vec<String>) 
         "year",
         "season",
         "episode",
+        "part",
         "restype",
         "pix",
         "video_codec",
         "audio_codec",
         "fps",
+        "media_source",
+        "media_id",
     ] {
         if let Some(want) = expected.get(field) {
             asserted += 1;
@@ -151,11 +154,13 @@ fn golden_titles_core_field_accuracy() {
         "unexpectedly few asserted fields: {asserted}"
     );
     let accuracy = matched as f64 / asserted as f64;
-    assert!(
-        accuracy >= 0.95,
-        "core field accuracy {:.2}% is below the 95% gate",
+    assert_eq!(
+        matched,
+        asserted,
+        "golden titles core fields must match exactly (got {:.2}%)",
         accuracy * 100.0
     );
+    assert_eq!(accuracy, 1.0);
 }
 
 fn tag_field_value(meta: &MetaInfo, field: &str) -> Value {
@@ -205,8 +210,10 @@ fn golden_tags_cases() {
         println!("TAG MISS {miss}");
     }
     assert!(asserted > 100);
-    assert!(
-        matched as f64 / asserted as f64 >= 0.95,
-        "tags field accuracy below 95%"
+    assert_eq!(
+        matched,
+        asserted,
+        "golden tags fields must match exactly (got {:.2}%)",
+        matched as f64 / asserted as f64 * 100.0
     );
 }

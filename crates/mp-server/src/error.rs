@@ -81,10 +81,22 @@ impl ApiError {
         }
     }
 
+    /// 构造 501 尚未实现错误。
+    #[must_use]
+    pub fn not_implemented(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_IMPLEMENTED, message)
+    }
+
     /// 构造 502 上游媒体服务错误。
     #[must_use]
     pub fn upstream(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, message)
+    }
+
+    /// 构造 503 服务暂不可用错误。
+    #[must_use]
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
     }
 
     /// 构造 500 内部错误并记录诊断信息。

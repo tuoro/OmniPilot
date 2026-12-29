@@ -21,7 +21,6 @@ fn tmdb_only(server: &MockServer) -> ScraperConfig {
             ..DoubanConfig::default()
         },
         cache_ttl: Duration::from_secs(60),
-        l1_capacity: 64,
         l2_max_entries: 64,
         ..ScraperConfig::default()
     }

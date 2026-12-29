@@ -9,6 +9,7 @@ sampling the server's RSS via `ps`.
 from __future__ import annotations
 
 import argparse
+import collections
 import http.server
 import json
 import os
@@ -227,7 +228,7 @@ def request(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="target/release/omnipilot")
-    parser.add_argument("--warmup-rounds", type=int, default=20)
+    parser.add_argument("--warmup-rounds", type=int, default=40)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--requests-per-round", type=int, default=120)
     parser.add_argument("--max-rss-kb", type=int, default=20 * 1024)
@@ -267,6 +268,22 @@ def main() -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+
+    def drain(stream: object, sink: collections.deque[str]) -> None:
+        try:
+            for raw_line in iter(stream.readline, b""):  # type: ignore[attr-defined]
+                sink.append(raw_line.decode("utf-8", errors="replace").rstrip())
+        except (OSError, ValueError):
+            return
+
+    stdout_tail: collections.deque[str] = collections.deque(maxlen=40)
+    stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
+    drain_threads = [
+        threading.Thread(target=drain, args=(proc.stdout, stdout_tail), daemon=True),
+        threading.Thread(target=drain, args=(proc.stderr, stderr_tail), daemon=True),
+    ]
+    for thread in drain_threads:
+        thread.start()
     base = f"http://127.0.0.1:{port}"
     try:
         for _ in range(100):
@@ -371,6 +388,10 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+        for thread in drain_threads:
+            thread.join(timeout=1)
+        if proc.returncode not in (0, None) and stderr_tail:
+            print("server stderr tail:\n" + "\n".join(stderr_tail), file=sys.stderr)
         tmdb_server.shutdown()
         douban_server.shutdown()
         shutil.rmtree(data_dir, ignore_errors=True)

@@ -16,6 +16,18 @@ use regex::Regex;
 
 /// Maximum number of compiled rule sets kept in the process-wide cache.
 const CACHE_CAPACITY: usize = 32;
+/// Maximum number of compiled custom rules accepted from one list.
+const MAX_RULES: usize = 128;
+/// Maximum accepted raw length (bytes) of a single custom rule line.
+const MAX_RULE_BYTES: usize = 512;
+/// Maximum number of matches applied for one rule in one `apply` call.
+const MAX_MATCHES_PER_RULE: usize = 256;
+/// Maximum number of matches applied across all rules in one `apply` call.
+const MAX_TOTAL_MATCHES: usize = 1024;
+/// Lower bound of the per-apply output budget.
+const MIN_OUTPUT_BUDGET: usize = 8192;
+/// Hard upper bound of the per-apply output budget (32 KiB).
+const MAX_OUTPUT_BUDGET: usize = 32768;
 /// Maximum accepted offset expression length.
 const MAX_EXPR_LEN: usize = 128;
 
@@ -26,10 +38,7 @@ static RULE_CACHE: LazyLock<RuleCache> = LazyLock::new(|| Mutex::new(VecDeque::n
 fn rx(pattern: &str) -> Regex {
     match Regex::new(pattern) {
         Ok(regex) => regex,
-        Err(_) => match Regex::new("$^") {
-            Ok(regex) => regex,
-            Err(_) => panic!("the empty static regex must compile"),
-        },
+        Err(error) => panic!("invalid static regex {pattern:?}: {error}"),
     }
 }
 
@@ -89,6 +98,7 @@ impl CustomWordRules {
         let rules = words
             .iter()
             .filter_map(|word| compile_rule(word))
+            .take(MAX_RULES)
             .collect::<Vec<_>>();
         Self { rules }
     }
@@ -138,20 +148,28 @@ impl CustomWordRules {
     /// lines that actually changed the text (in application order).
     #[must_use]
     pub fn apply(&self, title: &str, subtitle: &str) -> (String, String, Vec<String>) {
+        let budget = output_budget(title.len().saturating_add(subtitle.len()));
         let mut title = title.to_string();
         let mut subtitle = subtitle.to_string();
         let mut applied = Vec::new();
+        let mut total_matches = 0usize;
 
         for rule in &self.rules {
+            if total_matches >= MAX_TOTAL_MATCHES {
+                break;
+            }
+            let cap = MAX_MATCHES_PER_RULE.min(MAX_TOTAL_MATCHES - total_matches);
             match rule {
                 Rule::Replace {
                     raw,
                     pattern,
                     replacement,
                 } => {
-                    let replaced = pattern.replace_all(&title, replacement.as_str());
+                    let (replaced, matches) =
+                        bounded_replace(&title, pattern, replacement, cap, budget);
+                    total_matches += matches;
                     if replaced != title {
-                        title = replaced.into_owned();
+                        title = replaced;
                         applied.push(raw.clone());
                     }
                 }
@@ -162,14 +180,18 @@ impl CustomWordRules {
                     span,
                     expr,
                 } => {
-                    if offset_with_subtitle(
+                    let matches = apply_offset_rule(
                         &mut title,
                         &mut subtitle,
                         front.as_ref(),
                         back.as_ref(),
                         span.as_ref(),
                         expr.as_ref(),
-                    ) {
+                        cap,
+                        budget,
+                    );
+                    total_matches += matches;
+                    if matches > 0 {
                         applied.push(raw.clone());
                     }
                 }
@@ -182,119 +204,329 @@ impl CustomWordRules {
                     span,
                     expr,
                 } => {
-                    let replaced = pattern.replace_all(&title, replacement.as_str());
+                    let (replaced, matches) =
+                        bounded_replace(&title, pattern, replacement, cap, budget);
+                    total_matches += matches;
                     if replaced == title {
                         continue;
                     }
-                    title = replaced.into_owned();
-                    // A combined rule only counts as applied when its offset step
-                    // also succeeded; the replacement itself is kept either way.
-                    if offset_with_subtitle(
+                    title = replaced;
+                    let remaining = MAX_TOTAL_MATCHES
+                        .saturating_sub(total_matches)
+                        .min(MAX_MATCHES_PER_RULE);
+                    if remaining == 0 {
+                        continue;
+                    }
+                    let offset_matches = apply_offset_rule(
                         &mut title,
                         &mut subtitle,
                         front.as_ref(),
                         back.as_ref(),
                         span.as_ref(),
                         expr.as_ref(),
-                    ) {
+                        remaining,
+                        budget,
+                    );
+                    total_matches += offset_matches;
+                    if offset_matches > 0 {
                         applied.push(raw.clone());
                     }
                 }
             }
         }
 
+        clamp_output(&mut title, &mut subtitle, budget);
         (title, subtitle, applied)
     }
 }
 
-fn offset_with_subtitle(
+fn output_budget(input_len: usize) -> usize {
+    input_len
+        .max(1)
+        .saturating_mul(4)
+        .clamp(MIN_OUTPUT_BUDGET, MAX_OUTPUT_BUDGET)
+}
+
+/// Append as much of `text` as fits under `limit`, never splitting a UTF-8
+/// code point. Returns `true` when the whole slice was appended.
+fn append_limited(out: &mut String, text: &str, limit: usize) -> bool {
+    if out.len() >= limit {
+        return text.is_empty();
+    }
+    let room = limit - out.len();
+    if text.len() <= room {
+        out.push_str(text);
+        true
+    } else {
+        let mut cut = room.min(text.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.push_str(&text[..cut]);
+        false
+    }
+}
+
+fn clamp_output(title: &mut String, subtitle: &mut String, budget: usize) {
+    if title.len() > budget {
+        let mut cut = budget;
+        while cut > 0 && !title.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        title.truncate(cut);
+    }
+    let remaining = budget.saturating_sub(title.len());
+    if subtitle.len() > remaining {
+        let mut cut = remaining;
+        while cut > 0 && !subtitle.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        subtitle.truncate(cut);
+    }
+}
+
+fn capture_by_name<'a>(caps: &regex::Captures<'a>, name: &str) -> Option<&'a str> {
+    if let Ok(index) = name.parse::<usize>() {
+        caps.get(index).map(|matched| matched.as_str())
+    } else {
+        caps.name(name).map(|matched| matched.as_str())
+    }
+}
+
+/// Expand a translated replacement template with a hard output limit.
+fn expand_limited(
+    caps: &regex::Captures<'_>,
+    replacement: &str,
+    out: &mut String,
+    limit: usize,
+) -> bool {
+    let bytes = replacement.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'$' {
+            if bytes.get(index + 1) == Some(&b'$') {
+                if !append_limited(out, "$", limit) {
+                    return false;
+                }
+                index += 2;
+                continue;
+            }
+            if bytes.get(index + 1) == Some(&b'{') {
+                if let Some(relative) = replacement[index + 2..].find('}') {
+                    let name = &replacement[index + 2..index + 2 + relative];
+                    if let Some(value) = capture_by_name(caps, name) {
+                        if !append_limited(out, value, limit) {
+                            return false;
+                        }
+                    }
+                    index = index + 2 + relative + 1;
+                    continue;
+                }
+            }
+            let mut end = index + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > index + 1 {
+                let name = &replacement[index + 1..end];
+                if let Some(value) = capture_by_name(caps, name) {
+                    if !append_limited(out, value, limit) {
+                        return false;
+                    }
+                }
+                index = end;
+                continue;
+            }
+        }
+        let Some(character) = replacement[index..].chars().next() else {
+            break;
+        };
+        let mut buffer = [0u8; 4];
+        let encoded = character.encode_utf8(&mut buffer);
+        if !append_limited(out, encoded, limit) {
+            return false;
+        }
+        index += character.len_utf8();
+    }
+    true
+}
+
+/// Replace matches manually with per-rule and output budgets.
+fn bounded_replace(
+    text: &str,
+    pattern: &Regex,
+    replacement: &str,
+    max_matches: usize,
+    limit: usize,
+) -> (String, usize) {
+    let mut iterator = pattern.captures_iter(text);
+    let Some(first) = iterator.next() else {
+        return (text.to_string(), 0);
+    };
+    let mut out = String::with_capacity(text.len().min(limit).max(64));
+    let mut last = 0usize;
+    let mut matches = 0usize;
+    let mut budget_hit = false;
+    let mut current = Some(first);
+    while let Some(caps) = current {
+        let Some(whole) = caps.get(0) else {
+            break;
+        };
+        if !append_limited(&mut out, &text[last..whole.start()], limit) {
+            budget_hit = true;
+            break;
+        }
+        if !expand_limited(&caps, replacement, &mut out, limit) {
+            budget_hit = true;
+            break;
+        }
+        last = whole.end();
+        matches += 1;
+        if matches >= max_matches {
+            break;
+        }
+        current = iterator.next();
+    }
+    if !budget_hit {
+        let _ = append_limited(&mut out, &text[last..], limit);
+    }
+    (out, matches)
+}
+
+/// Apply an offset rule to the title first, then the subtitle, then fall back
+/// to shifting a subtitle episode when both locators match the combined text.
+#[allow(clippy::too_many_arguments)]
+fn apply_offset_rule(
     title: &mut String,
     subtitle: &mut String,
     front: Option<&Regex>,
     back: Option<&Regex>,
     span: Option<&Regex>,
     expr: Option<&Expr>,
-) -> bool {
+    max_matches: usize,
+    limit: usize,
+) -> usize {
     let Some(expr) = expr else {
-        return false;
+        return 0;
     };
-    if let Some(updated) = apply_offset(title, span, expr) {
-        *title = updated;
-        return true;
+    if let Some((updated, matches)) = apply_offset(title, span, expr, max_matches, limit) {
+        if matches > 0 {
+            *title = updated;
+            return matches;
+        }
     }
     if subtitle.is_empty() {
-        return false;
+        return 0;
     }
-    if let Some(updated) = apply_offset(subtitle, span, expr) {
-        *subtitle = updated;
-        return true;
+    if let Some((updated, matches)) = apply_offset(subtitle, span, expr, max_matches, limit) {
+        if matches > 0 {
+            *subtitle = updated;
+            return matches;
+        }
+    }
+    if title.len().saturating_add(subtitle.len()) > MAX_OUTPUT_BUDGET {
+        return 0;
     }
     let combined = format!("{title} {subtitle}");
-    let front_ok = front.is_none_or(|re| re.is_match(&combined));
-    let back_ok = back.is_none_or(|re| re.is_match(&combined));
+    let front_ok = front.is_none_or(|regex| regex.is_match(&combined));
+    let back_ok = back.is_none_or(|regex| regex.is_match(&combined));
     if !(front_ok && back_ok) {
-        return false;
+        return 0;
     }
     if let Some(updated) = shift_subtitle_episode(subtitle, expr) {
         *subtitle = updated;
-        return true;
+        return 1;
     }
-    false
+    0
 }
 
 /// Replace digit runs inside the `mid` capture of each span match.
-fn apply_offset(text: &str, span: Option<&Regex>, expr: &Expr) -> Option<String> {
+fn apply_offset(
+    text: &str,
+    span: Option<&Regex>,
+    expr: &Expr,
+    max_matches: usize,
+    limit: usize,
+) -> Option<(String, usize)> {
     let span = span?;
-    let mut out = String::with_capacity(text.len());
+    let mut iterator = span.captures_iter(text);
+    let first = iterator.next()?;
+    let mut out = String::with_capacity(text.len().min(limit).max(64));
     let mut last = 0usize;
+    let mut matches = 0usize;
     let mut changed = false;
-    for caps in span.captures_iter(text) {
+    let mut budget_hit = false;
+    let mut current = Some(first);
+    while let Some(caps) = current {
         let Some(mid) = caps.name("mid") else {
-            continue;
+            break;
         };
-        let (replaced, did_change) = replace_digits(mid.as_str(), expr)?;
+        if !append_limited(&mut out, &text[last..mid.start()], limit) {
+            budget_hit = true;
+            break;
+        }
+        let (replaced, did_change) =
+            replace_digits(mid.as_str(), expr, limit.saturating_sub(out.len()));
         if did_change {
             changed = true;
         }
-        out.push_str(text.get(last..mid.start())?);
-        out.push_str(&replaced);
+        if !append_limited(&mut out, &replaced, limit) {
+            budget_hit = true;
+            break;
+        }
         last = mid.end();
+        matches += 1;
+        if matches >= max_matches {
+            break;
+        }
+        current = iterator.next();
+    }
+    if !budget_hit {
+        let _ = append_limited(&mut out, &text[last..], limit);
     }
     if !changed {
         return None;
     }
-    out.push_str(text.get(last..)?);
-    Some(out)
+    Some((out, matches))
 }
 
-fn replace_digits(text: &str, expr: &Expr) -> Option<(String, bool)> {
-    let mut out = String::with_capacity(text.len());
+/// Replace ASCII digit runs using a linear scan (no regex compilation here).
+fn replace_digits(text: &str, expr: &Expr, limit: usize) -> (String, bool) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len().min(limit));
+    let mut index = 0usize;
+    let mut last = 0usize;
     let mut changed = false;
-    let mut cursor = 0usize;
-    for found in regex::Regex::new(r"\d+").ok()?.find_iter(text) {
-        out.push_str(text.get(cursor..found.start())?);
-        let number = found.as_str().parse::<i64>().ok()?;
-        let shifted = expr.eval(number)?;
-        let width = if found.as_str().starts_with('0') {
-            found.as_str().len()
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            let run = &text[start..index];
+            let shifted = run.parse::<i64>().ok().and_then(|value| expr.eval(value));
+            if let Some(shifted) = shifted {
+                if !append_limited(&mut out, &text[last..start], limit) {
+                    return (out, changed);
+                }
+                let width = if run.starts_with('0') { run.len() } else { 0 };
+                let formatted = if shifted < 0 {
+                    format!("-{:0width$}", shifted.unsigned_abs(), width = width)
+                } else {
+                    format!("{:0width$}", shifted, width = width)
+                };
+                if !append_limited(&mut out, &formatted, limit) {
+                    return (out, true);
+                }
+                last = index;
+                changed = true;
+            }
         } else {
-            0
-        };
-        if shifted < 0 {
-            out.push('-');
-            out.push_str(&format!(
-                "{:0width$}",
-                shifted.unsigned_abs(),
-                width = width
-            ));
-        } else {
-            out.push_str(&format!("{:0width$}", shifted, width = width));
+            index += 1;
         }
-        cursor = found.end();
-        changed = true;
     }
-    out.push_str(text.get(cursor..)?);
-    Some((out, changed))
+    let _ = append_limited(&mut out, &text[last..], limit);
+    (out, changed)
 }
 
 fn shift_subtitle_episode(subtitle: &str, expr: &Expr) -> Option<String> {
@@ -330,6 +562,9 @@ fn shift_subtitle_episode(subtitle: &str, expr: &Expr) -> Option<String> {
 }
 
 fn compile_rule(raw: &str) -> Option<Rule> {
+    if raw.len() > MAX_RULE_BYTES {
+        return None;
+    }
     let text = raw.trim();
     if text.is_empty() || text.starts_with('#') || text.eq_ignore_ascii_case("@global") {
         return None;
@@ -386,7 +621,13 @@ fn compile_pattern(pattern: &str) -> Option<Regex> {
     if pattern.is_empty() {
         return None;
     }
-    Regex::new(pattern).ok()
+    let regex = Regex::new(pattern).ok()?;
+    // Empty-match patterns (e.g. `x*`, `.*`) would explode output on every
+    // position and are rejected as unsafe custom words.
+    if regex.is_match("") {
+        return None;
+    }
+    Some(regex)
 }
 
 /// Compile a `front <> back >> expr` locator triple.
@@ -647,5 +888,18 @@ impl ExprParser<'_> {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod static_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn all_static_regexes_compile() {
+        let _ = &*RULE_CACHE;
+        let _ = &*SUBTITLE_CN_EPISODE;
+        let _ = &*SUBTITLE_EPISODE_WORD;
+        let _ = &*SUBTITLE_NUMBER_CN;
     }
 }

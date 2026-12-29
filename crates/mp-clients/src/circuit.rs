@@ -43,11 +43,21 @@ struct CircuitInner {
     consecutive_failures: u32,
     opened_at: Option<Instant>,
     probe_in_flight: bool,
+    /// 每次状态迁移（Closed→Open、Open→HalfOpen、HalfOpen→Closed/Open）与
+    /// `reset()` 都自增；旧 epoch 的许可结算会被忽略。
+    epoch: u64,
 }
 
 /// 按数据源隔离的熔断器（Closed → Open → HalfOpen → Closed/Open）。
 ///
 /// 时间源为 `tokio::time::Instant`，测试可在 paused time 下确定性推进。
+///
+/// 结算规则：
+/// - 只有 [`CircuitBreaker::try_acquire`] 返回的许可可以携带 epoch 结算；
+/// - Closed 下非探测许可的失败累计到阈值后打开；
+/// - HalfOpen 只接受当前 epoch 的探测许可结算，其它（过期许可、非探测许可、
+///   直接调用 `record_success` / `record_failure`）一律忽略；
+/// - Open 下的任何结算都忽略。
 #[derive(Debug)]
 pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
@@ -58,31 +68,34 @@ pub struct CircuitBreaker {
 ///
 /// 调用方应调用 [`CircuitPermit::record_success`] 或
 /// [`CircuitPermit::record_failure`] 上报结果；若许可在未上报的情况下被
-/// 丢弃（例如 future 被取消），半开探测槽位会被释放，避免熔断器永久卡死。
+/// 丢弃（例如 future 被取消），半开探测槽位仅在 epoch 仍匹配时被释放，
+/// 避免旧探测误释放新状态的槽位。
 #[derive(Debug)]
 pub struct CircuitPermit<'a> {
     breaker: &'a CircuitBreaker,
+    epoch: u64,
+    is_probe: bool,
     resolved: bool,
 }
 
 impl CircuitPermit<'_> {
-    /// 上报成功：关闭熔断器并清零连续失败计数。
+    /// 上报成功；过期 epoch 或非当前探测许可的结算会被忽略。
     pub fn record_success(mut self) {
         self.resolved = true;
-        self.breaker.record_success();
+        self.breaker.settle(self.epoch, self.is_probe, true);
     }
 
-    /// 上报失败：增加连续失败计数，达到阈值或半开探测失败时打开熔断器。
+    /// 上报失败；过期 epoch 或非当前探测许可的结算会被忽略。
     pub fn record_failure(mut self) {
         self.resolved = true;
-        self.breaker.record_failure();
+        self.breaker.settle(self.epoch, self.is_probe, false);
     }
 }
 
 impl Drop for CircuitPermit<'_> {
     fn drop(&mut self) {
         if !self.resolved {
-            self.breaker.release_probe();
+            self.breaker.release_probe(self.epoch, self.is_probe);
         }
     }
 }
@@ -98,11 +111,14 @@ impl CircuitBreaker {
                 consecutive_failures: 0,
                 opened_at: None,
                 probe_in_flight: false,
+                epoch: 0,
             }),
         }
     }
 
     /// 尝试获取一个请求许可；熔断打开或半开探测已在进行时返回 `None`。
+    ///
+    /// 半开状态下只有第一个 `try_acquire` 调用能拿到探测许可（`is_probe`）。
     pub fn try_acquire(&self) -> Option<CircuitPermit<'_>> {
         let now = Instant::now();
         let mut inner = self.lock_inner();
@@ -110,6 +126,8 @@ impl CircuitBreaker {
         match inner.state {
             CircuitState::Closed => Some(CircuitPermit {
                 breaker: self,
+                epoch: inner.epoch,
+                is_probe: false,
                 resolved: false,
             }),
             CircuitState::Open => None,
@@ -120,6 +138,8 @@ impl CircuitBreaker {
                     inner.probe_in_flight = true;
                     Some(CircuitPermit {
                         breaker: self,
+                        epoch: inner.epoch,
+                        is_probe: true,
                         resolved: false,
                     })
                 }
@@ -127,61 +147,45 @@ impl CircuitBreaker {
         }
     }
 
-    /// 是否允许发起一次请求。
+    /// 是否允许发起请求（兼容旧布尔接口）。
     ///
-    /// 与 [`Self::try_acquire`] 不同，本方法返回的 `true` 会占用半开探测槽位，
-    /// 调用方之后必须调用 [`Self::record_success`] 或 [`Self::record_failure`]。
+    /// 仅在 Closed 时返回 `true`；HalfOpen 的探测必须通过
+    /// [`Self::try_acquire`] 获取可结算的许可（本方法不占用探测槽位）。
+    /// `record_success` / `record_failure` 只对 Closed 状态生效。
     #[must_use]
     pub fn allow(&self) -> bool {
         let now = Instant::now();
         let mut inner = self.lock_inner();
         self.refresh(&mut inner, now);
-        match inner.state {
-            CircuitState::Closed => true,
-            CircuitState::Open => false,
-            CircuitState::HalfOpen => {
-                if inner.probe_in_flight {
-                    false
-                } else {
-                    inner.probe_in_flight = true;
-                    true
-                }
-            }
+        inner.state == CircuitState::Closed
+    }
+
+    /// 记录一次成功（仅 Closed 状态有效）：清零连续失败计数。
+    ///
+    /// HalfOpen/Open 下的直接调用被忽略——半开探测只能由当前探测许可结算。
+    pub fn record_success(&self) {
+        let mut inner = self.lock_inner();
+        if inner.state == CircuitState::Closed {
+            inner.consecutive_failures = 0;
         }
     }
 
-    /// 记录一次成功：状态回到 Closed 并清零连续失败计数。
-    pub fn record_success(&self) {
-        let mut inner = self.lock_inner();
-        inner.state = CircuitState::Closed;
-        inner.consecutive_failures = 0;
-        inner.opened_at = None;
-        inner.probe_in_flight = false;
-    }
-
-    /// 记录一次失败。
+    /// 记录一次失败（仅 Closed 状态有效）：累计连续失败，达到阈值后打开。
     ///
-    /// Closed 下累计连续失败，达到阈值后打开；HalfOpen 下探测失败立即重新
-    /// 打开；Open 下忽略（不延长已打开窗口）。
+    /// HalfOpen/Open 下的直接调用被忽略。
     pub fn record_failure(&self) {
         let now = Instant::now();
         let threshold = self.config.failure_threshold.max(1);
         let mut inner = self.lock_inner();
-        match inner.state {
-            CircuitState::Closed => {
-                inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-                if inner.consecutive_failures >= threshold {
-                    inner.state = CircuitState::Open;
-                    inner.opened_at = Some(now);
-                    inner.probe_in_flight = false;
-                }
-            }
-            CircuitState::HalfOpen => {
-                inner.state = CircuitState::Open;
-                inner.opened_at = Some(now);
-                inner.probe_in_flight = false;
-            }
-            CircuitState::Open => {}
+        if inner.state != CircuitState::Closed {
+            return;
+        }
+        inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+        if inner.consecutive_failures >= threshold {
+            inner.state = CircuitState::Open;
+            inner.opened_at = Some(now);
+            inner.probe_in_flight = false;
+            inner.epoch = inner.epoch.wrapping_add(1);
         }
     }
 
@@ -194,13 +198,17 @@ impl CircuitBreaker {
         inner.state
     }
 
-    /// 重置为 Closed 并清空所有计数与时间记录。
+    /// 重置为 Closed 并清空所有计数与时间记录（epoch 自增，旧许可全部失效）。
     pub fn reset(&self) {
         let mut inner = self.lock_inner();
-        inner.state = CircuitState::Closed;
-        inner.consecutive_failures = 0;
-        inner.opened_at = None;
-        inner.probe_in_flight = false;
+        let epoch = inner.epoch.wrapping_add(1);
+        *inner = CircuitInner {
+            state: CircuitState::Closed,
+            consecutive_failures: 0,
+            opened_at: None,
+            probe_in_flight: false,
+            epoch,
+        };
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, CircuitInner> {
@@ -215,13 +223,61 @@ impl CircuitBreaker {
             if now.saturating_duration_since(opened_at) >= self.config.open_duration {
                 inner.state = CircuitState::HalfOpen;
                 inner.probe_in_flight = false;
+                inner.epoch = inner.epoch.wrapping_add(1);
             }
         }
     }
 
-    fn release_probe(&self) {
+    fn settle(&self, epoch: u64, is_probe: bool, success: bool) {
+        let now = Instant::now();
+        let threshold = self.config.failure_threshold.max(1);
         let mut inner = self.lock_inner();
-        if inner.state == CircuitState::HalfOpen {
+        self.refresh(&mut inner, now);
+        if inner.epoch != epoch {
+            return;
+        }
+        match inner.state {
+            CircuitState::Closed => {
+                if is_probe {
+                    return;
+                }
+                if success {
+                    inner.consecutive_failures = 0;
+                } else {
+                    inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+                    if inner.consecutive_failures >= threshold {
+                        inner.state = CircuitState::Open;
+                        inner.opened_at = Some(now);
+                        inner.probe_in_flight = false;
+                        inner.epoch = inner.epoch.wrapping_add(1);
+                    }
+                }
+            }
+            CircuitState::HalfOpen => {
+                if !is_probe {
+                    return;
+                }
+                inner.probe_in_flight = false;
+                if success {
+                    inner.state = CircuitState::Closed;
+                    inner.consecutive_failures = 0;
+                    inner.opened_at = None;
+                } else {
+                    inner.state = CircuitState::Open;
+                    inner.opened_at = Some(now);
+                }
+                inner.epoch = inner.epoch.wrapping_add(1);
+            }
+            CircuitState::Open => {}
+        }
+    }
+
+    fn release_probe(&self, epoch: u64, is_probe: bool) {
+        if !is_probe {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        if inner.state == CircuitState::HalfOpen && inner.epoch == epoch {
             inner.probe_in_flight = false;
         }
     }
@@ -280,14 +336,15 @@ mod tests {
         tokio::time::advance(Duration::from_secs(29)).await;
         assert_eq!(breaker.state(), CircuitState::Open);
         assert!(!breaker.allow(), "still open before open_duration elapses");
+        assert!(breaker.try_acquire().is_none());
 
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
-        assert!(breaker.allow(), "first probe is allowed");
-        assert!(!breaker.allow(), "only one half-open probe is allowed");
-        assert!(breaker.try_acquire().is_none());
+        let probe = breaker.try_acquire().expect("first probe is allowed");
+        assert!(breaker.try_acquire().is_none(), "only one probe is allowed");
+        assert!(!breaker.allow(), "allow() never claims the half-open probe");
 
-        breaker.record_success();
+        probe.record_success();
         assert_eq!(breaker.state(), CircuitState::Closed);
         assert!(breaker.allow());
     }
@@ -298,15 +355,109 @@ mod tests {
         trip(&breaker);
         tokio::time::advance(Duration::from_secs(30)).await;
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
-        assert!(breaker.allow());
-        breaker.record_failure();
+        let probe = breaker.try_acquire().expect("probe permit is issued");
+        probe.record_failure();
         assert_eq!(breaker.state(), CircuitState::Open);
         assert!(!breaker.allow());
 
         tokio::time::advance(Duration::from_secs(30)).await;
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
-        let permit = breaker.try_acquire().expect("probe permit is issued");
-        permit.record_success();
+        let probe = breaker.try_acquire().expect("probe permit is issued");
+        probe.record_success();
+        assert_eq!(breaker.state(), CircuitState::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_closed_permit_success_cannot_close_open_circuit() {
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());
+        let stale = breaker.try_acquire().expect("closed permit");
+        for _ in 0..5 {
+            breaker.record_failure();
+        }
+        assert_eq!(breaker.state(), CircuitState::Open);
+        stale.record_success();
+        assert_eq!(
+            breaker.state(),
+            CircuitState::Open,
+            "stale success permit must not close an opened circuit"
+        );
+        assert!(!breaker.allow());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_closed_permit_failure_does_not_extend_open_window() {
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());
+        let stale = breaker.try_acquire().expect("closed permit");
+        for _ in 0..5 {
+            breaker.record_failure();
+        }
+        assert_eq!(breaker.state(), CircuitState::Open);
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        stale.record_failure();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(
+            breaker.state(),
+            CircuitState::HalfOpen,
+            "stale failure must not reset opened_at"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_open_ignores_non_probe_and_stale_settlements() {
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());
+        let stale_success = breaker.try_acquire().expect("closed permit");
+        let stale_failure = breaker.try_acquire().expect("closed permit");
+        for _ in 0..5 {
+            breaker.record_failure();
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+
+        // 直接调用 breaker 的 record_* 等同于无归属的非探测结算，必须被忽略。
+        breaker.record_success();
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        breaker.record_failure();
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        stale_success.record_success();
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        stale_failure.record_failure();
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+
+        let probe = breaker.try_acquire().expect("probe is still available");
+        probe.record_success();
+        assert_eq!(breaker.state(), CircuitState::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_probe_after_reset_is_ignored() {
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());
+        trip(&breaker);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let probe = breaker.try_acquire().expect("probe permit");
+        breaker.reset();
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        probe.record_failure();
+        assert_eq!(breaker.state(), CircuitState::Closed, "stale probe ignored");
+        for _ in 0..4 {
+            breaker.record_failure();
+        }
+        assert_eq!(
+            breaker.state(),
+            CircuitState::Closed,
+            "ignored stale probe failure must not count towards threshold"
+        );
+
+        trip(&breaker);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let probe = breaker.try_acquire().expect("probe permit");
+        breaker.reset();
+        probe.record_success();
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        for _ in 0..4 {
+            breaker.record_failure();
+        }
         assert_eq!(breaker.state(), CircuitState::Closed);
     }
 
@@ -326,6 +477,17 @@ mod tests {
             .expect("dropped probe releases the slot");
         permit.record_failure();
         assert_eq!(breaker.state(), CircuitState::Open);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_non_probe_permit_is_a_noop() {
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());
+        {
+            let permit = breaker.try_acquire().expect("closed permit");
+            drop(permit);
+        }
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        assert!(breaker.try_acquire().is_some());
     }
 
     #[tokio::test(start_paused = true)]

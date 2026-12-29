@@ -16,7 +16,10 @@ mod user;
 pub use cache::BoundedCache;
 pub use database::Database;
 pub use error::StorageError;
-pub use metadata_cache::{CacheEntry, DEFAULT_METADATA_CACHE_MAX_ENTRIES, MetadataCacheRepo};
+pub use metadata_cache::{
+    CacheEntry, DEFAULT_METADATA_CACHE_MAX_ENTRIES, DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES,
+    MetadataCacheRepo,
+};
 pub use password::{hash_password, verify_password};
 pub use system_config::SystemConfigRepo;
 pub use user::{InitializationOutcome, NewUser, User, UserList, UserPatch, UserRepo};

@@ -6,7 +6,10 @@ use url::Url;
 
 use crate::circuit::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 use crate::error::ClientError;
-use crate::http::{DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient};
+use crate::http::{
+    DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient, ProviderKind,
+    validate_base_url,
+};
 use crate::json::{
     array_items, f64_value, first_string, image_url, non_empty_string, string_list, u32_value,
     u64_value, year_from_date,
@@ -22,14 +25,26 @@ const DOUBAN_USER_AGENT: &str = "MicroMessenger/8.0.49.2600(0x28003133) WeChat/a
 const DOUBAN_REFERER: &str = "https://servicewechat.com/wx2f9b06c1de3b4767/0/page-frame.html";
 
 /// 豆瓣客户端配置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DoubanConfig {
     /// API 根地址（默认 `https://frodo.douban.com/api/v2`，尾部斜杠会被裁剪）。
     pub base_url: String,
     /// 单次请求超时（默认 15 秒）。
     pub timeout: Duration,
-    /// 是否启用豆瓣数据源（默认 `true`）。关闭后刮削器不会访问豆瓣网络。
+    /// 是否启用豆瓣数据源（默认 `false`，即默认全部数据源关闭）。关闭后
+    /// 刮削器不会访问豆瓣网络。
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for DoubanConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DoubanConfig")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 impl Default for DoubanConfig {
@@ -37,7 +52,7 @@ impl Default for DoubanConfig {
         Self {
             base_url: DEFAULT_DOUBAN_BASE_URL.to_owned(),
             timeout: DEFAULT_DOUBAN_TIMEOUT,
-            enabled: true,
+            enabled: false,
         }
     }
 }
@@ -60,13 +75,7 @@ impl DoubanClient {
     /// 使用共享的 [`HttpClient`] 创建客户端（刮削器在数据源间共享全局信号量）。
     pub fn with_http(config: DoubanConfig, http: HttpClient) -> Result<Self, ClientError> {
         let base_url = config.base_url.trim().trim_end_matches('/').to_owned();
-        let parsed = Url::parse(&base_url)
-            .map_err(|error| ClientError::Config(format!("invalid douban base_url: {error}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(ClientError::Config(
-                "douban base_url must use http or https".to_owned(),
-            ));
-        }
+        validate_base_url(&base_url)?;
         let mut config = config;
         config.base_url = base_url;
         Ok(Self {
@@ -117,7 +126,7 @@ impl DoubanClient {
 
     /// 电影详情（豆瓣 `/movie/{id}`）。
     pub async fn movie_detail(&self, id: &str) -> Result<MediaInfo, ClientError> {
-        let id = validate_id(id)?;
+        let id = validate_douban_id(id)?;
         let value = self.get(&format!("/movie/{id}"), &[]).await?;
         Ok(
             media_info_from_douban(&value, Some(TYPE_MOVIE), Some(id)).unwrap_or_else(|| {
@@ -133,7 +142,7 @@ impl DoubanClient {
 
     /// 剧集详情（豆瓣 `/tv/{id}`）。
     pub async fn tv_detail(&self, id: &str) -> Result<MediaInfo, ClientError> {
-        let id = validate_id(id)?;
+        let id = validate_douban_id(id)?;
         let value = self.get(&format!("/tv/{id}"), &[]).await?;
         Ok(
             media_info_from_douban(&value, Some(TYPE_TV), Some(id)).unwrap_or_else(|| MediaInfo {
@@ -153,7 +162,7 @@ impl DoubanClient {
         id: &str,
         type_name: Option<&str>,
     ) -> Result<MediaInfo, ClientError> {
-        let id = validate_id(id)?;
+        let id = validate_douban_id(id)?;
         let prefer_tv = is_tv_type_hint(type_name);
         let primary = self.detail_as(id, prefer_tv).await;
         match primary {
@@ -207,7 +216,7 @@ impl DoubanClient {
         };
         let result = self
             .http
-            .get_json(SOURCE, &url, &headers, self.config.timeout)
+            .get_json(ProviderKind::Douban, &url, &headers, self.config.timeout)
             .await;
         match &result {
             Ok(_) => permit.record_success(),
@@ -218,11 +227,12 @@ impl DoubanClient {
     }
 }
 
-fn validate_id(id: &str) -> Result<&str, ClientError> {
+/// 校验豆瓣 ID：裁剪空白后必须是非空纯 ASCII 数字（防止路径穿越/注入）。
+pub(crate) fn validate_douban_id(id: &str) -> Result<&str, ClientError> {
     let id = id.trim();
-    if id.is_empty() {
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(ClientError::Config(
-            "douban id must not be empty".to_owned(),
+            "douban id must be non-empty ASCII digits".to_owned(),
         ));
     }
     Ok(id)

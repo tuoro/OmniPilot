@@ -6,6 +6,8 @@ use crate::error::StorageError;
 
 /// 元数据缓存默认最多保留的条目数。
 pub const DEFAULT_METADATA_CACHE_MAX_ENTRIES: usize = 4096;
+/// 单条缓存负载默认允许的最大字节数（512 KiB）。
+pub const DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 
 /// 元数据缓存表的一行原始记录（包含已过期但尚未清理的行）。
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -18,41 +20,59 @@ pub struct CacheEntry {
     pub payload: String,
     /// 过期时间（unix 秒，`expires_at <= now` 即过期）。
     pub expires_at: i64,
-    /// 最近一次写入时间（unix 秒）。
+    /// 最近一次写入时间（unix 毫秒）。
     pub updated_at: i64,
 }
 
 /// 元数据缓存仓储（SQLite 二级缓存）。
 ///
 /// 写入时清理过期行，并把表大小软限制在 `max_entries` 条以内（超出时按
-/// `updated_at` 从旧到新淘汰）。读取到过期行时按需懒删除并返回 `None`。
+/// `updated_at` 从旧到新淘汰，且本次写入的键不会被自己触发淘汰）。读取到
+/// 过期行时按需懒删除并返回 `None`；删除语句带 `expires_at <= now` 条件，
+/// 不会误删并发刷新过的行。负载超过 `max_payload_bytes` 时写入被拒绝。
 #[derive(Debug, Clone)]
 pub struct MetadataCacheRepo {
     pool: SqlitePool,
     max_entries: usize,
+    max_payload_bytes: usize,
 }
 
 impl MetadataCacheRepo {
-    /// 使用默认上限（4096 条）创建缓存仓储。
+    /// 使用默认上限（4096 条、单条 512 KiB）创建缓存仓储。
     #[must_use]
     pub fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
             max_entries: DEFAULT_METADATA_CACHE_MAX_ENTRIES,
+            max_payload_bytes: DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES,
         }
     }
 
-    /// 使用自定义条目上限创建缓存仓储。
+    /// 使用自定义条目上限创建缓存仓储（负载上限仍为默认值）。
     #[must_use]
     pub fn with_max_entries(pool: SqlitePool, max_entries: usize) -> Self {
-        Self { pool, max_entries }
+        Self {
+            pool,
+            max_entries,
+            max_payload_bytes: DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES,
+        }
+    }
+
+    /// 使用自定义条目上限与单条负载上限创建缓存仓储。
+    #[must_use]
+    pub fn with_limits(pool: SqlitePool, max_entries: usize, max_payload_bytes: usize) -> Self {
+        Self {
+            pool,
+            max_entries,
+            max_payload_bytes,
+        }
     }
 
     /// 读取未过期的缓存负载。
     ///
-    /// 命中过期行时删除该行并返回 `None`；`expires_at <= now` 视为过期。
+    /// 命中过期行时按条件删除该行（`expires_at <= now`）并返回 `None`。
     pub async fn get(&self, cache_key: &str) -> Result<Option<String>, StorageError> {
-        let now = unix_now();
+        let now = unix_now_seconds();
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT payload, expires_at FROM metadata_cache WHERE cache_key = ?1")
                 .bind(cache_key)
@@ -61,14 +81,26 @@ impl MetadataCacheRepo {
         match row {
             Some((payload, expires_at)) if expires_at > now => Ok(Some(payload)),
             Some(_) => {
-                sqlx::query("DELETE FROM metadata_cache WHERE cache_key = ?1")
-                    .bind(cache_key)
-                    .execute(&self.pool)
-                    .await?;
+                self.delete_if_expired(cache_key, now).await?;
                 Ok(None)
             }
             None => Ok(None),
         }
+    }
+
+    /// 仅当行仍然过期时删除；并发刷新（`expires_at` 变大）后不会误删。
+    async fn delete_if_expired(
+        &self,
+        cache_key: &str,
+        now_seconds: i64,
+    ) -> Result<u64, StorageError> {
+        let result =
+            sqlx::query("DELETE FROM metadata_cache WHERE cache_key = ?1 AND expires_at <= ?2")
+                .bind(cache_key)
+                .bind(now_seconds)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected())
     }
 
     /// 读取原始行（不判断是否过期，也不删除），供测试与诊断使用。
@@ -97,8 +129,13 @@ impl MetadataCacheRepo {
 
     /// 写入（或覆盖）缓存条目，并按给定的条目上限做有界淘汰。
     ///
-    /// `max_entries` 至少按 1 生效：刚写入的条目不会被同一事务立即淘汰。
-    /// TTL 向上取整到秒，避免不足一秒的 TTL 立即过期。
+    /// - 负载字节数超过 `max_payload_bytes` 时返回
+    ///   [`StorageError::PayloadTooLarge`] 且不写入；
+    /// - `max_entries` 至少按 1 生效；
+    /// - 过期时间以 unix 秒存储（TTL 向上取整到秒），`updated_at` 以 unix
+    ///   毫秒存储；
+    /// - 淘汰在清理过期行之后进行，按 `updated_at ASC, cache_key ASC` 选择
+    ///   最旧的行，并排除本次写入的 `cache_key`。
     pub async fn put_with_limit(
         &self,
         cache_key: &str,
@@ -107,8 +144,16 @@ impl MetadataCacheRepo {
         ttl: Duration,
         max_entries: usize,
     ) -> Result<(), StorageError> {
-        let now = unix_now();
-        let expires_at = now.saturating_add(ttl_seconds(ttl));
+        let actual = payload.len();
+        if actual > self.max_payload_bytes {
+            return Err(StorageError::PayloadTooLarge {
+                limit: self.max_payload_bytes,
+                actual,
+            });
+        }
+        let now_seconds = unix_now_seconds();
+        let now_millis = unix_now_millis();
+        let expires_at = now_seconds.saturating_add(ttl_seconds(ttl));
         let limit = i64::try_from(max_entries.max(1)).unwrap_or(i64::MAX);
 
         let mut transaction = self.pool.begin().await?;
@@ -125,12 +170,12 @@ impl MetadataCacheRepo {
         .bind(provider)
         .bind(payload)
         .bind(expires_at)
-        .bind(now)
+        .bind(now_millis)
         .execute(&mut *transaction)
         .await?;
 
         sqlx::query("DELETE FROM metadata_cache WHERE expires_at <= ?1")
-            .bind(now)
+            .bind(now_seconds)
             .execute(&mut *transaction)
             .await?;
 
@@ -140,11 +185,12 @@ impl MetadataCacheRepo {
         let excess = count.saturating_sub(limit);
         if excess > 0 {
             sqlx::query(
-                "DELETE FROM metadata_cache WHERE cache_key IN ( \
-                     SELECT cache_key FROM metadata_cache \
-                     ORDER BY updated_at ASC, cache_key ASC LIMIT ?1 \
+                "DELETE FROM metadata_cache WHERE cache_key <> ?1 AND cache_key IN ( \
+                     SELECT cache_key FROM metadata_cache WHERE cache_key <> ?1 \
+                     ORDER BY updated_at ASC, cache_key ASC LIMIT ?2 \
                  )",
             )
+            .bind(cache_key)
             .bind(excess)
             .execute(&mut *transaction)
             .await?;
@@ -156,7 +202,7 @@ impl MetadataCacheRepo {
 
     /// 删除所有已过期行，返回删除的行数。
     pub async fn purge_expired(&self) -> Result<u64, StorageError> {
-        let now = unix_now();
+        let now = unix_now_seconds();
         let result = sqlx::query("DELETE FROM metadata_cache WHERE expires_at <= ?1")
             .bind(now)
             .execute(&self.pool)
@@ -173,10 +219,17 @@ impl MetadataCacheRepo {
     }
 }
 
-fn unix_now() -> i64 {
+fn unix_now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn unix_now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
@@ -191,7 +244,11 @@ fn ttl_seconds(ttl: Duration) -> i64 {
 mod tests {
     use std::time::Duration;
 
-    use super::{DEFAULT_METADATA_CACHE_MAX_ENTRIES, MetadataCacheRepo};
+    use super::{
+        DEFAULT_METADATA_CACHE_MAX_ENTRIES, DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES,
+        MetadataCacheRepo, unix_now_seconds,
+    };
+    use crate::error::StorageError;
     use crate::test_support::test_database;
 
     #[tokio::test]
@@ -217,7 +274,12 @@ mod tests {
         assert_eq!(raw.cache_key, "key");
         assert_eq!(raw.provider, "tmdb");
         assert_eq!(raw.payload, "{\"ok\":true}");
-        assert!(raw.expires_at > raw.updated_at);
+        let now_seconds = unix_now_seconds();
+        assert!(raw.expires_at > now_seconds, "expires_at is unix seconds");
+        assert!(
+            raw.updated_at >= now_seconds.saturating_mul(1000),
+            "updated_at is unix milliseconds"
+        );
         assert_eq!(repo.count().await.expect("count is queryable"), 1);
     }
 
@@ -272,6 +334,51 @@ mod tests {
                 .expect("get_raw is queryable")
                 .is_none()
         );
+        assert_eq!(repo.count().await.expect("count is queryable"), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_get_does_not_delete_refreshed_row() {
+        let (database, _dir) = test_database("cache-stale-get").await;
+        let repo = MetadataCacheRepo::new(database.pool().clone());
+        repo.put("key", "tmdb", "payload", Duration::from_secs(60))
+            .await
+            .expect("put succeeds");
+        let stale_now = unix_now_seconds();
+
+        // 模拟 TOCTOU：读取时行已过期，但在条件删除前被并发刷新。
+        sqlx::query("UPDATE metadata_cache SET expires_at = 0 WHERE cache_key = 'key'")
+            .execute(database.pool())
+            .await
+            .expect("row is expired manually");
+        sqlx::query("UPDATE metadata_cache SET expires_at = ?1 WHERE cache_key = 'key'")
+            .bind(stale_now.saturating_add(120))
+            .execute(database.pool())
+            .await
+            .expect("row is refreshed concurrently");
+
+        let deleted = repo
+            .delete_if_expired("key", stale_now)
+            .await
+            .expect("conditional delete is queryable");
+        assert_eq!(deleted, 0, "stale get must not delete the refreshed row");
+        assert!(
+            repo.get_raw("key")
+                .await
+                .expect("get_raw is queryable")
+                .is_some()
+        );
+        assert_eq!(
+            repo.get("key").await.expect("get is queryable").as_deref(),
+            Some("payload")
+        );
+
+        // 真正过期时条件删除生效。
+        sqlx::query("UPDATE metadata_cache SET expires_at = 0 WHERE cache_key = 'key'")
+            .execute(database.pool())
+            .await
+            .expect("row is expired again");
+        assert_eq!(repo.get("key").await.expect("get is queryable"), None);
         assert_eq!(repo.count().await.expect("count is queryable"), 0);
     }
 
@@ -384,6 +491,87 @@ mod tests {
                 .expect("get_raw is queryable")
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_key_is_not_evicted_by_its_own_write() {
+        let (database, _dir) = test_database("cache-fresh-key").await;
+        let repo = MetadataCacheRepo::new(database.pool().clone());
+        repo.put_with_limit("a", "tmdb", "1", Duration::from_secs(60), 10)
+            .await
+            .expect("put a succeeds");
+        repo.put_with_limit("b", "tmdb", "2", Duration::from_secs(60), 10)
+            .await
+            .expect("put b succeeds");
+        // 让既有行的 updated_at 远大于当前时间，使新写入的行成为“最旧”候选，
+        // 从而验证淘汰显式排除了本次写入的键。
+        sqlx::query(
+            "UPDATE metadata_cache SET updated_at = 9000000000000 WHERE cache_key IN ('a', 'b')",
+        )
+        .execute(database.pool())
+        .await
+        .expect("existing timestamps are moved to the future");
+
+        repo.put_with_limit("current", "tmdb", "3", Duration::from_secs(60), 2)
+            .await
+            .expect("put current succeeds");
+
+        assert_eq!(repo.count().await.expect("count is queryable"), 2);
+        assert!(
+            repo.get_raw("current")
+                .await
+                .expect("get_raw is queryable")
+                .is_some(),
+            "the key being written must not be evicted by its own write"
+        );
+        assert!(
+            repo.get_raw("a")
+                .await
+                .expect("get_raw is queryable")
+                .is_none(),
+            "oldest other row is evicted"
+        );
+        assert!(
+            repo.get_raw("b")
+                .await
+                .expect("get_raw is queryable")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_payload_is_rejected_and_not_stored() {
+        let (database, _dir) = test_database("cache-oversize").await;
+        let repo = MetadataCacheRepo::new(database.pool().clone());
+        let oversized = "x".repeat(DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES + 1);
+
+        let error = repo
+            .put("big", "tmdb", &oversized, Duration::from_secs(60))
+            .await
+            .expect_err("oversized payload is rejected");
+        assert!(
+            matches!(
+                error,
+                StorageError::PayloadTooLarge { limit, actual }
+                    if limit == DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES
+                        && actual == DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES + 1
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(repo.count().await.expect("count is queryable"), 0);
+
+        let error = repo
+            .put_with_limit("big2", "tmdb", &oversized, Duration::from_secs(60), 10)
+            .await
+            .expect_err("oversized payload is rejected by put_with_limit too");
+        assert!(matches!(error, StorageError::PayloadTooLarge { .. }));
+        assert_eq!(repo.count().await.expect("count is queryable"), 0);
+
+        let at_limit = "y".repeat(DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES);
+        repo.put("ok", "tmdb", &at_limit, Duration::from_secs(60))
+            .await
+            .expect("payload at the limit is accepted");
+        assert_eq!(repo.count().await.expect("count is queryable"), 1);
     }
 
     #[tokio::test]

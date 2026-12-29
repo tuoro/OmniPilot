@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use mp_clients::{ClientError, HttpClient, MAX_RESPONSE_BYTES};
+use mp_clients::{ClientError, HttpClient, MAX_RESPONSE_BYTES, ProviderKind};
 use support::{MockResponse, MockServer};
 use url::Url;
 
@@ -20,7 +20,7 @@ async fn oversized_content_length_is_rejected_before_buffering() {
     let client = HttpClient::new(4, 2).expect("http client builds");
     let error = client
         .get_bytes(
-            "mock",
+            ProviderKind::Tmdb,
             &mock_url(&server, "/oversized"),
             &[],
             Duration::from_secs(5),
@@ -44,7 +44,7 @@ async fn oversized_streaming_body_is_rejected_without_content_length() {
     let client = HttpClient::new(4, 2).expect("http client builds");
     let error = client
         .get_bytes(
-            "mock",
+            ProviderKind::Tmdb,
             &mock_url(&server, "/streamed"),
             &[],
             Duration::from_secs(5),
@@ -72,19 +72,29 @@ async fn body_at_and_under_limit_succeeds() {
     let timeout = Duration::from_secs(10);
 
     let at_limit = client
-        .get_bytes("mock", &mock_url(&server, "/at"), &[], timeout)
+        .get_bytes(ProviderKind::Tmdb, &mock_url(&server, "/at"), &[], timeout)
         .await
         .expect("body at the limit succeeds");
     assert_eq!(at_limit.len(), MAX_RESPONSE_BYTES);
 
     let under_limit = client
-        .get_bytes("mock", &mock_url(&server, "/under"), &[], timeout)
+        .get_bytes(
+            ProviderKind::Tmdb,
+            &mock_url(&server, "/under"),
+            &[],
+            timeout,
+        )
         .await
         .expect("body under the limit succeeds");
     assert_eq!(under_limit.len(), MAX_RESPONSE_BYTES - 1);
 
     let chunked_at_limit = client
-        .get_bytes("mock", &mock_url(&server, "/chunked-at"), &[], timeout)
+        .get_bytes(
+            ProviderKind::Tmdb,
+            &mock_url(&server, "/chunked-at"),
+            &[],
+            timeout,
+        )
         .await
         .expect("chunked body at the limit succeeds");
     assert_eq!(chunked_at_limit.len(), MAX_RESPONSE_BYTES);
@@ -104,13 +114,23 @@ async fn statuses_map_to_typed_errors_and_json_parses() {
     let timeout = Duration::from_secs(5);
 
     let missing = client
-        .get_bytes("mock", &mock_url(&server, "/missing"), &[], timeout)
+        .get_bytes(
+            ProviderKind::Tmdb,
+            &mock_url(&server, "/missing"),
+            &[],
+            timeout,
+        )
         .await
         .expect_err("404 maps to an error");
     assert!(missing.is_not_found(), "unexpected error: {missing:?}");
 
     let boom = client
-        .get_bytes("mock", &mock_url(&server, "/boom"), &[], timeout)
+        .get_bytes(
+            ProviderKind::Tmdb,
+            &mock_url(&server, "/boom"),
+            &[],
+            timeout,
+        )
         .await
         .expect_err("500 maps to an error");
     assert!(
@@ -120,7 +140,12 @@ async fn statuses_map_to_typed_errors_and_json_parses() {
     assert!(boom.counts_as_provider_failure());
 
     let rate = client
-        .get_bytes("mock", &mock_url(&server, "/rate"), &[], timeout)
+        .get_bytes(
+            ProviderKind::Tmdb,
+            &mock_url(&server, "/rate"),
+            &[],
+            timeout,
+        )
         .await
         .expect_err("429 maps to an error");
     assert!(
@@ -130,7 +155,7 @@ async fn statuses_map_to_typed_errors_and_json_parses() {
     assert!(!rate.counts_as_provider_failure());
 
     let value = client
-        .get_json("mock", &mock_url(&server, "/ok"), &[], timeout)
+        .get_json(ProviderKind::Tmdb, &mock_url(&server, "/ok"), &[], timeout)
         .await
         .expect("json parses");
     assert_eq!(value["ok"], true);
@@ -152,7 +177,7 @@ async fn per_source_semaphore_serializes_same_source_requests() {
         let url = mock_url(&server, "/slow");
         handles.push(tokio::spawn(async move {
             client
-                .get_json("mock", &url, &[], Duration::from_secs(5))
+                .get_json(ProviderKind::Tmdb, &url, &[], Duration::from_secs(5))
                 .await
         }));
     }

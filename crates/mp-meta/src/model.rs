@@ -103,6 +103,16 @@ impl MetaInfo {
 
     /// Recompute display and derived fields from the numeric season/episode fields.
     pub(crate) fn finalize_display(&mut self) {
+        if let (Some(begin), Some(end)) = (self.begin_season, self.end_season) {
+            if end < begin {
+                self.end_season = None;
+            }
+        }
+        if let (Some(begin), Some(end)) = (self.begin_episode, self.end_episode) {
+            if end < begin {
+                self.end_episode = None;
+            }
+        }
         if self.begin_season.is_some() {
             self.season = match self.end_season {
                 Some(end) if Some(end) != self.begin_season => {
@@ -140,6 +150,13 @@ impl MetaInfo {
         self.episode_list = build_range(self.begin_episode, self.end_episode);
         if self.total_episode.is_none() && !self.episode_list.is_empty() {
             self.total_episode = Some(self.episode_list.len() as i64);
+        }
+        if self.total_episode.is_some_and(|total| total < 0) {
+            self.total_episode = Some(if self.episode_list.is_empty() {
+                0
+            } else {
+                self.episode_list.len() as i64
+            });
         }
 
         let edition = self.edition();

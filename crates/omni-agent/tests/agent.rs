@@ -1,0 +1,401 @@
+#![allow(missing_docs)]
+
+use std::collections::HashSet;
+use std::str::FromStr;
+
+use omni_agent::{
+    McpScope, TOOL_SPECS, find_tool, generate_api_key, hash_api_key, sanitize_tool_output,
+    tool_input_schema, verify_key_hash,
+};
+use serde_json::json;
+
+#[test]
+fn api_key_generation_is_prefixed_unique_and_verifiable() {
+    let first = generate_api_key().expect("first key");
+    let second = generate_api_key().expect("second key");
+    assert!(first.raw_key.starts_with("omcp_"));
+    assert!(first.raw_key.len() > 32);
+    assert_ne!(first.raw_key, second.raw_key);
+    assert_eq!(first.key_hash, hash_api_key(&first.raw_key));
+    assert_eq!(first.key_hash.len(), 64);
+    assert!(first.key_prefix.len() <= 12);
+    assert!(first.raw_key.starts_with(&first.key_prefix));
+    assert!(verify_key_hash(&first.key_hash, &first.raw_key));
+    assert!(!verify_key_hash(&first.key_hash, &second.raw_key));
+    assert!(!verify_key_hash("short", &first.raw_key));
+    assert!(!verify_key_hash(&"0".repeat(64), &first.raw_key));
+    assert!(!first.key_hash.contains(&first.raw_key));
+}
+
+#[test]
+fn scopes_parse_render_and_tool_specs_are_complete() {
+    let mut names = HashSet::new();
+    for scope in McpScope::ALL {
+        let text = scope.as_str();
+        assert_eq!(McpScope::from_str(text).expect("scope parses"), scope);
+        assert_eq!(scope.to_string(), text);
+        assert!(names.insert(text));
+    }
+    assert_eq!(McpScope::ALL.len(), 9);
+    assert_eq!(McpScope::DEFAULT_READ_ONLY.len(), 6);
+    assert!(McpScope::from_str("root:all").is_err());
+
+    assert_eq!(TOOL_SPECS.len(), 9);
+    let mut tool_names = HashSet::new();
+    for spec in TOOL_SPECS {
+        assert!(tool_names.insert(spec.name));
+        assert!(find_tool(spec.name).is_some());
+        let schema = tool_input_schema(spec.name);
+        assert_eq!(schema["type"], "object");
+    }
+    assert!(find_tool("no_such_tool").is_none());
+    assert!(
+        find_tool("list_transfers")
+            .expect("list_transfers")
+            .superuser_only
+    );
+    assert!(
+        !find_tool("list_downloads")
+            .expect("list_downloads")
+            .superuser_only
+    );
+
+    let transfers = tool_input_schema("list_transfers");
+    let statuses: Vec<&str> = transfers["properties"]["status"]["enum"]
+        .as_array()
+        .expect("status enum")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(statuses.contains(&"pending"));
+    assert!(statuses.contains(&"completed"));
+    assert!(statuses.contains(&"skipped"));
+    assert!(statuses.contains(&"failed"));
+    assert!(statuses.contains(&"rolled_back"));
+    assert!(!statuses.contains(&"running"));
+    assert_eq!(
+        tool_input_schema("search_music")["required"],
+        json!(["query"])
+    );
+    assert_eq!(
+        tool_input_schema("create_subscription")["required"],
+        json!(["title", "media_type", "media_source", "media_id"])
+    );
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_credentials_paths_and_url_queries() {
+    let input = json!({
+        "token": "raw-token",
+        "nested": {
+            "api_key": "raw-api-key",
+            "password": "raw-password",
+            "cookie": "raw-cookie",
+            "authorization": "Bearer raw",
+            "private_key": "raw-private",
+            "path": "/home/alice/private",
+            "host": "nas.internal",
+            "safe": "visible",
+            "url": "https://example.com/file?token=url-secret&name=test"
+        },
+        "items": [
+            {"target_dir": "/data/media", "cookie": "item-cookie", "ok": 1},
+            {"source_path": "C:\\Users\\alice", "title": "movie"}
+        ],
+        "magnet": "magnet:?xt=urn:btih:abcdef&dn=release&tr=https://tracker.example/announce",
+        "headers": {"X-Custom": "header-secret"},
+        "body": "body-secret",
+        "null_secret": null,
+        "safe_number": 42,
+        "safe_bool": false
+    });
+    let output = sanitize_tool_output(input);
+    assert_eq!(output["token"], "[REDACTED");
+    assert_eq!(output["nested"]["api_key"], "[REDACTED");
+    assert_eq!(output["nested"]["password"], "[REDACTED");
+    assert_eq!(output["nested"]["cookie"], "[REDACTED");
+    assert_eq!(output["nested"]["authorization"], "[REDACTED");
+    assert_eq!(output["nested"]["private_key"], "[REDACTED");
+    assert_eq!(output["nested"]["path"], "[REDACTED");
+    assert_eq!(output["nested"]["host"], "[REDACTED");
+    assert_eq!(output["nested"]["safe"], "visible");
+    let redacted_url = output["nested"]["url"].as_str().expect("url");
+    assert!(redacted_url.starts_with("https://example.com/file?"));
+    assert!(redacted_url.contains("token="));
+    assert!(redacted_url.contains("name="));
+    assert!(!redacted_url.contains("url-secret"));
+    assert!(!redacted_url.contains("name=test"));
+    assert_eq!(output["items"][0]["target_dir"], "[REDACTED");
+    assert_eq!(output["items"][0]["cookie"], "[REDACTED");
+    assert_eq!(output["items"][0]["ok"], 1);
+    assert_eq!(output["items"][1]["source_path"], "[REDACTED");
+    assert_eq!(output["items"][1]["title"], "movie");
+    let magnet = output["magnet"].as_str().expect("magnet");
+    assert!(magnet.starts_with("magnet:"));
+    assert!(magnet.contains("xt="));
+    assert!(magnet.contains("dn=release"));
+    assert!(!magnet.contains("tracker.example"));
+    assert_eq!(output["headers"], "[REDACTED");
+    assert_eq!(output["body"], "[REDACTED");
+    assert!(output["null_secret"].is_null());
+    assert_eq!(output["safe_number"], 42);
+    assert_eq!(output["safe_bool"], false);
+    let text = serde_json::to_string(&output).expect("serialize");
+    for secret in [
+        "raw-token",
+        "raw-api-key",
+        "raw-password",
+        "raw-cookie",
+        "raw-private",
+        "/home/alice/private",
+        "nas.internal",
+        "url-secret",
+        "item-cookie",
+        "tracker.example",
+        "header-secret",
+        "body-secret",
+    ] {
+        assert!(!text.contains(secret), "secret leaked: {secret}");
+    }
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_embedded_urls_paths_and_device_keys() {
+    let input = json!({
+        "description": "see https://user:pass@cdn.example.com/private-token/archive?token=query-secret&name=ok#frag-secret for details",
+        "error": "failed at /Users/alice/Library/Application Support/secret.db and C:\\Users\\alice\\AppData\\secret.txt",
+        "page_url": "https://api.example.com/bot123:secret/send?chat_id=1&key=abc-secret",
+        "device_key": "bark-device-secret",
+        "passkey": "pass-secret",
+        "access-key": "access-secret",
+        "file_path": "/tmp/secret/audio.wav",
+        "nested": {
+            "message": "GET https://user:pw@host.example:8443/encoded%2Fsecret/end?api_key=embedded-key HTTP/1.1"
+        }
+    });
+    let output = sanitize_tool_output(input);
+    assert_eq!(output["device_key"], "[REDACTED");
+    assert_eq!(output["passkey"], "[REDACTED");
+    assert_eq!(output["access-key"], "[REDACTED");
+    assert_eq!(output["file_path"], "[REDACTED");
+    let text = serde_json::to_string(&output).expect("serialize");
+    for secret in [
+        "user:pass",
+        "private-token",
+        "query-secret",
+        "frag-secret",
+        "/Users/alice",
+        "C:\\\\Users\\\\alice",
+        "bark-device-secret",
+        "pass-secret",
+        "access-secret",
+        "bot123:secret",
+        "abc-secret",
+        "user:pw",
+        "encoded%2Fsecret",
+        "embedded-key",
+    ] {
+        assert!(!text.contains(secret), "secret leaked: {secret} in {text}");
+    }
+    let description = output["description"].as_str().expect("description");
+    assert!(
+        description.contains("https://cdn.example.com/"),
+        "{description}"
+    );
+    assert!(!description.contains("cdn.example.com/private-token"));
+    assert!(
+        output["page_url"]
+            .as_str()
+            .expect("url")
+            .starts_with("https://api.example.com/")
+    );
+    let message = output["nested"]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with("GET https://host.example:8443/"),
+        "{message}"
+    );
+    assert!(message.contains("HTTP/1.1"), "{message}");
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_api_key_headers_and_spaced_host_paths() {
+    let input = json!({
+        "header": "X-API-Key: header-secret",
+        "query": "api-key=query-secret",
+        "inline": "x-api-key=another-secret",
+        "upper": "API-KEY: upper-secret",
+        "json": "{\"X-API-Key\": \"json-secret\"}",
+        "backtick": "error `/home/alice/My Documents/secret.txt`",
+        "paren": "open (C:\\Users\\alice\\My Documents\\secret.txt)",
+        "unquoted": "db at /Users/alice/Library/Application Support/secret.db",
+        "home": "home ~/Library/Application Support/secret.db",
+        "unicode": "/用户/alice/秘密.txt",
+        "safe": "visible"
+    });
+    let output = sanitize_tool_output(input);
+    let text = serde_json::to_string(&output).expect("serialize");
+    for secret in [
+        "header-secret",
+        "query-secret",
+        "another-secret",
+        "upper-secret",
+        "json-secret",
+        "My Documents",
+        "Application Support",
+        "secret.db",
+        "秘密.txt",
+        "/用户/alice",
+        "~/Library",
+    ] {
+        assert!(!text.contains(secret), "secret leaked: {secret} in {text}");
+    }
+    assert_eq!(output["safe"], "visible");
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_spaced_urls_curly_quotes_and_unc_paths() {
+    let input = json!({
+        "file_url": "file:///Users/alice/My Documents/pathsecret.txt",
+        "https_url": "https://example.com/Users/alice/My Documents/pathsecret.txt",
+        "upper_url": "HTTPS://example.com/Users/alice/My Documents/pathsecret.txt",
+        "smb_url": "smb://server/share/My Documents/pathsecret.txt",
+        "ssh_url": "ssh://user:pwsecret@host/My Documents/pathsecret.txt",
+        "unc": "//server/share/My Documents/pathsecret.txt",
+        "curly_double": "“/Users/alice/My Documents/pathsecret.txt”",
+        "curly_single": "‘/Users/alice/O'Brien/My Documents/pathsecret.txt’",
+        "escaped": "\"/Users/alice/My \\\"Documents\\\"/pathsecret.txt\"",
+        "single_apostrophe": "'/Users/alice/O'Brien/pathsecret.txt'",
+        "comma": "/Users/alice/My Documents/part,2/pathsecret.txt",
+        "semicolon": "/Users/alice/My Documents/part;2/pathsecret.txt",
+        "safe": "visible"
+    });
+    let output = sanitize_tool_output(input);
+    let text = serde_json::to_string(&output).expect("serialize");
+    for secret in [
+        "My Documents",
+        "pathsecret",
+        "O'Brien",
+        "pwsecret",
+        "part,2",
+        "part;2",
+        "server/share",
+    ] {
+        assert!(!text.contains(secret), "secret leaked: {secret} in {text}");
+    }
+    assert_eq!(output["safe"], "visible");
+}
+
+#[test]
+fn tool_output_sanitizer_handles_one_mib_slash_space_payload_quickly() {
+    let payload = "/ ".repeat(512 * 1024);
+    let started = std::time::Instant::now();
+    let output = sanitize_tool_output(json!({"payload": payload.clone()}));
+    let elapsed = started.elapsed();
+    let budget_ms = if cfg!(debug_assertions) { 50 } else { 10 };
+    assert!(
+        elapsed < std::time::Duration::from_millis(budget_ms),
+        "1 MiB slash/space sanitization took too long: {elapsed:?} (budget {budget_ms} ms)"
+    );
+    let sanitized = output["payload"].as_str().expect("payload");
+    assert_eq!(sanitized.len(), payload.len());
+}
+
+#[test]
+fn tool_output_sanitizer_preserves_trailing_sentences_after_unquoted_paths_and_urls() {
+    let input = json!({
+        "message": "failed at /Users/alice/My Documents/part,2/secret.txt end",
+        "unc": "//fileserver/private/share/Movie.mkv trailing sentence",
+        "file": "file:///Users/alice/My Documents/secret.txt trailing sentence",
+        "https": "https://example.com/Users/alice/My Documents/secret.txt trailing sentence"
+    });
+    let output = sanitize_tool_output(input);
+    assert_eq!(output["message"], "failed at [REDACTED end");
+    assert_eq!(output["unc"], "[REDACTED trailing sentence");
+    for (key, expected_suffix) in [
+        ("file", " trailing sentence"),
+        ("https", " trailing sentence"),
+    ] {
+        let text = output[key].as_str().expect("sanitized URL");
+        assert!(text.ends_with(expected_suffix), "{key}: {text}");
+        assert!(!text.contains("Documents"), "{key}: {text}");
+        assert!(!text.contains("secret.txt"), "{key}: {text}");
+        assert!(!text.contains("Users/alice"), "{key}: {text}");
+    }
+}
+
+#[test]
+fn tool_output_sanitizer_matches_sensitive_keys_by_word_segment() {
+    let input = json!({
+        "title": "Movie",
+        "token_count": 42,
+        "secret_count": 3,
+        "secretary": "alice",
+        "key": "business-value",
+        "api_key": "v1",
+        "x_api_key": "v2",
+        "device_key": "v3",
+        "access_key": "v4",
+        "signing_key": "v5",
+        "access_token": "v6",
+        "client_secret": "v7",
+        "secret": "v8",
+        "token": "v9",
+        "passwd": "v10",
+        "cookie": "v11",
+        "passkey": "v12",
+        "apikey": "v13",
+        "authorization": "v14",
+        "credential": "v15",
+        "private": "v16",
+        "private_key": "v17"
+    });
+    let output = sanitize_tool_output(input);
+    assert_eq!(output["title"], "Movie");
+    assert_eq!(output["token_count"], 42);
+    assert_eq!(output["secret_count"], 3);
+    assert_eq!(output["secretary"], "alice");
+    for key in [
+        "key",
+        "api_key",
+        "x_api_key",
+        "device_key",
+        "access_key",
+        "signing_key",
+        "access_token",
+        "client_secret",
+        "secret",
+        "token",
+        "passwd",
+        "cookie",
+        "passkey",
+        "apikey",
+        "authorization",
+        "credential",
+        "private",
+        "private_key",
+    ] {
+        assert_eq!(output[key], "[REDACTED", "{key} must stay redacted");
+    }
+}
+
+#[test]
+fn tool_output_sanitizer_scales_linearly_on_adversarial_one_mib_inputs() {
+    let budget_ms = if cfg!(debug_assertions) { 50 } else { 10 };
+    let cases = [
+        ("escaped_quotes", "\\\"".repeat(512 * 1024)),
+        ("quotes", "\"".repeat(1024 * 1024)),
+        ("https", "https://".repeat(128 * 1024)),
+        ("api_key", "api_key:".repeat(128 * 1024)),
+    ];
+    for (name, payload) in cases {
+        assert_eq!(payload.len(), 1024 * 1024, "{name} payload size");
+        let started = std::time::Instant::now();
+        let output = sanitize_tool_output(json!({"payload": payload}));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(budget_ms),
+            "{name} 1 MiB sanitize took {elapsed:?} (budget {budget_ms} ms)"
+        );
+        assert!(output["payload"].is_string(), "{name} output");
+    }
+}

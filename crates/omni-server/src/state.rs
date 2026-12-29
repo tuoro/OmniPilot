@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use omni_agent::{McpContext, McpService};
 use omni_clients::{HttpClient, MediaScraper, ScraperConfig};
 use omni_core::{AppConfig, Error as CoreError, EventBus};
 use omni_engine::{
@@ -11,10 +12,13 @@ use omni_engine::{
     DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, SearchEngine, SubscriptionScheduler,
     SubscriptionService, TransferService,
 };
+use omni_music::MusicService;
+use omni_plugin::{ModuleRuntime, PluginContext};
 use omni_storage::{
-    BoundedCache, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo, MediaServerRepo,
-    MetadataCacheRepo, SiteRepo, SiteStatisticRepo, StorageError, SubscriptionRepo,
-    SystemSettingsRepo, TransferRecordRepo, UserRepo, WatchDirectoryRepo,
+    BoundedCache, BuiltinModuleRepo, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo,
+    McpApiKeyRepo, McpAuditRepo, MediaServerRepo, MetadataCacheRepo, NotificationChannelRepo,
+    SiteRepo, SiteStatisticRepo, StorageError, SubscriptionRepo, SystemSettingsRepo,
+    TransferRecordRepo, UserRepo, WatchDirectoryRepo, WebhookRepo,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -134,6 +138,24 @@ pub struct AppState {
     pub subscription_service: SubscriptionService,
     /// 有界订阅定时调度器。
     pub subscription_scheduler: SubscriptionScheduler,
+    /// MCP API Key 仓储。
+    pub mcp_keys: McpApiKeyRepo,
+    /// MCP 审计日志仓储。
+    pub mcp_audit: McpAuditRepo,
+    /// 纯原生 MCP 服务。
+    pub mcp: McpService,
+    /// 内置模块仓储。
+    pub modules: BuiltinModuleRepo,
+    /// 通知渠道仓储。
+    pub notifications: NotificationChannelRepo,
+    /// 外部 Webhook 仓储。
+    pub webhooks: WebhookRepo,
+    /// 音乐库服务（懒加载，无空闲后台任务）。
+    pub music: MusicService,
+    /// 内置模块/通知/Webhook 统一运行时。
+    pub module_runtime: ModuleRuntime,
+    /// 插件共享依赖上下文（API 测试通知/Webhook 复用）。
+    pub plugin_context: PluginContext,
     /// 全局 SSE 并发信号量（上限 16）；满载时流式端点返回 429。
     pub sse_semaphore: Arc<Semaphore>,
     /// SSE 固定墙钟超时（毫秒，默认 120000）；测试可注入较短值验证资源释放。
@@ -162,6 +184,49 @@ pub struct AppState {
     pub(crate) login_throttle: Arc<LoginThrottle>,
     /// 用户不存在时用于恒定时间校验的虚拟哈希。
     pub(crate) dummy_password_hash: Arc<String>,
+}
+
+impl AppState {
+    async fn read_music_base(&self, key: &str, env_key: &str) -> Option<String> {
+        read_setting_string(&self.system_settings, key)
+            .await
+            .or_else(|| std::env::var(env_key).ok())
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    /// 从设置读取音乐刮削配置并原子热替换客户端。
+    ///
+    /// base URL 非法/指向私网时返回错误并保留旧客户端；凭据不写入日志。
+    pub async fn refresh_music_service(&self) -> Result<(), ServerError> {
+        let musicbrainz_base = self
+            .read_music_base(
+                "music.musicbrainz_base_url",
+                "OMNIPILOT_MUSICBRAINZ_BASE_URL",
+            )
+            .await
+            .unwrap_or_else(|| "https://musicbrainz.org/ws/2".to_owned());
+        let theaudiodb_base = self
+            .read_music_base("music.theaudiodb_base_url", "OMNIPILOT_THEAUDIODB_BASE_URL")
+            .await
+            .unwrap_or_else(|| "https://www.theaudiodb.com/api/v1/json".to_owned());
+        let theaudiodb_key = self
+            .read_music_base("music.theaudiodb_api_key", "OMNIPILOT_THEAUDIODB_API_KEY")
+            .await;
+        let allow = self.music.allow_private_network();
+        omni_music::validate_music_base_url(&musicbrainz_base, allow)
+            .map_err(|error| ServerError::Client(error.to_string()))?;
+        omni_music::validate_music_base_url(&theaudiodb_base, allow)
+            .map_err(|error| ServerError::Client(error.to_string()))?;
+        self.music
+            .reconfigure(
+                self.http.clone(),
+                musicbrainz_base,
+                theaudiodb_base,
+                theaudiodb_key,
+                self.metadata_cache.clone(),
+            )
+            .map_err(|error| ServerError::Client(error.to_string()))
+    }
 }
 
 /// 读取设置并写入统一有界缓存（只缓存最终值，锁内不做异步 I/O）。
@@ -340,6 +405,15 @@ impl Drop for SseUserSlotGuard {
     }
 }
 
+async fn read_setting_string(repo: &SystemSettingsRepo, key: &str) -> Option<String> {
+    repo.get(key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .filter(|value| !value.trim().is_empty())
+}
+
 /// 创建数据目录、解析持久密钥、初始化数据库并装配应用状态。
 pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> {
     std::fs::create_dir_all(&config.data_dir)?;
@@ -362,13 +436,18 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let system_settings = SystemSettingsRepo::new(pool.clone(), vault.clone());
     let sites = SiteRepo::new(pool.clone(), vault.clone());
     let downloaders = DownloaderRepo::new(pool.clone(), vault.clone());
-    let media_servers = MediaServerRepo::new(pool.clone(), vault);
+    let media_servers = MediaServerRepo::new(pool.clone(), vault.clone());
     let watch_directories = WatchDirectoryRepo::new(pool.clone());
     let transfer_records = TransferRecordRepo::new(pool.clone());
     let subscriptions = SubscriptionRepo::new(pool.clone());
     let download_tasks = DownloadTaskRepo::new(pool.clone());
     let site_stats = SiteStatisticRepo::new(pool.clone());
-    let metadata_cache = MetadataCacheRepo::new(pool);
+    let mcp_keys = McpApiKeyRepo::new(pool.clone());
+    let mcp_audit = McpAuditRepo::new(pool.clone());
+    let modules = BuiltinModuleRepo::new(pool.clone(), vault.clone());
+    let notification_channels = NotificationChannelRepo::new(pool.clone(), vault.clone());
+    let webhooks = WebhookRepo::new(pool.clone(), vault.clone());
+    let metadata_cache = MetadataCacheRepo::new(pool.clone());
     let scraper = MediaScraper::new(ScraperConfig::default(), metadata_cache.clone())
         .map_err(|error| ServerError::Client(error.to_string()))?;
     let http = scraper.http_client();
@@ -415,6 +494,64 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         DEFAULT_SCHEDULER_TICK,
         DEFAULT_SCHEDULER_BATCH,
         DEFAULT_SCHEDULER_CONCURRENCY,
+    );
+    let musicbrainz_base = read_setting_string(&system_settings, "music.musicbrainz_base_url")
+        .await
+        .or_else(|| std::env::var("OMNIPILOT_MUSICBRAINZ_BASE_URL").ok())
+        .unwrap_or_else(|| "https://musicbrainz.org/ws/2".to_owned());
+    let theaudiodb_base = read_setting_string(&system_settings, "music.theaudiodb_base_url")
+        .await
+        .or_else(|| std::env::var("OMNIPILOT_THEAUDIODB_BASE_URL").ok())
+        .unwrap_or_else(|| "https://www.theaudiodb.com/api/v1/json".to_owned());
+    let theaudiodb_key = read_setting_string(&system_settings, "music.theaudiodb_api_key")
+        .await
+        .or_else(|| std::env::var("OMNIPILOT_THEAUDIODB_API_KEY").ok());
+    let allow_private_music = [
+        "OMNIPILOT_ALLOW_PRIVATE_MUSIC_NETWORK",
+        "OMNIPILOT_MUSIC_ALLOW_PRIVATE_NETWORK",
+    ]
+    .iter()
+    .any(|name| std::env::var(name).ok().as_deref() == Some("1"));
+    omni_music::validate_music_base_url(&musicbrainz_base, allow_private_music)
+        .map_err(|error| ServerError::Config(CoreError::Config(error.to_string())))?;
+    omni_music::validate_music_base_url(&theaudiodb_base, allow_private_music)
+        .map_err(|error| ServerError::Config(CoreError::Config(error.to_string())))?;
+    let music = MusicService::new(
+        http.clone(),
+        musicbrainz_base,
+        theaudiodb_base,
+        theaudiodb_key,
+        metadata_cache.clone(),
+    );
+    if allow_private_music {
+        music.set_allow_private_network_for_tests(true);
+    }
+    let plugin_ctx = PluginContext::new(
+        http.clone(),
+        events.clone(),
+        modules.clone(),
+        notification_channels.clone(),
+        webhooks.clone(),
+        sites.clone(),
+        site_stats.clone(),
+        media_servers.clone(),
+    );
+    let module_runtime = ModuleRuntime::start(plugin_ctx.clone())
+        .await
+        .map_err(|error| ServerError::Client(error.to_string()))?;
+    let mcp_tools = McpContext {
+        scraper: scraper.clone(),
+        search: search.clone(),
+        downloads: downloads.clone(),
+        subscriptions: subscription_service.clone(),
+        transfers: transfer_records.clone(),
+        music: music.clone(),
+    };
+    let mcp = McpService::new(
+        users.clone(),
+        mcp_keys.clone(),
+        mcp_audit.clone(),
+        mcp_tools,
     );
     let secret_key = config.secret_key.clone().ok_or_else(|| {
         CoreError::Config("secret_key was not resolved by ensure_secrets".to_owned())
@@ -476,6 +613,15 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         watcher,
         subscription_service,
         subscription_scheduler,
+        mcp_keys,
+        mcp_audit,
+        mcp,
+        modules,
+        notifications: notification_channels,
+        webhooks,
+        music,
+        module_runtime,
+        plugin_context: plugin_ctx,
         sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
         sse_absolute_timeout_ms: Arc::new(AtomicU64::new(120_000)),
         scraper_config_lock: Arc::new(Mutex::new(())),

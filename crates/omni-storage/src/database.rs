@@ -375,7 +375,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8]);
 
         let user_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('users') ORDER BY cid")
@@ -650,7 +650,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
 
         let user_row: (String, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name, email, otp_secret FROM users WHERE name = 'legacy-user'")

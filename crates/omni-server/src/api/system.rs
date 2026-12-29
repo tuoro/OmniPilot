@@ -73,7 +73,7 @@ pub(crate) async fn put_setting(
     let Path(key) = path.map_err(|_| path_rejection())?;
     validate_config_key(&key)?;
     let Json(value) = payload.map_err(|_| body_rejection())?;
-    validate_setting_value(&key, &value)?;
+    validate_setting_value(&state, &key, &value)?;
 
     let _guard = if crate::scraper_config::is_scraper_setting(&key) {
         Some(state.scraper_config_lock.lock().await)
@@ -88,6 +88,12 @@ pub(crate) async fn put_setting(
     invalidate_setting_cache(&state, &key).await;
     if crate::scraper_config::is_scraper_setting(&key) {
         crate::scraper_config::reload_scraper_config(&state).await;
+    }
+    if key.starts_with("music.") {
+        state
+            .refresh_music_service()
+            .await
+            .map_err(|error| field_error("body", "value", error.to_string()))?;
     }
     state.events.publish(Event::settings_updated(key));
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -117,6 +123,12 @@ pub(crate) async fn delete_setting(
         if crate::scraper_config::is_scraper_setting(&key) {
             crate::scraper_config::reload_scraper_config(&state).await;
         }
+        if key.starts_with("music.") {
+            state
+                .refresh_music_service()
+                .await
+                .map_err(|error| field_error("body", "value", error.to_string()))?;
+        }
         state.events.publish(Event::settings_updated(key));
     }
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -126,7 +138,7 @@ fn validate_config_key(key: &str) -> Result<(), ApiError> {
     validate_setting_key(key).map_err(|message| field_error("path", "key", message))
 }
 
-fn validate_setting_value(key: &str, value: &Value) -> Result<(), ApiError> {
+fn validate_setting_value(state: &AppState, key: &str, value: &Value) -> Result<(), ApiError> {
     let encoded = serde_json::to_vec(value).map_err(ApiError::internal)?;
     if encoded.len() > MAX_CONFIG_VALUE_BYTES {
         return Err(field_error("body", "value", "设置值不能超过 65536 字节"));
@@ -154,6 +166,30 @@ fn validate_setting_value(key: &str, value: &Value) -> Result<(), ApiError> {
             }
             _ => {
                 return Err(field_error("body", "value", "敏感设置必须为字符串或 null"));
+            }
+        }
+    }
+    if matches!(
+        key,
+        "music.musicbrainz_base_url" | "music.theaudiodb_base_url"
+    ) {
+        match value {
+            Value::Null => {}
+            Value::String(raw) => {
+                omni_music::validate_music_base_url(
+                    raw.trim(),
+                    state.music.allow_private_network(),
+                )
+                .map_err(|_| {
+                    field_error("body", "value", "音乐刮削 base URL 必须为公网 http(s) 地址")
+                })?;
+            }
+            _ => {
+                return Err(field_error(
+                    "body",
+                    "value",
+                    "音乐刮削 base URL 必须为字符串或 null",
+                ));
             }
         }
     }

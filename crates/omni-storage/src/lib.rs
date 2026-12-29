@@ -4,6 +4,7 @@
 //! 全凭据 AEAD 静态加密与基于 `moka` 的有界缓存封装。所有数据库访问均通过
 //! 参数绑定，不拼接外部输入。
 
+mod builtin_module;
 mod cache;
 mod clock;
 mod credential_migration;
@@ -11,8 +12,10 @@ mod database;
 mod download_task;
 mod downloader;
 mod error;
+mod mcp;
 mod media_server;
 mod metadata_cache;
+mod notification;
 mod password;
 mod site;
 mod site_statistic;
@@ -24,7 +27,13 @@ mod transfer_record;
 mod user;
 pub mod vault;
 mod watch_directory;
+mod webhook;
 
+pub use builtin_module::{
+    BUILTIN_MODULE_IDS, BuiltinModulePatch, BuiltinModuleRecord, BuiltinModuleRepo,
+    MAX_MODULE_INTERVAL_SECS, MAX_MODULE_SUMMARY_BYTES, MIN_MODULE_INTERVAL_SECS,
+    is_builtin_module_id,
+};
 pub use cache::BoundedCache;
 pub use clock::unix_now;
 pub use database::Database;
@@ -36,6 +45,10 @@ pub use downloader::{
     validate_downloader_base_url,
 };
 pub use error::StorageError;
+pub use mcp::{
+    MCP_AUDIT_ANON_MAX_ROWS, MCP_AUDIT_AUTH_MAX_ROWS, MCP_AUDIT_MAX_ROWS, McpApiKeyRecord,
+    McpApiKeyRepo, McpAuditRecord, McpAuditRepo, NewMcpApiKey, NewMcpAuditLog,
+};
 pub use media_server::{
     MediaServerKind, MediaServerOption, MediaServerPatch, MediaServerRecord, MediaServerRepo,
     NewMediaServer, validate_media_server_base_url,
@@ -43,6 +56,10 @@ pub use media_server::{
 pub use metadata_cache::{
     CacheEntry, DEFAULT_METADATA_CACHE_MAX_ENTRIES, DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES,
     MetadataCacheRepo,
+};
+pub use notification::{
+    NewNotificationChannel, NotificationChannelPatch, NotificationChannelRecord,
+    NotificationChannelRepo, NotificationKind, SUPPORTED_EVENT_NAMES, validate_event_names,
 };
 pub use password::{hash_password, verify_password};
 pub use site::{NewSite, SitePatch, SiteRecord, SiteRepo, normalize_domain};
@@ -65,4 +82,8 @@ pub use watch_directory::{
     MEDIA_EXTENSIONS, NewWatchDirectory, OverwriteMode, TransferMode, WatchDirectoryPatch,
     WatchDirectoryRecord, WatchDirectoryRepo, validate_rename_template, validate_watch_path,
     watch_paths_overlap,
+};
+pub use webhook::{
+    MAX_WEBHOOK_TIMEOUT_SECS, MIN_WEBHOOK_TIMEOUT_SECS, NewWebhook, WebhookPatch, WebhookRecord,
+    WebhookRepo, validate_webhook_url,
 };

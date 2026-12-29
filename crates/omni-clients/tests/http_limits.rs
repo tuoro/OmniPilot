@@ -209,3 +209,136 @@ async fn per_source_semaphore_serializes_same_source_requests() {
         "per-source limit should serialize three 80ms requests, took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn unified_deadline_covers_semaphore_wait_and_slow_response_body() {
+    let server = MockServer::start(|_| {
+        MockResponse::new(200)
+            .body(b"slow".to_vec())
+            .delay(Duration::from_millis(400))
+    })
+    .await;
+    let client = HttpClient::new(1, 1).expect("http client builds");
+    let first_client = client.clone();
+    let first_url = mock_url(&server, "/first");
+    let first = tokio::spawn(async move {
+        first_client
+            .get_bytes(
+                ProviderKind::Tmdb,
+                &first_url,
+                &[],
+                Duration::from_secs(3),
+                &[],
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let started = std::time::Instant::now();
+    let error = client
+        .get_bytes(
+            ProviderKind::Douban,
+            &mock_url(&server, "/second"),
+            &[],
+            Duration::from_millis(120),
+            &[],
+        )
+        .await
+        .expect_err("semaphore wait must respect the same deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(error, ClientError::Timeout(_) | ClientError::Busy(_)),
+        "{error:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "deadline must cover semaphore acquisition, took {elapsed:?}"
+    );
+    let first = first.await.expect("join").expect("first request");
+    assert_eq!(first, b"slow");
+
+    let started = std::time::Instant::now();
+    let error = client
+        .get_bytes(
+            ProviderKind::Tmdb,
+            &mock_url(&server, "/slow"),
+            &[],
+            Duration::from_millis(80),
+            &[],
+        )
+        .await
+        .expect_err("slow response must time out");
+    let elapsed = started.elapsed();
+    assert!(matches!(error, ClientError::Timeout(_)), "{error:?}");
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "timeout must cover response read, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn external_post_with_status_returns_real_remote_status_and_body() {
+    let server = MockServer::start(|_| {
+        MockResponse::new(503)
+            .header("Content-Type", "text/plain")
+            .body(b"upstream unavailable".to_vec())
+    })
+    .await;
+    let client = HttpClient::new(4, 2).expect("http client builds");
+    let url = mock_url(&server, "/webhook");
+    let (status, body) = client
+        .external_post_with_status(
+            "webhook",
+            &url,
+            &[("Content-Type", "application/json")],
+            b"{}",
+            Duration::from_secs(2),
+            &[],
+            true,
+        )
+        .await
+        .expect("raw status");
+    assert_eq!(status, 503);
+    assert_eq!(body, b"upstream unavailable");
+    let error = client
+        .external_post(
+            "webhook",
+            &url,
+            &[],
+            b"{}",
+            Duration::from_secs(2),
+            &[],
+            true,
+        )
+        .await
+        .expect_err("existing post API still maps non-2xx to error");
+    assert!(
+        matches!(error, ClientError::Status { status: 503, .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn external_url_and_ip_policy_reject_empty_userinfo_and_reserved_ipv6_ranges() {
+    use std::net::IpAddr;
+
+    for raw in [
+        "2001:2::1",
+        "2001:30::1",
+        "3fff::1",
+        "2001:db8::1",
+        "fe80::1",
+        "fc00::1",
+        "::ffff:127.0.0.1",
+    ] {
+        let ip: IpAddr = raw.parse().expect("ip parses");
+        assert!(!omni_clients::is_public_ip(ip), "must reject {raw}");
+    }
+    assert!(omni_clients::is_public_ip(
+        "2606:4700:4700::1111".parse().expect("public ipv6")
+    ));
+    // url crate 会丢弃空 userinfo，因此原始字符串入口必须在解析前拒绝。
+    assert!(omni_clients::validate_base_url("http://@example.com/api").is_err());
+    assert!(omni_clients::validate_external_url_text("http://@example.com/path").is_err());
+    let userinfo = Url::parse("http://user@example.com/path").expect("url parses");
+    assert!(omni_clients::validate_external_url(&userinfo).is_err());
+}

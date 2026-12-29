@@ -5,7 +5,7 @@
 //! 结果（[`MediaInfo`]）可选，未配置上游时优雅降级仅用本地识别信息。
 
 use std::borrow::Cow;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -476,9 +476,9 @@ pub async fn artwork_public_addrs(url: &Url) -> Option<Vec<SocketAddr>> {
 pub async fn artwork_resolved_addrs(url: &Url, allow_private: bool) -> Option<Vec<SocketAddr>> {
     let port = url.port_or_known_default().unwrap_or(443);
     match url.host()? {
-        Host::Ipv4(ip) => (allow_private || is_public_ipv4(ip))
+        Host::Ipv4(ip) => (allow_private || omni_clients::is_public_ip(IpAddr::V4(ip)))
             .then(|| vec![SocketAddr::new(IpAddr::V4(ip), port)]),
-        Host::Ipv6(ip) => (allow_private || is_public_ipv6(ip))
+        Host::Ipv6(ip) => (allow_private || omni_clients::is_public_ip(IpAddr::V6(ip)))
             .then(|| vec![SocketAddr::new(IpAddr::V6(ip), port)]),
         Host::Domain(domain) => {
             if !allow_private && is_local_domain(domain) {
@@ -491,7 +491,7 @@ pub async fn artwork_resolved_addrs(url: &Url, allow_private: bool) -> Option<Ve
                     .ok()?;
             let mut validated = Vec::new();
             for address in resolved {
-                if !allow_private && !is_public_ip(address.ip()) {
+                if !allow_private && !omni_clients::is_public_ip(address.ip()) {
                     return None;
                 }
                 validated.push(address);
@@ -509,8 +509,8 @@ pub async fn artwork_url_is_public(url: &Url) -> bool {
 
 fn host_literal_is_public(url: &Url) -> bool {
     match url.host() {
-        Some(Host::Ipv4(ip)) => is_public_ipv4(ip),
-        Some(Host::Ipv6(ip)) => is_public_ipv6(ip),
+        Some(Host::Ipv4(ip)) => omni_clients::is_public_ip(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => omni_clients::is_public_ip(IpAddr::V6(ip)),
         Some(Host::Domain(domain)) => !is_local_domain(domain),
         None => false,
     }
@@ -525,99 +525,6 @@ fn is_local_domain(domain: &str) -> bool {
         || lower.ends_with(".internal")
         || lower.ends_with(".home.arpa")
         || lower.ends_with(".lan")
-}
-
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_public_ipv4(ip),
-        IpAddr::V6(ip) => is_public_ipv6(ip),
-    }
-}
-
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [first, second, third, _] = ip.octets();
-    if ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-    {
-        return false;
-    }
-    if first == 0 || first >= 240 {
-        return false;
-    }
-    // 100.64.0.0/10 CGNAT、192.0.0.0/24 与 192.0.2.0/24、198.18.0.0/15、198.51.100.0/24、203.0.113.0/24。
-    if first == 100 && (second & 0xc0) == 64 {
-        return false;
-    }
-    if first == 192 && second == 0 && (third == 0 || third == 2) {
-        return false;
-    }
-    if first == 198 && (second == 18 || second == 19) {
-        return false;
-    }
-    if first == 198 && second == 51 && third == 100 {
-        return false;
-    }
-    if first == 203 && second == 0 && third == 113 {
-        return false;
-    }
-    true
-}
-
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(mapped);
-    }
-    let segments = ip.segments();
-    if segments[0..6].iter().all(|segment| *segment == 0) {
-        let compatible = Ipv4Addr::new(
-            u8::try_from(segments[6] >> 8).unwrap_or(0),
-            u8::try_from(segments[6] & 0xff).unwrap_or(0),
-            u8::try_from(segments[7] >> 8).unwrap_or(0),
-            u8::try_from(segments[7] & 0xff).unwrap_or(0),
-        );
-        return is_public_ipv4(compatible);
-    }
-    if ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-    {
-        return false;
-    }
-    // fec0::/10 站点本地（已废弃）。
-    if (segments[0] & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    // 64:ff9b::/96 NAT64：按内嵌 IPv4 判断。
-    if segments[0] == 0x64
-        && segments[1] == 0xff9b
-        && segments[2] == 0
-        && segments[3] == 0
-        && segments[4] == 0
-        && segments[5] == 0
-    {
-        let mapped = Ipv4Addr::new(
-            u8::try_from(segments[6] >> 8).unwrap_or(0),
-            u8::try_from(segments[6] & 0xff).unwrap_or(0),
-            u8::try_from(segments[7] >> 8).unwrap_or(0),
-            u8::try_from(segments[7] & 0xff).unwrap_or(0),
-        );
-        return is_public_ipv4(mapped);
-    }
-    // 2001:db8::/32 文档地址与 100::/64 丢弃前缀。
-    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-        return false;
-    }
-    if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
-        return false;
-    }
-    true
 }
 
 #[cfg(test)]

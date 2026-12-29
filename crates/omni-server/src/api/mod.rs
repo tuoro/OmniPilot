@@ -1,3 +1,5 @@
+pub(crate) mod download;
+pub(crate) mod downloader;
 pub(crate) mod health;
 pub(crate) mod login;
 pub(crate) mod media;

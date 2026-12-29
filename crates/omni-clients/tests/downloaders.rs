@@ -1,0 +1,867 @@
+//! Mock qBittorrent WebUI v2 / Transmission JSON-RPC 全链路测试。
+
+mod support;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use omni_clients::{
+    AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, TorrentSource,
+    parse_magnet_infohash, parse_torrent,
+};
+use omni_storage::{DownloaderKind, DownloaderRecord};
+use serde_json::{Value, json};
+use support::{MockRequest, MockResponse, MockServer};
+
+const QB_PASSWORD: &str = "S3cret-QB-Passw0rd!";
+const TR_PASSWORD: &str = "S3cret-TR-Passw0rd!";
+const MAGNET_A: &str =
+    "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Magnet%20Title";
+
+fn torrent_bytes(name: &str) -> Vec<u8> {
+    let mut info = Vec::new();
+    info.extend_from_slice(b"d6:lengthi1024e4:name");
+    info.extend_from_slice(format!("{}:", name.len()).as_bytes());
+    info.extend_from_slice(name.as_bytes());
+    info.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
+    info.extend_from_slice(&[7_u8; 20]);
+    info.push(b'e');
+    let mut torrent = Vec::new();
+    torrent.extend_from_slice(b"d8:announce23:http://tracker.example/4:info");
+    torrent.extend_from_slice(&info);
+    torrent.push(b'e');
+    torrent
+}
+
+fn record(kind: DownloaderKind, base_url: &str, password: &str) -> DownloaderRecord {
+    record_with_id(1, kind, base_url, password)
+}
+
+fn record_with_id(
+    id: i64,
+    kind: DownloaderKind,
+    base_url: &str,
+    password: &str,
+) -> DownloaderRecord {
+    DownloaderRecord {
+        id,
+        name: "mock".to_owned(),
+        kind,
+        base_url: base_url.to_owned(),
+        username: Some("admin".to_owned()),
+        password: Some(password.to_owned()),
+        default_save_path: Some("/downloads".to_owned()),
+        default_category: None,
+        default_tags: vec![],
+        is_default: false,
+        is_active: true,
+        timeout_secs: 5,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+fn form_map(body: &[u8]) -> HashMap<String, String> {
+    url::form_urlencoded::parse(body)
+        .into_owned()
+        .collect::<HashMap<_, _>>()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn multipart_field(body: &[u8], name: &str) -> Option<Vec<u8>> {
+    let needle = format!("name=\"{name}\"");
+    let position = find_subslice(body, needle.as_bytes())?;
+    let after = position + needle.len();
+    let header_end = find_subslice(&body[after..], b"\r\n\r\n")? + after + 4;
+    let rest = &body[header_end..];
+    let end = find_subslice(rest, b"\r\n--")?;
+    Some(rest[..end].to_vec())
+}
+
+#[derive(Default)]
+struct QbState {
+    password: String,
+    sid: String,
+    login_count: usize,
+    always_403: bool,
+    rotate_once: bool,
+    v5: bool,
+    torrents: Vec<Value>,
+    last_delete_files: Option<String>,
+}
+
+fn qb_torrent(hash: &str, name: &str, save_path: &str, category: &str, tags: &str) -> Value {
+    json!({
+        "hash": hash,
+        "name": name,
+        "state": "downloading",
+        "progress": 0.25,
+        "dlspeed": 1000,
+        "upspeed": 200,
+        "eta": 60,
+        "size": 1000,
+        "total_size": 2000,
+        "save_path": save_path,
+        "category": category,
+        "tags": tags,
+        "ratio": 0.5,
+        "num_seeds": 2,
+        "num_leechs": 3,
+        "added_on": 1_700_000_000,
+        "completion_on": 0,
+        "dl_limit": -1,
+        "up_limit": -1
+    })
+}
+
+fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockResponse + Send + Sync {
+    move |request| {
+        let mut state = state.lock().expect("qb state lock");
+        if request.path == "/api/v2/auth/login" {
+            let form = form_map(&request.body);
+            let ok = form.get("username").map(String::as_str) == Some("admin")
+                && form.get("password").map(String::as_str) == Some(state.password.as_str());
+            if !ok {
+                return MockResponse::text(403, "Fails.");
+            }
+            state.login_count += 1;
+            let cookie = if state.rotate_once && state.login_count == 1 {
+                state.sid = "sid-2".to_owned();
+                "sid-1".to_owned()
+            } else {
+                state.sid.clone()
+            };
+            return MockResponse::text(200, "Ok.")
+                .header("Set-Cookie", &format!("SID={cookie}; HttpOnly; Path=/"));
+        }
+        let expected_cookie = format!("SID={}", state.sid);
+        let authorized = request
+            .headers
+            .get("cookie")
+            .is_some_and(|value| value == &expected_cookie);
+        if !authorized_ok(authorized, state.always_403) {
+            return MockResponse::text(403, "Forbidden");
+        }
+        match request.path.as_str() {
+            "/api/v2/app/version" => MockResponse::text(200, "v4.6.0"),
+            "/api/v2/torrents/add" => {
+                let content_type = request
+                    .headers
+                    .get("content-type")
+                    .cloned()
+                    .unwrap_or_default();
+                let (hash, name, save_path, category, tags) =
+                    if content_type.starts_with("multipart/form-data") {
+                        let file = multipart_field(&request.body, "torrents")
+                            .expect("multipart torrent part");
+                        let meta = parse_torrent(&file).expect("valid torrent bytes");
+                        let save = multipart_field(&request.body, "savepath")
+                            .map(|v| String::from_utf8_lossy(&v).into_owned())
+                            .unwrap_or_default();
+                        let category = multipart_field(&request.body, "category")
+                            .map(|v| String::from_utf8_lossy(&v).into_owned())
+                            .unwrap_or_default();
+                        let tags = multipart_field(&request.body, "tags")
+                            .map(|v| String::from_utf8_lossy(&v).into_owned())
+                            .unwrap_or_default();
+                        (meta.info_hash, meta.name, save, category, tags)
+                    } else {
+                        let form = form_map(&request.body);
+                        let link = form.get("urls").cloned().unwrap_or_default();
+                        let hash = parse_magnet_infohash(&link).expect("magnet hash");
+                        (
+                            hash,
+                            "Magnet Title".to_owned(),
+                            form.get("savepath").cloned().unwrap_or_default(),
+                            form.get("category").cloned().unwrap_or_default(),
+                            form.get("tags").cloned().unwrap_or_default(),
+                        )
+                    };
+                if state
+                    .torrents
+                    .iter()
+                    .any(|item| item["hash"].as_str() == Some(hash.as_str()))
+                {
+                    return MockResponse::text(200, "Fails.");
+                }
+                state
+                    .torrents
+                    .push(qb_torrent(&hash, &name, &save_path, &category, &tags));
+                MockResponse::text(200, "Ok.")
+            }
+            "/api/v2/torrents/info" => {
+                MockResponse::json(200, Value::Array(state.torrents.clone()))
+            }
+            "/api/v2/torrents/pause" | "/api/v2/torrents/stop" => {
+                let v5_path = request.path.ends_with("/stop");
+                if v5_path != state.v5 {
+                    return MockResponse::text(404, "Not Found");
+                }
+                let form = form_map(&request.body);
+                let hash = form.get("hashes").cloned().unwrap_or_default();
+                for item in &mut state.torrents {
+                    if item["hash"].as_str() == Some(hash.as_str()) {
+                        item["state"] = json!("pausedDL");
+                    }
+                }
+                MockResponse::text(200, "")
+            }
+            "/api/v2/torrents/resume" | "/api/v2/torrents/start" => {
+                let v5_path = request.path.ends_with("/start");
+                if v5_path != state.v5 {
+                    return MockResponse::text(404, "Not Found");
+                }
+                let form = form_map(&request.body);
+                let hash = form.get("hashes").cloned().unwrap_or_default();
+                for item in &mut state.torrents {
+                    if item["hash"].as_str() == Some(hash.as_str()) {
+                        item["state"] = json!("downloading");
+                    }
+                }
+                MockResponse::text(200, "")
+            }
+            "/api/v2/torrents/delete" => {
+                let form = form_map(&request.body);
+                let hash = form.get("hashes").cloned().unwrap_or_default();
+                state.last_delete_files = form.get("deleteFiles").cloned();
+                state
+                    .torrents
+                    .retain(|item| item["hash"].as_str() != Some(hash.as_str()));
+                MockResponse::text(200, "")
+            }
+            "/api/v2/torrents/setDownloadLimit"
+            | "/api/v2/torrents/setUploadLimit"
+            | "/api/v2/torrents/setCategory"
+            | "/api/v2/torrents/addTags"
+            | "/api/v2/torrents/setLocation"
+            | "/api/v2/torrents/setShareLimits" => {
+                let form = form_map(&request.body);
+                let hash = form.get("hashes").cloned().unwrap_or_default();
+                for item in &mut state.torrents {
+                    if item["hash"].as_str() != Some(hash.as_str()) {
+                        continue;
+                    }
+                    match request.path.as_str() {
+                        "/api/v2/torrents/setDownloadLimit" => {
+                            item["dl_limit"] = json!(
+                                form.get("limit")
+                                    .and_then(|value| value.parse::<i64>().ok())
+                                    .unwrap_or(-1)
+                            );
+                        }
+                        "/api/v2/torrents/setUploadLimit" => {
+                            item["up_limit"] = json!(
+                                form.get("limit")
+                                    .and_then(|value| value.parse::<i64>().ok())
+                                    .unwrap_or(-1)
+                            );
+                        }
+                        "/api/v2/torrents/setCategory" => {
+                            item["category"] =
+                                json!(form.get("category").cloned().unwrap_or_default());
+                        }
+                        "/api/v2/torrents/addTags" => {
+                            let new_tags = form.get("tags").cloned().unwrap_or_default();
+                            let existing = item["tags"].as_str().unwrap_or("").to_owned();
+                            let combined = if existing.is_empty() {
+                                new_tags
+                            } else {
+                                format!("{existing},{new_tags}")
+                            };
+                            item["tags"] = json!(combined);
+                        }
+                        "/api/v2/torrents/setLocation" => {
+                            item["save_path"] =
+                                json!(form.get("location").cloned().unwrap_or_default());
+                        }
+                        "/api/v2/torrents/setShareLimits" => {
+                            item["ratio"] = json!(
+                                form.get("ratioLimit")
+                                    .and_then(|value| value.parse::<f64>().ok())
+                                    .unwrap_or(0.5)
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                MockResponse::text(200, "")
+            }
+            _ => MockResponse::text(404, "Not Found"),
+        }
+    }
+}
+
+fn authorized_ok(authorized: bool, always_403: bool) -> bool {
+    authorized && !always_403
+}
+
+#[tokio::test]
+async fn qbittorrent_full_flow_session_cache_duplicate_and_redaction() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = omni_clients::DownloaderDriver::from_record(
+        http.clone(),
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver builds");
+    assert_eq!(client.test_connection().await.expect("version"), "v4.6.0");
+
+    let magnet = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        save_path: Some("/downloads/private".to_owned()),
+        category: Some("tv".to_owned()),
+        tags: vec!["pt".to_owned(), "hd".to_owned()],
+        paused: false,
+        ratio_limit: Some(1.5),
+        seeding_time_limit: Some(60),
+        download_limit: Some(1024),
+        upload_limit: Some(512),
+    };
+    let outcome = client.add_torrent(&magnet).await.expect("magnet add");
+    assert!(!outcome.duplicate);
+    assert_eq!(
+        outcome.info_hash.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+
+    let bytes = torrent_bytes("Test.Movie.2024");
+    let meta = parse_torrent(&bytes).expect("parse torrent");
+    let file_request = AddTorrentRequest {
+        source: Some(TorrentSource::Torrent {
+            bytes: bytes.clone(),
+            filename: "test.torrent".to_owned(),
+        }),
+        save_path: Some("/downloads".to_owned()),
+        category: Some("movie".to_owned()),
+        tags: vec!["pt".to_owned()],
+        paused: true,
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client.add_torrent(&file_request).await.expect("file add");
+    assert!(!outcome.duplicate);
+    assert_eq!(outcome.info_hash.as_deref(), Some(meta.info_hash.as_str()));
+
+    let duplicate = client
+        .add_torrent(&file_request)
+        .await
+        .expect("duplicate is idempotent");
+    assert!(duplicate.duplicate);
+    assert_eq!(duplicate.name.as_deref(), Some("Test.Movie.2024"));
+
+    let torrents = client.list_torrents().await.expect("list");
+    assert_eq!(torrents.len(), 2);
+    let movie = torrents
+        .iter()
+        .find(|item| item.info_hash == meta.info_hash)
+        .expect("movie listed");
+    assert_eq!(movie.name, "Test.Movie.2024");
+    assert_eq!(movie.status, omni_storage::DownloadStatus::Downloading);
+    assert_eq!(movie.size_bytes, 2000);
+    assert_eq!(movie.downloaded_bytes, 500);
+    assert_eq!(movie.save_path, "/downloads");
+    assert_eq!(movie.category.as_deref(), Some("movie"));
+    assert_eq!(movie.tags, vec!["pt".to_owned()]);
+
+    client.pause(&meta.info_hash).await.expect("pause");
+    client.resume(&meta.info_hash).await.expect("resume");
+    let update = DownloaderTaskUpdate {
+        download_limit: Some(2048),
+        upload_limit: Some(0),
+        category: Some("anime".to_owned()),
+        tags: Some(vec!["hd".to_owned()]),
+        save_path: Some("/downloads/new".to_owned()),
+        ratio_limit: Some(2.0),
+        seeding_time_limit: Some(120),
+    };
+    client
+        .update(&meta.info_hash, &update)
+        .await
+        .expect("update");
+    let torrents = client.list_torrents().await.expect("list after update");
+    let movie = torrents
+        .iter()
+        .find(|item| item.info_hash == meta.info_hash)
+        .expect("movie listed");
+    assert_eq!(movie.category.as_deref(), Some("anime"));
+    assert_eq!(movie.save_path, "/downloads/new");
+    assert_eq!(movie.tags, vec!["pt".to_owned(), "hd".to_owned()]);
+    assert_eq!(movie.download_limit, Some(2048));
+    assert_eq!(movie.upload_limit, None);
+    assert_eq!(movie.ratio, 2.0);
+
+    client.delete(&meta.info_hash, true).await.expect("delete");
+    let torrents = client.list_torrents().await.expect("list after delete");
+    assert_eq!(torrents.len(), 1);
+    assert_eq!(
+        state.lock().expect("state").last_delete_files.as_deref(),
+        Some("true")
+    );
+    let logins = state.lock().expect("state").login_count;
+    assert_eq!(logins, 1, "session cached across requests");
+    let debug = format!("{client:?}");
+    assert!(!debug.contains(QB_PASSWORD));
+    let requests = server.requests();
+    let login = requests
+        .iter()
+        .find(|item| item.path == "/api/v2/auth/login")
+        .expect("login recorded");
+    assert!(String::from_utf8_lossy(&login.body).contains("password="));
+    let multipart = requests
+        .iter()
+        .find(|item| {
+            item.path == "/api/v2/torrents/add"
+                && item
+                    .headers
+                    .get("content-type")
+                    .is_some_and(|value| value.starts_with("multipart/form-data"))
+        })
+        .expect("multipart add recorded");
+    assert!(find_subslice(&multipart.body, &bytes).is_some());
+}
+
+#[tokio::test]
+async fn qbittorrent_relogins_once_on_403_and_never_leaks_secrets() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        rotate_once: true,
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http.clone(),
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let version = client.test_connection().await.expect("relogin succeeds");
+    assert_eq!(version, "v4.6.0");
+    assert_eq!(state.lock().expect("state").login_count, 2);
+
+    let always_state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-x".to_owned(),
+        always_403: true,
+        ..QbState::default()
+    }));
+    let always_server = MockServer::start(qb_handler(Arc::clone(&always_state))).await;
+    let failing = DownloaderDriver::from_record(
+        http.clone(),
+        &record_with_id(
+            2,
+            DownloaderKind::Qbittorrent,
+            &always_server.base_url(),
+            QB_PASSWORD,
+        ),
+    )
+    .expect("driver");
+    let error = failing
+        .test_connection()
+        .await
+        .expect_err("persistent 403 fails");
+    assert_eq!(always_state.lock().expect("state").login_count, 2);
+    let rendered = format!("{error} {error:?} {failing:?}");
+    assert!(!rendered.contains(QB_PASSWORD));
+    assert!(!rendered.contains("sid-x"));
+    assert!(!rendered.contains("sid-1"));
+
+    let wrong = DownloaderDriver::from_record(
+        http,
+        &record_with_id(
+            3,
+            DownloaderKind::Qbittorrent,
+            &server.base_url(),
+            "wrong-password-value",
+        ),
+    )
+    .expect("driver");
+    let error = wrong.test_connection().await.expect_err("wrong password");
+    let rendered = format!("{error} {error:?} {wrong:?}");
+    assert!(!rendered.contains("wrong-password-value"));
+    assert!(!rendered.contains(QB_PASSWORD));
+}
+
+#[tokio::test]
+async fn qbittorrent_v5_stop_start_fallback() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        v5: true,
+        torrents: vec![qb_torrent(
+            "0123456789abcdef0123456789abcdef01234567",
+            "Magnet Title",
+            "/downloads",
+            "",
+            "",
+        )],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    client.pause(hash).await.expect("pause fallback");
+    client.resume(hash).await.expect("resume fallback");
+    let paths = server.paths();
+    assert!(paths.iter().any(|path| path.ends_with("/pause")));
+    assert!(paths.iter().any(|path| path.ends_with("/stop")));
+    assert!(paths.iter().any(|path| path.ends_with("/resume")));
+    assert!(paths.iter().any(|path| path.ends_with("/start")));
+    let torrents = client.list_torrents().await.expect("list");
+    assert_eq!(torrents.len(), 1);
+}
+
+#[derive(Default)]
+struct TrState {
+    session: String,
+    always_409: bool,
+    next_id: i64,
+    torrents: Vec<Value>,
+    last_delete_local: Option<bool>,
+}
+
+fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockResponse + Send + Sync {
+    move |request| {
+        let mut state = state.lock().expect("tr state lock");
+        let expected_auth = format!("Basic {}", STANDARD.encode(format!("admin:{TR_PASSWORD}")));
+        if request.headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str())
+        {
+            return MockResponse::text(401, "Unauthorized");
+        }
+        if request.path != "/transmission/rpc" {
+            return MockResponse::text(404, "Not Found");
+        }
+        let session_ok = request
+            .headers
+            .get("x-transmission-session-id")
+            .is_some_and(|value| value == &state.session);
+        if state.always_409 || !session_ok {
+            return MockResponse::text(409, "409: Conflict")
+                .header("X-Transmission-Session-Id", &state.session);
+        }
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        let method = payload["method"].as_str().unwrap_or("");
+        let arguments = payload.get("arguments").cloned().unwrap_or(Value::Null);
+        let success = |value: Value| {
+            MockResponse::json(200, json!({"result": "success", "arguments": value}))
+        };
+        match method {
+            "session-get" => success(json!({"version": "4.0.6"})),
+            "torrent-add" => {
+                let (hash, name) =
+                    if let Some(metainfo) = arguments.get("metainfo").and_then(Value::as_str) {
+                        let bytes = STANDARD.decode(metainfo).expect("base64 metainfo");
+                        let meta = parse_torrent(&bytes).expect("torrent parse");
+                        (meta.info_hash, meta.name)
+                    } else {
+                        let link = arguments
+                            .get("filename")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        (
+                            parse_magnet_infohash(link).expect("magnet hash"),
+                            "Magnet Title".to_owned(),
+                        )
+                    };
+                if let Some(existing) = state
+                    .torrents
+                    .iter()
+                    .find(|item| item["hashString"].as_str() == Some(hash.as_str()))
+                {
+                    return success(json!({"torrent-duplicate": existing}));
+                }
+                state.next_id += 1;
+                let id = state.next_id;
+                let status = if arguments.get("paused").and_then(Value::as_bool) == Some(true) {
+                    0
+                } else {
+                    4
+                };
+                let entry = json!({
+                    "id": id,
+                    "hashString": hash,
+                    "name": name,
+                    "status": status,
+                    "percentDone": 0.25,
+                    "rateDownload": 1000,
+                    "rateUpload": 200,
+                    "eta": 60,
+                    "totalSize": 2000,
+                    "downloadDir": arguments.get("download-dir").and_then(Value::as_str).unwrap_or("/downloads"),
+                    "labels": arguments.get("labels").cloned().unwrap_or(json!([])),
+                    "uploadRatio": 0.5,
+                    "error": 0,
+                    "errorString": "",
+                    "addedDate": 1_700_000_000,
+                    "doneDate": 0,
+                    "downloadLimit": 0,
+                    "uploadLimit": 0,
+                    "downloadLimited": false,
+                    "uploadLimited": false,
+                    "peersSendingToUs": 2,
+                    "peersGettingFromUs": 1,
+                    "isFinished": false
+                });
+                state.torrents.push(entry.clone());
+                success(json!({"torrent-added": entry}))
+            }
+            "torrent-get" => success(json!({"torrents": state.torrents.clone()})),
+            "torrent-stop" | "torrent-start" => {
+                let ids = arguments
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let status = if method == "torrent-stop" { 0 } else { 4 };
+                for item in &mut state.torrents {
+                    if ids.contains(&item["id"]) {
+                        item["status"] = json!(status);
+                    }
+                }
+                success(json!({}))
+            }
+            "torrent-remove" => {
+                let ids = arguments
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                state.last_delete_local =
+                    arguments.get("delete-local-data").and_then(Value::as_bool);
+                state.torrents.retain(|item| !ids.contains(&item["id"]));
+                success(json!({}))
+            }
+            "torrent-set" => {
+                let ids = arguments
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for item in &mut state.torrents {
+                    if !ids.contains(&item["id"]) {
+                        continue;
+                    }
+                    if let Some(limited) = arguments.get("downloadLimited").and_then(Value::as_bool)
+                    {
+                        item["downloadLimited"] = json!(limited);
+                    }
+                    if let Some(limit) = arguments.get("downloadLimit").and_then(Value::as_i64) {
+                        item["downloadLimit"] = json!(limit);
+                    }
+                    if let Some(limited) = arguments.get("uploadLimited").and_then(Value::as_bool) {
+                        item["uploadLimited"] = json!(limited);
+                    }
+                    if let Some(limit) = arguments.get("uploadLimit").and_then(Value::as_i64) {
+                        item["uploadLimit"] = json!(limit);
+                    }
+                    if let Some(labels) = arguments.get("labels").cloned() {
+                        item["labels"] = labels;
+                    }
+                    if let Some(ratio) = arguments.get("seedRatioLimit").and_then(Value::as_f64) {
+                        item["uploadRatio"] = json!(ratio);
+                    }
+                }
+                success(json!({}))
+            }
+            "torrent-set-location" => {
+                let ids = arguments
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let location = arguments.get("location").cloned().unwrap_or(json!(""));
+                for item in &mut state.torrents {
+                    if ids.contains(&item["id"]) {
+                        item["downloadDir"] = location.clone();
+                    }
+                }
+                success(json!({}))
+            }
+            _ => MockResponse::json(
+                200,
+                json!({"result": "method not allowed", "arguments": {}}),
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-session-1".to_owned(),
+        ..TrState::default()
+    }));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http.clone(),
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            TR_PASSWORD,
+        ),
+    )
+    .expect("driver");
+    assert_eq!(client.test_connection().await.expect("version"), "4.0.6");
+    let requests = server.requests();
+    assert!(requests.len() >= 2, "409 handshake then retry");
+    assert!(
+        !requests[0]
+            .headers
+            .contains_key("x-transmission-session-id")
+    );
+    assert_eq!(
+        requests[1]
+            .headers
+            .get("x-transmission-session-id")
+            .map(String::as_str),
+        Some("tr-session-1")
+    );
+    let expected_auth = format!("Basic {}", STANDARD.encode(format!("admin:{TR_PASSWORD}")));
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some(expected_auth.as_str())
+    );
+
+    let magnet = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        save_path: Some("/downloads".to_owned()),
+        category: None,
+        tags: vec!["pt".to_owned()],
+        paused: false,
+        ratio_limit: Some(1.5),
+        seeding_time_limit: None,
+        download_limit: Some(1024),
+        upload_limit: None,
+    };
+    let added = client.add_torrent(&magnet).await.expect("magnet add");
+    assert!(!added.duplicate);
+    assert_eq!(
+        added.info_hash.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+    let duplicate = client.add_torrent(&magnet).await.expect("duplicate add");
+    assert!(duplicate.duplicate);
+
+    let bytes = torrent_bytes("Test.Show.S01");
+    let meta = parse_torrent(&bytes).expect("parse");
+    let file_request = AddTorrentRequest {
+        source: Some(TorrentSource::Torrent {
+            bytes,
+            filename: "show.torrent".to_owned(),
+        }),
+        paused: true,
+        tags: vec!["anime".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    let added = client.add_torrent(&file_request).await.expect("file add");
+    assert!(!added.duplicate);
+    assert_eq!(added.info_hash.as_deref(), Some(meta.info_hash.as_str()));
+
+    let torrents = client.list_torrents().await.expect("list");
+    assert_eq!(torrents.len(), 2);
+    let show = torrents
+        .iter()
+        .find(|item| item.info_hash == meta.info_hash)
+        .expect("show listed");
+    assert_eq!(show.status, omni_storage::DownloadStatus::Paused);
+    assert_eq!(show.tags, vec!["anime".to_owned()]);
+
+    client.pause(&meta.info_hash).await.expect("pause");
+    client.resume(&meta.info_hash).await.expect("resume");
+    let update = DownloaderTaskUpdate {
+        download_limit: Some(2048),
+        upload_limit: Some(0),
+        category: None,
+        tags: Some(vec!["hd".to_owned()]),
+        save_path: Some("/downloads/moved".to_owned()),
+        ratio_limit: Some(2.0),
+        seeding_time_limit: None,
+    };
+    client
+        .update(&meta.info_hash, &update)
+        .await
+        .expect("update");
+    let torrents = client.list_torrents().await.expect("list after update");
+    let show = torrents
+        .iter()
+        .find(|item| item.info_hash == meta.info_hash)
+        .expect("show listed");
+    assert_eq!(show.download_limit, Some(2048));
+    assert_eq!(show.upload_limit, None);
+    assert_eq!(show.tags, vec!["hd".to_owned()]);
+    assert_eq!(show.save_path, "/downloads/moved");
+    assert_eq!(show.ratio, 2.0);
+
+    client.delete(&meta.info_hash, true).await.expect("delete");
+    assert_eq!(state.lock().expect("state").last_delete_local, Some(true));
+    assert_eq!(client.list_torrents().await.expect("list").len(), 1);
+
+    let debug = format!("{client:?}");
+    assert!(!debug.contains(TR_PASSWORD));
+    assert!(!debug.contains("Basic "));
+    let requests = server.requests();
+    assert!(requests.iter().all(|request| {
+        request.headers.get("authorization").map(String::as_str) != Some("Bearer secret")
+    }));
+}
+
+#[tokio::test]
+async fn transmission_handshake_retries_at_most_once_and_redacts_auth() {
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-session-1".to_owned(),
+        always_409: true,
+        ..TrState::default()
+    }));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http.clone(),
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            TR_PASSWORD,
+        ),
+    )
+    .expect("driver");
+    let error = client
+        .test_connection()
+        .await
+        .expect_err("persistent 409 fails");
+    assert_eq!(server.request_count(), 2, "one handshake retry only");
+    let rendered = format!("{error} {error:?} {client:?}");
+    assert!(!rendered.contains(TR_PASSWORD));
+    assert!(!rendered.contains("Basic "));
+    let encoded = STANDARD.encode(format!("admin:{TR_PASSWORD}"));
+    assert!(!rendered.contains(&encoded));
+
+    let wrong = DownloaderDriver::from_record(
+        http,
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            "wrong-tr-password",
+        ),
+    )
+    .expect("driver");
+    let error = wrong.test_connection().await.expect_err("wrong auth");
+    let rendered = format!("{error} {error:?} {wrong:?}");
+    assert!(!rendered.contains("wrong-tr-password"));
+    assert!(!rendered.contains("Basic "));
+}

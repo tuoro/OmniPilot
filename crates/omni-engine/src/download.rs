@@ -1,0 +1,1310 @@
+//! 下载服务：打通「搜 → 刮 → 下 → 追踪」P0 闭环。
+//!
+//! 安全边界：
+//! - 普通用户提交 HTTP(S) 种子链接必须携带同源站点，且站点必须处于启用状态；
+//!   未携带站点的裸 HTTP(S) 抓取仅允许超级管理员；
+//! - `.torrent` 与站点凭据的拉取复用共享 [`HttpClient`] 的同源重定向与 4 MiB
+//!   流式上限；
+//! - 实时进度聚合按下载器并发、超时隔离，普通用户只能看到自己提交的任务。
+
+use std::collections::HashMap;
+use std::fmt;
+use std::time::Duration;
+
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use omni_clients::{
+    AddTorrentRequest, ClientError, DownloaderDriver, DownloaderTaskUpdate, HttpClient,
+    ProviderKind, SiteHttpRequest, SiteRateLimits, TorrentSource, normalize_info_hash,
+    parse_magnet_infohash, parse_torrent, resolve_site_url,
+};
+use omni_core::{Event, EventBus, MediaType};
+use omni_storage::{
+    DownloadStatus, DownloadTaskPatch, DownloadTaskRecord, DownloadTaskRepo, DownloaderKind,
+    DownloaderRecord, DownloaderRepo, NewDownloadTask, SiteRecord, SiteRepo, StorageError, User,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+
+use crate::search::{TorrentCache, TorrentCacheItem};
+
+/// 实时进度聚合最多查询的活跃下载器数量。
+pub const MAX_LIVE_DOWNLOADERS: usize = 64;
+/// 实时进度列表最多合并的种子条目数量。
+pub const MAX_LIVE_ITEMS: usize = 10_000;
+/// 合并任务元信息时最多读取的任务行数。
+const MAX_TASK_MERGE_ROWS: u32 = 5_000;
+
+/// 下载服务错误。
+#[derive(Debug, Error)]
+pub enum DownloadError {
+    /// 请求字段不合法（映射为 422）。
+    #[error("invalid download request: {message}")]
+    InvalidInput {
+        /// 出错字段。
+        field: &'static str,
+        /// 安全说明。
+        message: String,
+    },
+    /// 权限不足（映射为 403）。
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    /// 资源不存在（映射为 404）。
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// 状态冲突（映射为 409）。
+    #[error("conflict: {0}")]
+    Conflict(&'static str, String),
+    /// 上游下载器/种子源失败（映射为 502）。
+    #[error("upstream error: {0}")]
+    Upstream(&'static str, String),
+    /// 存储层错误（映射为 500）。
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+impl DownloadError {
+    /// 稳定的机器可读错误码。
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidInput { .. } => "invalid_request",
+            Self::Forbidden(_) => "forbidden",
+            Self::NotFound(_) => "not_found",
+            Self::Conflict(code, _) => code,
+            Self::Upstream(code, _) => code,
+            Self::Storage(_) => "internal_error",
+        }
+    }
+
+    /// 面向用户的安全错误消息（不含任何凭据）。
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::InvalidInput { message, .. }
+            | Self::Forbidden(message)
+            | Self::NotFound(message)
+            | Self::Conflict(_, message)
+            | Self::Upstream(_, message) => message.clone(),
+            Self::Storage(_) => "存储操作失败".to_owned(),
+        }
+    }
+
+    /// 是否应映射为 422。
+    #[must_use]
+    pub const fn is_invalid(&self) -> bool {
+        matches!(self, Self::InvalidInput { .. })
+    }
+}
+
+/// 提交下载输入。
+#[derive(Debug, Clone, Default)]
+pub struct SubmitDownloadInput {
+    /// 磁力链或 HTTP(S) `.torrent` 链接。
+    pub enclosure: Option<String>,
+    /// 已缓存种子的摘要键（与 `enclosure` 二选一）。
+    pub torrent_cache_hash: Option<String>,
+    /// 站点 ID（HTTP 链接同源校验与凭据来源）。
+    pub site_id: Option<i64>,
+    /// 指定下载器；缺省使用全局默认启用下载器。
+    pub downloader_id: Option<i64>,
+    /// 媒体类型（缺省沿用缓存项或 `unknown`）。
+    pub media_type: Option<MediaType>,
+    /// 媒体数据源（`tmdb` / `douban`）。
+    pub media_source: Option<String>,
+    /// 数据源原生 ID。
+    pub media_id: Option<String>,
+    /// 季号。
+    pub season: Option<i64>,
+    /// 集号文本。
+    pub episodes: Option<String>,
+    /// 标题（缺省从种子元信息推导）。
+    pub title: Option<String>,
+    /// 保存路径（缺省使用下载器默认路径）。
+    pub save_path: Option<String>,
+    /// 分类（缺省使用下载器默认分类）。
+    pub category: Option<String>,
+    /// 标签（缺省使用下载器默认标签）。
+    pub tags: Option<Vec<String>>,
+    /// 是否暂停添加。
+    pub paused: bool,
+    /// 分享率上限。
+    pub ratio_limit: Option<f64>,
+    /// 做种时间上限（分钟）。
+    pub seeding_time_limit: Option<u64>,
+    /// 下载限速（字节/秒，0 不限速）。
+    pub download_limit: Option<u64>,
+    /// 上传限速（字节/秒，0 不限速）。
+    pub upload_limit: Option<u64>,
+}
+
+/// 提交下载结果（任务详情 + 是否重复）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadSubmission {
+    /// 持久化任务记录（含 `info_hash`）。
+    #[serde(flatten)]
+    pub task: DownloadTaskRecord,
+    /// 下载器返回重复种子（幂等成功）。
+    pub duplicate: bool,
+}
+
+/// 实时下载列表中的离线/失败下载器提示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloaderWarning {
+    /// 下载器 ID。
+    pub downloader_id: i64,
+    /// 下载器名称。
+    pub downloader_name: String,
+    /// 机器可读错误码。
+    pub code: String,
+    /// 安全提示文本。
+    pub message: String,
+}
+
+/// 实时下载条目（下载器进度 + 持久化任务元信息）。
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveDownload {
+    /// 下载器 ID。
+    pub downloader_id: i64,
+    /// 下载器名称。
+    pub downloader_name: String,
+    /// 规范 info hash。
+    pub info_hash: String,
+    /// 合并后的标题。
+    pub title: String,
+    /// 归一化状态。
+    pub status: DownloadStatus,
+    /// 进度 0..=1。
+    pub progress: f64,
+    /// 下载速度。
+    pub download_speed: u64,
+    /// 上传速度。
+    pub upload_speed: u64,
+    /// 预计剩余秒数。
+    pub eta: Option<u64>,
+    /// 总大小。
+    pub size_bytes: u64,
+    /// 已下载字节。
+    pub downloaded_bytes: u64,
+    /// 保存路径。
+    pub save_path: String,
+    /// 分类。
+    pub category: Option<String>,
+    /// 标签。
+    pub tags: Vec<String>,
+    /// 分享率。
+    pub ratio: f64,
+    /// 做种者数量。
+    pub seeds: Option<u32>,
+    /// 下载者数量。
+    pub peers: Option<u32>,
+    /// 添加时间。
+    pub added_on: Option<i64>,
+    /// 完成时间。
+    pub completion_on: Option<i64>,
+    /// 安全错误摘要。
+    pub error: Option<String>,
+    /// 下载限速。
+    pub download_limit: Option<u64>,
+    /// 上传限速。
+    pub upload_limit: Option<u64>,
+    /// 持久化任务 ID（下载器存在但任务表无记录时为 `None`）。
+    pub task_id: Option<i64>,
+    /// 提交用户 ID（超级管理员视角可能为 `None`）。
+    pub user_id: Option<i64>,
+    /// 站点 ID。
+    pub site_id: Option<i64>,
+    /// 站点名称。
+    pub site_name: Option<String>,
+    /// 媒体类型。
+    pub media_type: MediaType,
+    /// 媒体数据源。
+    pub media_source: Option<String>,
+    /// 数据源原生 ID。
+    pub media_id: Option<String>,
+    /// 季号。
+    pub season: Option<i64>,
+    /// 集号文本。
+    pub episodes: Option<String>,
+}
+
+/// 实时下载查询。
+#[derive(Debug, Clone, Default)]
+pub struct LiveDownloadQuery {
+    /// 仅查询指定下载器。
+    pub downloader_id: Option<i64>,
+    /// 仅返回指定状态。
+    pub status: Option<DownloadStatus>,
+    /// 1-based 页码。
+    pub page: u32,
+    /// 每页条数。
+    pub page_size: u32,
+}
+
+/// 实时下载分页结果（附离线下载器警告）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadListResult {
+    /// 当前页条目。
+    pub items: Vec<LiveDownload>,
+    /// 过滤后总数。
+    pub total: u64,
+    /// 当前页码。
+    pub page: u32,
+    /// 每页条数。
+    pub page_size: u32,
+    /// 离线/失败下载器提示。
+    pub warnings: Vec<DownloaderWarning>,
+}
+
+/// 更新下载任务输入。
+#[derive(Debug, Clone, Default)]
+pub struct UpdateDownloadInput {
+    /// 下载限速（`Some(0)` 不限速）。
+    pub download_limit: Option<u64>,
+    /// 上传限速（`Some(0)` 不限速）。
+    pub upload_limit: Option<u64>,
+    /// 分类（仅 qBittorrent）。
+    pub category: Option<String>,
+    /// 标签。
+    pub tags: Option<Vec<String>>,
+    /// 保存路径。
+    pub save_path: Option<String>,
+    /// 分享率上限。
+    pub ratio_limit: Option<f64>,
+    /// 做种时间上限（分钟）。
+    pub seeding_time_limit: Option<u64>,
+}
+
+/// 下载器连通性测试结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloaderTestResult {
+    /// 是否成功。
+    pub ok: bool,
+    /// 下载器类型。
+    pub kind: DownloaderKind,
+    /// 远端版本号（失败时为 `None`）。
+    pub version: Option<String>,
+    /// 耗时毫秒。
+    pub elapsed_ms: u64,
+    /// 安全提示文本。
+    pub message: String,
+}
+
+struct ResolvedSource {
+    source: TorrentSource,
+    info_hash: String,
+    title_hint: Option<String>,
+    size_bytes: u64,
+    site_id: Option<i64>,
+    site_name: Option<String>,
+    cache: Option<TorrentCacheItem>,
+}
+
+/// 下载服务。
+#[derive(Clone)]
+pub struct DownloadService {
+    http: HttpClient,
+    downloaders: DownloaderRepo,
+    tasks: DownloadTaskRepo,
+    sites: SiteRepo,
+    torrents: TorrentCache,
+    events: EventBus,
+}
+
+impl fmt::Debug for DownloadService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DownloadService")
+            .field("torrents_len", &self.torrents.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DownloadService {
+    /// 构造下载服务。
+    #[must_use]
+    pub fn new(
+        http: HttpClient,
+        downloaders: DownloaderRepo,
+        tasks: DownloadTaskRepo,
+        sites: SiteRepo,
+        torrents: TorrentCache,
+        events: EventBus,
+    ) -> Self {
+        Self {
+            http,
+            downloaders,
+            tasks,
+            sites,
+            torrents,
+            events,
+        }
+    }
+
+    /// 提交下载：解析/计算 info hash、安全拉取 `.torrent`、推送下载器并原子 upsert。
+    pub async fn submit_download(
+        &self,
+        actor: &User,
+        input: SubmitDownloadInput,
+    ) -> Result<DownloadSubmission, DownloadError> {
+        let enclosure = input.enclosure.as_deref().map(str::trim).unwrap_or("");
+        let cache_hash = input
+            .torrent_cache_hash
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if enclosure.is_empty() == cache_hash.is_empty() {
+            return Err(DownloadError::InvalidInput {
+                field: "enclosure",
+                message: "必须且只能提供 enclosure 或 torrent_cache 之一".to_owned(),
+            });
+        }
+        let resolved = if !cache_hash.is_empty() {
+            self.resolve_cached_source(actor, cache_hash, input.site_id)
+                .await?
+        } else {
+            self.resolve_enclosure_source(actor, enclosure, input.site_id)
+                .await?
+        };
+        let ResolvedSource {
+            source,
+            info_hash,
+            title_hint,
+            size_bytes,
+            site_id,
+            site_name,
+            cache,
+        } = resolved;
+
+        let downloader = self.resolve_downloader(input.downloader_id).await?;
+        let existing = self
+            .tasks
+            .get_by_key(downloader.id, &info_hash)
+            .await
+            .map_err(DownloadError::Storage)?;
+        if let Some(existing) = existing.as_ref() {
+            if !actor.is_superuser && existing.user_id != actor.id {
+                return Err(DownloadError::Conflict(
+                    "download_task_exists",
+                    "该下载任务已被其他用户提交".to_owned(),
+                ));
+            }
+        }
+
+        let media_type = input
+            .media_type
+            .or_else(|| cache.as_ref().and_then(|item| item.media_type))
+            .unwrap_or(MediaType::Unknown);
+        let (mut media_source, mut media_id) = (
+            normalize_opt(input.media_source.as_deref()),
+            normalize_opt(input.media_id.as_deref()),
+        );
+        if media_source.is_none() && media_id.is_none() {
+            if let Some(cache) = cache.as_ref() {
+                media_source = normalize_opt(cache.media_source.as_deref());
+                media_id = normalize_opt(cache.media_id.as_deref());
+            }
+        }
+        if media_source.is_some() != media_id.is_some() {
+            return Err(DownloadError::InvalidInput {
+                field: "media_source",
+                message: "media_source 与 media_id 必须同时提供".to_owned(),
+            });
+        }
+        if let Some(source_name) = media_source.as_deref() {
+            if !matches!(source_name, "tmdb" | "douban") {
+                return Err(DownloadError::InvalidInput {
+                    field: "media_source",
+                    message: "media_source 仅支持 tmdb 或 douban".to_owned(),
+                });
+            }
+        }
+        if let Some(media_id) = media_id.as_deref() {
+            if media_id.len() > 128 || media_id.chars().any(char::is_control) {
+                return Err(DownloadError::InvalidInput {
+                    field: "media_id",
+                    message: "media_id 长度须为 1 至 128 且不含控制字符".to_owned(),
+                });
+            }
+        }
+        if let Some(season) = input.season {
+            if !(0..=10_000).contains(&season) {
+                return Err(DownloadError::InvalidInput {
+                    field: "season",
+                    message: "season 必须在 0 至 10000 之间".to_owned(),
+                });
+            }
+        }
+        if let Some(episodes) = input.episodes.as_deref() {
+            if episodes.len() > 256 || episodes.chars().any(char::is_control) {
+                return Err(DownloadError::InvalidInput {
+                    field: "episodes",
+                    message: "episodes 长度不能超过 256 且不能包含控制字符".to_owned(),
+                });
+            }
+        }
+        let title = finalize_title(
+            input.title.as_deref(),
+            title_hint.as_deref(),
+            cache.as_ref().and_then(|item| item.title.as_deref()),
+            &info_hash,
+        );
+        let site_name =
+            site_name.or_else(|| cache.as_ref().and_then(|item| item.site_name.clone()));
+        let save_path = non_empty(input.save_path.as_deref())
+            .or_else(|| non_empty(downloader.default_save_path.as_deref()));
+        let category = non_empty(input.category.as_deref())
+            .or_else(|| non_empty(downloader.default_category.as_deref()));
+        let tags = input
+            .tags
+            .clone()
+            .unwrap_or_else(|| downloader.default_tags.clone());
+        let paused = input.paused;
+
+        let driver = DownloaderDriver::from_record(self.http.clone(), &downloader)
+            .map_err(|error| map_client_error(&error, "downloader_unavailable", "下载器"))?;
+        let add_request = AddTorrentRequest {
+            source: Some(source),
+            save_path: save_path.clone(),
+            category: category.clone(),
+            tags: tags.clone(),
+            paused,
+            ratio_limit: input.ratio_limit,
+            seeding_time_limit: input.seeding_time_limit,
+            download_limit: input.download_limit,
+            upload_limit: input.upload_limit,
+        };
+        let outcome = driver
+            .add_torrent(&add_request)
+            .await
+            .map_err(|error| map_client_error(&error, "downloader_error", "下载器"))?;
+
+        let new_task = NewDownloadTask {
+            downloader_id: downloader.id,
+            user_id: actor.id,
+            info_hash: info_hash.clone(),
+            title,
+            site_id,
+            site_name,
+            media_type,
+            media_source,
+            media_id,
+            season: input.season,
+            episodes: normalize_opt(input.episodes.as_deref()),
+            save_path,
+            category,
+            tags,
+            size_bytes: i64::try_from(size_bytes).unwrap_or(i64::MAX),
+            status: if paused {
+                DownloadStatus::Paused
+            } else {
+                DownloadStatus::Queued
+            },
+        };
+        let record = self
+            .tasks
+            .upsert(&new_task)
+            .await
+            .map_err(DownloadError::Storage)?;
+        if !actor.is_superuser && record.user_id != actor.id {
+            return Err(DownloadError::Conflict(
+                "download_task_exists",
+                "该下载任务已被其他用户提交".to_owned(),
+            ));
+        }
+        let _ = self.events.publish(Event::download_added(
+            record.downloader_id,
+            record.info_hash.clone(),
+            record.user_id,
+            record.title.clone(),
+            outcome.duplicate,
+        ));
+        Ok(DownloadSubmission {
+            task: record,
+            duplicate: outcome.duplicate,
+        })
+    }
+
+    async fn resolve_downloader(
+        &self,
+        downloader_id: Option<i64>,
+    ) -> Result<DownloaderRecord, DownloadError> {
+        let record = if let Some(id) = downloader_id {
+            self.downloaders
+                .get_by_id(id)
+                .await
+                .map_err(DownloadError::Storage)?
+        } else {
+            self.downloaders
+                .get_default_active()
+                .await
+                .map_err(DownloadError::Storage)?
+        };
+        let Some(record) = record else {
+            return Err(if downloader_id.is_some() {
+                DownloadError::NotFound("下载器不存在".to_owned())
+            } else {
+                DownloadError::Conflict("no_default_downloader", "未配置默认下载器".to_owned())
+            });
+        };
+        if !record.is_active {
+            return Err(DownloadError::Conflict(
+                "downloader_unavailable",
+                "下载器未启用".to_owned(),
+            ));
+        }
+        Ok(record)
+    }
+
+    async fn load_site(
+        &self,
+        actor: &User,
+        site_id: Option<i64>,
+    ) -> Result<Option<SiteRecord>, DownloadError> {
+        let Some(site_id) = site_id else {
+            return Ok(None);
+        };
+        let site = self
+            .sites
+            .get_by_id(site_id)
+            .await
+            .map_err(DownloadError::Storage)?;
+        let Some(site) = site else {
+            return Err(DownloadError::NotFound("站点不存在".to_owned()));
+        };
+        if !actor.is_superuser && !site.is_active {
+            return Err(DownloadError::Forbidden("站点未启用".to_owned()));
+        }
+        Ok(Some(site))
+    }
+
+    async fn resolve_cached_source(
+        &self,
+        actor: &User,
+        cache_hash: &str,
+        requested_site_id: Option<i64>,
+    ) -> Result<ResolvedSource, DownloadError> {
+        if cache_hash.len() > 128 || !cache_hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err(DownloadError::NotFound("种子缓存不存在或已过期".to_owned()));
+        }
+        let item = self
+            .torrents
+            .get_by_hash(cache_hash)
+            .ok_or_else(|| DownloadError::NotFound("种子缓存不存在或已过期".to_owned()))?;
+        let enclosure = item
+            .enclosure
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| DownloadError::InvalidInput {
+                field: "torrent_cache",
+                message: "缓存项缺少种子链接".to_owned(),
+            })?
+            .to_owned();
+        let site = if let Some(site_id) = requested_site_id {
+            self.load_site(actor, Some(site_id)).await?
+        } else {
+            let site = self
+                .sites
+                .get_by_domain(&item.domain)
+                .await
+                .map_err(DownloadError::Storage)?;
+            if let Some(site) = site.as_ref() {
+                if !actor.is_superuser && !site.is_active {
+                    return Err(DownloadError::Forbidden("站点未启用".to_owned()));
+                }
+            }
+            site
+        };
+        self.resolve_enclosure_with_cache(actor, &enclosure, site, Some(item))
+            .await
+    }
+
+    async fn resolve_enclosure_source(
+        &self,
+        actor: &User,
+        enclosure: &str,
+        site_id: Option<i64>,
+    ) -> Result<ResolvedSource, DownloadError> {
+        let site = self.load_site(actor, site_id).await?;
+        self.resolve_enclosure_with_cache(actor, enclosure, site, None)
+            .await
+    }
+
+    async fn resolve_enclosure_with_cache(
+        &self,
+        actor: &User,
+        enclosure: &str,
+        site: Option<SiteRecord>,
+        cache: Option<TorrentCacheItem>,
+    ) -> Result<ResolvedSource, DownloadError> {
+        if enclosure.chars().any(char::is_control) || enclosure.len() > 8192 {
+            return Err(DownloadError::InvalidInput {
+                field: "enclosure",
+                message: "enclosure 长度不能超过 8192 且不能包含控制字符".to_owned(),
+            });
+        }
+        let site_id = site.as_ref().map(|record| record.id);
+        let site_name = site.as_ref().map(|record| record.name.clone());
+        let lower = enclosure.to_ascii_lowercase();
+        if lower.starts_with("magnet:") {
+            let info_hash =
+                parse_magnet_infohash(enclosure).ok_or_else(|| DownloadError::InvalidInput {
+                    field: "enclosure",
+                    message: "磁力链缺少合法的 btih/btmh info hash".to_owned(),
+                })?;
+            let title_hint = magnet_display_name(enclosure);
+            return Ok(ResolvedSource {
+                source: TorrentSource::Link(enclosure.to_owned()),
+                info_hash,
+                title_hint,
+                size_bytes: cache.as_ref().and_then(|item| item.size).unwrap_or(0),
+                site_id,
+                site_name,
+                cache,
+            });
+        }
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let url = Url::parse(enclosure).map_err(|_| DownloadError::InvalidInput {
+                field: "enclosure",
+                message: "种子链接不是合法 URL".to_owned(),
+            })?;
+            if url.username() != "" || url.password().is_some() || url.host_str().is_none() {
+                return Err(DownloadError::InvalidInput {
+                    field: "enclosure",
+                    message: "种子链接不能包含用户信息".to_owned(),
+                });
+            }
+            if site.is_none() && !actor.is_superuser {
+                return Err(DownloadError::Forbidden(
+                    "普通用户提交 HTTP 种子链接必须指定站点".to_owned(),
+                ));
+            }
+            let bytes = self.fetch_torrent_bytes(actor, site.as_ref(), &url).await?;
+            let meta = parse_torrent(&bytes).map_err(|_| DownloadError::InvalidInput {
+                field: "enclosure",
+                message: "种子文件不是合法的 Bencode torrent".to_owned(),
+            })?;
+            let filename = format!(
+                "{}.torrent",
+                &meta.info_hash[..12.min(meta.info_hash.len())]
+            );
+            return Ok(ResolvedSource {
+                source: TorrentSource::Torrent { bytes, filename },
+                info_hash: meta.info_hash,
+                title_hint: Some(meta.name),
+                size_bytes: meta.size_bytes,
+                site_id,
+                site_name,
+                cache,
+            });
+        }
+        Err(DownloadError::InvalidInput {
+            field: "enclosure",
+            message: "仅支持 magnet: 或 http(s) 种子链接".to_owned(),
+        })
+    }
+
+    async fn fetch_torrent_bytes(
+        &self,
+        actor: &User,
+        site: Option<&SiteRecord>,
+        url: &Url,
+    ) -> Result<Vec<u8>, DownloadError> {
+        if let Some(site) = site {
+            if !actor.is_superuser && !site.is_active {
+                return Err(DownloadError::Forbidden("站点未启用".to_owned()));
+            }
+            let base = Url::parse(&site.url).map_err(|_| {
+                DownloadError::Upstream("torrent_fetch_failed", "站点地址不合法".to_owned())
+            })?;
+            let resolved = resolve_site_url(&base, url.as_str())
+                .ok_or_else(|| DownloadError::Forbidden("种子链接与站点不同源".to_owned()))?;
+            let timeout = Duration::from_secs(site.timeout.clamp(1, 120).unsigned_abs());
+            let limits = SiteRateLimits::from_site(site);
+            let secrets: Vec<&str> = [
+                site.rss.as_deref(),
+                site.cookie.as_deref(),
+                site.apikey.as_deref(),
+                site.token.as_deref(),
+                Some(url.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let response = self
+                .http
+                .site_get(SiteHttpRequest {
+                    site_id: site.id,
+                    url: &resolved,
+                    cookie: site.cookie.as_deref(),
+                    user_agent: site.ua.as_deref(),
+                    apikey: site.apikey.as_deref(),
+                    token: site.token.as_deref(),
+                    extra_headers: &[],
+                    timeout,
+                    limits,
+                    secrets: &secrets,
+                })
+                .await
+                .map_err(|error| map_torrent_fetch_error(&error))?;
+            Ok(response.body)
+        } else {
+            if !actor.is_superuser {
+                return Err(DownloadError::Forbidden(
+                    "普通用户提交 HTTP 种子链接必须指定站点".to_owned(),
+                ));
+            }
+            self.http
+                .get_bytes(ProviderKind::Site, url, &[], Duration::from_secs(20))
+                .await
+                .map_err(|error| map_torrent_fetch_error(&error))
+        }
+    }
+
+    /// 并发聚合所有活跃下载器（或指定下载器）的实时进度。
+    pub async fn list_live_downloads(
+        &self,
+        actor: &User,
+        query: &LiveDownloadQuery,
+    ) -> Result<DownloadListResult, DownloadError> {
+        let downloaders: Vec<DownloaderRecord> = if let Some(id) = query.downloader_id {
+            let record = self
+                .downloaders
+                .get_by_id(id)
+                .await
+                .map_err(DownloadError::Storage)?;
+            match record {
+                Some(record) if record.is_active => vec![record],
+                _ => return Err(DownloadError::NotFound("下载器不存在或未启用".to_owned())),
+            }
+        } else {
+            self.downloaders
+                .list_active_limited(MAX_LIVE_DOWNLOADERS as u32)
+                .await
+                .map_err(DownloadError::Storage)?
+        };
+        let scope = if actor.is_superuser {
+            None
+        } else {
+            Some(actor.id)
+        };
+        let tasks = self
+            .tasks
+            .list_for_scope(scope, MAX_TASK_MERGE_ROWS)
+            .await
+            .map_err(DownloadError::Storage)?;
+        let mut task_map: HashMap<(i64, String), DownloadTaskRecord> = HashMap::new();
+        for task in tasks {
+            task_map.insert((task.downloader_id, task.info_hash.clone()), task);
+        }
+        let mut futures = FuturesUnordered::new();
+        for record in downloaders {
+            let http = self.http.clone();
+            futures.push(async move {
+                let downloader_id = record.id;
+                let downloader_name = record.name.clone();
+                let timeout =
+                    Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs() + 2);
+                match DownloaderDriver::from_record(http, &record) {
+                    Ok(driver) => {
+                        match tokio::time::timeout(timeout, driver.list_torrents()).await {
+                            Ok(Ok(torrents)) => Ok((downloader_id, downloader_name, torrents)),
+                            Ok(Err(error)) => Err((
+                                downloader_id,
+                                downloader_name,
+                                client_error_code(&error),
+                                client_error_message(&error),
+                            )),
+                            Err(_) => Err((
+                                downloader_id,
+                                downloader_name,
+                                "timeout".to_owned(),
+                                "下载器查询超时".to_owned(),
+                            )),
+                        }
+                    }
+                    Err(_) => Err((
+                        downloader_id,
+                        downloader_name,
+                        "config_error".to_owned(),
+                        "下载器配置无效".to_owned(),
+                    )),
+                }
+            });
+        }
+        let mut warnings = Vec::new();
+        let mut merged: Vec<LiveDownload> = Vec::new();
+        while let Some(result) = futures.next().await {
+            match result {
+                Ok((downloader_id, downloader_name, torrents)) => {
+                    for torrent in torrents {
+                        if merged.len() >= MAX_LIVE_ITEMS {
+                            break;
+                        }
+                        let key = (downloader_id, torrent.info_hash.clone());
+                        let task = task_map.get(&key);
+                        if !actor.is_superuser
+                            && !task.is_some_and(|record| record.user_id == actor.id)
+                        {
+                            continue;
+                        }
+                        if let Some(status) = query.status {
+                            if torrent.status != status {
+                                continue;
+                            }
+                        }
+                        let (
+                            title,
+                            site_id,
+                            site_name,
+                            media_type,
+                            media_source,
+                            media_id,
+                            season,
+                            episodes,
+                            task_id,
+                            user_id,
+                        ) = match task {
+                            Some(record) => (
+                                if record.title.is_empty() {
+                                    torrent.name.clone()
+                                } else {
+                                    record.title.clone()
+                                },
+                                record.site_id,
+                                record.site_name.clone(),
+                                record.media_type,
+                                record.media_source.clone(),
+                                record.media_id.clone(),
+                                record.season,
+                                record.episodes.clone(),
+                                Some(record.id),
+                                Some(record.user_id),
+                            ),
+                            None => (
+                                torrent.name.clone(),
+                                None,
+                                None,
+                                MediaType::Unknown,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                            ),
+                        };
+                        merged.push(LiveDownload {
+                            downloader_id,
+                            downloader_name: downloader_name.clone(),
+                            info_hash: torrent.info_hash.clone(),
+                            title,
+                            status: torrent.status,
+                            progress: torrent.progress,
+                            download_speed: torrent.download_speed,
+                            upload_speed: torrent.upload_speed,
+                            eta: torrent.eta,
+                            size_bytes: torrent.size_bytes,
+                            downloaded_bytes: torrent.downloaded_bytes,
+                            save_path: torrent.save_path.clone(),
+                            category: torrent.category.clone(),
+                            tags: torrent.tags.clone(),
+                            ratio: torrent.ratio,
+                            seeds: torrent.seeds,
+                            peers: torrent.peers,
+                            added_on: torrent.added_on,
+                            completion_on: torrent.completion_on,
+                            error: torrent.error.clone(),
+                            download_limit: torrent.download_limit,
+                            upload_limit: torrent.upload_limit,
+                            task_id,
+                            user_id,
+                            site_id,
+                            site_name,
+                            media_type,
+                            media_source,
+                            media_id,
+                            season,
+                            episodes,
+                        });
+                    }
+                }
+                Err((downloader_id, downloader_name, code, message)) => {
+                    warnings.push(DownloaderWarning {
+                        downloader_id,
+                        downloader_name,
+                        code,
+                        message,
+                    });
+                }
+            }
+        }
+        warnings.sort_by_key(|warning| warning.downloader_id);
+        merged.sort_by(|left, right| {
+            left.downloader_id
+                .cmp(&right.downloader_id)
+                .then_with(|| left.info_hash.cmp(&right.info_hash))
+        });
+        let page = query.page.max(1);
+        let page_size = query.page_size.clamp(1, 200);
+        let total = merged.len() as u64;
+        let start = (page as usize - 1).saturating_mul(page_size as usize);
+        let items = merged
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .collect();
+        Ok(DownloadListResult {
+            items,
+            total,
+            page,
+            page_size,
+            warnings,
+        })
+    }
+
+    async fn load_task_for_actor(
+        &self,
+        actor: &User,
+        downloader_id: i64,
+        info_hash: &str,
+    ) -> Result<DownloadTaskRecord, DownloadError> {
+        let task = self
+            .tasks
+            .get_by_key(downloader_id, info_hash)
+            .await
+            .map_err(DownloadError::Storage)?
+            .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
+        if !actor.is_superuser && task.user_id != actor.id {
+            return Err(DownloadError::Forbidden("无权操作该下载任务".to_owned()));
+        }
+        Ok(task)
+    }
+
+    async fn active_downloader(
+        &self,
+        downloader_id: i64,
+    ) -> Result<DownloaderRecord, DownloadError> {
+        let record = self
+            .downloaders
+            .get_by_id(downloader_id)
+            .await
+            .map_err(DownloadError::Storage)?
+            .ok_or_else(|| DownloadError::NotFound("下载器不存在".to_owned()))?;
+        if !record.is_active {
+            return Err(DownloadError::Conflict(
+                "downloader_unavailable",
+                "下载器未启用".to_owned(),
+            ));
+        }
+        Ok(record)
+    }
+
+    fn driver(&self, record: &DownloaderRecord) -> Result<DownloaderDriver, DownloadError> {
+        DownloaderDriver::from_record(self.http.clone(), record)
+            .map_err(|error| map_client_error(&error, "downloader_unavailable", "下载器"))
+    }
+
+    /// 暂停任务。
+    pub async fn pause_task(
+        &self,
+        actor: &User,
+        downloader_id: i64,
+        raw_hash: &str,
+    ) -> Result<(), DownloadError> {
+        let info_hash = require_hash(raw_hash)?;
+        let task = self
+            .load_task_for_actor(actor, downloader_id, &info_hash)
+            .await?;
+        let record = self.active_downloader(downloader_id).await?;
+        let driver = self.driver(&record)?;
+        driver
+            .pause(&info_hash)
+            .await
+            .map_err(|error| map_control_error(&error, "暂停"))?;
+        self.tasks
+            .update_status(downloader_id, &info_hash, DownloadStatus::Paused)
+            .await
+            .map_err(DownloadError::Storage)?;
+        let _ = self.events.publish(Event::download_updated(
+            downloader_id,
+            info_hash,
+            task.user_id,
+            "paused",
+        ));
+        Ok(())
+    }
+
+    /// 恢复任务。
+    pub async fn resume_task(
+        &self,
+        actor: &User,
+        downloader_id: i64,
+        raw_hash: &str,
+    ) -> Result<(), DownloadError> {
+        let info_hash = require_hash(raw_hash)?;
+        let task = self
+            .load_task_for_actor(actor, downloader_id, &info_hash)
+            .await?;
+        let record = self.active_downloader(downloader_id).await?;
+        let driver = self.driver(&record)?;
+        driver
+            .resume(&info_hash)
+            .await
+            .map_err(|error| map_control_error(&error, "恢复"))?;
+        self.tasks
+            .update_status(downloader_id, &info_hash, DownloadStatus::Queued)
+            .await
+            .map_err(DownloadError::Storage)?;
+        let _ = self.events.publish(Event::download_updated(
+            downloader_id,
+            info_hash,
+            task.user_id,
+            "resumed",
+        ));
+        Ok(())
+    }
+
+    /// 更新任务限速/标签/分类/保存路径。
+    pub async fn update_task(
+        &self,
+        actor: &User,
+        downloader_id: i64,
+        raw_hash: &str,
+        input: UpdateDownloadInput,
+    ) -> Result<DownloadTaskRecord, DownloadError> {
+        let info_hash = require_hash(raw_hash)?;
+        let task = self
+            .load_task_for_actor(actor, downloader_id, &info_hash)
+            .await?;
+        let record = self.active_downloader(downloader_id).await?;
+        let driver = self.driver(&record)?;
+        let update = DownloaderTaskUpdate {
+            download_limit: input.download_limit,
+            upload_limit: input.upload_limit,
+            category: input.category.clone(),
+            tags: input.tags.clone(),
+            save_path: input.save_path.clone(),
+            ratio_limit: input.ratio_limit,
+            seeding_time_limit: input.seeding_time_limit,
+        };
+        driver
+            .update(&info_hash, &update)
+            .await
+            .map_err(|error| map_control_error(&error, "更新"))?;
+        let patch = DownloadTaskPatch {
+            title: None,
+            site_id: None,
+            site_name: None,
+            media_type: None,
+            media_source: None,
+            media_id: None,
+            season: None,
+            episodes: None,
+            save_path: input.save_path.map(Some),
+            category: input.category.map(Some),
+            tags: input.tags,
+            size_bytes: None,
+            status: None,
+        };
+        let updated = self
+            .tasks
+            .update_fields(downloader_id, &info_hash, &patch)
+            .await
+            .map_err(DownloadError::Storage)?
+            .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
+        let _ = self.events.publish(Event::download_updated(
+            downloader_id,
+            info_hash,
+            task.user_id,
+            "updated",
+        ));
+        Ok(updated)
+    }
+
+    /// 删除任务：调用下载器删除（不存在视为幂等），随后标记 `deleted`。
+    pub async fn delete_task(
+        &self,
+        actor: &User,
+        downloader_id: i64,
+        raw_hash: &str,
+        delete_files: bool,
+    ) -> Result<(), DownloadError> {
+        let info_hash = require_hash(raw_hash)?;
+        let task = self
+            .load_task_for_actor(actor, downloader_id, &info_hash)
+            .await?;
+        let record = self
+            .downloaders
+            .get_by_id(downloader_id)
+            .await
+            .map_err(DownloadError::Storage)?;
+        if let Some(record) = record.as_ref().filter(|record| record.is_active) {
+            let driver = self.driver(record)?;
+            match driver.delete(&info_hash, delete_files).await {
+                Ok(()) | Err(ClientError::NotFound(_)) => {}
+                Err(error) => return Err(map_control_error(&error, "删除")),
+            }
+        }
+        self.tasks
+            .update_status(downloader_id, &info_hash, DownloadStatus::Deleted)
+            .await
+            .map_err(DownloadError::Storage)?
+            .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
+        let _ = self.events.publish(Event::download_deleted(
+            downloader_id,
+            info_hash,
+            task.user_id,
+            delete_files,
+        ));
+        Ok(())
+    }
+
+    /// 测试下载器连通性（失败也返回结构化结果，不泄露上游错误详情）。
+    pub async fn test_downloader(
+        &self,
+        downloader_id: i64,
+    ) -> Result<DownloaderTestResult, DownloadError> {
+        let record = self
+            .downloaders
+            .get_by_id(downloader_id)
+            .await
+            .map_err(DownloadError::Storage)?
+            .ok_or_else(|| DownloadError::NotFound("下载器不存在".to_owned()))?;
+        let started = tokio::time::Instant::now();
+        let result = match DownloaderDriver::from_record(self.http.clone(), &record) {
+            Ok(driver) => match driver.test_connection().await {
+                Ok(version) => DownloaderTestResult {
+                    ok: true,
+                    kind: record.kind,
+                    version: Some(version),
+                    elapsed_ms: elapsed_ms(started),
+                    message: "连接成功".to_owned(),
+                },
+                Err(error) => DownloaderTestResult {
+                    ok: false,
+                    kind: record.kind,
+                    version: None,
+                    elapsed_ms: elapsed_ms(started),
+                    message: client_error_message(&error),
+                },
+            },
+            Err(_) => DownloaderTestResult {
+                ok: false,
+                kind: record.kind,
+                version: None,
+                elapsed_ms: elapsed_ms(started),
+                message: "下载器配置无效".to_owned(),
+            },
+        };
+        Ok(result)
+    }
+}
+
+fn elapsed_ms(started: tokio::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn require_hash(raw: &str) -> Result<String, DownloadError> {
+    normalize_info_hash(raw).ok_or_else(|| DownloadError::InvalidInput {
+        field: "hash",
+        message: "info_hash 必须为 40 或 64 位十六进制".to_owned(),
+    })
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn normalize_opt(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.to_ascii_lowercase())
+}
+
+fn magnet_display_name(uri: &str) -> Option<String> {
+    let url = Url::parse(uri).ok()?;
+    url.query_pairs()
+        .find(|(key, _)| key.eq_ignore_ascii_case("dn"))
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn finalize_title(
+    input_title: Option<&str>,
+    meta_title: Option<&str>,
+    cache_title: Option<&str>,
+    info_hash: &str,
+) -> String {
+    for candidate in [input_title, meta_title, cache_title] {
+        if let Some(text) = non_empty(candidate) {
+            let cleaned: String = text
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .take(512)
+                .collect();
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    info_hash.to_owned()
+}
+
+fn map_torrent_fetch_error(error: &ClientError) -> DownloadError {
+    match error {
+        ClientError::ResponseTooLarge { .. } => DownloadError::InvalidInput {
+            field: "enclosure",
+            message: "种子文件超过 4 MiB 上限".to_owned(),
+        },
+        _ => DownloadError::Upstream("torrent_fetch_failed", "种子文件拉取失败".to_owned()),
+    }
+}
+
+fn map_client_error(error: &ClientError, code: &'static str, label: &str) -> DownloadError {
+    let message = match error {
+        ClientError::Timeout(_) => format!("{label}请求超时"),
+        ClientError::CircuitOpen(_) => format!("{label}熔断中"),
+        ClientError::Status { status, .. } => format!("{label}返回 HTTP {status}"),
+        ClientError::NotFound(_) => format!("{label}中不存在该资源"),
+        _ => format!("{label}请求失败"),
+    };
+    DownloadError::Upstream(code, message)
+}
+
+fn map_control_error(error: &ClientError, action: &str) -> DownloadError {
+    match error {
+        ClientError::NotFound(_) => {
+            DownloadError::NotFound(format!("下载器中不存在该种子，无法{action}"))
+        }
+        _ => map_client_error(error, "downloader_error", "下载器"),
+    }
+}
+
+fn client_error_code(error: &ClientError) -> String {
+    match error {
+        ClientError::Timeout(_) => "timeout",
+        ClientError::CircuitOpen(_) => "circuit_open",
+        ClientError::Status { .. } => "downloader_error",
+        ClientError::NotFound(_) => "not_found",
+        ClientError::Busy(_) => "busy",
+        _ => "downloader_error",
+    }
+    .to_owned()
+}
+
+fn client_error_message(error: &ClientError) -> String {
+    match error {
+        ClientError::Timeout(_) => "下载器请求超时".to_owned(),
+        ClientError::CircuitOpen(_) => "下载器熔断中".to_owned(),
+        ClientError::Status { status, .. } => format!("下载器返回 HTTP {status}"),
+        ClientError::NotFound(_) => "下载器中不存在该资源".to_owned(),
+        ClientError::Busy(_) => "下载器繁忙".to_owned(),
+        _ => "下载器请求失败".to_owned(),
+    }
+}

@@ -38,6 +38,11 @@ struct SiteUpdate {
     plaintext: String,
 }
 
+struct DownloaderUpdate {
+    id: i64,
+    plaintext: String,
+}
+
 pub(crate) async fn run(
     pool: &SqlitePool,
     vault: &CredentialVault,
@@ -145,6 +150,23 @@ pub(crate) async fn run(
         }
     }
 
+    let mut downloader_updates: Vec<DownloaderUpdate> = Vec::new();
+    let downloader_rows = sqlx::query("SELECT id, password FROM downloaders ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+    for row in downloader_rows {
+        let id: i64 = row.try_get("id")?;
+        let raw: Option<String> = row.try_get("password")?;
+        let Some(raw) = raw else {
+            continue;
+        };
+        if raw.starts_with(CIPHERTEXT_PREFIX) {
+            vault.decrypt_field("downloaders", "password", id, &raw)?;
+        } else {
+            downloader_updates.push(DownloaderUpdate { id, plaintext: raw });
+        }
+    }
+
     // 阶段二：单事务原子回填。
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for (key, raw) in &setting_updates {
@@ -179,6 +201,15 @@ pub(crate) async fn run(
             }
         };
         sqlx::query(sql)
+            .bind(encrypted)
+            .bind(update.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for update in &downloader_updates {
+        let encrypted =
+            vault.encrypt_field("downloaders", "password", update.id, &update.plaintext)?;
+        sqlx::query("UPDATE downloaders SET password = ? WHERE id = ?")
             .bind(encrypted)
             .bind(update.id)
             .execute(&mut *tx)
@@ -332,6 +363,19 @@ async fn validate_all_credentials(
             require_ciphertext(&raw, &format!("sites.{column}[{id}]"))?;
             vault.decrypt_field("sites", column, id, &raw)?;
         }
+    }
+
+    let downloader_rows = sqlx::query("SELECT id, password FROM downloaders ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+    for row in downloader_rows {
+        let id: i64 = row.try_get("id")?;
+        let raw: Option<String> = row.try_get("password")?;
+        let Some(raw) = raw else {
+            continue;
+        };
+        require_ciphertext(&raw, &format!("downloaders.password[{id}]"))?;
+        vault.decrypt_field("downloaders", "password", id, &raw)?;
     }
     Ok(())
 }

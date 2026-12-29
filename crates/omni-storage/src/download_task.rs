@@ -1,0 +1,591 @@
+//! 下载任务仓储：任务去重键为 `(downloader_id, info_hash)`。
+//!
+//! 首次写入者拥有任务（`user_id` 与 `created_at` 在后续 upsert 中保持不变）；
+//! 下载器或用户删除时任务级联删除，站点删除时仅 `site_id` 置空。
+
+use std::fmt;
+use std::str::FromStr;
+
+use omni_core::MediaType;
+use serde::{Deserialize, Serialize};
+use sqlx::Row as _;
+use sqlx::sqlite::{SqlitePool, SqliteRow};
+
+use crate::clock::unix_now;
+use crate::downloader::encode_tags;
+use crate::error::StorageError;
+
+const TASK_COLUMNS: &str = "id, downloader_id, user_id, info_hash, title, site_id, site_name, \
+    media_type, media_source, media_id, season, episodes, save_path, category, tags, \
+    size_bytes, status, created_at, updated_at";
+
+/// 下载任务状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadStatus {
+    /// 已入队，等待下载器接收。
+    Queued,
+    /// 下载中。
+    Downloading,
+    /// 已暂停。
+    Paused,
+    /// 下载完成并做种中。
+    Seeding,
+    /// 已完成。
+    Completed,
+    /// 失败。
+    Failed,
+    /// 已删除（保留记录）。
+    Deleted,
+}
+
+impl DownloadStatus {
+    /// 全部取值。
+    pub const ALL: [Self; 7] = [
+        Self::Queued,
+        Self::Downloading,
+        Self::Paused,
+        Self::Seeding,
+        Self::Completed,
+        Self::Failed,
+        Self::Deleted,
+    ];
+
+    /// 返回数据库与线上契约使用的稳定英文值。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Downloading => "downloading",
+            Self::Paused => "paused",
+            Self::Seeding => "seeding",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+impl fmt::Display for DownloadStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DownloadStatus {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| format!("unknown download status: {value}"))
+    }
+}
+
+/// 下载任务记录。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DownloadTaskRecord {
+    /// 数据库自增主键。
+    pub id: i64,
+    /// 所属下载器主键。
+    pub downloader_id: i64,
+    /// 首次创建任务的用户主键（后续 upsert 不改变）。
+    pub user_id: i64,
+    /// 规范小写 40/64 位十六进制 info hash。
+    pub info_hash: String,
+    /// 种子标题。
+    pub title: String,
+    /// 来源站点主键；站点删除后置空。
+    pub site_id: Option<i64>,
+    /// 来源站点名称快照。
+    pub site_name: Option<String>,
+    /// 媒体类型。
+    pub media_type: MediaType,
+    /// 媒体来源（`tmdb` / `douban`）。
+    pub media_source: Option<String>,
+    /// 来源媒体主键。
+    pub media_id: Option<String>,
+    /// 季号。
+    pub season: Option<i64>,
+    /// 集数描述。
+    pub episodes: Option<String>,
+    /// 保存路径。
+    pub save_path: Option<String>,
+    /// 分类。
+    pub category: Option<String>,
+    /// 标签集合。
+    pub tags: Vec<String>,
+    /// 种子总字节数。
+    pub size_bytes: i64,
+    /// 当前状态。
+    pub status: DownloadStatus,
+    /// 创建时间（Unix 秒）。
+    pub created_at: i64,
+    /// 最近修改时间（Unix 秒）。
+    pub updated_at: i64,
+}
+
+/// 创建或更新下载任务所需的字段集合。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewDownloadTask {
+    /// 所属下载器主键。
+    pub downloader_id: i64,
+    /// 首次创建任务的用户主键。
+    pub user_id: i64,
+    /// 规范小写 40/64 位十六进制 info hash。
+    pub info_hash: String,
+    /// 种子标题。
+    pub title: String,
+    /// 来源站点主键。
+    pub site_id: Option<i64>,
+    /// 来源站点名称快照。
+    pub site_name: Option<String>,
+    /// 媒体类型。
+    pub media_type: MediaType,
+    /// 媒体来源（`tmdb` / `douban`）。
+    pub media_source: Option<String>,
+    /// 来源媒体主键。
+    pub media_id: Option<String>,
+    /// 季号。
+    pub season: Option<i64>,
+    /// 集数描述。
+    pub episodes: Option<String>,
+    /// 保存路径。
+    pub save_path: Option<String>,
+    /// 分类。
+    pub category: Option<String>,
+    /// 标签集合。
+    pub tags: Vec<String>,
+    /// 种子总字节数。
+    pub size_bytes: i64,
+    /// 当前状态。
+    pub status: DownloadStatus,
+}
+
+/// 下载任务部分更新补丁。
+///
+/// 可空字段遵循 `None` = 保留、`Some(None)` = 清空、`Some(Some(v))` = 设置；
+/// 其余字段 `None` = 保留、`Some(v)` = 设置。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DownloadTaskPatch {
+    /// 新标题。
+    pub title: Option<String>,
+    /// 新来源站点主键或显式清空。
+    pub site_id: Option<Option<i64>>,
+    /// 新来源站点名称或显式清空。
+    pub site_name: Option<Option<String>>,
+    /// 新媒体类型。
+    pub media_type: Option<MediaType>,
+    /// 新媒体来源或显式清空。
+    pub media_source: Option<Option<String>>,
+    /// 新媒体主键或显式清空。
+    pub media_id: Option<Option<String>>,
+    /// 新季号或显式清空。
+    pub season: Option<Option<i64>>,
+    /// 新集数描述或显式清空。
+    pub episodes: Option<Option<String>>,
+    /// 新保存路径或显式清空。
+    pub save_path: Option<Option<String>>,
+    /// 新分类或显式清空。
+    pub category: Option<Option<String>>,
+    /// 新标签集合。
+    pub tags: Option<Vec<String>>,
+    /// 新种子总字节数。
+    pub size_bytes: Option<i64>,
+    /// 新状态。
+    pub status: Option<DownloadStatus>,
+}
+
+/// 下载任务仓储，对应 `download_tasks` 表。
+#[derive(Debug, Clone)]
+pub struct DownloadTaskRepo {
+    pool: SqlitePool,
+}
+
+impl DownloadTaskRepo {
+    /// 使用现有连接池构造仓储。
+    #[must_use]
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    /// 按 `(downloader_id, info_hash)` 幂等写入任务并返回落库后的记录。
+    ///
+    /// 冲突时更新内容字段与 `updated_at`，但绝不改写首次写入者的 `user_id` 与
+    /// `created_at`。
+    pub async fn upsert(&self, task: &NewDownloadTask) -> Result<DownloadTaskRecord, StorageError> {
+        validate_info_hash(&task.info_hash)?;
+        validate_media_source(task.media_source.as_deref())?;
+        let tags = encode_tags(&task.tags)?;
+        let now = unix_now();
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO download_tasks (downloader_id, user_id, info_hash, title, site_id, \
+             site_name, media_type, media_source, media_id, season, episodes, save_path, \
+             category, tags, size_bytes, status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(downloader_id, info_hash) DO UPDATE SET \
+                title = excluded.title, \
+                site_id = excluded.site_id, \
+                site_name = excluded.site_name, \
+                media_type = excluded.media_type, \
+                media_source = excluded.media_source, \
+                media_id = excluded.media_id, \
+                season = excluded.season, \
+                episodes = excluded.episodes, \
+                save_path = excluded.save_path, \
+                category = excluded.category, \
+                tags = excluded.tags, \
+                size_bytes = excluded.size_bytes, \
+                status = excluded.status, \
+                updated_at = excluded.updated_at",
+        )
+        .bind(task.downloader_id)
+        .bind(task.user_id)
+        .bind(&task.info_hash)
+        .bind(&task.title)
+        .bind(task.site_id)
+        .bind(task.site_name.as_deref())
+        .bind(task.media_type.as_str())
+        .bind(task.media_source.as_deref())
+        .bind(task.media_id.as_deref())
+        .bind(task.season)
+        .bind(task.episodes.as_deref())
+        .bind(task.save_path.as_deref())
+        .bind(task.category.as_deref())
+        .bind(&tags)
+        .bind(task.size_bytes)
+        .bind(task.status.as_str())
+        .bind(now)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM download_tasks WHERE downloader_id = ? AND info_hash = ?"
+        );
+        let row = sqlx::query(&sql)
+            .bind(task.downloader_id)
+            .bind(&task.info_hash)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let record = task_from_row(&row)?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    /// 按 `(downloader_id, info_hash)` 查询任务。
+    pub async fn get_by_key(
+        &self,
+        downloader_id: i64,
+        info_hash: &str,
+    ) -> Result<Option<DownloadTaskRecord>, StorageError> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM download_tasks WHERE downloader_id = ? AND info_hash = ?"
+        );
+        let row = sqlx::query(&sql)
+            .bind(downloader_id)
+            .bind(info_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row.as_ref() {
+            Some(row) => task_from_row(row).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// 1-based 分页返回任务与总数；`user_id` 为 `None` 时返回全部用户的任务。
+    pub async fn list_page(
+        &self,
+        user_id: Option<i64>,
+        page: u32,
+        page_size: u32,
+    ) -> Result<(Vec<DownloadTaskRecord>, u64), StorageError> {
+        let page = u64::from(page.max(1));
+        let page_size = u64::from(page_size.max(1));
+        let offset = (page - 1).saturating_mul(page_size);
+        let limit = i64::try_from(page_size)
+            .map_err(|_| StorageError::InvalidData("page_size out of range".to_owned()))?;
+        let offset = i64::try_from(offset)
+            .map_err(|_| StorageError::InvalidData("pagination offset out of range".to_owned()))?;
+        let (total, rows) = match user_id {
+            Some(user_id) => {
+                let total: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM download_tasks WHERE user_id = ?")
+                        .bind(user_id)
+                        .fetch_one(&self.pool)
+                        .await?;
+                let sql = format!(
+                    "SELECT {TASK_COLUMNS} FROM download_tasks WHERE user_id = ? \
+                     ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(user_id)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&self.pool)
+                    .await?;
+                (total, rows)
+            }
+            None => {
+                let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM download_tasks")
+                    .fetch_one(&self.pool)
+                    .await?;
+                let sql = format!(
+                    "SELECT {TASK_COLUMNS} FROM download_tasks \
+                     ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&self.pool)
+                    .await?;
+                (total, rows)
+            }
+        };
+        let tasks = rows
+            .iter()
+            .map(task_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((tasks, u64::try_from(total).unwrap_or(0)))
+    }
+
+    /// 返回指定用户（或全部用户）最近创建的至多 `limit` 条任务。
+    pub async fn list_for_scope(
+        &self,
+        user_id: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<DownloadTaskRecord>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::from(limit);
+        let rows = match user_id {
+            Some(user_id) => {
+                let sql = format!(
+                    "SELECT {TASK_COLUMNS} FROM download_tasks WHERE user_id = ? \
+                     ORDER BY created_at DESC, id DESC LIMIT ?"
+                );
+                sqlx::query(&sql)
+                    .bind(user_id)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            None => {
+                let sql = format!(
+                    "SELECT {TASK_COLUMNS} FROM download_tasks \
+                     ORDER BY created_at DESC, id DESC LIMIT ?"
+                );
+                sqlx::query(&sql).bind(limit).fetch_all(&self.pool).await?
+            }
+        };
+        rows.iter().map(task_from_row).collect()
+    }
+
+    /// 更新任务状态并刷新 `updated_at`；任务不存在返回 `Ok(None)`。
+    pub async fn update_status(
+        &self,
+        downloader_id: i64,
+        info_hash: &str,
+        status: DownloadStatus,
+    ) -> Result<Option<DownloadTaskRecord>, StorageError> {
+        let now = unix_now();
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE download_tasks SET status = ?, updated_at = ? \
+             WHERE downloader_id = ? AND info_hash = ?",
+        )
+        .bind(status.as_str())
+        .bind(now)
+        .bind(downloader_id)
+        .bind(info_hash)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM download_tasks WHERE downloader_id = ? AND info_hash = ?"
+        );
+        let row = sqlx::query(&sql)
+            .bind(downloader_id)
+            .bind(info_hash)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => task_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
+    /// 原子地部分更新任务字段并刷新 `updated_at`；任务不存在返回 `Ok(None)`。
+    pub async fn update_fields(
+        &self,
+        downloader_id: i64,
+        info_hash: &str,
+        patch: &DownloadTaskPatch,
+    ) -> Result<Option<DownloadTaskRecord>, StorageError> {
+        if let Some(media_source) = patch
+            .media_source
+            .as_ref()
+            .and_then(|value| value.as_deref())
+        {
+            validate_media_source(Some(media_source))?;
+        }
+        let tags = match &patch.tags {
+            Some(tags) => Some(encode_tags(tags)?),
+            None => None,
+        };
+        let now = unix_now();
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE download_tasks SET \
+                title = COALESCE(?, title), \
+                site_id = CASE WHEN ? = 1 THEN ? ELSE site_id END, \
+                site_name = CASE WHEN ? = 1 THEN ? ELSE site_name END, \
+                media_type = COALESCE(?, media_type), \
+                media_source = CASE WHEN ? = 1 THEN ? ELSE media_source END, \
+                media_id = CASE WHEN ? = 1 THEN ? ELSE media_id END, \
+                season = CASE WHEN ? = 1 THEN ? ELSE season END, \
+                episodes = CASE WHEN ? = 1 THEN ? ELSE episodes END, \
+                save_path = CASE WHEN ? = 1 THEN ? ELSE save_path END, \
+                category = CASE WHEN ? = 1 THEN ? ELSE category END, \
+                tags = COALESCE(?, tags), \
+                size_bytes = COALESCE(?, size_bytes), \
+                status = COALESCE(?, status), \
+                updated_at = ? \
+             WHERE downloader_id = ? AND info_hash = ?",
+        )
+        .bind(patch.title.as_deref())
+        .bind(patch.site_id.is_some())
+        .bind(patch.site_id.flatten())
+        .bind(patch.site_name.is_some())
+        .bind(patch.site_name.as_ref().and_then(|value| value.as_deref()))
+        .bind(patch.media_type.map(MediaType::as_str))
+        .bind(patch.media_source.is_some())
+        .bind(
+            patch
+                .media_source
+                .as_ref()
+                .and_then(|value| value.as_deref()),
+        )
+        .bind(patch.media_id.is_some())
+        .bind(patch.media_id.as_ref().and_then(|value| value.as_deref()))
+        .bind(patch.season.is_some())
+        .bind(patch.season.flatten())
+        .bind(patch.episodes.is_some())
+        .bind(patch.episodes.as_ref().and_then(|value| value.as_deref()))
+        .bind(patch.save_path.is_some())
+        .bind(patch.save_path.as_ref().and_then(|value| value.as_deref()))
+        .bind(patch.category.is_some())
+        .bind(patch.category.as_ref().and_then(|value| value.as_deref()))
+        .bind(tags.as_deref())
+        .bind(patch.size_bytes)
+        .bind(patch.status.map(DownloadStatus::as_str))
+        .bind(now)
+        .bind(downloader_id)
+        .bind(info_hash)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM download_tasks WHERE downloader_id = ? AND info_hash = ?"
+        );
+        let row = sqlx::query(&sql)
+            .bind(downloader_id)
+            .bind(info_hash)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => task_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
+    /// 按 `(downloader_id, info_hash)` 删除任务，返回是否确实删除了记录。
+    pub async fn delete_by_key(
+        &self,
+        downloader_id: i64,
+        info_hash: &str,
+    ) -> Result<bool, StorageError> {
+        let result =
+            sqlx::query("DELETE FROM download_tasks WHERE downloader_id = ? AND info_hash = ?")
+                .bind(downloader_id)
+                .bind(info_hash)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
+fn validate_info_hash(info_hash: &str) -> Result<(), StorageError> {
+    let valid_length = info_hash.len() == 40 || info_hash.len() == 64;
+    let valid_chars = info_hash
+        .bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if valid_length && valid_chars {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidData(
+            "info_hash must be 40 or 64 lowercase hexadecimal characters".to_owned(),
+        ))
+    }
+}
+
+fn validate_media_source(media_source: Option<&str>) -> Result<(), StorageError> {
+    match media_source {
+        None | Some("tmdb" | "douban") => Ok(()),
+        Some(_) => Err(StorageError::InvalidData(
+            "media_source must be tmdb or douban".to_owned(),
+        )),
+    }
+}
+
+fn task_from_row(row: &SqliteRow) -> Result<DownloadTaskRecord, StorageError> {
+    let media_type_raw: String = row.try_get("media_type")?;
+    let media_type = media_type_raw.parse::<MediaType>().map_err(|error| {
+        StorageError::InvalidData(format!("invalid download_tasks.media_type: {error}"))
+    })?;
+    let status_raw: String = row.try_get("status")?;
+    let status = status_raw.parse::<DownloadStatus>().map_err(|error| {
+        StorageError::InvalidData(format!("invalid download_tasks.status: {error}"))
+    })?;
+    let tags_raw: Option<String> = row.try_get("tags")?;
+    let tags = match tags_raw {
+        Some(text) => serde_json::from_str::<Vec<String>>(&text).map_err(|error| {
+            StorageError::InvalidData(format!("invalid download_tasks.tags JSON: {error}"))
+        })?,
+        None => Vec::new(),
+    };
+    Ok(DownloadTaskRecord {
+        id: row.try_get("id")?,
+        downloader_id: row.try_get("downloader_id")?,
+        user_id: row.try_get("user_id")?,
+        info_hash: row.try_get("info_hash")?,
+        title: row.try_get("title")?,
+        site_id: row.try_get("site_id")?,
+        site_name: row.try_get("site_name")?,
+        media_type,
+        media_source: row.try_get("media_source")?,
+        media_id: row.try_get("media_id")?,
+        season: row.try_get("season")?,
+        episodes: row.try_get("episodes")?,
+        save_path: row.try_get("save_path")?,
+        category: row.try_get("category")?,
+        tags,
+        size_bytes: row.try_get("size_bytes")?,
+        status,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}

@@ -8,6 +8,8 @@ mod cache;
 mod clock;
 mod credential_migration;
 mod database;
+mod download_task;
+mod downloader;
 mod error;
 mod metadata_cache;
 mod password;
@@ -21,6 +23,13 @@ pub mod vault;
 
 pub use cache::BoundedCache;
 pub use database::Database;
+pub use download_task::{
+    DownloadStatus, DownloadTaskPatch, DownloadTaskRecord, DownloadTaskRepo, NewDownloadTask,
+};
+pub use downloader::{
+    DownloaderKind, DownloaderPatch, DownloaderRecord, DownloaderRepo, NewDownloader,
+    validate_downloader_base_url,
+};
 pub use error::StorageError;
 pub use metadata_cache::{
     CacheEntry, DEFAULT_METADATA_CACHE_MAX_ENTRIES, DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES,

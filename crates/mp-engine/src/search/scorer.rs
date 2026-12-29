@@ -106,17 +106,6 @@ static RE_HDR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])hdr(?:10|[\s._-]?vivid)?(?:$|[^a-z0-9])").expect("static regex")
 });
 
-static RE_PROMO_2X_FREE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])2x[\s._-]?free(?:$|[^a-z0-9])|2x\s*免费").expect("static regex")
-});
-static RE_PROMO_FREE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])free(?:$|[^a-z0-9])|免费").expect("static regex")
-});
-static RE_PROMO_50: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"50\s*%").expect("static regex"));
-static RE_PROMO_30: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"30\s*%").expect("static regex"));
-
 /// 对一条搜索结果做确定性评分。
 ///
 /// 读取 `meta_info` 的结构化字段（分辨率、片源、HDR、语言、Web 来源），
@@ -135,7 +124,7 @@ pub fn score_context(context: &SearchContext) -> ScoreBreakdown {
     let (source, source_label) = source_score(meta, &raw);
     let (hdr, hdr_label) = hdr_score(meta, &raw);
     let (language, language_label) = language_score(meta, &raw);
-    let (promotion, promotion_label) = promotion_score(context, &raw);
+    let (promotion, promotion_label) = promotion_score(context);
     let health = health_score(torrent.seeders);
     let priority = site_priority(torrent.pri_order, torrent.site_order);
     let hit_and_run = if torrent.hit_and_run {
@@ -314,29 +303,27 @@ fn source_score(meta: Option<&mp_meta::MetaInfo>, raw: &str) -> (i64, &'static s
 }
 
 fn hdr_score(meta: Option<&mp_meta::MetaInfo>, raw: &str) -> (i64, &'static str) {
+    let effect = meta
+        .map(|m| m.resource_effect.to_lowercase())
+        .unwrap_or_default();
     let declared = meta
         .map(|m| format!("{} {}", m.resource_effect, m.restype).to_lowercase())
         .unwrap_or_default();
-    if declared.contains("dolby vision")
-        || declared.contains("dolbyvision")
-        || declared.contains("dovi")
-        || declared.contains("dv")
+    // Dolby Vision 只认结构化 resource_effect，或完整词边界匹配（RE_HDR_DV）；
+    // 绝不对 restype/title 做裸 `contains("dv")`（否则 DVDRip / HDDVD 误判）。
+    if effect.contains("dolby vision")
+        || effect.contains("dolbyvision")
+        || effect.contains("dovi")
+        || RE_HDR_DV.is_match(&effect)
+        || RE_HDR_DV.is_match(raw)
     {
         return (HDR_DOLBY_VISION, "dolby_vision");
     }
-    if declared.contains("hdr10+") || declared.contains("hdr10plus") {
+    if declared.contains("hdr10+") || declared.contains("hdr10plus") || RE_HDR10_PLUS.is_match(raw)
+    {
         return (HDR10_PLUS, "hdr10+");
     }
-    if declared.contains("hdr") {
-        return (HDR_BASE, "hdr");
-    }
-    if RE_HDR_DV.is_match(raw) {
-        return (HDR_DOLBY_VISION, "dolby_vision");
-    }
-    if RE_HDR10_PLUS.is_match(raw) {
-        return (HDR10_PLUS, "hdr10+");
-    }
-    if RE_HDR.is_match(raw) {
+    if declared.contains("hdr") || RE_HDR.is_match(raw) {
         return (HDR_BASE, "hdr");
     }
     (0, "none")
@@ -379,7 +366,7 @@ fn language_score(_meta: Option<&mp_meta::MetaInfo>, raw: &str) -> (i64, &'stati
     }
 }
 
-fn promotion_score(context: &SearchContext, raw: &str) -> (i64, &'static str) {
+fn promotion_score(context: &SearchContext) -> (i64, &'static str) {
     let torrent = context.torrent_info.as_ref();
     let volume_factor = torrent
         .and_then(|t| t.volume_factor.as_deref())
@@ -390,31 +377,22 @@ fn promotion_score(context: &SearchContext, raw: &str) -> (i64, &'static str) {
     let is_zero_download = download.is_some_and(|value| value.abs() < f64::EPSILON);
     let is_two_x_upload = upload.is_some_and(|value| value >= 2.0 - f64::EPSILON);
 
+    // 促销只读取结构化字段（volume_factor / uploadvolumefactor /
+    // downloadvolumefactor），绝不扫描标题/描述里的裸 `free` / `50%`。
     if volume_factor.contains("2xfree")
         || volume_factor.contains("2x free")
         || volume_factor.contains("2x免费")
         || (is_zero_download && is_two_x_upload)
-        || RE_PROMO_2X_FREE.is_match(raw)
     {
         return (PROMOTION_2X_FREE, "2xfree");
     }
-    if volume_factor.contains("free")
-        || volume_factor.contains("免费")
-        || is_zero_download
-        || RE_PROMO_FREE.is_match(raw)
-    {
+    if volume_factor.contains("free") || volume_factor.contains("免费") || is_zero_download {
         return (PROMOTION_FREE, "free");
     }
-    if volume_factor.contains("50%")
-        || download.is_some_and(|value| (value - 0.5).abs() < 1e-6)
-        || RE_PROMO_50.is_match(raw)
-    {
+    if volume_factor.contains("50%") || download.is_some_and(|value| (value - 0.5).abs() < 1e-6) {
         return (PROMOTION_50, "50%");
     }
-    if volume_factor.contains("30%")
-        || download.is_some_and(|value| (value - 0.3).abs() < 1e-6)
-        || RE_PROMO_30.is_match(raw)
-    {
+    if volume_factor.contains("30%") || download.is_some_and(|value| (value - 0.3).abs() < 1e-6) {
         return (PROMOTION_30, "30%");
     }
     (0, "normal")
@@ -446,13 +424,18 @@ mod tests {
         }
     }
 
+    fn with_promotion(mut context: SearchContext, volume_factor: &str) -> SearchContext {
+        if let Some(torrent) = context.torrent_info.as_mut() {
+            torrent.volume_factor = Some(volume_factor.to_owned());
+        }
+        context
+    }
+
     #[test]
     fn score_is_deterministic() {
-        let context = context(
-            "Show 2024 2160p DV HDR10+ Remux 中字 国语 2xFree",
-            "",
-            42,
-            0,
+        let context = with_promotion(
+            context("Show 2024 2160p DV HDR10+ Remux 中字 国语", "", 42, 0),
+            "2xFree",
         );
         let first = score_context(&context);
         let second = score_context(&context);
@@ -473,11 +456,9 @@ mod tests {
 
     #[test]
     fn ranking_prefers_quality_promotion_and_health() {
-        let best = context(
-            "Show 2024 2160p DV HDR10+ Remux 中字 国语 2xFree",
-            "",
-            100,
-            0,
+        let best = with_promotion(
+            context("Show 2024 2160p DV HDR10+ Remux 中字 国语", "", 100, 0),
+            "2xFree",
         );
         let mid = context("Show 2024 1080p WEB-DL H264 中字", "", 10, 1);
         let worst = context("Show 2024 720p HDTV H264", "", 0, 3);
@@ -490,7 +471,11 @@ mod tests {
 
     #[test]
     fn component_values_are_explicit() {
-        let score = score_context(&context("Show 2024 2160p Remux DV 中字 2xFree", "", 31, 0));
+        let context = with_promotion(
+            context("Show 2024 2160p Remux DV 中字", "", 31, 0),
+            "2xFree",
+        );
+        let score = score_context(&context);
         assert_eq!(score.resolution, RESOLUTION_2160);
         assert_eq!(score.source, SOURCE_REMUX);
         assert_eq!(score.hdr, HDR_DOLBY_VISION);
@@ -509,11 +494,71 @@ mod tests {
             meta.resource_type.clear();
             meta.restype.clear();
         }
+        // 促销不再扫描描述里的 `50%`，必须来自结构化 volume_factor。
+        assert_eq!(score_context(&context).promotion, 0);
+        context = with_promotion(context, "50%");
         let score = score_context(&context);
         assert_eq!(score.resolution, RESOLUTION_1080);
         assert_eq!(score.source, SOURCE_WEB_DL);
         assert_eq!(score.language, LANGUAGE_MANDARIN);
         assert_eq!(score.promotion, PROMOTION_50);
+    }
+
+    #[test]
+    fn promotion_ignores_title_and_description_and_uses_structured_fields() {
+        let free_guy = context("Free Guy 2021 1080p WEB-DL", "Free 50% 免费", 20, 0);
+        let score = score_context(&free_guy);
+        assert_eq!(
+            score.promotion, 0,
+            "title/description must not trigger free"
+        );
+        assert!(
+            score
+                .reasons
+                .iter()
+                .any(|reason| reason == "promotion:normal=+0")
+        );
+
+        let mut structured = free_guy.clone();
+        if let Some(torrent) = structured.torrent_info.as_mut() {
+            torrent.downloadvolumefactor = Some(0.0);
+        }
+        assert_eq!(score_context(&structured).promotion, PROMOTION_FREE);
+
+        let mut two_x = structured.clone();
+        if let Some(torrent) = two_x.torrent_info.as_mut() {
+            torrent.uploadvolumefactor = Some(2.0);
+        }
+        assert_eq!(score_context(&two_x).promotion, PROMOTION_2X_FREE);
+    }
+
+    #[test]
+    fn promotion_levels_are_ordered() {
+        let base = context("Show 2024 1080p WEB-DL", "", 20, 0);
+        let scores: Vec<i64> = ["2xFree", "Free", "50%", "30%", ""]
+            .into_iter()
+            .map(|factor| score_context(&with_promotion(base.clone(), factor)).promotion)
+            .collect();
+        assert_eq!(
+            scores,
+            vec![
+                PROMOTION_2X_FREE,
+                PROMOTION_FREE,
+                PROMOTION_50,
+                PROMOTION_30,
+                0
+            ]
+        );
+    }
+
+    #[test]
+    fn dvdrip_and_hddvd_are_not_dolby_vision() {
+        let dvdrip = context("Show 2024 DVDRip 1080p", "", 20, 0);
+        let hddvd = context("Show 2024 HDDVD 1080p", "", 20, 0);
+        assert_eq!(score_context(&dvdrip).hdr, 0);
+        assert_eq!(score_context(&hddvd).hdr, 0);
+        let dolby = context("Show 2024 2160p Dolby Vision 中字", "", 20, 0);
+        assert_eq!(score_context(&dolby).hdr, HDR_DOLBY_VISION);
     }
 
     #[test]

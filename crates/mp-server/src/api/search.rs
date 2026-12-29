@@ -4,6 +4,11 @@
 //! 响应体通过 `futures_util::stream::unfold` 直接驱动 [`SearchStream`]，客户端
 //! 断开时响应体被丢弃，`SearchStream` 内的 `FuturesUnordered` 随之取消全部在途
 //! 站点请求，信号量许可也随流状态一起释放。
+//!
+//! 流式端点先调用 `prepare_*_stream` 完成参数、目标媒体与站点列表初始化，
+//! 失败直接返回对应 4xx/5xx JSON；只有准备成功后才占用 SSE 并发许可。SSE 帧
+//! 使用默认 `data: {...}` 消息帧，JSON 的 `type` 字段区分
+//! `start` / `site` / `result` / `done` / `error` 事件。
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -22,12 +27,13 @@ use mp_engine::{
     SearchStreamEvent,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::api::media::attach_page_headers;
 use crate::api::validation::{
-    field_error, parse_count, parse_page, parse_query_text, parse_site_ids, path_rejection,
+    field_error, normalize_media_source, paginate, paginated_response, parse_boolish_query,
+    parse_page, parse_query_text, parse_query_token, parse_site_ids, path_rejection,
     query_rejection,
 };
 use crate::auth::{AuthUser, ResourceAuth};
@@ -35,17 +41,18 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 const MAX_KEYWORD_BYTES: usize = 512;
-const MAX_MTYPE_BYTES: usize = 64;
 const MAX_AREA_BYTES: usize = 32;
 const MAX_MEDIA_ID_BYTES: usize = 128;
+const MAX_SOURCE_BYTES: usize = 128;
+const MAX_MUSIC_TYPE_BYTES: usize = 32;
 
 const DEFAULT_SEARCH_PAGE: u32 = 0;
 const DEFAULT_MEDIA_COUNT: u32 = 20;
 const MAX_SEARCH_COUNT: u32 = 200;
-const DEFAULT_LAST_PAGE: u32 = 1;
 const DEFAULT_LAST_COUNT: u32 = 20;
 const SSE_RETRY_AFTER_SECONDS: u64 = 1;
 const SSE_KEEP_ALIVE_SECONDS: u64 = 15;
+const SSE_ABSOLUTE_TIMEOUT_SECONDS: u64 = 120;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TitleSearchParams {
@@ -57,6 +64,14 @@ pub(crate) struct TitleSearchParams {
     page: Option<i64>,
     #[serde(default)]
     sites: Option<String>,
+    #[serde(default)]
+    manual_paging: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    include_candidates: Option<String>,
+    #[serde(default)]
+    music_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +90,14 @@ pub(crate) struct MediaSearchParams {
     page: Option<i64>,
     #[serde(default)]
     count: Option<i64>,
+    #[serde(default)]
+    manual_paging: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    include_candidates: Option<String>,
+    #[serde(default)]
+    music_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +106,76 @@ pub(crate) struct LastSearchParams {
     page: Option<i64>,
     #[serde(default)]
     count: Option<i64>,
+}
+
+/// 透传给引擎的可选搜索标志（server 校验后原样传递）。
+struct SearchFlags {
+    manual_paging: Option<bool>,
+    source: Option<String>,
+    include_candidates: bool,
+    music_type: Option<String>,
+}
+
+fn parse_search_flags(
+    manual_paging: Option<&str>,
+    source: Option<&str>,
+    include_candidates: Option<&str>,
+    music_type: Option<&str>,
+) -> Result<SearchFlags, ApiError> {
+    Ok(SearchFlags {
+        manual_paging: parse_boolish_query(manual_paging, "manual_paging")?,
+        source: parse_query_token(source, "source", MAX_SOURCE_BYTES)?,
+        include_candidates: parse_boolish_query(include_candidates, "include_candidates")?
+            .unwrap_or(false),
+        music_type: parse_query_token(music_type, "music_type", MAX_MUSIC_TYPE_BYTES)?,
+    })
+}
+
+/// 严格校验并规范化 `mtype`：规范值 电影/电视剧/音乐/系列/未知 与别名
+/// movie/tv/film/series/collection/unknown/music；其它值返回 422。
+fn normalize_mtype(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let canonical = match trimmed.to_ascii_lowercase().as_str() {
+        "电影" | "movie" | "film" => "电影",
+        "电视剧" | "tv" | "series" => "电视剧",
+        "音乐" | "music" => "音乐",
+        "系列" | "collection" => "系列",
+        "未知" | "unknown" => "未知",
+        _ => {
+            return Err(field_error(
+                "query",
+                "mtype",
+                "mtype 仅支持 电影/电视剧/音乐/系列/未知 或 movie/tv/film/series/collection/unknown/music",
+            ));
+        }
+    };
+    Ok(Some(canonical.to_owned()))
+}
+
+/// 解析必填的媒体来源并规范化（themoviedb/tmdb → tmdb，douban → douban）。
+fn parse_media_source_field(raw: Option<&str>) -> Result<String, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Err(field_error(
+            "query",
+            "media_source",
+            "media_source 为必填项，仅支持 tmdb、themoviedb 或 douban",
+        ));
+    };
+    normalize_media_source(raw)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            field_error(
+                "query",
+                "media_source",
+                "media_source 仅支持 tmdb、themoviedb 或 douban",
+            )
+        })
 }
 
 fn build_title_query(params: &TitleSearchParams, user_id: i64) -> Result<SearchQuery, ApiError> {
@@ -94,23 +187,40 @@ fn build_title_query(params: &TitleSearchParams, user_id: i64) -> Result<SearchQ
             format!("keyword 长度不能超过 {MAX_KEYWORD_BYTES} 字节"),
         ));
     }
-    let mtype = parse_query_text(params.mtype.as_deref(), "mtype", MAX_MTYPE_BYTES)?;
+    let mtype = normalize_mtype(params.mtype.as_deref())?;
     let page = parse_page(params.page, DEFAULT_SEARCH_PAGE, true)?;
     let site_ids = parse_site_ids(params.sites.as_deref())?;
+    let flags = parse_search_flags(
+        params.manual_paging.as_deref(),
+        params.source.as_deref(),
+        params.include_candidates.as_deref(),
+        params.music_type.as_deref(),
+    )?;
     Ok(SearchQuery {
         keyword: keyword.to_owned(),
         mtype,
         page,
         site_ids,
         user_id: Some(user_id),
+        manual_paging: flags.manual_paging,
+        source: flags.source,
+        include_candidates: flags.include_candidates,
+        music_type: flags.music_type,
     })
 }
 
-fn build_media_query(
-    media_id: &str,
-    params: &MediaSearchParams,
-    user_id: i64,
-) -> Result<MediaSearchQuery, ApiError> {
+/// 媒体搜索在 title/stream 之间共享的校验结果。
+struct MediaBase {
+    media_id: String,
+    media_source: String,
+    mtype: Option<String>,
+    area: Option<String>,
+    season: Option<u32>,
+    site_ids: Option<Vec<i64>>,
+    flags: SearchFlags,
+}
+
+fn build_media_base(media_id: &str, params: &MediaSearchParams) -> Result<MediaBase, ApiError> {
     let media_id = media_id.trim();
     if media_id.is_empty() || media_id.len() > MAX_MEDIA_ID_BYTES {
         return Err(field_error(
@@ -119,20 +229,11 @@ fn build_media_query(
             format!("media_id 不能为空且不能超过 {MAX_MEDIA_ID_BYTES} 字节"),
         ));
     }
-    let media_source = params
-        .media_source
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !matches!(media_source.as_str(), "tmdb" | "douban") {
-        return Err(field_error(
-            "query",
-            "media_source",
-            "media_source 仅支持 tmdb 或 douban",
-        ));
+    if media_id.parse::<u64>().ok().filter(|id| *id > 0).is_none() {
+        return Err(field_error("path", "media_id", "media_id 必须为正整数"));
     }
-    let mtype = parse_query_text(params.mtype.as_deref(), "mtype", MAX_MTYPE_BYTES)?;
+    let media_source = parse_media_source_field(params.media_source.as_deref())?;
+    let mtype = normalize_mtype(params.mtype.as_deref())?;
     let area = match parse_query_text(params.area.as_deref(), "area", MAX_AREA_BYTES)? {
         Some(area) => Some(area),
         None => Some("title".to_owned()),
@@ -144,19 +245,74 @@ fn build_media_query(
                 .map_err(|_| field_error("query", "season", "season 必须为非负整数"))?,
         ),
     };
-    let page = parse_page(params.page, DEFAULT_SEARCH_PAGE, true)?;
-    let count = parse_count(params.count, DEFAULT_MEDIA_COUNT, MAX_SEARCH_COUNT)?;
     let site_ids = parse_site_ids(params.sites.as_deref())?;
-    Ok(MediaSearchQuery {
+    let flags = parse_search_flags(
+        params.manual_paging.as_deref(),
+        params.source.as_deref(),
+        params.include_candidates.as_deref(),
+        params.music_type.as_deref(),
+    )?;
+    Ok(MediaBase {
         media_id: media_id.to_owned(),
         media_source,
         mtype,
         area,
         season,
         site_ids,
-        page,
-        count,
+        flags,
+    })
+}
+
+/// 一次性媒体搜索请求：引擎返回全量（`count=0`/`page=1`），集合分页由 server
+/// 用共享 `paginate` 完成；站点抓取页固定从 0 开始。
+fn build_media_query(
+    media_id: &str,
+    params: &MediaSearchParams,
+    user_id: i64,
+) -> Result<MediaSearchQuery, ApiError> {
+    let base = build_media_base(media_id, params)?;
+    Ok(MediaSearchQuery {
+        media_id: base.media_id,
+        media_source: base.media_source,
+        mtype: base.mtype,
+        area: base.area,
+        season: base.season,
+        site_ids: base.site_ids,
+        page: 1,
+        count: 0,
+        site_page: 0,
         user_id: Some(user_id),
+        manual_paging: base.flags.manual_paging,
+        source: base.flags.source,
+        include_candidates: base.flags.include_candidates,
+        music_type: base.flags.music_type,
+    })
+}
+
+/// SSE 媒体搜索请求：契约里的 `page` 是站点抓取页（0-based，允许 0），集合不
+/// 切片（`page=1`/`count=0`）。
+fn build_media_stream_query(
+    media_id: &str,
+    params: &MediaSearchParams,
+    user_id: i64,
+) -> Result<MediaSearchQuery, ApiError> {
+    let base = build_media_base(media_id, params)?;
+    let site_page = parse_page(params.page, DEFAULT_SEARCH_PAGE, true)?;
+    Ok(MediaSearchQuery {
+        media_id: base.media_id,
+        media_source: base.media_source,
+        mtype: base.mtype,
+        area: base.area,
+        season: base.season,
+        site_ids: base.site_ids,
+        page: 1,
+        count: 0,
+        site_page,
+        user_id: Some(user_id),
+        manual_paging: base.flags.manual_paging,
+        source: base.flags.source,
+        include_candidates: base.flags.include_candidates,
+        music_type: base.flags.music_type,
     })
 }
 
@@ -207,7 +363,7 @@ pub(crate) async fn search_title(
     contexts_response(outcome.results, total, page, page_size)
 }
 
-/// `GET /api/v1/search/media/{media_id}`：一次性精确媒体搜索。
+/// `GET /api/v1/search/media/{media_id}`：一次性精确媒体搜索（集合分页 1-based）。
 pub(crate) async fn search_media(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -217,15 +373,21 @@ pub(crate) async fn search_media(
     let Path(media_id) = path.map_err(|_| path_rejection())?;
     let Query(params) = query.map_err(|_| query_rejection())?;
     let search_query = build_media_query(&media_id, &params, auth.user.id)?;
-    let page = search_query.page;
-    let count = search_query.count;
     let outcome = state
         .search
         .search_media(search_query)
         .await
         .map_err(map_search_error)?;
-    let total = outcome.results.len();
-    contexts_response(outcome.results, total, page, count)
+    let total_results = outcome.total_results;
+    let mut window = paginate(
+        outcome.results,
+        params.page,
+        params.count,
+        DEFAULT_MEDIA_COUNT,
+        MAX_SEARCH_COUNT,
+    )?;
+    window.total = total_results;
+    paginated_response(window)
 }
 
 /// `GET /api/v1/search/last`：分页读取当前用户最近一次搜索结果。
@@ -235,31 +397,33 @@ pub(crate) async fn last_results(
     query: Result<Query<LastSearchParams>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(params) = query.map_err(|_| query_rejection())?;
-    let page = match parse_page(params.page, DEFAULT_LAST_PAGE, true)? {
-        0 => 1,
-        page => page,
-    };
-    let page_size = parse_count(params.count, DEFAULT_LAST_COUNT, MAX_SEARCH_COUNT)?;
-    let context = state.search.result_cache().get(auth.user.id);
-    let results = context.map(|context| context.results).unwrap_or_default();
-    let total = results.len();
-    let offset = (page - 1) as usize * page_size as usize;
-    let page_items: Vec<SearchContext> = results
-        .into_iter()
-        .skip(offset)
-        .take(page_size as usize)
-        .collect();
-    contexts_response(page_items, total, page, page_size)
+    let context = state
+        .search
+        .result_cache()
+        .get(auth.user.id)
+        .unwrap_or_else(SearchLastContext::empty);
+    let window = paginate(
+        context.results,
+        params.page,
+        params.count,
+        DEFAULT_LAST_COUNT,
+        MAX_SEARCH_COUNT,
+    )?;
+    paginated_response(window)
 }
 
-/// `GET /api/v1/search/last/context`：当前用户最近完成的搜索上下文（无记录时 data 为 null）。
+/// `GET /api/v1/search/last/context`：当前用户最近完成的搜索上下文；无历史时
+/// 返回空上下文对象（`params: {}`、`results: []`、`diagnostics: null`）。
 pub(crate) async fn last_context(
     State(state): State<AppState>,
     auth: AuthUser,
-) -> Json<ApiResponse<Option<SearchLastContext>>> {
-    Json(ApiResponse::ok(
-        state.search.result_cache().get(auth.user.id),
-    ))
+) -> Json<ApiResponse<SearchLastContext>> {
+    let context = state
+        .search
+        .result_cache()
+        .get(auth.user.id)
+        .unwrap_or_else(SearchLastContext::empty);
+    Json(ApiResponse::ok(context))
 }
 
 fn acquire_sse_permit(state: &AppState) -> Result<OwnedSemaphorePermit, ApiError> {
@@ -270,57 +434,82 @@ fn acquire_sse_permit(state: &AppState) -> Result<OwnedSemaphorePermit, ApiError
         .map_err(|_| ApiError::rate_limited(SSE_RETRY_AFTER_SECONDS, "SSE 并发已满，请稍后重试"))
 }
 
-fn json_sse_event(name: &'static str, value: Option<Value>) -> Event {
-    match value.and_then(|value| serde_json::to_string(&value).ok()) {
-        Some(data) => Event::default().event(name).data(data),
-        None => Event::default()
-            .event("error")
-            .data(r#"{"success":false,"message":"搜索事件序列化失败"}"#),
+/// 把引擎流事件直接序列化为默认 `data:` 消息帧（JSON 内 `type` 区分事件）。
+fn encode_stream_event(event: SearchStreamEvent) -> Event {
+    match serde_json::to_string(&event) {
+        Ok(data) => Event::default().data(data),
+        Err(_) => Event::default()
+            .data(r#"{"type":"error","code":"serialize_failed","message":"搜索事件序列化失败"}"#),
     }
 }
 
-/// 把引擎流事件映射为 SSE 事件：`start` / `site` / `result` / `done`。
-fn encode_stream_event(event: SearchStreamEvent) -> Event {
-    match &event {
-        SearchStreamEvent::Start { .. } => {
-            json_sse_event("start", serde_json::to_value(&event).ok())
-        }
-        SearchStreamEvent::Site { .. } => json_sse_event("site", serde_json::to_value(&event).ok()),
-        SearchStreamEvent::SiteResults {
-            site,
-            results,
-            diagnostics,
-        } => json_sse_event(
-            "result",
-            Some(json!({
-                "site": site,
-                "results": results,
-                "diagnostics": diagnostics,
-            })),
-        ),
-        SearchStreamEvent::Done {
-            search_id,
-            results,
-            diagnostics,
-        } => json_sse_event(
-            "done",
-            Some(json!({
-                "search_id": search_id,
-                "results": results,
-                "diagnostics": diagnostics,
-            })),
-        ),
-    }
+/// SSE 流状态：引擎流、并发许可与是否已收到终止事件（`done`/`error`）。
+struct SseState {
+    stream: Option<SearchStream>,
+    permit: Option<OwnedSemaphorePermit>,
+    terminal: bool,
 }
 
 /// 构造 SSE 响应：流状态持有引擎流与 SSE 并发许可，任一方被丢弃都会立即释放。
+///
+/// 收到 `done`/`error` 事件后立即结束流；绝对最大时长 120 秒到期时丢弃引擎流
+/// 与许可并补发 `stream_timeout` 错误事件；引擎流在未给出终止事件时意外结束
+/// 时补发一条默认 `error` 事件，绝不静默 EOF。
 fn sse_response(search_stream: SearchStream, permit: OwnedSemaphorePermit) -> Response {
     let body = stream::unfold(
-        (search_stream, permit),
-        |(mut search_stream, permit)| async move {
-            let event = search_stream.next_event().await?;
-            let item = Ok::<Event, Infallible>(encode_stream_event(event));
-            Some((item, (search_stream, permit)))
+        SseState {
+            stream: Some(search_stream),
+            permit: Some(permit),
+            terminal: false,
+        },
+        |mut state| async move {
+            let event = {
+                let stream = state.stream.as_mut()?;
+                match tokio::time::timeout(
+                    Duration::from_secs(SSE_ABSOLUTE_TIMEOUT_SECONDS),
+                    stream.next_event(),
+                )
+                .await
+                {
+                    Ok(event) => event,
+                    Err(_) => {
+                        state.terminal = true;
+                        state.stream = None;
+                        state.permit = None;
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().data(
+                                r#"{"type":"error","code":"stream_timeout","message":"搜索流超过最大时长"}"#,
+                            )),
+                            state,
+                        ));
+                    }
+                }
+            };
+            let item = match event {
+                Some(event) => {
+                    if matches!(
+                        event,
+                        SearchStreamEvent::Done { .. } | SearchStreamEvent::Error { .. }
+                    ) {
+                        state.terminal = true;
+                        state.stream = None;
+                        state.permit = None;
+                    }
+                    Ok::<Event, Infallible>(encode_stream_event(event))
+                }
+                None => {
+                    if state.terminal {
+                        return None;
+                    }
+                    state.terminal = true;
+                    state.stream = None;
+                    state.permit = None;
+                    Ok(Event::default().data(
+                        r#"{"type":"error","code":"stream_failed","message":"搜索流意外结束"}"#,
+                    ))
+                }
+            };
+            Some((item, state))
         },
     );
     let mut response = Sse::new(body)
@@ -337,6 +526,8 @@ fn sse_response(search_stream: SearchStream, permit: OwnedSemaphorePermit) -> Re
 }
 
 /// `GET /api/v1/search/title/stream`：仅资源 Cookie 可访问的渐进式标题搜索。
+///
+/// 先完成参数校验与站点初始化（`prepare_title_stream`），成功后才占用 SSE 许可。
 pub(crate) async fn stream_title(
     State(state): State<AppState>,
     auth: ResourceAuth,
@@ -344,15 +535,17 @@ pub(crate) async fn stream_title(
 ) -> Result<Response, ApiError> {
     let Query(params) = query.map_err(|_| query_rejection())?;
     let search_query = build_title_query(&params, auth.user.id)?;
-    let permit = acquire_sse_permit(&state)?;
     let search_stream = state
         .search
-        .stream_title(search_query)
+        .prepare_title_stream(search_query)
+        .await
         .map_err(map_search_error)?;
+    let permit = acquire_sse_permit(&state)?;
     Ok(sse_response(search_stream, permit))
 }
 
-/// `GET /api/v1/search/media/{media_id}/stream`：仅资源 Cookie 可访问的渐进式媒体搜索。
+/// `GET /api/v1/search/media/{media_id}/stream`：仅资源 Cookie 可访问的渐进式
+/// 媒体搜索。`page` 为站点抓取页（0-based）。
 pub(crate) async fn stream_media(
     State(state): State<AppState>,
     auth: ResourceAuth,
@@ -361,11 +554,12 @@ pub(crate) async fn stream_media(
 ) -> Result<Response, ApiError> {
     let Path(media_id) = path.map_err(|_| path_rejection())?;
     let Query(params) = query.map_err(|_| query_rejection())?;
-    let search_query = build_media_query(&media_id, &params, auth.user.id)?;
-    let permit = acquire_sse_permit(&state)?;
+    let search_query = build_media_stream_query(&media_id, &params, auth.user.id)?;
     let search_stream = state
         .search
-        .stream_media(search_query)
+        .prepare_media_stream(search_query)
+        .await
         .map_err(map_search_error)?;
+    let permit = acquire_sse_permit(&state)?;
     Ok(sse_response(search_stream, permit))
 }

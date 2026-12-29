@@ -128,7 +128,7 @@ fn config_debug_redacts_key_and_password() {
 }
 
 #[test]
-fn extract_cookie_map_groups_filters_and_joins() {
+fn extract_cookie_map_groups_folds_domains_and_filters() {
     let payload = json!({
         "cookie_data": {
             "www.example.com": [
@@ -138,14 +138,8 @@ fn extract_cookie_map_groups_filters_and_joins() {
                 {"domain": "www.example.com", "name": "expires_str", "value": "old", "expires": "998"},
                 {"domain": "www.example.com", "name": "session", "value": "keep"}
             ],
-            "ads.example.com": [
-                {"domain": ".ads.example.com", "name": "ad", "value": "x"}
-            ],
-            "sub.blocked.example.org": [
-                {"domain": "sub.blocked.example.org", "name": "b", "value": "x"}
-            ],
-            "cdn.example.net": [
-                {"domain": ".cdn.example.net", "name": "cf_clearance", "value": "token"}
+            "cdn.onlycf.org": [
+                {"domain": ".cdn.onlycf.org", "name": "cf_clearance", "value": "token"}
             ],
             "mixed.example.net": [
                 {"domain": "mixed.example.net", "name": "cf_clearance", "value": "token"},
@@ -156,31 +150,83 @@ fn extract_cookie_map_groups_filters_and_joins() {
             ]
         }
     });
-    let blacklist = vec![
-        "ads.example.com".to_owned(),
-        "blocked.example.org".to_owned(),
-    ];
-    let sync = extract_cookie_map(payload.to_string().as_bytes(), &blacklist, 1000)
-        .expect("extract succeeds");
+    let sync =
+        extract_cookie_map(payload.to_string().as_bytes(), &[], 1000).expect("extract succeeds");
+    // www.example.com 折叠为 example.com；mixed.example.net 折叠为 example.net。
     assert_eq!(
-        sync.cookies.get("www.example.com").map(String::as_str),
+        sync.cookies.get("example.com").map(String::as_str),
         Some("sid=abc; session=keep")
     );
     assert_eq!(
-        sync.cookies.get("mixed.example.net").map(String::as_str),
+        sync.cookies.get("example.net").map(String::as_str),
         Some("cf_clearance=token; uid=7")
     );
     assert_eq!(
-        sync.cookies.get("nodomain.example.io").map(String::as_str),
+        sync.cookies.get("example.io").map(String::as_str),
         Some("hostonly=v")
     );
-    assert!(!sync.cookies.contains_key("ads.example.com"));
-    assert!(!sync.cookies.contains_key("sub.blocked.example.org"));
-    assert!(!sync.cookies.contains_key("cdn.example.net"));
+    // 整组只有 cf_clearance 的 cdn.onlycf.org 折叠为 onlycf.org 后被丢弃。
+    assert!(!sync.cookies.contains_key("onlycf.org"));
     assert_eq!(sync.skipped_expired, 2);
-    assert_eq!(sync.skipped_blacklisted, 2);
+    assert_eq!(sync.skipped_blacklisted, 0);
     assert_eq!(sync.skipped_cloudflare, 1);
     assert_eq!(sync.cookies.len(), 3);
+}
+
+#[test]
+fn extract_cookie_map_blacklist_counts_but_keeps_cookies() {
+    let payload = json!({
+        "cookie_data": {
+            "ads.example.com": [
+                {"domain": ".ads.example.com", "name": "ad", "value": "x"}
+            ],
+            "sub.ads.example.com": [
+                {"domain": "sub.ads.example.com", "name": "sub", "value": "y"}
+            ],
+            "notads.example.com": [
+                {"domain": "notads.example.com", "name": "na", "value": "z"}
+            ]
+        }
+    });
+    let blacklist = vec!["ads.example.com".to_owned()];
+    let sync = extract_cookie_map(payload.to_string().as_bytes(), &blacklist, 1000)
+        .expect("extract succeeds");
+    // 黑名单只计数（精确相等 + `.entry` 后缀），Cookie 仍保留在归组结果中。
+    assert_eq!(sync.skipped_blacklisted, 2);
+    assert_eq!(
+        sync.cookies.get("example.com").map(String::as_str),
+        Some("ad=x; na=z")
+    );
+    assert_eq!(
+        sync.cookies.get("sub.ads.example.com").map(String::as_str),
+        Some("sub=y")
+    );
+    // notads.example.com 含子串 ads.example.com 但不是相等/后缀，不算命中。
+    assert_eq!(sync.cookies.len(), 2);
+    assert_eq!(sync.skipped_expired, 0);
+}
+
+#[test]
+fn extract_cookie_map_normalizes_millisecond_expiry() {
+    let payload = json!({
+        "cookie_data": {
+            "example.com": [
+                {"domain": "example.com", "name": "ms_future", "value": "1", "expirationDate": 4102444800000.0_f64},
+                {"domain": "example.com", "name": "ms_expires_future", "value": "2", "expires": 4102444800000_i64},
+                {"domain": "example.com", "name": "ms_past", "value": "3", "expirationDate": 1_000_000_001_000_i64},
+                {"domain": "example.com", "name": "sec_future", "value": "4", "expirationDate": 4102444800_i64},
+                {"domain": "example.com", "name": "sec_past", "value": "5", "expires": "1000"}
+            ]
+        }
+    });
+    let sync = extract_cookie_map(payload.to_string().as_bytes(), &[], 2_000_000_000)
+        .expect("extract succeeds");
+    // 毫秒时间戳（> 1e12）折算为秒后再与 now 比较；秒级时间戳保持原样。
+    assert_eq!(
+        sync.cookies.get("example.com").map(String::as_str),
+        Some("ms_future=1; ms_expires_future=2; sec_future=4")
+    );
+    assert_eq!(sync.skipped_expired, 2);
 }
 
 #[test]

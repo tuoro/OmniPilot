@@ -492,6 +492,176 @@ async fn cross_host_redirect_is_blocked_without_leaking_credentials() {
 }
 
 #[tokio::test]
+async fn same_host_different_port_redirect_is_blocked_without_leaking_credentials() {
+    let target = MockServer::start(|_| MockResponse::text(200, "stolen")).await;
+    let location = format!("{}/steal", target.base_url());
+    let redirector =
+        MockServer::start(move |_| MockResponse::new(302).header("Location", &location)).await;
+    let client = HttpClient::new(8, 4).expect("http client builds");
+    let url = mock_url(&redirector, "/start");
+    let error = client
+        .site_get(SiteHttpRequest {
+            site_id: 15,
+            url: &url,
+            cookie: Some("sid=SECRET_COOKIE"),
+            user_agent: Some("OmniPilotTest/1.0"),
+            apikey: Some("SECRET_APIKEY"),
+            token: Some("SECRET_TOKEN"),
+            extra_headers: &[],
+            timeout: Duration::from_secs(5),
+            limits: SiteRateLimits::default(),
+            secrets: &["SECRET_PASSED"],
+        })
+        .await
+        .expect_err("same-host cross-port redirect must be blocked");
+    assert!(
+        matches!(error, ClientError::Http(_)),
+        "unexpected error: {error:?}"
+    );
+    let text = error.to_string();
+    for secret in [
+        "SECRET_COOKIE",
+        "SECRET_APIKEY",
+        "SECRET_TOKEN",
+        "SECRET_PASSED",
+    ] {
+        assert!(!text.contains(secret), "leaked {secret}: {text}");
+    }
+    assert_eq!(
+        target.request_count(),
+        0,
+        "the second port must never receive the request"
+    );
+    assert_eq!(redirector.request_count(), 1);
+}
+
+#[tokio::test]
+async fn site_get_with_parses_while_site_permit_is_held() {
+    let server = MockServer::start(|_| MockResponse::text(200, "hello world")).await;
+    let client = HttpClient::new(8, 4).expect("http client builds");
+    let url = mock_url(&server, "/parse");
+    let state = client.controls().state(51, SiteRateLimits::default());
+    assert_eq!(state.semaphore.available_permits(), 4);
+    let parsed = client
+        .site_get_with(request(51, &url, Duration::from_secs(5)), |response| {
+            assert_eq!(
+                state.semaphore.available_permits(),
+                3,
+                "the per-site permit must still be held while parse runs"
+            );
+            Ok(response.body.len())
+        })
+        .await
+        .expect("parse succeeds");
+    assert_eq!(parsed, 11);
+    assert_eq!(state.semaphore.available_permits(), 4);
+}
+
+#[tokio::test]
+async fn site_get_with_redacts_parse_errors_and_keeps_breaker_healthy() {
+    let server = MockServer::start(|_| MockResponse::text(200, "body")).await;
+    let client = HttpClient::new(8, 4).expect("http client builds");
+    let url = mock_url(&server, "/parse");
+    let extra = [("X-Auth-Token", "SECRET_HEADER")];
+    for _ in 0..6 {
+        let error = client
+            .site_get_with(
+                SiteHttpRequest {
+                    site_id: 52,
+                    url: &url,
+                    cookie: Some("sid=SECRET_COOKIE"),
+                    user_agent: None,
+                    apikey: Some("SECRET_APIKEY"),
+                    token: Some("SECRET_TOKEN"),
+                    extra_headers: &extra,
+                    timeout: Duration::from_secs(5),
+                    limits: SiteRateLimits::default(),
+                    secrets: &["SECRET_PASSED"],
+                },
+                |_response| -> Result<(), ClientError> {
+                    Err(ClientError::InvalidResponse(
+                        "parse failed for sid=SECRET_COOKIE SECRET_APIKEY SECRET_TOKEN SECRET_HEADER SECRET_PASSED"
+                            .to_owned(),
+                    ))
+                },
+            )
+            .await
+            .expect_err("parse error is returned");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "unexpected error: {error:?}"
+        );
+        let text = error.to_string();
+        for secret in [
+            "SECRET_COOKIE",
+            "SECRET_APIKEY",
+            "SECRET_TOKEN",
+            "SECRET_HEADER",
+            "SECRET_PASSED",
+        ] {
+            assert!(!text.contains(secret), "leaked {secret}: {text}");
+        }
+        assert!(text.contains("[REDACTED]"), "not redacted: {text}");
+    }
+    // 2xx 但 parse 失败不算站点失败：6 次后熔断器仍然关闭。
+    assert_eq!(
+        client
+            .controls()
+            .state(52, SiteRateLimits::default())
+            .breaker
+            .state(),
+        CircuitState::Closed
+    );
+    assert_eq!(server.request_count(), 6);
+}
+
+#[tokio::test]
+async fn site_get_redacts_secrets_before_truncating_error_body() {
+    let cookie = "sid=SECRET_COOKIE_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let apikey = "SECRET_APIKEY_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    // 403 响应体：通用脱敏的 passkey 参数 + 跨过 256 字符边界的 cookie 与 apikey。
+    let body = format!(
+        "passkey=SECRET_PASSKEY_0123456789 {} {cookie} apikey={apikey}",
+        "x".repeat(210)
+    );
+    let server = MockServer::start(move |_| MockResponse::text(403, &body)).await;
+    let client = HttpClient::new(8, 4).expect("http client builds");
+    let url = mock_url(&server, "/forbidden");
+    let error = client
+        .site_get(SiteHttpRequest {
+            site_id: 53,
+            url: &url,
+            cookie: Some(cookie),
+            user_agent: None,
+            apikey: Some(apikey),
+            token: None,
+            extra_headers: &[],
+            timeout: Duration::from_secs(5),
+            limits: SiteRateLimits::default(),
+            secrets: &[],
+        })
+        .await
+        .expect_err("403 is an error");
+    assert!(
+        matches!(error, ClientError::Status { status: 403, .. }),
+        "unexpected error: {error:?}"
+    );
+    let text = error.to_string();
+    assert!(!text.contains("SECRET"), "secret residue: {text}");
+    assert!(text.contains("passkey=[REDACTED]"), "{text}");
+    assert!(
+        text.matches("[REDACTED]").count() >= 2,
+        "cookie/apikey were not redacted as full values: {text}"
+    );
+    // 完整原文远长于 256 字符；脱敏后才截断（消息部分 256 字符 + 省略号）。
+    let message = text
+        .strip_prefix("provider returned HTTP 403: ")
+        .expect("status message prefix is present");
+    assert_eq!(message.chars().count(), 257, "{message}");
+    assert!(message.ends_with('…'), "{message}");
+}
+
+#[tokio::test]
 async fn controls_registry_tracks_and_evicts_site_state() {
     let client = HttpClient::new(4, 2).expect("http client builds");
     let registry = client.controls();

@@ -235,7 +235,7 @@ impl fmt::Debug for NewSite {
             .debug_struct("NewSite")
             .field("name", &self.name)
             .field("domain", &self.domain)
-            .field("url", &self.url)
+            .field("url", &redact_sensitive_query(&self.url))
             .field("pri", &self.pri)
             .field("rss", &redact_option(&self.rss))
             .field("cookie", &redact_option(&self.cookie))
@@ -246,7 +246,7 @@ impl fmt::Debug for NewSite {
             .field("filter", &self.filter)
             .field("render", &self.render)
             .field("public", &self.public)
-            .field("note", &self.note)
+            .field("note", &self.note.as_ref().map(redact_note_value))
             .field("limit_interval", &self.limit_interval)
             .field("limit_count", &self.limit_count)
             .field("limit_seconds", &self.limit_seconds)
@@ -263,7 +263,7 @@ impl fmt::Debug for SitePatch {
             .debug_struct("SitePatch")
             .field("name", &self.name)
             .field("domain", &self.domain)
-            .field("url", &self.url)
+            .field("url", &self.url.as_deref().map(redact_sensitive_query))
             .field("pri", &self.pri)
             .field("rss", &redact_patch(&self.rss))
             .field("cookie", &redact_patch(&self.cookie))
@@ -274,7 +274,13 @@ impl fmt::Debug for SitePatch {
             .field("filter", &self.filter)
             .field("render", &self.render)
             .field("public", &self.public)
-            .field("note", &self.note)
+            .field(
+                "note",
+                &self
+                    .note
+                    .as_ref()
+                    .map(|note| note.as_ref().map(redact_note_value)),
+            )
             .field("limit_interval", &self.limit_interval)
             .field("limit_count", &self.limit_count)
             .field("limit_seconds", &self.limit_seconds)
@@ -292,7 +298,7 @@ impl fmt::Debug for SiteRecord {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("domain", &self.domain)
-            .field("url", &self.url)
+            .field("url", &redact_sensitive_query(&self.url))
             .field("pri", &self.pri)
             .field("rss", &redact_option(&self.rss))
             .field("cookie", &redact_option(&self.cookie))
@@ -303,7 +309,7 @@ impl fmt::Debug for SiteRecord {
             .field("filter", &self.filter)
             .field("render", &self.render)
             .field("public", &self.public)
-            .field("note", &self.note)
+            .field("note", &self.note.as_ref().map(redact_note_value))
             .field("limit_interval", &self.limit_interval)
             .field("limit_count", &self.limit_count)
             .field("limit_seconds", &self.limit_seconds)
@@ -324,7 +330,7 @@ impl Serialize for SiteRecord {
         state.serialize_field("id", &self.id)?;
         state.serialize_field("name", &self.name)?;
         state.serialize_field("domain", &self.domain)?;
-        state.serialize_field("url", &self.url)?;
+        state.serialize_field("url", &redact_sensitive_query(&self.url))?;
         state.serialize_field("pri", &self.pri)?;
         state.serialize_field("rss", &redact_option(&self.rss))?;
         state.serialize_field("cookie", &redact_option(&self.cookie))?;
@@ -335,7 +341,7 @@ impl Serialize for SiteRecord {
         state.serialize_field("filter", &self.filter)?;
         state.serialize_field("render", &self.render)?;
         state.serialize_field("public", &self.public)?;
-        state.serialize_field("note", &self.note)?;
+        state.serialize_field("note", &self.note.as_ref().map(redact_note_value))?;
         state.serialize_field("limit_interval", &self.limit_interval)?;
         state.serialize_field("limit_count", &self.limit_count)?;
         state.serialize_field("limit_seconds", &self.limit_seconds)?;
@@ -356,6 +362,132 @@ fn redact_option(value: &Option<String>) -> Option<&'static str> {
 
 fn redact_patch(value: &Option<Option<String>>) -> Option<Option<&'static str>> {
     value.as_ref().map(redact_option)
+}
+
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "passkey",
+    "password",
+    "secret",
+    "authkey",
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "authorization",
+];
+
+/// 将字符串中 query 的敏感参数值替换为 `[REDACTED]`，其余部分原样保留。
+///
+/// 参数键比较不区分大小写，并会先做百分号解码；`=` 也可以写成 `%3D` / `%3d`。
+/// 非敏感参数值若自身还包含 query（嵌套 URL），会递归脱敏；没有 `?` 的字符串
+/// 原样返回。
+fn redact_sensitive_query(input: &str) -> String {
+    let Some((prefix, rest)) = input.split_once('?') else {
+        return input.to_owned();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (rest, None),
+    };
+    let mut output = String::with_capacity(input.len());
+    output.push_str(prefix);
+    output.push('?');
+    for (index, pair) in query.split('&').enumerate() {
+        if index > 0 {
+            output.push('&');
+        }
+        match split_query_pair(pair) {
+            Some((key, separator, _)) if is_sensitive_query_key(key) => {
+                output.push_str(key);
+                output.push_str(separator);
+                output.push_str(REDACTED);
+            }
+            Some((key, separator, value)) => {
+                if key.contains('?') {
+                    // `=` 属于嵌套 query 而非本段参数，整段递归处理。
+                    output.push_str(&redact_sensitive_query(pair));
+                } else {
+                    output.push_str(key);
+                    output.push_str(separator);
+                    output.push_str(&redact_sensitive_query(value));
+                }
+            }
+            None => output.push_str(pair),
+        }
+    }
+    if let Some(fragment) = fragment {
+        output.push('#');
+        output.push_str(fragment);
+    }
+    output
+}
+
+/// 按最早的 `=` 或 `%3D` / `%3d` 分隔符拆出 key、分隔符原文与 value。
+fn split_query_pair(pair: &str) -> Option<(&str, &str, &str)> {
+    let bytes = pair.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'=' {
+            return Some((&pair[..index], &pair[index..index + 1], &pair[index + 1..]));
+        }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && bytes[index + 1] == b'3'
+            && (bytes[index + 2] == b'd' || bytes[index + 2] == b'D')
+        {
+            return Some((&pair[..index], &pair[index..index + 3], &pair[index + 3..]));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let decoded = percent_decode(key);
+    SENSITIVE_QUERY_KEYS.contains(&decoded.trim().to_ascii_lowercase().as_str())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                output.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 递归脱敏 JSON 中所有字符串（含对象键）里的敏感 query 参数。
+fn redact_note_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_sensitive_query(text)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_note_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (redact_sensitive_query(key), redact_note_value(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// 站点仓储，对应 `site` 表。
@@ -417,11 +549,23 @@ impl SiteRepo {
     }
 
     /// 创建站点：域名归一化、附加 JSON 序列化并写入当前 UTC 时间。
+    ///
+    /// 事务内先校验域名是否已存在，冲突返回 [`StorageError::SiteDomainConflict`]；
+    /// 数据库唯一约束错误同样映射为该变体（并发写入的兜底）。
     pub async fn create(&self, site: &NewSite) -> Result<SiteRecord, StorageError> {
         let domain = normalize_domain(&site.domain);
         let note = encode_optional_json(site.note.as_ref(), "note")?;
         let lst_mod_date = utc_now_text();
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let duplicate: i64 =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM site WHERE domain = ?)")
+                .bind(&domain)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if duplicate != 0 {
+            transaction.rollback().await?;
+            return Err(StorageError::SiteDomainConflict(domain));
+        }
         let result = sqlx::query(
             "INSERT INTO site (name, domain, url, pri, rss, cookie, ua, apikey, token, proxy, \
              \"filter\", render, \"public\", note, limit_interval, limit_count, limit_seconds, \
@@ -450,7 +594,8 @@ impl SiteRepo {
         .bind(&lst_mod_date)
         .bind(&site.downloader)
         .execute(&mut *transaction)
-        .await?;
+        .await
+        .map_err(|error| map_site_write_error(error, &domain))?;
         let sql = format!("SELECT {SITE_COLUMNS} FROM site WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(result.last_insert_rowid())
@@ -465,6 +610,8 @@ impl SiteRepo {
     ///
     /// 所有字段在单条 `UPDATE` 内按当前数据库值计算：省略字段保持原值，
     /// `Some(None)` 清空，`Some(Some(value))` 写入；不会覆盖并发修改的其他字段。
+    /// 修改域名时在事务内校验其是否已被其他站点占用，冲突返回
+    /// [`StorageError::SiteDomainConflict`]；数据库唯一约束错误同样映射为该变体。
     pub async fn update(
         &self,
         id: i64,
@@ -490,7 +637,28 @@ impl SiteRepo {
         let limit_seconds_value = patch.limit_seconds.flatten();
         let downloader_value = patch.downloader.as_ref().and_then(|value| value.as_deref());
 
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM site WHERE id = ?)")
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        if exists == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        if let Some(domain) = &domain {
+            let duplicate: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM site WHERE domain = ? AND id <> ?)",
+            )
+            .bind(domain)
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if duplicate != 0 {
+                transaction.rollback().await?;
+                return Err(StorageError::SiteDomainConflict(domain.clone()));
+            }
+        }
         let result = sqlx::query(UPDATE_SITE)
             .bind(patch.name.as_deref())
             .bind(domain.as_deref())
@@ -525,7 +693,13 @@ impl SiteRepo {
             .bind(downloader_value)
             .bind(id)
             .execute(&mut *transaction)
-            .await?;
+            .await
+            .map_err(|error| match &domain {
+                Some(domain) if is_unique_violation(&error) => {
+                    StorageError::SiteDomainConflict(domain.clone())
+                }
+                _ => StorageError::Database(error),
+            })?;
         if result.rows_affected() == 0 {
             transaction.rollback().await?;
             return Ok(None);
@@ -590,8 +764,10 @@ impl SiteRepo {
 
     /// 在单个事务内按归一化域名批量写入 Cookie，返回实际更新的站点条数。
     ///
-    /// 每个映射键先经 [`normalize_domain`] 归一化再匹配 `site.domain`；
-    /// 未匹配的域名与空域名不计入返回值。
+    /// 每个映射键先经 [`normalize_domain`] 归一化，优先精确匹配 `site.domain`；
+    /// 若没有精确匹配，再依次去掉最左标签尝试父域（`a.b.example.com` →
+    /// `b.example.com` → `example.com`，至少保留两级标签）。未匹配的域名与空
+    /// 域名不计入返回值，且同一映射键只更新最先匹配到的一个站点。
     pub async fn sync_cookies_by_domain(
         &self,
         cookies: &HashMap<String, String>,
@@ -603,12 +779,17 @@ impl SiteRepo {
             if normalized.is_empty() {
                 continue;
             }
-            let result = sqlx::query("UPDATE site SET cookie = ? WHERE domain = ?")
-                .bind(cookie)
-                .bind(&normalized)
-                .execute(&mut *transaction)
-                .await?;
-            updated = updated.saturating_add(result.rows_affected());
+            for candidate in domain_candidates(&normalized) {
+                let result = sqlx::query("UPDATE site SET cookie = ? WHERE domain = ?")
+                    .bind(cookie)
+                    .bind(candidate)
+                    .execute(&mut *transaction)
+                    .await?;
+                if result.rows_affected() > 0 {
+                    updated = updated.saturating_add(result.rows_affected());
+                    break;
+                }
+            }
         }
         transaction.commit().await?;
         Ok(updated)
@@ -664,14 +845,45 @@ fn decode_optional_json(raw: Option<String>, field: &str) -> Result<Option<Value
     .transpose()
 }
 
+/// 返回按「自身 → 逐级父域」排列的域名候选，至少保留两级标签。
+///
+/// 例如 `a.b.example.com` → `["a.b.example.com", "b.example.com", "example.com"]`。
+fn domain_candidates(normalized: &str) -> Vec<&str> {
+    let mut candidates = vec![normalized];
+    let mut current = normalized;
+    while let Some((_, parent)) = current.split_once('.') {
+        if !parent.contains('.') {
+            break;
+        }
+        candidates.push(parent);
+        current = parent;
+    }
+    candidates
+}
+
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(database_error) if database_error.is_unique_violation())
+}
+
+fn map_site_write_error(error: sqlx::Error, domain: &str) -> StorageError {
+    if is_unique_violation(&error) {
+        StorageError::SiteDomainConflict(domain.to_owned())
+    } else {
+        StorageError::Database(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use serde_json::json;
 
-    use super::{NewSite, SitePatch, SiteRepo, normalize_domain};
+    use super::{
+        NewSite, SitePatch, SiteRepo, domain_candidates, normalize_domain, redact_sensitive_query,
+    };
     use crate::database::Database;
+    use crate::error::StorageError;
     use crate::test_support::{temp_dir, test_database};
 
     const RSS_URL: &str = "https://rss-secret.example.com/feed.xml";
@@ -1245,5 +1457,370 @@ mod tests {
             );
         }
         database.close().await;
+    }
+
+    #[tokio::test]
+    async fn create_rejects_duplicate_normalized_domains() {
+        let (database, _dir) = test_database("site-domain-unique-create").await;
+        let repo = SiteRepo::new(database.pool().clone());
+        let created = repo
+            .create(&new_site("alpha", "alpha.example.com"))
+            .await
+            .expect("site is created");
+
+        for domain in [
+            "alpha.example.com",
+            "HTTPS://Alpha.Example.COM:443/path",
+            "  alpha.example.com.  ",
+        ] {
+            let error = repo
+                .create(&new_site("other", domain))
+                .await
+                .expect_err("duplicate domain must conflict");
+            assert!(
+                matches!(error, StorageError::SiteDomainConflict(ref value) if value == "alpha.example.com"),
+                "unexpected error for {domain}: {error:?}"
+            );
+        }
+
+        let all = repo.list_all().await.expect("list works");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, created.id);
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_creates_of_same_domain_yield_one_conflict() {
+        let dir = temp_dir("site-domain-unique-concurrent");
+        let db_path = dir.path().join("omnipilot.db");
+        let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
+            .await
+            .expect("database initializes");
+        let repo = SiteRepo::new(database.pool().clone());
+        let first_repo = repo.clone();
+        let second_repo = repo.clone();
+        let first = new_site("first", "race.example.com");
+        let second = new_site("second", "race.example.com");
+        let (first_result, second_result) =
+            tokio::join!(first_repo.create(&first), second_repo.create(&second));
+        let outcomes = [first_result, second_result];
+        let created = outcomes.iter().filter(|result| result.is_ok()).count();
+        let conflicts = outcomes
+            .iter()
+            .filter(|result| matches!(result, Err(StorageError::SiteDomainConflict(_))))
+            .count();
+        assert_eq!(created, 1, "exactly one create wins");
+        assert_eq!(conflicts, 1, "the losing create reports a domain conflict");
+        assert_eq!(repo.list_all().await.expect("list works").len(), 1);
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn update_rejects_domain_owned_by_another_site() {
+        let (database, _dir) = test_database("site-domain-unique-update").await;
+        let repo = SiteRepo::new(database.pool().clone());
+        let first = repo
+            .create(&new_site("first", "first.example.com"))
+            .await
+            .expect("site is created");
+        let second = repo
+            .create(&new_site("second", "second.example.com"))
+            .await
+            .expect("site is created");
+
+        let error = repo
+            .update(
+                second.id,
+                &SitePatch {
+                    domain: Some("HTTPS://First.Example.COM:443/x".to_owned()),
+                    name: Some("renamed".to_owned()),
+                    ..SitePatch::default()
+                },
+            )
+            .await
+            .expect_err("duplicate domain must conflict");
+        assert!(
+            matches!(error, StorageError::SiteDomainConflict(ref value) if value == "first.example.com"),
+            "unexpected error: {error:?}"
+        );
+        let unchanged = repo
+            .get_by_id(second.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(unchanged.domain, "second.example.com");
+        assert_eq!(unchanged.name, "second");
+
+        let saved = repo
+            .update(
+                second.id,
+                &SitePatch {
+                    domain: Some("SECOND.example.com.".to_owned()),
+                    ..SitePatch::default()
+                },
+            )
+            .await
+            .expect("self domain update works")
+            .expect("site exists");
+        assert_eq!(saved.domain, "second.example.com");
+
+        let missing = repo
+            .update(
+                9_999,
+                &SitePatch {
+                    domain: Some("first.example.com".to_owned()),
+                    ..SitePatch::default()
+                },
+            )
+            .await
+            .expect("update works");
+        assert!(missing.is_none());
+
+        assert_eq!(first.domain, "first.example.com");
+        assert_eq!(repo.list_all().await.expect("list works").len(), 2);
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn url_and_note_query_credentials_are_redacted_in_debug_and_serialize() {
+        let (database, _dir) = test_database("site-query-redaction").await;
+        let repo = SiteRepo::new(database.pool().clone());
+        let mut site = new_site("alpha", "alpha.example.com");
+        site.url = "https://x.example/rss?passkey=abc&a=1".to_owned();
+        site.note = Some(json!({
+            "schema": "nexusphp",
+            "search_path": "/torrents.php?passkey=abc&a=1",
+            "nested": {
+                "paths": [
+                    "https://x.example/rss?token=token-value&page=2",
+                    "https://x.example/plain?page=3"
+                ]
+            },
+            "count": 7,
+            "flag": true,
+            "nothing": null
+        }));
+        let created = repo.create(&site).await.expect("site is created");
+
+        let encoded = serde_json::to_value(&created).expect("site serializes");
+        assert_eq!(
+            encoded["url"],
+            "https://x.example/rss?passkey=[REDACTED]&a=1"
+        );
+        assert_eq!(
+            encoded["note"]["search_path"],
+            "/torrents.php?passkey=[REDACTED]&a=1"
+        );
+        assert_eq!(
+            encoded["note"]["nested"]["paths"][0],
+            "https://x.example/rss?token=[REDACTED]&page=2"
+        );
+        assert_eq!(
+            encoded["note"]["nested"]["paths"][1],
+            "https://x.example/plain?page=3"
+        );
+        assert_eq!(encoded["note"]["schema"], "nexusphp");
+        assert_eq!(encoded["note"]["count"], 7);
+        assert_eq!(encoded["note"]["flag"], true);
+        assert!(encoded["note"]["nothing"].is_null());
+
+        let rendered = format!("{created:?}");
+        assert!(rendered.contains("passkey=[REDACTED]&a=1"));
+        assert!(rendered.contains("token=[REDACTED]&page=2"));
+        assert!(!rendered.contains("passkey=abc"));
+        assert!(!rendered.contains("token-value"));
+
+        let rendered_new = format!("{site:?}");
+        assert!(rendered_new.contains("passkey=[REDACTED]&a=1"));
+        assert!(rendered_new.contains("token=[REDACTED]&page=2"));
+        assert!(!rendered_new.contains("passkey=abc"));
+        assert!(!rendered_new.contains("token-value"));
+
+        let patch = SitePatch {
+            url: Some("https://x.example/rss?passkey=abc&a=1".to_owned()),
+            note: Some(Some(json!({
+                "search_path": "/x?access_token=patch-access-token&b=2"
+            }))),
+            ..SitePatch::default()
+        };
+        let rendered_patch = format!("{patch:?}");
+        assert!(rendered_patch.contains("passkey=[REDACTED]&a=1"));
+        assert!(rendered_patch.contains("access_token=[REDACTED]&b=2"));
+        assert!(!rendered_patch.contains("passkey=abc"));
+        assert!(!rendered_patch.contains("patch-access-token"));
+        database.close().await;
+    }
+
+    #[test]
+    fn sensitive_query_keys_cover_contract_list_and_case_variants() {
+        use super::SENSITIVE_QUERY_KEYS;
+
+        assert_eq!(SENSITIVE_QUERY_KEYS.len(), 9);
+        let mut url = String::from("https://x.example/rss?");
+        let mut expected = String::from("https://x.example/rss?");
+        for (index, key) in SENSITIVE_QUERY_KEYS.iter().enumerate() {
+            if index > 0 {
+                url.push('&');
+                expected.push('&');
+            }
+            url.push_str(&format!("{key}=leak-{index}"));
+            expected.push_str(&format!("{key}=[REDACTED]"));
+        }
+        url.push_str("&a=1");
+        expected.push_str("&a=1");
+        let redacted = redact_sensitive_query(&url);
+        assert_eq!(redacted, expected);
+        for index in 0..SENSITIVE_QUERY_KEYS.len() {
+            assert!(
+                !redacted.contains(&format!("leak-{index}")),
+                "sensitive value {index} was not redacted"
+            );
+        }
+        assert!(redacted.contains("a=1"));
+        assert_eq!(
+            redact_sensitive_query("https://x.example/rss?PassKey=abc&a=1"),
+            "https://x.example/rss?PassKey=[REDACTED]&a=1"
+        );
+        assert_eq!(
+            redact_sensitive_query("https://x.example/rss?%70asskey=abc&a=1"),
+            "https://x.example/rss?%70asskey=[REDACTED]&a=1"
+        );
+        assert_eq!(
+            redact_sensitive_query("https://x.example/rss?a=1&b=2#frag"),
+            "https://x.example/rss?a=1&b=2#frag"
+        );
+        assert_eq!(redact_sensitive_query("/plain/path"), "/plain/path");
+        assert_eq!(
+            redact_sensitive_query("https://x.example/rss?passkey%3Dabc&a=1"),
+            "https://x.example/rss?passkey%3D[REDACTED]&a=1"
+        );
+        assert_eq!(
+            redact_sensitive_query("https://x.example/rss?passkey%3dabc&a=1"),
+            "https://x.example/rss?passkey%3d[REDACTED]&a=1"
+        );
+        assert_eq!(
+            redact_sensitive_query(
+                "https://x.example/rss?redirect=https://y.example/rss?passkey=abc&a=1"
+            ),
+            "https://x.example/rss?redirect=https://y.example/rss?passkey=[REDACTED]&a=1"
+        );
+        assert_eq!(
+            redact_sensitive_query("https://x.example/rss?https://y.example/rss?passkey=abc&a=1"),
+            "https://x.example/rss?https://y.example/rss?passkey=[REDACTED]&a=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_cookies_prefers_exact_domain_and_falls_back_to_parent_domains() {
+        let (database, _dir) = test_database("site-cookie-parent").await;
+        let repo = SiteRepo::new(database.pool().clone());
+        let mut exact_new = new_site("exact", "alpha.example.com");
+        exact_new.cookie = Some("initial-exact".to_owned());
+        let exact = repo.create(&exact_new).await.expect("site is created");
+        let mut parent_new = new_site("parent", "example.com");
+        parent_new.cookie = Some("initial-parent".to_owned());
+        let parent = repo.create(&parent_new).await.expect("site is created");
+        let mut middle_new = new_site("middle", "b.example.com");
+        middle_new.cookie = Some("initial-middle".to_owned());
+        let middle = repo.create(&middle_new).await.expect("site is created");
+
+        let mut cookies = HashMap::new();
+        cookies.insert(
+            "HTTPS://Alpha.Example.COM:443/path".to_owned(),
+            "exact-cookie".to_owned(),
+        );
+        assert_eq!(
+            repo.sync_cookies_by_domain(&cookies)
+                .await
+                .expect("sync works"),
+            1
+        );
+        let exact_site = repo
+            .get_by_id(exact.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(exact_site.cookie.as_deref(), Some("exact-cookie"));
+        let parent_site = repo
+            .get_by_id(parent.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(
+            parent_site.cookie.as_deref(),
+            Some("initial-parent"),
+            "exact match must win over the parent site"
+        );
+        let middle_site = repo
+            .get_by_id(middle.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(middle_site.cookie.as_deref(), Some("initial-middle"));
+
+        let mut cookies = HashMap::new();
+        cookies.insert(
+            "sub.alpha.example.com".to_owned(),
+            "child-of-exact".to_owned(),
+        );
+        assert_eq!(
+            repo.sync_cookies_by_domain(&cookies)
+                .await
+                .expect("sync works"),
+            1
+        );
+        let exact_site = repo
+            .get_by_id(exact.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(exact_site.cookie.as_deref(), Some("child-of-exact"));
+
+        let mut cookies = HashMap::new();
+        cookies.insert("x.b.example.com".to_owned(), "child-of-middle".to_owned());
+        cookies.insert(
+            "x.y.example.com".to_owned(),
+            "deep-child-of-parent".to_owned(),
+        );
+        cookies.insert(
+            "unknown.example.org".to_owned(),
+            "unmatched-cookie".to_owned(),
+        );
+        assert_eq!(
+            repo.sync_cookies_by_domain(&cookies)
+                .await
+                .expect("sync works"),
+            2,
+            "only the two matched domains are counted"
+        );
+        let middle_site = repo
+            .get_by_id(middle.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(middle_site.cookie.as_deref(), Some("child-of-middle"));
+        let parent_site = repo
+            .get_by_id(parent.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(parent_site.cookie.as_deref(), Some("deep-child-of-parent"));
+        let exact_site = repo
+            .get_by_id(exact.id)
+            .await
+            .expect("lookup works")
+            .expect("site exists");
+        assert_eq!(exact_site.cookie.as_deref(), Some("child-of-exact"));
+        database.close().await;
+    }
+
+    #[test]
+    fn domain_candidates_walk_parent_labels_and_stop_at_two_labels() {
+        assert_eq!(
+            domain_candidates("a.b.example.com"),
+            vec!["a.b.example.com", "b.example.com", "example.com"]
+        );
+        assert_eq!(domain_candidates("example.com"), vec!["example.com"]);
+        assert_eq!(domain_candidates("localhost"), vec!["localhost"]);
     }
 }

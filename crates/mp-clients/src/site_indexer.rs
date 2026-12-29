@@ -5,19 +5,21 @@
 //! `site.note` 的 `schema`/`type` 与响应内容选择解析器、构造 URL、调用
 //! [`HttpClient::site_get`]，并为每次成功/失败记录一条站点统计。
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use mp_storage::{SiteRecord, SiteStatisticRepo};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use scraper::{ElementRef, Html, Selector};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::error::ClientError;
 use crate::http::{HttpClient, SiteHttpRequest};
 use crate::site_control::SiteRateLimits;
-use crate::url_safety::{resolve_site_url, validate_site_url};
+use crate::url_safety::{resolve_site_url, same_origin_or_standard_upgrade, validate_site_url};
 
 /// 单页最多返回的种子数量。
 pub const MAX_TORRENTS_PER_SITE_PAGE: usize = 500;
@@ -32,12 +34,28 @@ const MAX_LABEL_CHARS: usize = 64;
 const MAX_LABELS: usize = 32;
 /// 发布时间最大字符数。
 const MAX_PUBDATE_CHARS: usize = 128;
-/// 促销标签最大字符数。
-const MAX_PROMO_CHARS: usize = 64;
+/// 促销标签缓冲的最大字节数（按字节硬限，达到即停止遍历）。
+const MAX_PROMO_CHARS: usize = 256;
 /// 单个链接允许的最大长度（超长链接直接丢弃而不是截断成坏 URL）。
 const MAX_URL_CHARS: usize = 8192;
 /// XML 文本捕获缓冲的最大字符数（避免超大字段无界占用内存）。
 const MAX_CAPTURE_CHARS: usize = 16384;
+/// HTML 预扫描允许的最大标签节点数（超过则不构建 DOM）。
+const MAX_HTML_NODES: usize = 100_000;
+/// HTML 预扫描允许的最大嵌套深度（2000 层嵌套的正常页面可通过）。
+const MAX_HTML_DEPTH: usize = 4096;
+/// `element_text` 收集文本时的硬字节上限。
+const MAX_ELEMENT_TEXT_BYTES: usize = 2048;
+/// Feed XML 允许的最大嵌套深度。
+const MAX_FEED_DEPTH: usize = 64;
+/// 单条 feed item 允许的捕获（字段）总数。
+const MAX_FEED_CAPTURES: usize = 64;
+/// 单个 XML 标签允许的最大属性数量。
+const MAX_FEED_ATTRIBUTES: usize = 64;
+/// JSON 允许的最大容器嵌套深度。
+const MAX_JSON_DEPTH: usize = 64;
+/// 单个 JSON 对象允许的最大 key 数量。
+const MAX_JSON_OBJECT_KEYS: usize = 512;
 
 /// 解析后的单条种子信息。
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -149,23 +167,56 @@ impl SiteIndexer {
         self.fetch_page(site, keyword, mtype, cat, page).await
     }
 
+    /// 按关键词搜索站点的一页结果，但**不写入**站点统计。
+    ///
+    /// 供引擎在自身超时包装之外统一调用 `SiteStatisticRepo::record_outcome`
+    /// 时使用，避免超时/失败被重复记账。行为与 [`Self::fetch_search`] 相同。
+    pub async fn fetch_search_without_stats(
+        &self,
+        site: &SiteRecord,
+        keyword: &str,
+        mtype: Option<&str>,
+        page: u32,
+    ) -> Result<ParsedSitePage, ClientError> {
+        self.fetch_page_inner(site, Some(keyword), mtype, None, page)
+            .await
+    }
+
+    /// 浏览站点的一页结果，但**不写入**站点统计。
+    ///
+    /// 供引擎在自身超时包装之外统一调用 `SiteStatisticRepo::record_outcome`
+    /// 时使用，避免超时/失败被重复记账。行为与 [`Self::fetch_browse`] 相同。
+    pub async fn fetch_browse_without_stats(
+        &self,
+        site: &SiteRecord,
+        keyword: Option<&str>,
+        mtype: Option<&str>,
+        cat: Option<&str>,
+        page: u32,
+    ) -> Result<ParsedSitePage, ClientError> {
+        self.fetch_page_inner(site, keyword, mtype, cat, page).await
+    }
+
     /// 测试站点连通性：GET `site.url`，识别登录跳转与登录页标记。
     ///
-    /// 无论成功失败都会记录一条站点统计。
+    /// 请求成功、HTTP 失败与解析/配置失败都会记录一条站点统计；本地熔断
+    /// （`CircuitOpen`）或本地限流等待（`RateLimited`）不计入统计。
     pub async fn test_site(&self, site: &SiteRecord) -> SiteTestResult {
         let started = Instant::now();
-        let (ok, message, status) = self.test_site_inner(site).await;
+        let outcome = self.test_site_inner(site).await;
         let elapsed_ms = elapsed_millis(started);
         let result = SiteTestResult {
-            ok,
-            message,
-            status,
+            ok: outcome.ok,
+            message: outcome.message,
+            status: outcome.status,
             elapsed_ms,
         };
-        let _ = self
-            .stats
-            .record_outcome(&site.domain, result.ok, elapsed_ms)
-            .await;
+        if outcome.record_stat {
+            let _ = self
+                .stats
+                .record_outcome(&site.domain, result.ok, elapsed_ms)
+                .await;
+        }
         result
     }
 
@@ -228,56 +279,60 @@ impl SiteIndexer {
             }
         });
         let url = build_page_url(site, build_kind, keyword, mtype, cat, page, note)?;
+        let mut secrets = site_secrets(site);
+        collect_url_secrets(url.as_str(), &mut secrets);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let timeout = Duration::from_secs(u64::try_from(site.timeout.clamp(3, 60)).unwrap_or(3));
         let limits = SiteRateLimits::from_site(site);
-        let secrets = site_secrets(site);
-        let response = self
-            .http
-            .site_get(SiteHttpRequest {
-                site_id: site.id,
-                url: &url,
-                cookie: site.cookie.as_deref(),
-                user_agent: site.ua.as_deref(),
-                apikey: site.apikey.as_deref(),
-                token: site.token.as_deref(),
-                extra_headers: &[],
-                timeout,
-                limits,
-                secrets: &secrets,
-            })
-            .await?;
-        if !(200..300).contains(&response.status) {
-            return Err(ClientError::Status {
-                status: response.status,
-                message: format!("site returned HTTP {}", response.status),
-            });
-        }
-        let kind = explicit_kind
-            .unwrap_or_else(|| sniff_page_kind(response.content_type.as_deref(), &response.body));
-        let mut parsed = match kind {
-            PageKind::Html => {
-                let body = String::from_utf8_lossy(&response.body);
-                parse_nexusphp_html(&body, &response.final_url, site.note.as_ref())?
-            }
-            PageKind::Feed => parse_feed_xml(&response.body, &response.final_url)?,
-            PageKind::Json => {
-                let value: Value = serde_json::from_slice(&response.body).map_err(|error| {
-                    ClientError::InvalidResponse(format!("site returned invalid json: {error}"))
-                })?;
-                parse_json_torrents(&value, &response.final_url, site.note.as_ref())?
-            }
+        let request = SiteHttpRequest {
+            site_id: site.id,
+            url: &url,
+            cookie: site.cookie.as_deref(),
+            user_agent: site.ua.as_deref(),
+            apikey: site.apikey.as_deref(),
+            token: site.token.as_deref(),
+            extra_headers: &[],
+            timeout,
+            limits,
+            secrets: &secret_refs,
         };
-        parsed.page = page;
-        Ok(parsed)
+        self.http
+            .site_get_with(request, |response| {
+                if !(200..300).contains(&response.status) {
+                    return Err(ClientError::Status {
+                        status: response.status,
+                        message: format!("site returned HTTP {}", response.status),
+                    });
+                }
+                let kind = explicit_kind.unwrap_or_else(|| {
+                    sniff_page_kind(response.content_type.as_deref(), &response.body)
+                });
+                let mut parsed = match kind {
+                    PageKind::Html => {
+                        let body = String::from_utf8_lossy(&response.body);
+                        parse_nexusphp_html(&body, &response.final_url, site.note.as_ref())?
+                    }
+                    PageKind::Feed => parse_feed_xml(&response.body, &response.final_url)?,
+                    PageKind::Json => parse_json_torrents_streaming(
+                        &response.body,
+                        &response.final_url,
+                        site.note.as_ref(),
+                    )?,
+                };
+                parsed.page = page;
+                Ok(parsed)
+            })
+            .await
     }
 
-    async fn test_site_inner(&self, site: &SiteRecord) -> (bool, String, Option<u16>) {
+    async fn test_site_inner(&self, site: &SiteRecord) -> SiteTestOutcome {
         let secrets = site_secrets(site);
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let url = match validate_site_url(&site.url) {
             Ok(url) => url,
             Err(error) => {
-                let error = error.redact_secrets(&secrets);
-                return (false, error.to_string(), None);
+                let error = error.redact_secrets(&secret_refs);
+                return SiteTestOutcome::failure(error.to_string(), None, true);
             }
         };
         let timeout = Duration::from_secs(u64::try_from(site.timeout.clamp(3, 60)).unwrap_or(3));
@@ -294,27 +349,31 @@ impl SiteIndexer {
                 extra_headers: &[],
                 timeout,
                 limits,
-                secrets: &secrets,
+                secrets: &secret_refs,
             })
             .await
         {
             Ok(response) => response,
             Err(error) => {
                 let status = error_status(&error);
-                let error = error.redact_secrets(&secrets);
-                return (false, error.to_string(), status);
+                let record_stat = !matches!(
+                    error,
+                    ClientError::CircuitOpen(_) | ClientError::RateLimited { .. }
+                );
+                let error = error.redact_secrets(&secret_refs);
+                return SiteTestOutcome::failure(error.to_string(), status, record_stat);
             }
         };
         let status = Some(response.status);
         let path = response.final_url.path().to_ascii_lowercase();
         if path.contains("login") || path.contains("signin") || path.contains("sign-in") {
-            return (
-                false,
+            return SiteTestOutcome::failure(
                 format!(
                     "login required (redirected to {})",
                     response.final_url.path()
                 ),
                 status,
+                true,
             );
         }
         let body = String::from_utf8_lossy(&response.body);
@@ -328,24 +387,45 @@ impl SiteIndexer {
             "please sign in",
         ];
         if markers.iter().any(|marker| lower.contains(marker)) {
-            return (false, "login required".to_owned(), status);
+            return SiteTestOutcome::failure("login required".to_owned(), status, true);
         }
         let cookie_set = site
             .cookie
             .as_deref()
             .is_some_and(|cookie| !cookie.trim().is_empty());
         if cookie_set && looks_like_login_form(&lower) {
-            return (
-                false,
+            return SiteTestOutcome::failure(
                 "login required (login form detected)".to_owned(),
                 status,
+                true,
             );
         }
-        (
-            true,
-            format!("site reachable (HTTP {})", response.status),
+        SiteTestOutcome {
+            ok: true,
+            message: format!("site reachable (HTTP {})", response.status),
             status,
-        )
+            record_stat: true,
+        }
+    }
+}
+
+/// `test_site` 的内部结果；`record_stat` 为 false 表示本地熔断/限流等待，
+/// 不应记入站点统计。
+struct SiteTestOutcome {
+    ok: bool,
+    message: String,
+    status: Option<u16>,
+    record_stat: bool,
+}
+
+impl SiteTestOutcome {
+    fn failure(message: String, status: Option<u16>, record_stat: bool) -> Self {
+        Self {
+            ok: false,
+            message,
+            status,
+            record_stat,
+        }
     }
 }
 
@@ -375,8 +455,176 @@ fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn site_secrets(site: &SiteRecord) -> Vec<&str> {
-    [
+const COMMON_PATH_SEGMENTS: &[&str] = &[
+    "api",
+    "ajax",
+    "ajax.php",
+    "api.php",
+    "browse",
+    "browse.php",
+    "search",
+    "search.php",
+    "torrents",
+    "torrents.php",
+    "torrent",
+    "details",
+    "details.php",
+    "download",
+    "download.php",
+    "index",
+    "index.php",
+    "index.html",
+    "home",
+    "rss",
+    "feed",
+    "atom",
+    "xml",
+    "json",
+    "php",
+    "static",
+    "assets",
+    "images",
+    "img",
+    "css",
+    "js",
+    "www",
+    "v1",
+    "v2",
+    "v3",
+    "get",
+    "list",
+    "data",
+    "user",
+    "users",
+    "u",
+    "t",
+    "c",
+    "p",
+    "page",
+    "pages",
+    "cat",
+    "category",
+    "categories",
+    "movies",
+    "movie",
+    "tv",
+    "music",
+    "game",
+    "games",
+    "software",
+    "books",
+    "book",
+    "forum",
+    "forums",
+    "forums.php",
+    "upload",
+    "upload.php",
+    "login",
+    "login.php",
+    "signin",
+    "signin.php",
+    "signup",
+    "signup.php",
+    "register",
+    "logout",
+    "redirect",
+    "error",
+    "not-logged",
+    "auth-form",
+    "auth",
+    "usercp.php",
+    "messages.php",
+    "stats",
+    "top",
+    "tags",
+    "tag",
+    "my",
+    "account",
+    "profile",
+    "settings",
+    "admin",
+    "robots.txt",
+    "favicon.ico",
+];
+
+/// 登记一个凭据值：跳过空值、模板占位符（`{keyword}` 等）与控制字符。
+fn push_secret(secrets: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.chars().any(char::is_control)
+    {
+        return;
+    }
+    if !secrets.iter().any(|existing| existing == trimmed) {
+        secrets.push(trimmed.to_owned());
+    }
+}
+
+/// 登记 URL 路径段：跳过模板占位符、常见固定词与纯数字 ID，保留疑似密钥段。
+fn push_path_secret(secrets: &mut Vec<String>, raw_segment: &str) {
+    let trimmed = raw_segment.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+    {
+        return;
+    }
+    let decoded: String = url::form_urlencoded::parse(trimmed.as_bytes())
+        .map(|(key, _)| key)
+        .collect();
+    let candidate = if decoded.is_empty() {
+        trimmed.to_owned()
+    } else {
+        decoded
+    };
+    let lower = candidate.to_ascii_lowercase();
+    if COMMON_PATH_SEGMENTS.contains(&lower.as_str()) {
+        return;
+    }
+    if candidate
+        .chars()
+        .all(|character| character.is_ascii_digit())
+    {
+        return;
+    }
+    push_secret(secrets, &candidate);
+}
+
+/// 从 URL/模板字符串中提取全部非空 query 参数值与疑似密钥的路径段。
+fn collect_url_secrets(raw: &str, secrets: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some((_, rest)) = trimmed.split_once('?') {
+        let query = rest.split('#').next().unwrap_or(rest);
+        for (_, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            push_secret(secrets, &value);
+        }
+    }
+    let path_part = match trimmed.find("://") {
+        Some(scheme_end) => {
+            let rest = &trimmed[scheme_end + 3..];
+            match rest.find(['/', '?', '#']) {
+                Some(offset) if rest.as_bytes()[offset] == b'/' => &rest[offset..],
+                _ => "",
+            }
+        }
+        None => trimmed,
+    };
+    let path = path_part.split(['?', '#']).next().unwrap_or(path_part);
+    for segment in path.split('/') {
+        push_path_secret(secrets, segment);
+    }
+}
+
+fn site_secrets(site: &SiteRecord) -> Vec<String> {
+    let mut secrets: Vec<String> = Vec::new();
+    for value in [
         site.cookie.as_deref(),
         site.apikey.as_deref(),
         site.token.as_deref(),
@@ -384,8 +632,19 @@ fn site_secrets(site: &SiteRecord) -> Vec<&str> {
     ]
     .into_iter()
     .flatten()
-    .filter(|secret| !secret.is_empty())
-    .collect()
+    {
+        push_secret(&mut secrets, value);
+    }
+    if let Some(rss) = site.rss.as_deref() {
+        collect_url_secrets(rss, &mut secrets);
+    }
+    if let Some(note) = site.note.as_ref() {
+        if let Some(search_path) = note.get("search_path").and_then(Value::as_str) {
+            collect_url_secrets(search_path, &mut secrets);
+        }
+    }
+    collect_url_secrets(&site.url, &mut secrets);
+    secrets
 }
 
 fn error_status(error: &ClientError) -> Option<u16> {
@@ -497,14 +756,10 @@ fn build_page_url(
             "site search url must not contain userinfo".to_owned(),
         ));
     }
-    if parsed.host_str() != base.host_str() {
+    if !same_origin_or_standard_upgrade(&base, &parsed) {
         return Err(ClientError::Config(
-            "site search url must stay on the site host".to_owned(),
-        ));
-    }
-    if base.scheme() == "https" && parsed.scheme() == "http" {
-        return Err(ClientError::Config(
-            "site search url must not downgrade https to http".to_owned(),
+            "site search url must stay on the site origin (only http:80 to https:443 upgrade is allowed)"
+                .to_owned(),
         ));
     }
     Ok(parsed)
@@ -1157,7 +1412,6 @@ const DEFAULT_PAGINATION_SELECTOR: &str = "a[href*='page=']";
 struct CustomFields {
     enclosure: bool,
     size: bool,
-    promo: bool,
 }
 
 struct HtmlSelectors {
@@ -1178,6 +1432,7 @@ struct HtmlSelectors {
     anchors: Selector,
     any: Selector,
     pagination: Selector,
+    default_row: bool,
     custom: CustomFields,
 }
 
@@ -1199,12 +1454,12 @@ impl HtmlSelectors {
                 Ok((compile_selector(default, key)?, false))
             }
         };
-        let row = match custom
+        let (row, default_row) = match custom
             .and_then(|map| map.get("row"))
             .and_then(Value::as_str)
         {
-            Some(css) => compile_selector(css, "row")?,
-            None => compile_selector(DEFAULT_ROW_SELECTOR, "row")?,
+            Some(css) => (compile_selector(css, "row")?, false),
+            None => (compile_selector(DEFAULT_ROW_SELECTOR, "row")?, true),
         };
         let (title, _) = pick("title", DEFAULT_TITLE_SELECTOR)?;
         let (description, _) = pick("description", DEFAULT_DESCRIPTION_SELECTOR)?;
@@ -1215,7 +1470,7 @@ impl HtmlSelectors {
         let (peers, _) = pick("peers", DEFAULT_PEERS_SELECTOR)?;
         let (grabs, _) = pick("grabs", DEFAULT_GRABS_SELECTOR)?;
         let (pubdate, _) = pick("pubdate", DEFAULT_PUBDATE_SELECTOR)?;
-        let (promo, custom_promo) = pick("promo", DEFAULT_PROMO_SELECTOR)?;
+        let (promo, _) = pick("promo", DEFAULT_PROMO_SELECTOR)?;
         let (labels, _) = pick("labels", DEFAULT_LABELS_SELECTOR)?;
         let (imdb, _) = pick("imdb", DEFAULT_IMDB_SELECTOR)?;
         Ok(Self {
@@ -1236,17 +1491,51 @@ impl HtmlSelectors {
             anchors: compile_selector("a[href]", "anchors")?,
             any: compile_selector("*", "any")?,
             pagination: compile_selector(DEFAULT_PAGINATION_SELECTOR, "pagination")?,
+            default_row,
             custom: CustomFields {
                 enclosure: custom_enclosure,
                 size: custom_size,
-                promo: custom_promo,
             },
         })
     }
 }
 
 fn element_text(element: ElementRef<'_>) -> String {
-    normalize_text(&element.text().collect::<String>())
+    let mut out = String::new();
+    for text in element.text() {
+        if out.len() >= MAX_ELEMENT_TEXT_BYTES {
+            break;
+        }
+        let remaining = MAX_ELEMENT_TEXT_BYTES - out.len();
+        if text.len() <= remaining {
+            out.push_str(text);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&text[..end]);
+            break;
+        }
+    }
+    normalize_text(&out)
+}
+
+/// 把 `raw` 追加到 `target`，总长度硬限 `max_bytes` 字节（按字符边界安全截断）。
+fn push_capped(target: &mut String, raw: &str, max_bytes: usize) {
+    if target.len() >= max_bytes {
+        return;
+    }
+    let remaining = max_bytes - target.len();
+    if raw.len() <= remaining {
+        target.push_str(raw);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    target.push_str(&raw[..end]);
 }
 
 fn first_selector_text(row: ElementRef<'_>, selector: &Selector) -> String {
@@ -1488,7 +1777,12 @@ fn parse_html_row(
         imdb = extract_imdb(&row_text);
     }
     if imdb.is_none() {
-        imdb = extract_imdb(&row.html());
+        for element in row.select(&sel.anchors) {
+            if let Some(id) = element.attr("href").and_then(extract_imdb) {
+                imdb = Some(id);
+                break;
+            }
+        }
     }
     torrent.imdbid = imdb;
 
@@ -1502,22 +1796,28 @@ fn parse_html_row(
 
     let mut promo_raw = String::new();
     for element in row.select(&sel.promo) {
-        promo_raw.push_str(&element_text(element));
-        promo_raw.push(' ');
-        for attr in ["title", "alt", "class"] {
-            if let Some(value) = element.attr(attr) {
-                promo_raw.push_str(value);
-                promo_raw.push(' ');
+        for child in element.children() {
+            if let Some(text) = child.value().as_text() {
+                push_capped(&mut promo_raw, &text.text, MAX_PROMO_CHARS);
+            }
+            if promo_raw.len() >= MAX_PROMO_CHARS {
+                break;
             }
         }
-    }
-    if !sel.custom.promo {
-        for element in row.select(&sel.any) {
-            let text = element_text(element);
-            if is_promo_token(&text) {
-                promo_raw.push_str(&text);
-                promo_raw.push(' ');
+        if promo_raw.len() >= MAX_PROMO_CHARS {
+            break;
+        }
+        for attr in ["title", "alt", "class"] {
+            if let Some(value) = element.attr(attr) {
+                push_capped(&mut promo_raw, value, MAX_PROMO_CHARS);
+                push_capped(&mut promo_raw, " ", MAX_PROMO_CHARS);
             }
+            if promo_raw.len() >= MAX_PROMO_CHARS {
+                break;
+            }
+        }
+        if promo_raw.len() >= MAX_PROMO_CHARS {
+            break;
         }
     }
     if let Some(promo) = parse_promo(&promo_raw) {
@@ -1526,6 +1826,178 @@ fn parse_html_row(
         torrent.volume_factor = promo.volume;
     }
     Some(torrent)
+}
+
+/// 找到从 `from` 开始的下一个标签结束 `>`（跳过引号内的内容）。
+fn find_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut index = from;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(active) => {
+                if byte == active {
+                    quote = None;
+                }
+            }
+            None => {
+                if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                } else if byte == b'>' {
+                    return Some(index);
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// 在 `from` 之后寻找 `</name` 形式的原始文本元素结束标签（大小写不敏感）。
+fn find_raw_text_close(html: &str, from: usize, name: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let name_len = name.len();
+    let mut index = from;
+    while index + 2 + name_len <= bytes.len() {
+        if bytes[index] == b'<' && bytes[index + 1] == b'/' {
+            let name_start = index + 2;
+            let name_end = name_start + name_len;
+            if bytes[name_start..name_end].eq_ignore_ascii_case(name.as_bytes())
+                && bytes
+                    .get(name_end)
+                    .is_some_and(|byte| *byte == b'>' || byte.is_ascii_whitespace())
+            {
+                return Some(index);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_void_html_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+/// 在构建 DOM 之前做 O(n) 的标签/深度预扫描，拒绝会放大内存的输入。
+///
+/// 注释、CDATA、doctype、处理指令不计入；`script`/`style`/`textarea`/`title`
+/// 的原始文本内容按 HTML 规则跳到对应结束标签；自闭合标签与 void 元素不增加
+/// 嵌套深度。节点数超过 [`MAX_HTML_NODES`] 或深度超过 [`MAX_HTML_DEPTH`]
+/// 时返回 [`ClientError::InvalidResponse`]，不调用 `Html::parse_document`。
+fn prescan_html(html: &str) -> Result<(), ClientError> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut index = 0_usize;
+    let mut depth = 0_usize;
+    let mut nodes = 0_usize;
+    while index < len {
+        let Some(offset) = html[index..].find('<') else {
+            break;
+        };
+        index += offset;
+        if html[index..].starts_with("<!--") {
+            match html[index + 4..].find("-->") {
+                Some(end) => index += 4 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        if html[index..].starts_with("<![CDATA[") {
+            match html[index + 9..].find("]]>") {
+                Some(end) => index += 9 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        if html[index..].starts_with("<!") || html[index..].starts_with("<?") {
+            match html[index..].find('>') {
+                Some(end) => index += end + 1,
+                None => break,
+            }
+            continue;
+        }
+        if html[index..].starts_with("</") {
+            match find_tag_end(bytes, index + 2) {
+                Some(end) => {
+                    depth = depth.saturating_sub(1);
+                    index = end + 1;
+                }
+                None => break,
+            }
+            continue;
+        }
+        let Some(next) = html[index + 1..].chars().next() else {
+            break;
+        };
+        if !next.is_ascii_alphabetic() {
+            index += 1;
+            continue;
+        }
+        let name_start = index + 1;
+        let mut name_end = name_start;
+        while name_end < len
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || matches!(bytes[name_end], b'-' | b':' | b'_'))
+        {
+            name_end += 1;
+        }
+        let name = &html[name_start..name_end];
+        let Some(end) = find_tag_end(bytes, name_end) else {
+            break;
+        };
+        nodes += 1;
+        if nodes > MAX_HTML_NODES {
+            return Err(ClientError::InvalidResponse(
+                "html page has too many tags".to_owned(),
+            ));
+        }
+        let mut probe = end;
+        while probe > name_end && bytes[probe - 1].is_ascii_whitespace() {
+            probe -= 1;
+        }
+        let self_closing = probe > name_end && bytes[probe - 1] == b'/';
+        let name = name.to_ascii_lowercase();
+        index = end + 1;
+        if self_closing || is_void_html_element(&name) {
+            continue;
+        }
+        depth += 1;
+        if depth > MAX_HTML_DEPTH {
+            return Err(ClientError::InvalidResponse(
+                "html page is nested too deeply".to_owned(),
+            ));
+        }
+        if matches!(name.as_str(), "script" | "style" | "textarea" | "title") {
+            match find_raw_text_close(html, index, &name) {
+                Some(close_start) => match html[close_start..].find('>') {
+                    Some(close_end) => {
+                        index = close_start + close_end + 1;
+                        depth -= 1;
+                    }
+                    None => break,
+                },
+                None => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 解析 NexusPHP 风格 `torrents.php` 页面（`table.torrents` 行）。
@@ -1543,6 +2015,39 @@ pub fn parse_nexusphp_html(
     note: Option<&Value>,
 ) -> Result<ParsedSitePage, ClientError> {
     let selectors = HtmlSelectors::from_note(note)?;
+    prescan_html(html)?;
+    if selectors.default_row {
+        let rows = extract_default_torrent_rows(html);
+        if !rows.is_empty() {
+            let mut page = ParsedSitePage::default();
+            for row_html in rows {
+                if page.items.len() >= MAX_TORRENTS_PER_SITE_PAGE {
+                    page.truncated = true;
+                    break;
+                }
+                let wrapped =
+                    format!("<table class=\"torrents\"><tbody>{row_html}</tbody></table>");
+                let document = Html::parse_fragment(&wrapped);
+                let Some(row) = document.select(&selectors.row).next() else {
+                    continue;
+                };
+                let is_header = row.value().attr("class").is_some_and(|class| {
+                    class
+                        .split_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case("colhead"))
+                });
+                if is_header {
+                    continue;
+                }
+                let Some(torrent) = parse_html_row(row, &selectors, base_url) else {
+                    continue;
+                };
+                page.items.push(torrent);
+            }
+            page.can_continue = page.truncated || raw_has_page_href(html);
+            return Ok(page);
+        }
+    }
     let document = Html::parse_document(html);
     let mut page = ParsedSitePage::default();
     for row in document.select(&selectors.row) {
@@ -1554,17 +2059,223 @@ pub fn parse_nexusphp_html(
         if is_header {
             continue;
         }
-        let Some(torrent) = parse_html_row(row, &selectors, base_url) else {
-            continue;
-        };
         if page.items.len() >= MAX_TORRENTS_PER_SITE_PAGE {
             page.truncated = true;
             break;
         }
+        let Some(torrent) = parse_html_row(row, &selectors, base_url) else {
+            continue;
+        };
         page.items.push(torrent);
     }
     page.can_continue = page.truncated || document.select(&selectors.pagination).next().is_some();
     Ok(page)
+}
+
+/// 默认 NexusPHP 表格的行级提取：只扫描标签边界，按顶层 `table.torrents` 的
+/// 直接行切片，随后逐行构造小 DOM，避免 500 行大表一次性常驻完整 DOM。
+fn extract_default_torrent_rows(html: &str) -> Vec<&str> {
+    let bytes = html.as_bytes();
+    let mut rows: Vec<&str> = Vec::new();
+    let mut cursor = 0usize;
+    let mut table_depth = 0usize;
+    let mut torrent_depth: Option<usize> = None;
+    let mut row_start: Option<(usize, usize)> = None;
+    while cursor < bytes.len() {
+        let Some(relative) = bytes[cursor..].iter().position(|byte| *byte == b'<') else {
+            break;
+        };
+        let tag_start = cursor + relative;
+        if html[tag_start..].starts_with("<!--") {
+            if let Some(end) = html[tag_start + 4..].find("-->") {
+                cursor = tag_start + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        let mut index = tag_start + 1;
+        let closing = bytes.get(index) == Some(&b'/');
+        if closing {
+            index += 1;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'-' | b':' | b'_'))
+        {
+            index += 1;
+        }
+        let name = &html[name_start..index];
+        if name.is_empty() {
+            cursor = tag_start + 1;
+            continue;
+        }
+        let mut quote: Option<u8> = None;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if let Some(active) = quote {
+                if byte == active {
+                    quote = None;
+                }
+            } else if byte == b'"' || byte == b'\'' {
+                quote = Some(byte);
+            } else if byte == b'>' {
+                break;
+            }
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let tag_end = index + 1;
+        let tag = &html[tag_start..tag_end];
+        let self_closing = tag.trim_end_matches('>').trim_end().ends_with('/');
+        if name.eq_ignore_ascii_case("table") {
+            if closing {
+                table_depth = table_depth.saturating_sub(1);
+                if torrent_depth.is_some_and(|depth| table_depth < depth) {
+                    torrent_depth = None;
+                }
+            } else if !self_closing {
+                table_depth += 1;
+                if torrent_depth.is_none() && tag_has_class_token(tag, "torrents") {
+                    torrent_depth = Some(table_depth);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("tr") {
+            if let Some(target_depth) = torrent_depth {
+                if closing {
+                    if let Some((start, start_depth)) = row_start {
+                        if table_depth == start_depth {
+                            rows.push(&html[start..tag_start]);
+                            row_start = None;
+                        }
+                    }
+                } else if !self_closing && table_depth == target_depth && row_start.is_none() {
+                    row_start = Some((tag_start, table_depth));
+                }
+            }
+        }
+        cursor = tag_end;
+    }
+    rows
+}
+
+/// 在标签字符串中查找属性值是否包含指定 class token（大小写不敏感）。
+fn tag_has_class_token(tag: &str, token: &str) -> bool {
+    let Some(value) = tag_attribute_value(tag, "class") else {
+        return false;
+    };
+    value
+        .split_whitespace()
+        .any(|candidate| candidate.eq_ignore_ascii_case(token))
+}
+
+/// 提取标签中指定属性的值（简单扫描，支持单双引号与无引号属性）。
+fn tag_attribute_value<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || matches!(bytes[index], b'<' | b'/' | b'>') {
+            index += 1;
+            continue;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'/' | b'>')
+        {
+            index += 1;
+        }
+        let name = &tag[name_start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if bytes.get(index) != Some(&b'=') {
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let value = match bytes.get(index) {
+            Some(b'"') | Some(b'\'') => {
+                let quote = bytes[index];
+                index += 1;
+                let value_start = index;
+                while index < bytes.len() && bytes[index] != quote {
+                    index += 1;
+                }
+                let value = &tag[value_start..index];
+                if index < bytes.len() {
+                    index += 1;
+                }
+                value
+            }
+            _ => {
+                let value_start = index;
+                while index < bytes.len()
+                    && !bytes[index].is_ascii_whitespace()
+                    && bytes[index] != b'>'
+                {
+                    index += 1;
+                }
+                &tag[value_start..index]
+            }
+        };
+        if name.eq_ignore_ascii_case(attribute) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// 原始 HTML 中是否存在带 `page=` 的 href（默认分页选择器的轻量等价判断）。
+fn raw_has_page_href(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let mut cursor = 0usize;
+    while cursor + 4 <= bytes.len() {
+        if bytes[cursor..cursor + 4].eq_ignore_ascii_case(b"href") {
+            let after = cursor + 4;
+            if bytes.get(after) == Some(&b'=') {
+                let mut index = after + 1;
+                while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                    index += 1;
+                }
+                let value = match bytes.get(index) {
+                    Some(b'"') | Some(b'\'') => {
+                        let quote = bytes[index];
+                        index += 1;
+                        let value_start = index;
+                        while index < bytes.len() && bytes[index] != quote {
+                            index += 1;
+                        }
+                        &bytes[value_start..index]
+                    }
+                    _ => {
+                        let value_start = index;
+                        while index < bytes.len()
+                            && !bytes[index].is_ascii_whitespace()
+                            && bytes[index] != b'>'
+                        {
+                            index += 1;
+                        }
+                        &bytes[value_start..index]
+                    }
+                };
+                if value
+                    .windows(5)
+                    .any(|window| window.eq_ignore_ascii_case(b"page="))
+                {
+                    return true;
+                }
+            }
+        }
+        cursor += 1;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1595,6 +2306,7 @@ struct FeedCapture {
     field: FeedField,
     depth: usize,
     text: String,
+    text_len: usize,
 }
 
 impl FeedCapture {
@@ -1603,6 +2315,7 @@ impl FeedCapture {
             field,
             depth,
             text: String::new(),
+            text_len: 0,
         }
     }
 }
@@ -1656,6 +2369,11 @@ fn feed_field(name: &str) -> Option<FeedField> {
 fn feed_attributes(e: &BytesStart<'_>) -> Result<Vec<(String, String)>, ClientError> {
     let mut out = Vec::new();
     for attr in e.attributes().with_checks(false) {
+        if out.len() >= MAX_FEED_ATTRIBUTES {
+            return Err(ClientError::InvalidResponse(
+                "feed element has too many attributes".to_owned(),
+            ));
+        }
         let attr = attr.map_err(|error| {
             ClientError::InvalidResponse(format!("invalid feed attribute: {error}"))
         })?;
@@ -1921,14 +2639,16 @@ fn push_capture_text(captures: &mut [FeedCapture], text: &str) {
     let Some(capture) = captures.last_mut() else {
         return;
     };
-    let used = capture.text.chars().count();
-    if used >= MAX_CAPTURE_CHARS {
+    if capture.text_len >= MAX_CAPTURE_CHARS {
         return;
     }
-    let remaining = MAX_CAPTURE_CHARS - used;
+    let remaining = MAX_CAPTURE_CHARS - capture.text_len;
+    let mut taken = 0_usize;
     for character in text.chars().take(remaining) {
         capture.text.push(character);
+        taken += 1;
     }
+    capture.text_len += taken;
 }
 
 fn finish_feed_item(item: FeedItem, base_url: &Url) -> Option<ParsedTorrent> {
@@ -2008,6 +2728,7 @@ pub fn parse_feed_xml(xml: &[u8], base_url: &Url) -> Result<ParsedSitePage, Clie
     let mut captures: Vec<FeedCapture> = Vec::new();
     let mut in_item = false;
     let mut item_depth = 0_usize;
+    let mut item_captures = 0_usize;
     let mut item = FeedItem::default();
     let mut page = ParsedSitePage::default();
     let mut root: Option<String> = None;
@@ -2023,6 +2744,11 @@ pub fn parse_feed_xml(xml: &[u8], base_url: &Url) -> Result<ParsedSitePage, Clie
                     root = Some(name.clone());
                 }
                 stack.push(name.clone());
+                if stack.len() > MAX_FEED_DEPTH {
+                    return Err(ClientError::InvalidResponse(
+                        "feed xml is nested too deeply".to_owned(),
+                    ));
+                }
                 let depth = stack.len();
                 if !in_item && (name == "item" || name == "entry") {
                     if page.items.len() >= MAX_TORRENTS_PER_SITE_PAGE {
@@ -2031,11 +2757,19 @@ pub fn parse_feed_xml(xml: &[u8], base_url: &Url) -> Result<ParsedSitePage, Clie
                     }
                     in_item = true;
                     item_depth = depth;
+                    item_captures = 0;
                     item = FeedItem::default();
                     captures.clear();
                 } else if in_item {
                     let attrs = feed_attributes(e)?;
                     if let Some(field) = handle_feed_attrs(&name, &attrs, &mut item) {
+                        if captures.len() >= MAX_FEED_CAPTURES || item_captures >= MAX_FEED_CAPTURES
+                        {
+                            return Err(ClientError::InvalidResponse(
+                                "feed item has too many fields".to_owned(),
+                            ));
+                        }
+                        item_captures += 1;
                         captures.push(FeedCapture::new(field, depth));
                     }
                 }
@@ -2816,4 +3550,326 @@ pub fn parse_json_torrents(
     push_json_items(&mut page, items, None, base_url);
     page.can_continue = page.can_continue || page.truncated;
     Ok(page)
+}
+
+// ---------------------------------------------------------------------------
+// 流式 JSON 有界反序列化
+// ---------------------------------------------------------------------------
+
+/// 有界反序列化得到的 JSON 值及是否在数组元素上限处发生了截断。
+struct BoundedJson {
+    value: Value,
+    truncated: bool,
+}
+
+/// 带深度限制、逐层构造 `Value` 的反序列化种子。
+#[derive(Clone, Copy)]
+struct BoundedSeed {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedSeed {
+    type Value = BoundedJson;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(de::Error::custom("json nesting is too deep"));
+        }
+        deserializer.deserialize_any(BoundedVisitor { seed: self })
+    }
+}
+
+struct BoundedVisitor {
+    seed: BoundedSeed,
+}
+
+impl<'de> Visitor<'de> for BoundedVisitor {
+    type Value = BoundedJson;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(BoundedJson {
+            value: Value::Bool(value),
+            truncated: false,
+        })
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(BoundedJson {
+            value: Value::Number(value.into()),
+            truncated: false,
+        })
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(BoundedJson {
+            value: Value::Number(value.into()),
+            truncated: false,
+        })
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        let number = serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number);
+        Ok(BoundedJson {
+            value: number,
+            truncated: false,
+        })
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(BoundedJson {
+            value: Value::String(value.to_owned()),
+            truncated: false,
+        })
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(BoundedJson {
+            value: Value::String(value),
+            truncated: false,
+        })
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(BoundedJson {
+            value: Value::Null,
+            truncated: false,
+        })
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(BoundedJson {
+            value: Value::Null,
+            truncated: false,
+        })
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        BoundedSeed {
+            depth: self.seed.depth + 1,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let child = BoundedSeed {
+            depth: self.seed.depth + 1,
+        };
+        let mut items: Vec<Value> = Vec::new();
+        let mut truncated = false;
+        loop {
+            if items.len() < MAX_TORRENTS_PER_SITE_PAGE {
+                match seq.next_element_seed(child)? {
+                    Some(element) => {
+                        truncated |= element.truncated;
+                        items.push(element.value);
+                    }
+                    None => break,
+                }
+            } else {
+                match seq.next_element::<IgnoredAny>()? {
+                    Some(_) => truncated = true,
+                    None => break,
+                }
+            }
+        }
+        Ok(BoundedJson {
+            value: Value::Array(items),
+            truncated,
+        })
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let child = BoundedSeed {
+            depth: self.seed.depth + 1,
+        };
+        let mut object = Map::new();
+        let mut truncated = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if object.len() >= MAX_JSON_OBJECT_KEYS {
+                return Err(de::Error::custom("json object has too many keys"));
+            }
+            let element = map.next_value_seed(child)?;
+            truncated |= element.truncated;
+            object.insert(key, element.value);
+        }
+        Ok(BoundedJson {
+            value: Value::Object(object),
+            truncated,
+        })
+    }
+}
+
+/// 流式解析 JSON API 响应为种子列表（反序列化阶段即有界）。
+///
+/// 与 [`parse_json_torrents`] 的差别：
+/// - 直接在字节流上反序列化，不先构造完整的 `serde_json::Value` 树；
+/// - 任意数组最多保留 500 个元素，超出的元素用 `IgnoredAny` 跳过并置
+///   `truncated`（条目同样被限制在 [`MAX_TORRENTS_PER_SITE_PAGE`]）；
+/// - 容器嵌套深度超过 64 或单个对象 key 超过 512 时返回
+///   [`ClientError::InvalidResponse`]；
+/// - 非法 JSON 与尾随垃圾同样返回 [`ClientError::InvalidResponse`]。
+///
+/// 条目提取、Unit3D / Gazelle / 自定义 `mapping` 的识别与
+/// [`parse_json_torrents`] 完全一致。
+pub fn parse_json_torrents_streaming(
+    bytes: &[u8],
+    base_url: &Url,
+    note: Option<&Value>,
+) -> Result<ParsedSitePage, ClientError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let bounded = BoundedSeed { depth: 1 }
+        .deserialize(&mut deserializer)
+        .map_err(|error| {
+            ClientError::InvalidResponse(format!("site returned invalid json: {error}"))
+        })?;
+    deserializer.end().map_err(|error| {
+        ClientError::InvalidResponse(format!("site returned invalid json: {error}"))
+    })?;
+    let mut page = parse_json_torrents(&bounded.value, base_url, note)?;
+    if bounded.truncated {
+        page.truncated = true;
+        page.can_continue = true;
+    }
+    Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn site(url: &str, note: Option<Value>) -> SiteRecord {
+        SiteRecord {
+            id: 1,
+            name: "Unit Site".to_owned(),
+            domain: "tracker.test".to_owned(),
+            url: url.to_owned(),
+            pri: 1,
+            rss: None,
+            cookie: None,
+            ua: None,
+            apikey: None,
+            token: None,
+            proxy: false,
+            filter: None,
+            render: false,
+            public: false,
+            note,
+            limit_interval: None,
+            limit_count: None,
+            limit_seconds: None,
+            timeout: 10,
+            is_active: true,
+            lst_mod_date: None,
+            downloader: None,
+        }
+    }
+
+    fn build(site_url: &str, search_path: &str) -> Result<Url, ClientError> {
+        let note = json!({ "search_path": search_path });
+        build_page_url(
+            &site(site_url, Some(note.clone())),
+            PageKind::Html,
+            Some("alpha"),
+            None,
+            None,
+            1,
+            Some(&note),
+        )
+    }
+
+    #[test]
+    fn build_page_url_allows_same_origin_and_standard_upgrade() {
+        let same = build("https://tracker.test", "/torrents.php?search={keyword}")
+            .expect("same-origin relative path is allowed");
+        assert_eq!(same.host_str(), Some("tracker.test"));
+        assert_eq!(same.scheme(), "https");
+
+        let relative = build("https://tracker.test", "torrents.php?search={keyword}")
+            .expect("relative path is allowed");
+        assert_eq!(relative.path(), "/torrents.php");
+
+        let absolute = build(
+            "https://tracker.test",
+            "https://tracker.test/torrents.php?search={keyword}",
+        )
+        .expect("same-origin absolute url is allowed");
+        assert_eq!(
+            absolute.as_str(),
+            "https://tracker.test/torrents.php?search=alpha&page=2"
+        );
+
+        let upgraded = build(
+            "http://tracker.test",
+            "https://tracker.test/torrents.php?search={keyword}",
+        )
+        .expect("http:80 to https:443 upgrade is allowed");
+        assert_eq!(upgraded.scheme(), "https");
+        assert_eq!(upgraded.port_or_known_default(), Some(443));
+
+        let explicit_default = build(
+            "https://tracker.test:443",
+            "https://tracker.test/torrents.php?search={keyword}",
+        )
+        .expect("explicit default port matches same origin");
+        assert_eq!(explicit_default.host_str(), Some("tracker.test"));
+    }
+
+    #[test]
+    fn build_page_url_rejects_cross_origin_downgrades_and_other_ports() {
+        let rejected = [
+            (
+                "https://tracker.test",
+                "http://tracker.test/torrents.php?search={keyword}",
+            ),
+            (
+                "https://tracker.test",
+                "https://evil.test/torrents.php?search={keyword}",
+            ),
+            (
+                "http://tracker.test",
+                "https://tracker.test:8443/torrents.php?search={keyword}",
+            ),
+            (
+                "http://tracker.test:8080",
+                "https://tracker.test:8080/torrents.php?search={keyword}",
+            ),
+            (
+                "http://tracker.test:8080",
+                "http://tracker.test:9090/torrents.php?search={keyword}",
+            ),
+            (
+                "http://tracker.test",
+                "http://tracker.test:8080/torrents.php?search={keyword}",
+            ),
+            (
+                "https://tracker.test",
+                "https://user:pass@tracker.test/torrents.php?search={keyword}",
+            ),
+        ];
+        for (site_url, search_path) in rejected {
+            let error = build(site_url, search_path)
+                .expect_err("cross-origin or downgraded url must be rejected");
+            assert!(
+                matches!(error, ClientError::Config(_)),
+                "{site_url} + {search_path} must be a config error, got {error:?}"
+            );
+        }
+    }
 }

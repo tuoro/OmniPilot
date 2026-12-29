@@ -1,17 +1,34 @@
 //! 脱敏与日志安全辅助函数。
 
-const SECRET_QUERY_KEYS: [&str; 11] = [
+const SECRET_QUERY_KEYS: [&str; 28] = [
     "api_key=",
+    "api_key%3d",
     "apikey=",
+    "apikey%3d",
     "access_token=",
+    "access_token%3d",
     "token=",
+    "token%3d",
     "authorization=",
+    "authorization%3d",
     "authorization:",
+    "passkey=",
+    "passkey%3d",
+    "password=",
+    "password%3d",
+    "secret=",
+    "secret%3d",
+    "authkey=",
+    "authkey%3d",
     "\"api_key\":",
     "\"apikey\":",
     "\"access_token\":",
     "\"token\":",
     "\"authorization\":",
+    "\"passkey\":",
+    "\"password\":",
+    "\"secret\":",
+    "\"authkey\":",
 ];
 
 /// 把敏感 `Option<String>` 渲染为 `Some("[REDACTED]")` / `None`，供 Debug 实现使用。
@@ -223,6 +240,37 @@ mod tests {
         assert!(!redacted.contains(&encoded));
         assert!(!redacted.contains(&lower_encoded));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_extended_secret_parameters_case_insensitively_and_encoded() {
+        let text = r#"PASSKEY=SECRET_PASSKEY password=SECRET_PASSWORD Secret=SECRET_VALUE AUTHKEY=SECRET_AUTHKEY passkey%3DSECRET_PASSKEY_ENCODED password%3dSECRET_PASSWORD_ENCODED secret%3DSECRET_VALUE_ENCODED authkey%3dSECRET_AUTHKEY_ENCODED passkey%3DSECRET_PASSKEY_ENCODED {"passkey": "SECRET_JSON_PASSKEY", "password": "SECRET_JSON_PASSWORD", "secret": "SECRET_JSON_SECRET", "authkey": "SECRET_JSON_AUTHKEY"}"#;
+        let redacted = redact_secrets_in_text(text);
+        for secret in [
+            "SECRET_PASSKEY",
+            "SECRET_PASSWORD",
+            "SECRET_VALUE",
+            "SECRET_AUTHKEY",
+            "SECRET_PASSKEY_ENCODED",
+            "SECRET_PASSWORD_ENCODED",
+            "SECRET_VALUE_ENCODED",
+            "SECRET_AUTHKEY_ENCODED",
+            "SECRET_JSON_PASSKEY",
+            "SECRET_JSON_PASSWORD",
+            "SECRET_JSON_SECRET",
+            "SECRET_JSON_AUTHKEY",
+        ] {
+            assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
+        }
+        assert!(redacted.contains("PASSKEY=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("password=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("Secret=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("AUTHKEY=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("password%3d[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("secret%3D[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("authkey%3d[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("passkey%3D[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("\"passkey\":[REDACTED]"), "{redacted}");
     }
 
     #[test]

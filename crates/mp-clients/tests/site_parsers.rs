@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use mp_clients::site_indexer::{
     MAX_TORRENTS_PER_SITE_PAGE, SiteIndexer, SiteTestResult, parse_feed_xml, parse_json_torrents,
-    parse_nexusphp_html, parse_size_bytes,
+    parse_json_torrents_streaming, parse_nexusphp_html, parse_size_bytes,
 };
 use mp_clients::{ClientError, HttpClient};
 use mp_storage::{Database, SiteRecord, SiteStatisticRepo};
@@ -1343,4 +1343,555 @@ async fn indexer_records_timeouts_as_failures() {
     );
     assert!(elapsed < Duration::from_secs(9));
     assert_eq!(counts(&stats).await, (0, 1));
+}
+
+// ---------------------------------------------------------------------------
+// 红队加固：HTML / feed / JSON 资源上限与凭据脱敏
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nexusphp_deep_html_is_accepted_at_moderate_depth_and_rejected_beyond_the_limit() {
+    let nested = format!("{}{}", "<div>".repeat(2000), NEXUSPHP_HTML);
+    let started = Instant::now();
+    let page = parse_nexusphp_html(&nested, &base("https://tracker.test/"), None)
+        .expect("2000 nested divs still parse");
+    assert_eq!(page.items.len(), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "deep html parse took {:?}",
+        started.elapsed()
+    );
+
+    let too_deep = format!("{}{}", "<div>".repeat(5000), NEXUSPHP_HTML);
+    let error = parse_nexusphp_html(&too_deep, &base("https://tracker.test/"), None)
+        .expect_err("5000 nested divs must be rejected");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+
+    let too_many_nodes = format!("{}{}", "<br>".repeat(100_001), NEXUSPHP_HTML);
+    let error = parse_nexusphp_html(&too_many_nodes, &base("https://tracker.test/"), None)
+        .expect_err("more than 100_000 tags must be rejected");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn nexusphp_prescan_ignores_comments_script_style_and_void_tags() {
+    let noise = "<div>".repeat(5000);
+    let html = format!(
+        "<!-- {noise} --><script>var marker = '{noise}';</script><style>/* {noise} */</style><div>{}</div>{}",
+        "<br>".repeat(5000),
+        NEXUSPHP_HTML
+    );
+    let page = parse_nexusphp_html(&html, &base("https://tracker.test/"), None)
+        .expect("raw text and void tags do not count as nesting");
+    assert_eq!(page.items.len(), 2);
+}
+
+#[test]
+fn nexusphp_stops_before_parsing_rows_past_the_limit() {
+    let mut html = String::from("<table class=\"torrents\"><tbody>");
+    for index in 0..MAX_TORRENTS_PER_SITE_PAGE {
+        html.push_str(&format!(
+            "<tr><td><a href=\"details.php?id={index}\">Title {index}</a></td></tr>"
+        ));
+    }
+    let huge_promo = "x".repeat(200_000);
+    let deep_promo = "<div class=\"promo\">a".repeat(2000);
+    html.push_str(&format!(
+        "<tr><td><a href=\"details.php?id=500\">Title 500</a><span class=\"promo\">{huge_promo}</span>{deep_promo}</td></tr>"
+    ));
+    html.push_str("</tbody></table>");
+    let started = Instant::now();
+    let page = parse_nexusphp_html(&html, &base("https://tracker.test/"), None)
+        .expect("the row past the limit is never parsed");
+    assert_eq!(page.items.len(), MAX_TORRENTS_PER_SITE_PAGE);
+    assert!(page.truncated);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "capped html parse took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn nexusphp_promo_reads_only_direct_text_children() {
+    let html = r#"<table class="torrents"><tbody>
+<tr><td><a href="details.php?id=1">Direct</a><div class="promo">Free</div></td><td>1 GB</td></tr>
+<tr><td><a href="details.php?id=2">Nested</a><div class="promo"><span>Free</span></div></td><td>1 GB</td></tr>
+</tbody></table>"#;
+    let page =
+        parse_nexusphp_html(html, &base("https://tracker.test/"), None).expect("promo page parses");
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].downloadvolumefactor, Some(0.0));
+    assert_eq!(
+        page.items[1].downloadvolumefactor, None,
+        "nested promo text must not be read"
+    );
+}
+
+#[test]
+fn nexusphp_promo_text_is_capped_and_fast() {
+    let huge = "Free ".repeat(100_000);
+    let html = format!(
+        "<table class=\"torrents\"><tbody><tr><td><a href=\"details.php?id=1\">Huge Promo</a><span class=\"promo\">{huge}</span></td><td>1 GB</td></tr></tbody></table>"
+    );
+    let started = Instant::now();
+    let page = parse_nexusphp_html(&html, &base("https://tracker.test/"), None)
+        .expect("huge promo text parses");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].downloadvolumefactor, Some(0.0));
+    assert_eq!(page.items[0].volume_factor.as_deref(), Some("Free"));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "huge promo parse took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn feed_stops_before_parsing_items_past_the_limit() {
+    let mut xml = String::from("<rss version=\"2.0\"><channel>");
+    for index in 0..MAX_TORRENTS_PER_SITE_PAGE {
+        xml.push_str(&format!(
+            "<item><title>Item {index}</title><link>details.php?id={index}</link></item>"
+        ));
+    }
+    xml.push_str("<item><title>");
+    xml.push_str(&"x".repeat(2_000_000));
+    let started = Instant::now();
+    let page = parse_feed_xml(xml.as_bytes(), &base("https://tracker.test/"))
+        .expect("the oversized tail after the limit is never parsed");
+    assert_eq!(page.items.len(), MAX_TORRENTS_PER_SITE_PAGE);
+    assert!(page.truncated);
+    assert!(page.can_continue);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "capped feed parse took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn feed_rejects_excessive_nesting_and_field_counts() {
+    let base = base("https://tracker.test/");
+    let ok_xml = format!(
+        "<rss><channel><item><title>Deep</title>{}{}</item></channel></rss>",
+        "<x>".repeat(60),
+        "</x>".repeat(60)
+    );
+    let page = parse_feed_xml(ok_xml.as_bytes(), &base).expect("depth 63 is allowed");
+    assert_eq!(page.items.len(), 1);
+
+    let deep_xml = format!(
+        "<rss><channel><item><title>Deep</title>{}{}</item></channel></rss>",
+        "<x>".repeat(70),
+        "</x>".repeat(70)
+    );
+    let error = parse_feed_xml(deep_xml.as_bytes(), &base).expect_err("depth 70 is rejected");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+
+    let attrs: String = (0..65).map(|index| format!(" a{index}=\"v\"")).collect();
+    let attr_xml =
+        format!("<rss><channel><item><title{attrs}>Many attrs</title></item></channel></rss>");
+    let error = parse_feed_xml(attr_xml.as_bytes(), &base).expect_err("65 attributes are rejected");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+
+    let categories: String = (0..70)
+        .map(|index| format!("<category>c{index}</category>"))
+        .collect();
+    let cat_xml =
+        format!("<rss><channel><item><title>Many cats</title>{categories}</item></channel></rss>");
+    let error = parse_feed_xml(cat_xml.as_bytes(), &base).expect_err("70 fields are rejected");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn feed_capture_text_is_capped_incrementally() {
+    let huge = "a".repeat(100_000);
+    let xml = format!("<rss><channel><item><title>{huge}</title></item></channel></rss>");
+    let started = Instant::now();
+    let page =
+        parse_feed_xml(xml.as_bytes(), &base("https://tracker.test/")).expect("huge title parses");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].title.chars().count(), 8192);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "huge title parse took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn streaming_json_matches_the_value_parser() {
+    let base = base("https://tracker.test/");
+    for value in [unit3d_json(), gazelle_json()] {
+        let bytes = serde_json::to_vec(&value).expect("fixture serializes");
+        let streamed =
+            parse_json_torrents_streaming(&bytes, &base, None).expect("streamed json parses");
+        let parsed = parse_json_torrents(&value, &base, None).expect("value json parses");
+        assert_eq!(streamed, parsed);
+    }
+    let (value, note) = custom_mapping_json();
+    let bytes = serde_json::to_vec(&value).expect("fixture serializes");
+    let streamed = parse_json_torrents_streaming(&bytes, &base, Some(&note))
+        .expect("streamed custom mapping parses");
+    let parsed =
+        parse_json_torrents(&value, &base, Some(&note)).expect("value custom mapping parses");
+    assert_eq!(streamed, parsed);
+}
+
+#[test]
+fn streaming_json_tolerates_wrong_types_like_the_value_parser() {
+    let weird = json!({
+        "data": [
+            {
+                "attributes": {
+                    "name": "Weird Item",
+                    "description": 42,
+                    "size": "not-a-size",
+                    "seeders": {"x": 1},
+                    "download_link": 123,
+                    "details_link": {"bad": true}
+                }
+            },
+            {"attributes": null},
+            "not-an-object",
+            {"attributes": {"name": "After Junk", "size": 5, "seeders": 1}}
+        ]
+    });
+    let bytes = serde_json::to_vec(&weird).expect("fixture serializes");
+    let streamed = parse_json_torrents_streaming(&bytes, &base("https://tracker.test/"), None)
+        .expect("streamed weird json parses");
+    let parsed = parse_json_torrents(&weird, &base("https://tracker.test/"), None)
+        .expect("value weird json parses");
+    assert_eq!(streamed, parsed);
+    assert_eq!(streamed.items.len(), 2);
+}
+
+#[test]
+fn streaming_json_caps_oversized_arrays_without_building_the_whole_tree() {
+    let description = "d".repeat(8000);
+    let items: Vec<Value> = (0..600)
+        .map(|index| {
+            json!({
+                "attributes": {
+                    "name": format!("Huge Item {index}"),
+                    "description": description,
+                    "size": 4096,
+                    "seeders": 1,
+                    "leechers": 2,
+                    "completed": 3,
+                    "download_link": format!("/download.php?id={index}"),
+                    "details_link": format!("/details.php?id={index}")
+                }
+            })
+        })
+        .collect();
+    let value = json!({"data": items});
+    let bytes = serde_json::to_vec(&value).expect("huge fixture serializes");
+    assert!(
+        bytes.len() > 4 * 1024 * 1024,
+        "fixture should exceed 4 MiB, got {}",
+        bytes.len()
+    );
+    let started = Instant::now();
+    let page = parse_json_torrents_streaming(&bytes, &base("https://tracker.test/"), None)
+        .expect("huge json streams");
+    assert_eq!(page.items.len(), MAX_TORRENTS_PER_SITE_PAGE);
+    assert!(page.truncated);
+    assert!(page.can_continue);
+    assert_eq!(page.items[0].title, "Huge Item 0");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "streaming took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn streaming_json_rejects_excessive_depth_and_object_keys() {
+    let base = base("https://tracker.test/");
+    let mut nested = json!({"data": []});
+    for _ in 0..70 {
+        nested = json!([nested]);
+    }
+    let bytes = serde_json::to_vec(&nested).expect("nested fixture serializes");
+    let error =
+        parse_json_torrents_streaming(&bytes, &base, None).expect_err("depth 70 must be rejected");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("nesting is too deep"),
+        "unexpected error: {error}"
+    );
+
+    let mut object = serde_json::Map::new();
+    for index in 0..600 {
+        object.insert(format!("key{index}"), json!(index));
+    }
+    let bytes = serde_json::to_vec(&Value::Object(object)).expect("wide object serializes");
+    let error =
+        parse_json_torrents_streaming(&bytes, &base, None).expect_err("600 keys must be rejected");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("too many keys"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn streaming_json_reports_invalid_and_trailing_input_as_invalid_response() {
+    let base = base("https://tracker.test/");
+    for raw in [&b"{not json"[..], &b"{\"data\": []} trailing"[..], &b""[..]] {
+        let error = parse_json_torrents_streaming(raw, &base, None)
+            .expect_err("invalid json must be rejected");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "unexpected error for {raw:?}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn indexer_redacts_site_secrets_from_error_messages() {
+    let server =
+        MockServer::start(|request| MockResponse::text(403, &format!("denied {}", request.target)))
+            .await;
+    let (stats, _dir) = stats_repo("indexer-redaction").await;
+    let indexer = SiteIndexer::new(
+        HttpClient::new(4, 2).expect("http client builds"),
+        stats.clone(),
+    );
+
+    let mut html_site = site(&server.base_url());
+    html_site.id = 101;
+    html_site.note = Some(json!({
+        "schema": "nexusphp",
+        "search_path": "/api/PATHSEGMENT42?search={keyword}"
+    }));
+    let error = indexer
+        .fetch_search(&html_site, "KEYWORDSECRET42", None, 0)
+        .await
+        .expect_err("403 must be an error");
+    let text = error.to_string();
+    assert!(
+        text.contains("denied"),
+        "the error must carry the response body snippet: {text}"
+    );
+    assert!(
+        !text.contains("PATHSEGMENT42"),
+        "path secret leaked: {text}"
+    );
+    assert!(
+        !text.contains("KEYWORDSECRET42"),
+        "keyword secret leaked: {text}"
+    );
+
+    let mut feed_site = site(&server.base_url());
+    feed_site.id = 102;
+    feed_site.note = Some(json!({"schema": "rss"}));
+    feed_site.rss = Some(format!("{}/rss?passkey=QUERYSECRET42", server.base_url()));
+    let error = indexer
+        .fetch_search(&feed_site, "keyword", None, 0)
+        .await
+        .expect_err("403 must be an error");
+    let text = error.to_string();
+    assert!(
+        text.contains("denied"),
+        "the error must carry the response body snippet: {text}"
+    );
+    assert!(
+        !text.contains("QUERYSECRET42"),
+        "rss passkey leaked: {text}"
+    );
+
+    let mut probe = site(&server.base_url());
+    probe.id = 103;
+    probe.url = format!("{}/SITEURLSECRET42", server.base_url());
+    let result = indexer.test_site(&probe).await;
+    assert!(!result.ok, "403 must fail the site probe: {result:?}");
+    assert!(
+        result.message.contains("denied"),
+        "the probe message must carry the response body snippet: {}",
+        result.message
+    );
+    assert!(
+        !result.message.contains("SITEURLSECRET42"),
+        "site url secret leaked: {}",
+        result.message
+    );
+}
+
+#[tokio::test]
+async fn indexer_rejects_cross_origin_search_paths_without_network() {
+    let server = MockServer::start(|_| MockResponse::text(200, SEARCH_HTML)).await;
+    let (stats, _dir) = stats_repo("indexer-origin").await;
+    let indexer = SiteIndexer::new(
+        HttpClient::new(4, 2).expect("http client builds"),
+        stats.clone(),
+    );
+
+    let mut cross_port = site(&server.base_url());
+    cross_port.id = 201;
+    cross_port.note = Some(json!({
+        "schema": "nexusphp",
+        "search_path": "http://127.0.0.1:1/torrents.php?search={keyword}"
+    }));
+    let error = indexer
+        .fetch_search(&cross_port, "x", None, 0)
+        .await
+        .expect_err("a different port must be rejected");
+    assert!(
+        matches!(error, ClientError::Config(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(counts(&stats).await, (0, 1));
+
+    let mut other_host = site(&server.base_url());
+    other_host.id = 202;
+    other_host.note = Some(json!({
+        "schema": "nexusphp",
+        "search_path": "http://localhost:1/torrents.php?search={keyword}"
+    }));
+    let error = indexer
+        .fetch_search(&other_host, "x", None, 0)
+        .await
+        .expect_err("a different host must be rejected");
+    assert!(
+        matches!(error, ClientError::Config(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(counts(&stats).await, (0, 2));
+
+    let mut nonstandard_https = site(&server.base_url());
+    nonstandard_https.id = 203;
+    nonstandard_https.note = Some(json!({
+        "schema": "nexusphp",
+        "search_path": "https://127.0.0.1/torrents.php?search={keyword}"
+    }));
+    let error = indexer
+        .fetch_search(&nonstandard_https, "x", None, 0)
+        .await
+        .expect_err("a nonstandard https port must be rejected");
+    assert!(
+        matches!(error, ClientError::Config(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(counts(&stats).await, (0, 3));
+    assert!(
+        server.requests().is_empty(),
+        "rejected origins must never reach the network"
+    );
+}
+
+#[tokio::test]
+async fn indexer_without_stats_variants_do_not_record_outcomes() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/torrents.php" => {
+            MockResponse::text(200, SEARCH_HTML).header("Content-Type", "text/html; charset=utf-8")
+        }
+        _ => MockResponse::text(500, "boom"),
+    })
+    .await;
+    let (stats, _dir) = stats_repo("indexer-without-stats").await;
+    let indexer = SiteIndexer::new(
+        HttpClient::new(4, 2).expect("http client builds"),
+        stats.clone(),
+    );
+
+    let mut ok_site = site(&server.base_url());
+    ok_site.id = 301;
+    ok_site.note = Some(json!({"schema": "nexusphp"}));
+    indexer
+        .fetch_search_without_stats(&ok_site, "x", None, 0)
+        .await
+        .expect("search without stats succeeds");
+    indexer
+        .fetch_browse_without_stats(&ok_site, None, None, None, 0)
+        .await
+        .expect("browse without stats succeeds");
+    assert_eq!(counts(&stats).await, (0, 0));
+
+    let mut failing_site = site(&server.base_url());
+    failing_site.id = 302;
+    failing_site.note = Some(json!({"schema": "nexusphp", "search_path": "/fail"}));
+    let error = indexer
+        .fetch_search_without_stats(&failing_site, "x", None, 0)
+        .await
+        .expect_err("500 must be an error");
+    assert!(matches!(error, ClientError::Status { status: 500, .. }));
+    let error = indexer
+        .fetch_browse_without_stats(&failing_site, None, None, None, 0)
+        .await
+        .expect_err("500 must be an error");
+    assert!(matches!(error, ClientError::Status { status: 500, .. }));
+    assert_eq!(counts(&stats).await, (0, 0));
+
+    indexer
+        .fetch_search(&ok_site, "x", None, 0)
+        .await
+        .expect("normal search succeeds");
+    assert_eq!(counts(&stats).await, (1, 0));
+    let _ = indexer
+        .fetch_browse(&failing_site, None, None, None, 0)
+        .await;
+    assert_eq!(counts(&stats).await, (1, 1));
+}
+
+#[tokio::test]
+async fn indexer_test_site_does_not_record_circuit_open_as_failure() {
+    let server = MockServer::start(|_| MockResponse::text(500, "boom")).await;
+    let (stats, _dir) = stats_repo("indexer-circuit").await;
+    let indexer = SiteIndexer::new(
+        HttpClient::new(4, 2).expect("http client builds"),
+        stats.clone(),
+    );
+    let mut probe = site(&server.base_url());
+    probe.id = 401;
+    probe.note = Some(json!({"schema": "nexusphp"}));
+
+    for attempt in 0..5 {
+        let error = indexer
+            .fetch_search(&probe, "x", None, 0)
+            .await
+            .expect_err("500 must be an error");
+        assert!(
+            matches!(error, ClientError::Status { status: 500, .. }),
+            "attempt {attempt}: {error:?}"
+        );
+    }
+    assert_eq!(counts(&stats).await, (0, 5));
+
+    let result = indexer.test_site(&probe).await;
+    assert!(!result.ok, "open breaker must fail the probe: {result:?}");
+    assert!(
+        result.message.contains("circuit breaker is open"),
+        "unexpected message: {}",
+        result.message
+    );
+    assert_eq!(
+        counts(&stats).await,
+        (0, 5),
+        "circuit open must not be recorded as a new failure"
+    );
+    assert_eq!(server.request_count(), 5);
 }

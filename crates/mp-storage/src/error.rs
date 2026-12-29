@@ -15,6 +15,9 @@ pub enum StorageError {
     /// 用户名违反唯一约束。
     #[error("user name already exists: {0}")]
     UserNameConflict(String),
+    /// 站点域名违反 `site.domain` 唯一约束。
+    #[error("site domain already exists: {0}")]
+    SiteDomainConflict(String),
     /// 变更会导致系统不再存在启用的超级管理员。
     #[error("at least one active superuser must remain")]
     LastActiveSuperuser,

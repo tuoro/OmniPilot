@@ -17,8 +17,11 @@ use crate::error::ClientError;
 
 /// 站点控制状态缓存的默认容量上限。
 pub const SITE_CONTROL_MAX_CAPACITY: u64 = 512;
-/// 站点控制状态的空闲过期时间（30 分钟）。
-const SITE_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(30 * 60);
+/// 站点控制状态的空闲过期时间（65 分钟）。
+///
+/// 必须大于站点限流窗口的最大配置（3600 秒）：否则长时间空闲后状态被淘汰，
+/// 窗口计数丢失会让同一站点在窗口内再次获得完整额度。
+const SITE_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(65 * 60);
 /// 单站点并发上限。
 const SITE_PER_SITE_CONCURRENCY: usize = 4;
 /// 滑动窗口内保留的请求时间戳硬上限（同时限制生效的 `count` 上限）。
@@ -217,7 +220,7 @@ impl SiteControlState {
     }
 }
 
-/// 按站点 ID 隔离的控制状态缓存（moka sync，容量 512，空闲 30 分钟过期）。
+/// 按站点 ID 隔离的控制状态缓存（moka sync，容量 512，空闲 65 分钟过期）。
 #[derive(Debug, Clone)]
 pub struct SiteControlRegistry {
     cache: Cache<i64, Arc<SiteControlState>>,
@@ -411,6 +414,13 @@ mod tests {
 
         registry.clear();
         assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn control_state_idle_timeout_outlives_the_maximum_rate_window() {
+        // 最大限流窗口为 3600 秒，状态空闲过期时间必须更长（65 分钟）。
+        assert!(SITE_CONTROL_TIME_TO_IDLE >= Duration::from_secs(3600));
+        assert_eq!(SITE_CONTROL_TIME_TO_IDLE, Duration::from_secs(65 * 60));
     }
 
     #[tokio::test(start_paused = true)]

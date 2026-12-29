@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS site (
     downloader TEXT
 );
 
-CREATE INDEX IF NOT EXISTS ix_site_domain ON site (domain);
+DROP INDEX IF EXISTS ix_site_domain;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_site_domain ON site (domain);
 CREATE INDEX IF NOT EXISTS ix_site_active_pri ON site (is_active, pri, id);
 
 CREATE TABLE IF NOT EXISTS sitestatistic (

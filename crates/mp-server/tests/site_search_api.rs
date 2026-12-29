@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use mp_clients::{derive_cookiecloud_key, encrypt_cookiecloud};
@@ -148,7 +149,14 @@ fn tmdb_router() -> Router {
         .route("/tv/{id}", get(mock_tmdb_tv))
 }
 
-async fn mock_tmdb_movie(AxumPath(id): AxumPath<String>) -> Json<Value> {
+async fn mock_tmdb_movie(AxumPath(id): AxumPath<String>) -> Response {
+    if id == "999999" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"status_message": "not found"})),
+        )
+            .into_response();
+    }
     let numeric = id.parse::<u64>().unwrap_or(550);
     Json(json!({
         "id": numeric,
@@ -166,6 +174,7 @@ async fn mock_tmdb_movie(AxumPath(id): AxumPath<String>) -> Json<Value> {
         "tagline": "Mischief. Mayhem. Soap.",
         "genres": [{"id": 18, "name": "Drama"}],
     }))
+    .into_response()
 }
 
 async fn mock_tmdb_tv(AxumPath(id): AxumPath<String>) -> Json<Value> {
@@ -497,12 +506,14 @@ fn title_of(item: &Value) -> &str {
         .expect("torrent title")
 }
 
-/// 简易 SSE 解析器：按空行分块，忽略注释（keep-alive），读取 `event:`/`data:`。
+/// 简易 SSE 解析器：按空行分块，忽略注释（keep-alive），读取默认 `data:` 帧
+/// 并取 JSON 的 `type` 字段作为事件名；同时记录是否出现命名 `event:` 帧。
 struct SseStream {
     response: reqwest::Response,
     buffer: String,
     ready: Vec<(String, Value)>,
     ended: bool,
+    saw_named_event: bool,
 }
 
 impl SseStream {
@@ -512,6 +523,7 @@ impl SseStream {
             buffer: String::new(),
             ready: Vec::new(),
             ended: false,
+            saw_named_event: false,
         }
     }
 
@@ -519,12 +531,11 @@ impl SseStream {
         while let Some(index) = self.buffer.find("\n\n") {
             let block = self.buffer[..index].to_owned();
             self.buffer.drain(..index + 2);
-            let mut event_name = String::from("message");
             let mut data = String::new();
             for line in block.lines() {
                 let line = line.trim_end_matches('\r');
-                if let Some(rest) = line.strip_prefix("event:") {
-                    event_name = rest.trim().to_owned();
+                if line.starts_with("event:") {
+                    self.saw_named_event = true;
                 } else if let Some(rest) = line.strip_prefix("data:") {
                     if !data.is_empty() {
                         data.push('\n');
@@ -536,6 +547,7 @@ impl SseStream {
                 continue;
             }
             if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                let event_name = value["type"].as_str().unwrap_or("message").to_owned();
                 self.ready.push((event_name, value));
             }
         }
@@ -715,6 +727,17 @@ async fn site_crud_projection_and_validation() {
     assert_eq!(site_a.apikey.as_deref(), Some("secret-api-key"));
     assert_eq!(site_a.token.as_deref(), Some("secret-token"));
 
+    // 重复域名：创建返回 409 conflict。
+    let (status, _, body) = server
+        .post(
+            &admin,
+            "/api/v1/site/",
+            server.site_body("Duplicate", "mock.example", true),
+        )
+        .await;
+    assert_eq!(status, 409, "duplicate domain: {body}");
+    assert_eq!(body["success"], json!(false));
+
     let site_b = server
         .create_site(
             &admin,
@@ -726,6 +749,16 @@ async fn site_crud_projection_and_validation() {
     body_c["rss"] = json!("http://rss.example/feed.xml");
     let site_c = server.create_site(&admin, "rss.example", body_c).await;
 
+    // 更新为已存在域名同样 409。
+    let (status, _, body) = server
+        .put(
+            &admin,
+            "/api/v1/site/",
+            json!({"id": site_b, "domain": "mock.example"}),
+        )
+        .await;
+    assert_eq!(status, 409, "duplicate domain on update: {body}");
+
     // 超管全量列表：脱敏投影 + 分页头。
     let (status, headers, body) = server.get(&admin, "/api/v1/site/").await;
     assert_eq!(status, 200);
@@ -734,7 +767,8 @@ async fn site_crud_projection_and_validation() {
     assert_eq!(header(&headers, "x-total-count"), Some("3"));
     assert_eq!(header(&headers, "x-result-count"), Some("3"));
     assert_eq!(header(&headers, "x-page"), Some("1"));
-    assert_eq!(header(&headers, "x-page-size"), Some("50"));
+    // page/count 均省略 -> 不切片，page_size 为完整长度。
+    assert_eq!(header(&headers, "x-page-size"), Some("3"));
     let full = data
         .iter()
         .find(|item| item["id"] == json!(site_a.id))
@@ -809,15 +843,19 @@ async fn site_crud_projection_and_validation() {
     let (status, _, _) = server.get(&admin, "/api/v1/site/not-a-number").await;
     assert_eq!(status, 422);
 
-    // 按域名查询：归一化 + 脱敏；普通用户也得到脱敏记录。
-    let (status, _, body) = server
+    // 按域名查询：仅超管；归一化 + 脱敏。
+    let (status, _, _) = server
         .get(&alice, "/api/v1/site/domain/MOCK.example.")
+        .await;
+    assert_eq!(status, 403);
+    let (status, _, body) = server
+        .get(&admin, "/api/v1/site/domain/MOCK.example.")
         .await;
     assert_eq!(status, 200);
     assert_eq!(body["data"]["domain"], json!("mock.example"));
     assert_eq!(body["data"]["cookie"], json!("[REDACTED]"));
     let (status, _, _) = server
-        .get(&alice, "/api/v1/site/domain/missing.example")
+        .get(&admin, "/api/v1/site/domain/missing.example")
         .await;
     assert_eq!(status, 404);
 
@@ -835,7 +873,7 @@ async fn site_crud_projection_and_validation() {
     assert!(rss.iter().all(|site| site.get("rss").is_none()));
     assert!(rss.iter().all(|site| site.get("url").is_none()));
 
-    // 更新：空/占位/缺失凭据保留原值；显式 null 清除可选字段；其余字段保留。
+    // 更新：缺失/[REDACTED] 凭据保留原值；显式 null 清空可选字段；其余字段保留。
     let (status, _, body) = server
         .put(
             &admin,
@@ -843,10 +881,7 @@ async fn site_crud_projection_and_validation() {
             json!({
                 "id": site_a.id,
                 "name": "Mock Site Renamed",
-                "cookie": "",
                 "apikey": "[REDACTED]",
-                "token": null,
-                "rss": "",
                 "ua": null,
                 "filter": "720p",
                 "timeout": 10,
@@ -876,6 +911,27 @@ async fn site_crud_projection_and_validation() {
     assert_eq!(updated.pri, 3);
     assert!(updated.proxy);
 
+    // 超管可显式清空凭据（null 或空串）。
+    let (status, _, body) = server
+        .put(
+            &admin,
+            "/api/v1/site/",
+            json!({"id": site_a.id, "cookie": "", "token": null, "rss": ""}),
+        )
+        .await;
+    assert_eq!(status, 200, "clear credentials: {body}");
+    let updated = server
+        .state
+        .sites
+        .get_by_id(site_a.id)
+        .await
+        .expect("lookup")
+        .expect("site exists");
+    assert_eq!(updated.cookie, None);
+    assert_eq!(updated.token, None);
+    assert_eq!(updated.rss, None);
+    assert_eq!(updated.apikey.as_deref(), Some("secret-api-key"));
+
     // 显式非空凭据可覆盖。
     let (status, _, _) = server
         .put(
@@ -894,6 +950,98 @@ async fn site_crud_projection_and_validation() {
         .expect("site exists");
     assert_eq!(updated.cookie.as_deref(), Some("new=1"));
     assert_eq!(updated.ua.as_deref(), Some("UA2"));
+
+    // 非超管：显式 null/空串/[REDACTED] 保留原值；非空值可写入；其它字段可改。
+    for payload in [
+        json!({"id": site_a.id, "cookie": null}),
+        json!({"id": site_a.id, "cookie": ""}),
+        json!({"id": site_a.id, "cookie": "[REDACTED]"}),
+    ] {
+        let (status, _, body) = server.put(&alice, "/api/v1/site/", payload).await;
+        assert_eq!(status, 200, "alice keep cookie: {body}");
+        let current = server
+            .state
+            .sites
+            .get_by_id(site_a.id)
+            .await
+            .expect("lookup")
+            .expect("site exists");
+        assert_eq!(current.cookie.as_deref(), Some("new=1"));
+    }
+    let (status, _, body) = server
+        .put(
+            &alice,
+            "/api/v1/site/",
+            json!({"id": site_a.id, "cookie": "alice=1", "name": "Alice Renamed"}),
+        )
+        .await;
+    assert_eq!(status, 200, "alice set cookie: {body}");
+    let updated = server
+        .state
+        .sites
+        .get_by_id(site_a.id)
+        .await
+        .expect("lookup")
+        .expect("site exists");
+    assert_eq!(updated.cookie.as_deref(), Some("alice=1"));
+    assert_eq!(updated.name, "Alice Renamed");
+
+    // 非超管不得修改 domain/url（相同值允许）。
+    let (status, _, body) = server
+        .put(
+            &alice,
+            "/api/v1/site/",
+            json!({"id": site_a.id, "domain": "other.example"}),
+        )
+        .await;
+    assert_eq!(status, 403);
+    assert_eq!(body["success"], json!(false));
+    let (status, _, _) = server
+        .put(
+            &alice,
+            "/api/v1/site/",
+            json!({"id": site_a.id, "url": format!("http://{}/elsewhere", server.site_addr)}),
+        )
+        .await;
+    assert_eq!(status, 403);
+    let (status, _, body) = server
+        .put(
+            &alice,
+            "/api/v1/site/",
+            json!({
+                "id": site_a.id,
+                "domain": "mock.example",
+                "url": format!("http://{}/", server.site_addr)
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "alice same domain/url: {body}");
+    // 超管可修改 domain。
+    let (status, _, body) = server
+        .put(
+            &admin,
+            "/api/v1/site/",
+            json!({"id": site_a.id, "domain": "renamed.example"}),
+        )
+        .await;
+    assert_eq!(status, 200, "admin change domain: {body}");
+    let updated = server
+        .state
+        .sites
+        .get_by_id(site_a.id)
+        .await
+        .expect("lookup")
+        .expect("site exists");
+    assert_eq!(updated.domain, "renamed.example");
+    // 改回原域名供后续断言使用。
+    let (status, _, _) = server
+        .put(
+            &admin,
+            "/api/v1/site/",
+            json!({"id": site_a.id, "domain": "mock.example"}),
+        )
+        .await;
+    assert_eq!(status, 200);
 
     // 更新校验与 404。
     let (status, _, body) = server
@@ -926,10 +1074,10 @@ async fn site_crud_projection_and_validation() {
         .put(
             &alice,
             "/api/v1/site/",
-            json!({"id": site_a.id, "name": "Hack"}),
+            json!({"id": 999999, "name": "Ghost"}),
         )
         .await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 404);
 
     // 删除：超管；删除后 404；普通用户 403。
     let (status, _, _) = server
@@ -1093,8 +1241,16 @@ async fn site_priorities_cookie_set_test_statistics_and_browse() {
     let (status, _, _) = server.get(&admin, "/api/v1/site/test/999999").await;
     assert_eq!(status, 404);
 
+    // 统计仅超管可读；普通用户 403。
+    let (status, _, _) = server.get(&alice, "/api/v1/site/statistic").await;
+    assert_eq!(status, 403);
+    let (status, _, _) = server
+        .get(&alice, "/api/v1/site/statistic/mock.example")
+        .await;
+    assert_eq!(status, 403);
+
     // 全量统计：分页头 + 记录字段。
-    let (status, headers, body) = server.get(&alice, "/api/v1/site/statistic").await;
+    let (status, headers, body) = server.get(&admin, "/api/v1/site/statistic").await;
     assert_eq!(status, 200, "statistics: {body}");
     let stats = body["data"].as_array().expect("stat array");
     assert_eq!(stats.len(), 1);
@@ -1106,20 +1262,20 @@ async fn site_priorities_cookie_set_test_statistics_and_browse() {
 
     // 单站点统计：路径参数支持完整 URL 并归一化。
     let (status, _, body) = server
-        .get(&alice, "/api/v1/site/statistic/mock.example")
+        .get(&admin, "/api/v1/site/statistic/mock.example")
         .await;
     assert_eq!(status, 200);
     assert_eq!(body["data"]["domain"], json!("mock.example"));
     let (status, _, body) = server
         .get(
-            &alice,
+            &admin,
             "/api/v1/site/statistic/https%3A%2F%2Fmock.example%2Fpath",
         )
         .await;
     assert_eq!(status, 200, "statistic wildcard: {body}");
     assert_eq!(body["data"]["domain"], json!("mock.example"));
     let (status, _, _) = server
-        .get(&alice, "/api/v1/site/statistic/missing.example")
+        .get(&admin, "/api/v1/site/statistic/missing.example")
         .await;
     assert_eq!(status, 404);
 
@@ -1138,6 +1294,23 @@ async fn site_priorities_cookie_set_test_statistics_and_browse() {
     assert_eq!(server.mock.search_hits.load(Ordering::SeqCst), 1);
     let (status, _, _) = server.get(&alice, "/api/v1/site/resource/999999").await;
     assert_eq!(status, 404);
+
+    // 非超管浏览停用站点 -> 403；超管不受限。
+    let inactive_site = server
+        .create_site(
+            &admin,
+            "inactive-browse.example",
+            server.site_body("Inactive Browse", "inactive-browse.example", false),
+        )
+        .await;
+    let (status, _, _) = server
+        .get(&alice, &format!("/api/v1/site/resource/{inactive_site}"))
+        .await;
+    assert_eq!(status, 403);
+    let (status, _, body) = server
+        .get(&admin, &format!("/api/v1/site/resource/{inactive_site}"))
+        .await;
+    assert_eq!(status, 200, "admin browse inactive: {body}");
     let (status, _, body) = server
         .get(&alice, &format!("/api/v1/site/resource/{site_a}?page=-1"))
         .await;
@@ -1243,7 +1416,7 @@ async fn search_title_last_context_and_validation() {
     let (status, _, _) = server.get_anon("/api/v1/search/title").await;
     assert_eq!(status, 401);
 
-    // 首次搜索前：last 为空列表，last/context 为 null。
+    // 首次搜索前：last 为空列表，last/context 为空上下文对象。
     let (status, headers, body) = server.get(&alice, "/api/v1/search/last").await;
     assert_eq!(status, 200);
     assert_eq!(body["data"], json!([]));
@@ -1251,7 +1424,9 @@ async fn search_title_last_context_and_validation() {
     let (status, _, body) = server.get(&alice, "/api/v1/search/last/context").await;
     assert_eq!(status, 200);
     assert_eq!(body["success"], json!(true));
-    assert_eq!(body["data"], Value::Null);
+    assert_eq!(body["data"]["params"], json!({}));
+    assert_eq!(body["data"]["results"], json!([]));
+    assert_eq!(body["data"]["diagnostics"], Value::Null);
 
     // 一次性标题搜索。
     let (status, headers, body) = server
@@ -1273,14 +1448,20 @@ async fn search_title_last_context_and_validation() {
     assert_eq!(header(&headers, "x-result-count"), Some("2"));
     assert_eq!(header(&headers, "x-page"), Some("0"));
 
-    // 最近结果：默认 page=1/count=20；page=0 等价第一页。
+    // 最近结果：page/count 均省略 -> 完整列表（page=1，page_size=长度）；
+    // 任一提供时按 1-based 分页，page=0 -> 422。
     let (status, headers, body) = server.get(&alice, "/api/v1/search/last").await;
     assert_eq!(status, 200);
     assert_eq!(body["data"].as_array().expect("array").len(), 2);
     assert_eq!(header(&headers, "x-page"), Some("1"));
-    assert_eq!(header(&headers, "x-page-size"), Some("20"));
+    assert_eq!(header(&headers, "x-page-size"), Some("2"));
     assert_eq!(header(&headers, "x-total-count"), Some("2"));
     let (status, _, body0) = server.get(&alice, "/api/v1/search/last?page=0").await;
+    assert_eq!(status, 422);
+    assert_validation(&body0, &["query", "page"]);
+    let (status, _, body0) = server
+        .get(&alice, "/api/v1/search/last?page=1&count=20")
+        .await;
     assert_eq!(status, 200);
     assert_eq!(body0["data"], body["data"]);
     let (status, _, body) = server
@@ -1310,7 +1491,9 @@ async fn search_title_last_context_and_validation() {
     assert_eq!(body["data"], json!([]));
     let (status, _, body) = server.get(&admin, "/api/v1/search/last/context").await;
     assert_eq!(status, 200);
-    assert_eq!(body["data"], Value::Null);
+    assert_eq!(body["data"]["params"], json!({}));
+    assert_eq!(body["data"]["results"], json!([]));
+    assert_eq!(body["data"]["diagnostics"], Value::Null);
 
     // 校验：sites 必须是逗号分隔正整数，page 必须 >= 0。
     for path in [
@@ -1327,6 +1510,57 @@ async fn search_title_last_context_and_validation() {
     }
     let (status, _, _) = server.get(&alice, "/api/v1/search/title?page=abc").await;
     assert_eq!(status, 422);
+
+    // mtype 严格枚举：规范值/别名通过，其它 422。
+    let (status, _, body) = server.get(&alice, "/api/v1/search/title?mtype=anime").await;
+    assert_eq!(status, 422);
+    assert_validation(&body, &["query", "mtype"]);
+    for mtype in [
+        "movie",
+        "tv",
+        "film",
+        "series",
+        "collection",
+        "unknown",
+        "music",
+        "电影",
+        "电视剧",
+        "音乐",
+        "系列",
+        "未知",
+    ] {
+        let (status, _, body) = server
+            .get(&alice, &format!("/api/v1/search/title?mtype={mtype}"))
+            .await;
+        assert_eq!(status, 200, "mtype {mtype}: {body}");
+    }
+    // 透传标志：boolish 1/0 与 true/false 均可，非法 422。
+    let (status, _, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/title?keyword=Fight&manual_paging=true&include_candidates=0&source=web&music_type=album",
+        )
+        .await;
+    assert_eq!(status, 200, "flags accepted: {body}");
+    let (status, _, body) = server
+        .get(&alice, "/api/v1/search/title?manual_paging=maybe")
+        .await;
+    assert_eq!(status, 422);
+    assert_validation(&body, &["query", "manual_paging"]);
+    let (status, _, body) = server
+        .get(&alice, "/api/v1/search/title?include_candidates=yes")
+        .await;
+    assert_eq!(status, 422);
+    assert_validation(&body, &["query", "include_candidates"]);
+    let long_music_type = "m".repeat(33);
+    let (status, _, body) = server
+        .get(
+            &alice,
+            &format!("/api/v1/search/title?music_type={long_music_type}"),
+        )
+        .await;
+    assert_eq!(status, 422);
+    assert_validation(&body, &["query", "music_type"]);
 
     // sites 过滤：只搜指定站点；未知站点 -> 空结果。
     let (status, _, body) = server
@@ -1390,22 +1624,14 @@ async fn search_media_with_mock_tmdb() {
         Some("matched" | "candidate")
     ));
     assert!(matched["match_reason"].is_string());
-    assert_eq!(header(&headers, "x-page"), Some("0"));
-    assert_eq!(header(&headers, "x-page-size"), Some("20"));
+    // page/count 均省略 -> 完整列表，page=1，page_size=长度。
+    assert_eq!(header(&headers, "x-page"), Some("1"));
+    assert_eq!(header(&headers, "x-page-size"), Some("2"));
+    assert_eq!(header(&headers, "x-total-count"), Some("2"));
+    assert_eq!(header(&headers, "x-result-count"), Some("2"));
 
-    // 分页由引擎按 page/count 切片。
+    // 集合分页由 server 完成（1-based；引擎返回全量）。
     let (status, headers, body) = server
-        .get(
-            &alice,
-            "/api/v1/search/media/550?media_source=tmdb&mtype=movie&page=0&count=1",
-        )
-        .await;
-    assert_eq!(status, 200, "media page 0: {body}");
-    assert_eq!(body["data"].as_array().expect("array").len(), 1);
-    assert_eq!(header(&headers, "x-page"), Some("0"));
-    assert_eq!(header(&headers, "x-page-size"), Some("1"));
-    let first = body["data"][0].clone();
-    let (status, _, body) = server
         .get(
             &alice,
             "/api/v1/search/media/550?media_source=tmdb&mtype=movie&page=1&count=1",
@@ -1413,7 +1639,38 @@ async fn search_media_with_mock_tmdb() {
         .await;
     assert_eq!(status, 200, "media page 1: {body}");
     assert_eq!(body["data"].as_array().expect("array").len(), 1);
+    assert_eq!(header(&headers, "x-page"), Some("1"));
+    assert_eq!(header(&headers, "x-page-size"), Some("1"));
+    assert_eq!(header(&headers, "x-total-count"), Some("2"));
+    assert_eq!(header(&headers, "x-result-count"), Some("1"));
+    let first = body["data"][0].clone();
+    let (status, headers, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=tmdb&mtype=movie&page=2&count=1",
+        )
+        .await;
+    assert_eq!(status, 200, "media page 2: {body}");
+    assert_eq!(body["data"].as_array().expect("array").len(), 1);
+    assert_eq!(header(&headers, "x-page"), Some("2"));
     assert_ne!(body["data"][0], first);
+    // 仅 count 时 page 缺省 1；page=0 -> 422（1-based）。
+    let (status, _, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=tmdb&mtype=movie&count=1",
+        )
+        .await;
+    assert_eq!(status, 200, "media count only: {body}");
+    assert_eq!(body["data"].as_array().expect("array").len(), 1);
+    let (status, _, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=tmdb&mtype=movie&page=0&count=1",
+        )
+        .await;
+    assert_eq!(status, 422, "media page 0: {body}");
+    assert_validation(&body, &["query", "page"]);
 
     // 参数校验。
     let (status, _, body) = server.get(&alice, "/api/v1/search/media/550").await;
@@ -1424,6 +1681,63 @@ async fn search_media_with_mock_tmdb() {
         .await;
     assert_eq!(status, 422);
     assert_validation(&body, &["query", "media_source"]);
+    // themoviedb（规范名）与 tmdb 别名、mtype 别名均可。
+    let (status, _, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=themoviedb&mtype=film",
+        )
+        .await;
+    assert_eq!(status, 200, "themoviedb alias: {body}");
+    assert!(!body["data"].as_array().expect("array").is_empty());
+    let (status, _, _) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=TMDB&mtype=电影",
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, _, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=tmdb&mtype=anime",
+        )
+        .await;
+    assert_eq!(status, 422);
+    assert_validation(&body, &["query", "mtype"]);
+    // 透传标志：boolish 1/0 与 true/false 均可，非法 422。
+    let (status, _, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=tmdb&mtype=movie&manual_paging=1&include_candidates=true&source=web&music_type=recording",
+        )
+        .await;
+    assert_eq!(status, 200, "flags accepted: {body}");
+    let (status, _, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=tmdb&mtype=movie&manual_paging=yes",
+        )
+        .await;
+    assert_eq!(status, 422);
+    assert_validation(&body, &["query", "manual_paging"]);
+    let (status, _, body) = server
+        .get(
+            &alice,
+            "/api/v1/search/media/550?media_source=tmdb&mtype=movie&include_candidates=2",
+        )
+        .await;
+    assert_eq!(status, 422);
+    assert_validation(&body, &["query", "include_candidates"]);
+    let long_source = "a".repeat(129);
+    let (status, _, body) = server
+        .get(
+            &alice,
+            &format!("/api/v1/search/media/550?media_source=tmdb&mtype=movie&source={long_source}"),
+        )
+        .await;
+    assert_eq!(status, 422);
+    assert_validation(&body, &["query", "source"]);
     let (status, _, body) = server
         .get(
             &alice,
@@ -1482,12 +1796,22 @@ async fn sse_stream_auth_events_isolation_cancel_and_cap() {
         )
         .await;
 
-    // 慢站：timeout=3（引擎下限），用于隔离与取消证明。
+    // 慢站：timeout=3（引擎下限），用于证明快站结果不被慢站阻塞。
     let mut slow_body = server.site_body("Slow Site", "slow.example", true);
     slow_body["timeout"] = json!(3);
     slow_body["note"] =
         json!({"schema": "json", "search_path": "/api/slow?search={keyword}&page={page}"});
     let slow_site = server.create_site(&admin, "slow.example", slow_body).await;
+
+    // 取消证明专用慢站：timeout=15s，远大于快站结果与断连后 active 归零断言窗口，
+    // 因此 active 归零只能来自客户端断开导致的取消，而不是等待站点超时。
+    let mut cancel_body = server.site_body("Cancel Site", "cancel.example", true);
+    cancel_body["timeout"] = json!(15);
+    cancel_body["note"] =
+        json!({"schema": "json", "search_path": "/api/slow?search={keyword}&page={page}"});
+    let cancel_site = server
+        .create_site(&admin, "cancel.example", cancel_body)
+        .await;
 
     // Bearer-only（无资源 Cookie）被拒绝。
     let response = server
@@ -1512,6 +1836,47 @@ async fn sse_stream_auth_events_isolation_cancel_and_cap() {
         .await
         .expect("bearer-only media SSE request");
     assert_eq!(response.status().as_u16(), 401);
+
+    // 非法媒体 ID：prepare 阶段直接返回 422 JSON（不是 200 空流）。
+    let response = server
+        .client
+        .get(format!(
+            "{}/api/v1/search/media/not-a-number/stream?media_source=tmdb",
+            server.base
+        ))
+        .header("cookie", &alice.cookie)
+        .send()
+        .await
+        .expect("invalid media id SSE request");
+    assert_eq!(response.status().as_u16(), 422);
+    assert!(
+        header(response.headers(), "content-type")
+            .is_some_and(|value| value.starts_with("application/json"))
+    );
+    let body: Value = response.json().await.expect("422 JSON body");
+    assert_eq!(body["success"], json!(false));
+    assert!(body["data"].is_array());
+
+    // 不存在的媒体 ID：prepare 失败 -> 404/502 JSON（同样不是 200 空流）。
+    let response = server
+        .client
+        .get(format!(
+            "{}/api/v1/search/media/999999/stream?media_source=tmdb&mtype=movie",
+            server.base
+        ))
+        .header("cookie", &alice.cookie)
+        .send()
+        .await
+        .expect("missing media SSE request");
+    let status = response.status().as_u16();
+    assert!(
+        status == 404 || status == 502,
+        "missing media should be 404/502 JSON, got {status}"
+    );
+    assert!(
+        header(response.headers(), "content-type")
+            .is_some_and(|value| value.starts_with("application/json"))
+    );
 
     // 仅资源 Cookie：200 + SSE 头 + start/site/result/done 顺序。
     let response = server
@@ -1538,8 +1903,12 @@ async fn sse_stream_auth_events_isolation_cancel_and_cap() {
         vec!["start", "site", "result", "done"],
         "events: {events:?}"
     );
+    assert!(
+        !stream.saw_named_event,
+        "SSE frames must be default data-only messages without event: names"
+    );
     let start = &events[0].1;
-    assert_eq!(start["event"], json!("start"));
+    assert_eq!(start["type"], json!("start"));
     assert_eq!(start["scope"], json!("search"));
     assert_eq!(start["total_sites"], json!(1));
     assert!(start["search_id"].is_string());
@@ -1592,10 +1961,11 @@ async fn sse_stream_auth_events_isolation_cancel_and_cap() {
     assert!(saw_done, "stream did not finish after slow site timeout");
 
     // 客户端断开：SSE 响应体被丢弃 -> 慢站在途请求被取消（守卫 Drop）。
+    // 该慢站 timeout=15s，远大于下方归零断言窗口，排除“等待超时”的解释。
     let response = server
         .sse(
             &alice.cookie,
-            &format!("/api/v1/search/title/stream?keyword=Fight&sites={slow_site}"),
+            &format!("/api/v1/search/title/stream?keyword=Fight&sites={cancel_site}"),
         )
         .await;
     assert_eq!(response.status().as_u16(), 200);
@@ -1652,9 +2022,12 @@ async fn sse_stream_auth_events_isolation_cancel_and_cap() {
     assert_eq!(body["message"], json!("SSE 并发已满，请稍后重试"));
     drop(permits);
 
-    // 释放许可后恢复正常。
+    // 释放许可后恢复正常（只选快站，避免 15s 取消专用慢站拖长用例）。
     let response = server
-        .sse(&alice.cookie, "/api/v1/search/title/stream?keyword=Fight")
+        .sse(
+            &alice.cookie,
+            &format!("/api/v1/search/title/stream?keyword=Fight&sites={fast_site}"),
+        )
         .await;
     assert_eq!(response.status().as_u16(), 200);
     let mut stream = SseStream::new(response);
@@ -1666,7 +2039,9 @@ async fn sse_stream_auth_events_isolation_cancel_and_cap() {
     let response = server
         .sse(
             &alice.cookie,
-            "/api/v1/search/media/550/stream?media_source=tmdb&mtype=movie",
+            &format!(
+                "/api/v1/search/media/550/stream?media_source=tmdb&mtype=movie&sites={fast_site}"
+            ),
         )
         .await;
     assert_eq!(response.status().as_u16(), 200);
@@ -1728,7 +2103,7 @@ async fn torrent_cache_list_delete_clear_and_reidentify() {
     let first = &items[0];
     let domain = first["domain"].as_str().expect("cache domain").to_owned();
     assert!(!domain.is_empty());
-    assert!(first["hash"].as_str().is_some_and(|hash| hash.len() == 64));
+    assert!(first["hash"].as_str().is_some_and(|hash| hash.len() == 32));
     assert!(
         first["title"]
             .as_str()
@@ -1737,7 +2112,8 @@ async fn torrent_cache_list_delete_clear_and_reidentify() {
     assert_eq!(first["site_name"], json!("Mock Site"));
     assert_eq!(header(&headers, "x-total-count"), Some("2"));
     assert_eq!(header(&headers, "x-page"), Some("1"));
-    assert_eq!(header(&headers, "x-page-size"), Some("20"));
+    // page/count 均省略 -> 不切片，page_size 为完整长度。
+    assert_eq!(header(&headers, "x-page-size"), Some("2"));
 
     // 过滤与 brief。
     let (status, _, body) = server
@@ -1843,6 +2219,18 @@ async fn torrent_cache_list_delete_clear_and_reidentify() {
     assert_eq!(body["data"]["media_source"], json!("tmdb"));
     assert_eq!(body["data"]["media_id"], json!("550"));
     assert_eq!(body["data"]["media_type"], json!("电影"));
+    // themoviedb（规范名）别名同样可用。
+    let (status, _, body) = server
+        .post(
+            &admin,
+            &format!(
+                "/api/v1/torrent/cache/reidentify/{domain}/{hash}?media_source=themoviedb&media_id=550"
+            ),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "themoviedb reidentify: {body}");
+    assert_eq!(body["data"]["media_source"], json!("tmdb"));
     let (status, _, body) = server
         .post(
             &alice,
@@ -1855,7 +2243,7 @@ async fn torrent_cache_list_delete_clear_and_reidentify() {
     assert_eq!(status, 403);
     assert_eq!(body["success"], json!(false));
 
-    // 单条删除（幂等成功）与清空。
+    // 单条删除：首次 200，重复删除 404。
     let (status, _, _) = server
         .delete(&admin, &format!("/api/v1/torrent/cache/{domain}/{hash}"))
         .await;
@@ -1863,10 +2251,11 @@ async fn torrent_cache_list_delete_clear_and_reidentify() {
     let (status, _, body) = server.get(&admin, "/api/v1/torrent/cache").await;
     assert_eq!(status, 200);
     assert_eq!(body["data"]["count"], json!(1));
-    let (status, _, _) = server
+    let (status, _, body) = server
         .delete(&admin, &format!("/api/v1/torrent/cache/{domain}/{hash}"))
         .await;
-    assert_eq!(status, 200);
+    assert_eq!(status, 404);
+    assert_eq!(body["success"], json!(false));
     let (status, _, _) = server
         .delete(&alice, &format!("/api/v1/torrent/cache/{domain}/{hash}"))
         .await;

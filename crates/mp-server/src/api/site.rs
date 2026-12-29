@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use mp_clients::{CookieCloudClient, CookieCloudConfig, validate_site_url};
 use mp_core::ApiResponse;
 use mp_engine::TorrentInfo;
@@ -13,17 +13,15 @@ use mp_storage::{NewSite, SitePatch, SiteRecord, normalize_domain};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::api::media::attach_page_headers;
 use crate::api::search::map_search_error;
 use crate::api::validation::{
-    body_rejection, field_error, parse_count, parse_page, parse_query_text, path_rejection,
-    query_rejection,
+    body_rejection, field_error, paginate, paginated_response, parse_page, parse_query_text,
+    path_rejection, query_rejection,
 };
 use crate::auth::{AuthUser, Superuser, current_timestamp};
 use crate::error::ApiError;
 use crate::state::{AppState, get_config_cached};
 
-const DEFAULT_SITE_PAGE: u32 = 1;
 const DEFAULT_SITE_PAGE_SIZE: u32 = 50;
 const MAX_SITE_PAGE_SIZE: u32 = 200;
 
@@ -86,25 +84,6 @@ fn parse_site_id_path(path: Result<Path<String>, PathRejection>) -> Result<i64, 
         .ok_or_else(|| field_error("path", "site_id", "site_id 必须为正整数"))
 }
 
-/// 把列表按 `page`（从 1 开始）与 `page_size` 切片并写入分页头。
-fn paginated_json<T: Serialize>(
-    items: Vec<T>,
-    page: u32,
-    page_size: u32,
-) -> Result<Response, ApiError> {
-    let total = items.len();
-    let offset = (page.saturating_sub(1) as usize) * page_size as usize;
-    let page_items: Vec<T> = items
-        .into_iter()
-        .skip(offset)
-        .take(page_size as usize)
-        .collect();
-    let result_count = page_items.len();
-    let mut response = Json(ApiResponse::ok(page_items)).into_response();
-    attach_page_headers(&mut response, total as u64, result_count, page, page_size)?;
-    Ok(response)
-}
-
 /// `GET /api/v1/site/` 与 `GET /api/v1/site/rss` 共用：超管看脱敏全量记录，
 /// 普通用户只看启用站点的最小选项。
 async fn site_collection(
@@ -113,8 +92,6 @@ async fn site_collection(
     query: SiteListQuery,
     rss_only: bool,
 ) -> Result<Response, ApiError> {
-    let page = parse_page(query.page, DEFAULT_SITE_PAGE, false)?;
-    let page_size = parse_count(query.count, DEFAULT_SITE_PAGE_SIZE, MAX_SITE_PAGE_SIZE)?;
     let records = if rss_only {
         state.sites.list_rss().await.map_err(ApiError::internal)?
     } else if auth.user.is_superuser {
@@ -138,7 +115,13 @@ async fn site_collection(
             .map(|site| serde_json::to_value(SiteOption::from(site)).map_err(ApiError::internal))
             .collect::<Result<Vec<_>, _>>()?
     };
-    paginated_json(projected, page, page_size)
+    paginated_response(paginate(
+        projected,
+        query.page,
+        query.count,
+        DEFAULT_SITE_PAGE_SIZE,
+        MAX_SITE_PAGE_SIZE,
+    )?)
 }
 
 /// `GET /api/v1/site/`
@@ -164,24 +147,28 @@ pub(crate) async fn list_rss_sites(
 /// `GET /api/v1/site/statistic`
 pub(crate) async fn list_statistics(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    _admin: Superuser,
     query: Result<Query<SiteListQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(|_| query_rejection())?;
-    let page = parse_page(query.page, DEFAULT_SITE_PAGE, false)?;
-    let page_size = parse_count(query.count, DEFAULT_SITE_PAGE_SIZE, MAX_SITE_PAGE_SIZE)?;
     let records = state
         .site_stats
         .list_all()
         .await
         .map_err(ApiError::internal)?;
-    paginated_json(records, page, page_size)
+    paginated_response(paginate(
+        records,
+        query.page,
+        query.count,
+        DEFAULT_SITE_PAGE_SIZE,
+        MAX_SITE_PAGE_SIZE,
+    )?)
 }
 
 /// `GET /api/v1/site/statistic/{*site_url}`
 pub(crate) async fn get_statistic(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<ApiResponse<mp_storage::SiteStatisticRecord>>, ApiError> {
     let Path(site_url) = path.map_err(|_| path_rejection())?;
@@ -201,7 +188,7 @@ pub(crate) async fn get_statistic(
 /// `GET /api/v1/site/domain/{site_url}`：按归一化域名查询，凭据由存储层脱敏。
 pub(crate) async fn get_site_by_domain(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    _admin: Superuser,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<ApiResponse<SiteRecord>>, ApiError> {
     let Path(site_url) = path.map_err(|_| path_rejection())?;
@@ -391,18 +378,26 @@ fn validate_secret(
     validate_optional_text(value, field, max_bytes, true)
 }
 
-/// 凭据更新语义：缺失/null/空串/`[REDACTED]` 占位均视为“保留原值”。
+/// 凭据更新语义：缺失或 `[REDACTED]` 占位保留原值；显式 `null`/空串仅在
+/// `can_clear`（超管）时清空，否则保留；非空值校验后写入。
 fn secret_patch(
-    value: Option<&str>,
+    value: Option<Option<&str>>,
     field: &str,
     max_bytes: usize,
+    can_clear: bool,
 ) -> Result<Option<Option<String>>, ApiError> {
-    let Some(raw) = value else {
+    let Some(value) = value else {
         return Ok(None);
     };
+    let Some(raw) = value else {
+        return Ok(if can_clear { Some(None) } else { None });
+    };
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "[REDACTED]" {
+    if trimmed == "[REDACTED]" {
         return Ok(None);
+    }
+    if trimmed.is_empty() {
+        return Ok(if can_clear { Some(None) } else { None });
     }
     if trimmed.len() > max_bytes {
         return Err(field_error(
@@ -619,8 +614,18 @@ pub(crate) async fn create_site(
         .sites
         .create(&new_site)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(map_site_storage_error)?;
     Ok(Json(ApiResponse::success()))
+}
+
+/// 站点写入的存储错误映射：域名唯一冲突 409，其余按内部错误处理。
+fn map_site_storage_error(error: mp_storage::StorageError) -> ApiError {
+    match error {
+        mp_storage::StorageError::SiteDomainConflict(domain) => {
+            ApiError::conflict(format!("站点域名已存在: {domain}"))
+        }
+        other => ApiError::internal(other),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -635,16 +640,16 @@ pub(crate) struct SiteUpdateRequest {
     url: Option<String>,
     #[serde(default)]
     pri: Option<i64>,
-    #[serde(default)]
-    rss: Option<String>,
-    #[serde(default)]
-    cookie: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    rss: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    cookie: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     ua: Option<Option<String>>,
-    #[serde(default)]
-    apikey: Option<String>,
-    #[serde(default)]
-    token: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    apikey: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    token: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_boolish")]
     proxy: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -669,10 +674,11 @@ pub(crate) struct SiteUpdateRequest {
     downloader: Option<Option<String>>,
 }
 
-/// `PUT /api/v1/site/`：更新站点；凭据字段空值/脱敏占位保留原值。
+/// `PUT /api/v1/site/`：更新站点。缺失或 `[REDACTED]` 凭据保留原值；超管可显式
+/// `null`/空串清空凭据；非超管不得修改域名或站点地址。
 pub(crate) async fn update_site(
     State(state): State<AppState>,
-    _admin: Superuser,
+    auth: AuthUser,
     payload: Result<Json<SiteUpdateRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
     let Json(request) = payload.map_err(|_| body_rejection())?;
@@ -680,15 +686,30 @@ pub(crate) async fn update_site(
         .id
         .filter(|id| *id > 0)
         .ok_or_else(|| field_error("body", "id", "id 必须为正整数"))?;
+    let existing = state
+        .sites
+        .get_by_id(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("站点不存在"))?;
+    let can_clear = auth.user.is_superuser;
     let mut patch = SitePatch::default();
     if let Some(name) = request.name.as_deref() {
         patch.name = Some(validate_name(Some(name))?);
     }
     if let Some(domain) = request.domain.as_deref() {
-        patch.domain = Some(validate_domain_field(Some(domain))?);
+        let normalized = validate_domain_field(Some(domain))?;
+        if !auth.user.is_superuser && normalized != existing.domain {
+            return Err(ApiError::forbidden("无权修改站点域名"));
+        }
+        patch.domain = Some(normalized);
     }
     if let Some(url) = request.url.as_deref() {
-        patch.url = Some(validate_url_field(Some(url))?);
+        let normalized = validate_url_field(Some(url))?;
+        if !auth.user.is_superuser && normalized != existing.url {
+            return Err(ApiError::forbidden("无权修改站点地址"));
+        }
+        patch.url = Some(normalized);
     }
     if let Some(pri) = request.pri {
         patch.pri = Some(validate_pri(pri)?);
@@ -708,10 +729,30 @@ pub(crate) async fn update_site(
     if let Some(is_active) = request.is_active {
         patch.is_active = Some(is_active);
     }
-    patch.rss = secret_patch(request.rss.as_deref(), "rss", MAX_RSS_BYTES)?;
-    patch.cookie = secret_patch(request.cookie.as_deref(), "cookie", MAX_COOKIE_BYTES)?;
-    patch.apikey = secret_patch(request.apikey.as_deref(), "apikey", MAX_CREDENTIAL_BYTES)?;
-    patch.token = secret_patch(request.token.as_deref(), "token", MAX_CREDENTIAL_BYTES)?;
+    patch.rss = secret_patch(
+        request.rss.as_ref().map(|value| value.as_deref()),
+        "rss",
+        MAX_RSS_BYTES,
+        can_clear,
+    )?;
+    patch.cookie = secret_patch(
+        request.cookie.as_ref().map(|value| value.as_deref()),
+        "cookie",
+        MAX_COOKIE_BYTES,
+        can_clear,
+    )?;
+    patch.apikey = secret_patch(
+        request.apikey.as_ref().map(|value| value.as_deref()),
+        "apikey",
+        MAX_CREDENTIAL_BYTES,
+        can_clear,
+    )?;
+    patch.token = secret_patch(
+        request.token.as_ref().map(|value| value.as_deref()),
+        "token",
+        MAX_CREDENTIAL_BYTES,
+        can_clear,
+    )?;
     patch.ua = optional_text_patch(request.ua, "ua", MAX_UA_BYTES, true)?;
     patch.filter = optional_text_patch(request.filter, "filter", MAX_FILTER_BYTES, false)?;
     patch.downloader =
@@ -725,7 +766,7 @@ pub(crate) async fn update_site(
         .sites
         .update(id, &patch)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(map_site_storage_error)?;
     if updated.is_none() {
         return Err(ApiError::not_found("站点不存在"));
     }
@@ -961,7 +1002,7 @@ pub(crate) struct SiteResourceQuery {
 /// `GET /api/v1/site/resource/{site_id}`：浏览单个站点资源（站点页从 0 开始）。
 pub(crate) async fn browse_site_resources(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<SiteResourceQuery>, QueryRejection>,
 ) -> Result<Json<ApiResponse<Vec<TorrentInfo>>>, ApiError> {
@@ -971,9 +1012,20 @@ pub(crate) async fn browse_site_resources(
     let keyword = parse_query_text(query.keyword.as_deref(), "keyword", MAX_KEYWORD_BYTES)?;
     let mtype = parse_query_text(query.mtype.as_deref(), "mtype", MAX_MTYPE_BYTES)?;
     let cat = parse_query_text(query.cat.as_deref(), "cat", MAX_CAT_BYTES)?;
-    let contexts = state
+    if !auth.user.is_superuser {
+        let site = state
+            .sites
+            .get_by_id(site_id)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::not_found("站点不存在"))?;
+        if !site.is_active {
+            return Err(ApiError::forbidden("站点未启用"));
+        }
+    }
+    let torrents = state
         .search
-        .browse_site(
+        .browse_site_torrents(
             site_id,
             keyword.as_deref(),
             mtype.as_deref(),
@@ -982,9 +1034,5 @@ pub(crate) async fn browse_site_resources(
         )
         .await
         .map_err(map_search_error)?;
-    let torrents: Vec<TorrentInfo> = contexts
-        .into_iter()
-        .filter_map(|context| context.torrent_info.map(|boxed| *boxed))
-        .collect();
     Ok(Json(ApiResponse::ok(torrents)))
 }

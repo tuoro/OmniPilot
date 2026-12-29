@@ -259,7 +259,10 @@ impl CookieCloudClient {
     }
 }
 
-fn normalize_cookie_domain(raw: &str) -> String {
+/// 规范化原始 Cookie 域名：小写、去 scheme/路径/端口与首尾点，**不做两段折叠**。
+///
+/// 用于黑名单匹配（保留子域结构）以及归组前的中间表示。
+fn normalize_raw_cookie_domain(raw: &str) -> String {
     mp_storage::normalize_domain(raw)
         .trim_start_matches('.')
         .trim_end_matches('.')
@@ -267,38 +270,65 @@ fn normalize_cookie_domain(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_blacklisted(domain: &str, blacklist: &[String]) -> bool {
-    blacklist.iter().any(|entry| {
-        domain == entry || domain.ends_with(&format!(".{entry}")) || domain.contains(entry.as_str())
-    })
+/// 把已规范化的原始域名折叠为 CookieCloud 归组键。
+///
+/// 非 IP 且分段数 ≤ 3 时取最后两段（`www.example.com` → `example.com`，
+/// `example.com` 保持）；>3 段或 IP 字面量原样保留。
+fn fold_cookie_domain(normalized: &str) -> String {
+    if normalized.is_empty() || normalized.parse::<std::net::IpAddr>().is_ok() {
+        return normalized.to_owned();
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if (2..=3).contains(&labels.len()) {
+        format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
+    } else {
+        normalized.to_owned()
+    }
 }
 
+/// CookieCloud 归组域名：先做原始域名规范化，再做两段折叠。
+fn normalize_cookie_domain(raw: &str) -> String {
+    fold_cookie_domain(&normalize_raw_cookie_domain(raw))
+}
+
+/// 原始域名是否命中黑名单：精确相等或 `.entry` 子域后缀匹配（禁止 contains 子串）。
+fn is_blacklisted(domain: &str, blacklist: &[String]) -> bool {
+    blacklist
+        .iter()
+        .any(|entry| domain == entry || domain.ends_with(&format!(".{entry}")))
+}
+
+/// 大于该值的时间戳视为毫秒（1e12 秒约为公元 33658 年，正常秒级时间戳不会超过）。
+const MILLISECOND_EXPIRY_THRESHOLD: f64 = 1_000_000_000_000.0;
+
+/// 读取 Cookie 过期时间并统一为秒：`expirationDate` 优先于 `expires`；毫秒时间戳
+/// （> 1e12）折算为秒，兼容秒/毫秒两种生产者。
 fn cookie_expiry(cookie: &serde_json::Map<String, Value>) -> Option<f64> {
-    for key in ["expirationDate", "expires"] {
-        match cookie.get(key) {
-            Some(Value::Number(number)) => {
-                if let Some(value) = number.as_f64() {
-                    return Some(value);
-                }
-            }
-            Some(Value::String(text)) => {
-                if let Ok(value) = text.trim().parse::<f64>() {
-                    return Some(value);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    let raw = ["expirationDate", "expires"]
+        .into_iter()
+        .find_map(|key| match cookie.get(key) {
+            Some(Value::Number(number)) => number.as_f64(),
+            Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        })?;
+    Some(if raw > MILLISECOND_EXPIRY_THRESHOLD {
+        raw / 1000.0
+    } else {
+        raw
+    })
 }
 
 /// 从解密后的 CookieCloud JSON 提取按域名归组的 Cookie。
 ///
 /// 接受 `{"cookie_data": {domain: [cookie, ...]}}` 或根对象本身就是该映射。
 /// 规则：
-/// - 域名用 [`mp_storage::normalize_domain`] 归一化（并去掉前导/尾随点）；
-/// - `expirationDate`（优先）或 `expires` ≤ `now_unix` 的 Cookie 跳过；
-/// - 域名命中黑名单（相等、子域后缀或包含）的 Cookie 跳过；
+/// - 域名先按 [`mp_storage::normalize_domain`] 规范化（小写、去 scheme/路径/端口与首尾点），
+///   归组时非 IP 且分段 ≤3 取最后两段（`www.example.com` → `example.com`，
+///   `example.com` 保持），>3 段或 IP 字面量原样保留；
+/// - `expirationDate`（优先）或 `expires` ≤ `now_unix` 的 Cookie 跳过；毫秒时间戳
+///   （> 1e12）先折算为秒；
+/// - 原始域名（不折叠）与黑名单条目精确相等或 `.entry` 子域后缀匹配时只计入
+///   `skipped_blacklisted`，**不会**从 `cookies` 中移除（已有站点仍需刷新 Cookie）；
 /// - 名称以 `CookieAutoDelete` 开头的浏览器扩展 Cookie 忽略；
 /// - 整组只有 `cf_clearance` 的域名组丢弃（计入 `skipped_cloudflare`）；
 /// - 其余按 `name=value` 以 `"; "` 连接成 Cookie 请求头。
@@ -323,7 +353,7 @@ pub fn extract_cookie_map(
     };
     let blacklist: Vec<String> = blacklist
         .iter()
-        .map(|entry| normalize_cookie_domain(entry))
+        .map(|entry| normalize_raw_cookie_domain(entry))
         .filter(|entry| !entry.is_empty())
         .collect();
     let now = now_unix as f64;
@@ -353,19 +383,20 @@ pub fn extract_cookie_map(
                 .and_then(Value::as_str)
                 .filter(|domain| !domain.is_empty())
                 .unwrap_or(site_key.as_str());
-            let domain = normalize_cookie_domain(raw_domain);
-            if domain.is_empty() {
+            let raw_domain = normalize_raw_cookie_domain(raw_domain);
+            if raw_domain.is_empty() {
                 continue;
             }
-            if is_blacklisted(&domain, &blacklist) {
+            // 黑名单只计数（供未来自动新增站点时限制），已同步的 Cookie 仍然保留。
+            if is_blacklisted(&raw_domain, &blacklist) {
                 sync.skipped_blacklisted += 1;
-                continue;
             }
             if cookie_expiry(cookie).is_some_and(|expiry| expiry <= now) {
                 sync.skipped_expired += 1;
                 continue;
             }
             let value = cookie.get("value").and_then(Value::as_str).unwrap_or("");
+            let domain = normalize_cookie_domain(&raw_domain);
             if !groups.contains_key(&domain) {
                 order.push(domain.clone());
             }
@@ -398,15 +429,39 @@ pub fn extract_cookie_map(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_cookie_domain;
+    use super::{fold_cookie_domain, is_blacklisted, normalize_cookie_domain};
 
     #[test]
-    fn cookie_domains_are_lowercased_and_stripped() {
+    fn cookie_domains_are_lowercased_stripped_and_folded_to_two_labels() {
         assert_eq!(normalize_cookie_domain(".Example.COM."), "example.com");
         assert_eq!(
             normalize_cookie_domain(" https://WWW.Example.com/x "),
-            "www.example.com"
+            "example.com"
         );
+        assert_eq!(normalize_cookie_domain("www.example.com"), "example.com");
+        assert_eq!(normalize_cookie_domain("example.com"), "example.com");
+        // >3 段保留原样。
+        assert_eq!(
+            normalize_cookie_domain("a.b.example.com"),
+            "a.b.example.com"
+        );
+        // IP 字面量与单段主机原样保留。
+        assert_eq!(normalize_cookie_domain("127.0.0.1"), "127.0.0.1");
+        assert_eq!(normalize_cookie_domain("192.168.1.10"), "192.168.1.10");
+        assert_eq!(normalize_cookie_domain("[::1]"), "::1");
+        assert_eq!(fold_cookie_domain("::1"), "::1");
+        assert_eq!(normalize_cookie_domain("localhost"), "localhost");
         assert_eq!(normalize_cookie_domain(""), "");
+    }
+
+    #[test]
+    fn blacklist_matches_exact_or_subdomain_suffix_only() {
+        let blacklist = vec!["ads.example.com".to_owned()];
+        assert!(is_blacklisted("ads.example.com", &blacklist));
+        assert!(is_blacklisted("sub.ads.example.com", &blacklist));
+        assert!(is_blacklisted("a.b.ads.example.com", &blacklist));
+        assert!(!is_blacklisted("notads.example.com", &blacklist));
+        assert!(!is_blacklisted("example.com", &blacklist));
+        assert!(!is_blacklisted("ads.example.com.evil.net", &blacklist));
     }
 }

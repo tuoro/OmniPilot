@@ -9,8 +9,9 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::error::ClientError;
-use crate::redact::redact_secrets_in_text;
+use crate::redact::{redact_known_secrets, redact_secrets_in_text};
 use crate::site_control::{SiteControlRegistry, SiteControlState, SiteRateLimits};
+use crate::url_safety::same_origin_or_standard_upgrade;
 
 /// 单个响应体允许的最大字节数（4 MiB）。
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -105,26 +106,19 @@ pub fn validate_base_url(raw: &str) -> Result<(), ClientError> {
     Ok(())
 }
 
-/// 重定向目标是否允许：仅同主机、且禁止 HTTPS → HTTP 降级（HTTP → HTTPS 升级允许）。
+/// 重定向目标是否允许：严格同源（scheme/host/port 一致），唯一例外是
+/// `http:80 → https:443` 标准升级；同 host 不同端口、HTTPS → HTTP 降级一律拒绝。
+/// 判定委托给 [`same_origin_or_standard_upgrade`]。
 pub(crate) fn redirect_allowed(previous: &Url, next: &Url) -> bool {
-    let same_host = match (previous.host_str(), next.host_str()) {
-        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-        _ => false,
-    };
-    if !same_host {
-        return false;
-    }
-    if previous.scheme() == "https" && next.scheme() == "http" {
-        return false;
-    }
-    matches!(next.scheme(), "http" | "https")
+    same_origin_or_standard_upgrade(previous, next)
 }
 
 /// 共享的 HTTP 传输层。
 ///
 /// 内部复用同一个 `reqwest::Client`（rustls、gzip、brotli、连接池、连接/请求
-/// 超时、仅同主机且不降级的重定向），并在每次网络请求外层同时受按数据源
-/// 信号量与全局信号量约束（先取按数据源许可，再取全局许可，避免一个数据源
+/// 超时、严格同源的重定向（仅允许 `http:80 → https:443` 标准升级）），并在每次
+/// 网络请求外层同时受按数据源信号量与全局信号量约束（先取按数据源许可，再取
+/// 全局许可，避免一个数据源
 /// 占满全局许可后阻塞其它数据源）。响应体以流式分块读取：`Content-Length`
 /// 超限立即拒绝，累计超过 [`MAX_RESPONSE_BYTES`] 时中止并返回
 /// [`ClientError::ResponseTooLarge`]，不会无界缓冲。
@@ -353,7 +347,7 @@ impl HttpClient {
             read_limited(response, limit).await
         } else {
             let body = read_limited(response, limit).await.unwrap_or_default();
-            let message = truncate_for_message(&body);
+            let message = truncate_for_message(&body, &[]);
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(ClientError::NotFound(format!(
                     "{provider_label} returned 404: {message}"
@@ -377,12 +371,13 @@ impl HttpClient {
         self.inner.controls.evict(site_id);
     }
 
-    /// 站点 GET 请求。
+    /// 站点 GET 请求（等价于 `site_get_with(request, Ok)`）。
     ///
     /// 顺序：熔断许可 → 站点限流（在 `timeout` 预算内等待）→ 单站点并发（4）→
-    /// 站点数据源并发 → 全局并发 → 发送请求。请求带 Cookie / User-Agent /
-    /// `X-API-Key` / `Authorization: Bearer <token>` 与额外请求头，沿用同主机且
-    /// 禁止 HTTPS 降级的重定向策略与 4 MiB 流式响应上限。
+    /// 站点数据源并发 → 全局并发 → 发送请求 → 读取响应体。请求带 Cookie /
+    /// User-Agent / `X-API-Key` / `Authorization: Bearer <token>` 与额外请求头，
+    /// 沿用严格同源（仅允许 `http:80 → https:443` 标准升级）的重定向策略与 4 MiB
+    /// 流式响应上限。
     ///
     /// 非 2xx 返回 [`ClientError::Status`]（消息截断并脱敏）。所有错误都会用
     /// `request.secrets` 与凭据类请求头的值做精确脱敏。熔断结算：2xx 与 4xx 记为
@@ -392,6 +387,23 @@ impl HttpClient {
         &self,
         request: SiteHttpRequest<'_>,
     ) -> Result<SiteHttpResponse, ClientError> {
+        self.site_get_with(request, Ok).await
+    }
+
+    /// 站点 GET 请求，并在**仍持有**站点/数据源/全局信号量许可时调用 `parse` 解析响应。
+    ///
+    /// 解析发生在许可释放之前，因此 `parse` 的同步工作量同样受站点并发（4）约束。
+    /// `parse` 返回的错误与 HTTP 层错误一样，都会用 `request.secrets` 与凭据类
+    /// 请求头的值做精确脱敏。熔断结算只依据 HTTP 结果：2xx（即使 `parse` 失败）
+    /// 与 4xx 记为成功；网络错误、5xx、超时、响应超限与非法响应记为失败。
+    pub async fn site_get_with<T, F>(
+        &self,
+        request: SiteHttpRequest<'_>,
+        parse: F,
+    ) -> Result<T, ClientError>
+    where
+        F: FnOnce(SiteHttpResponse) -> Result<T, ClientError>,
+    {
         let state = self
             .inner
             .controls
@@ -405,11 +417,11 @@ impl HttpClient {
         let secrets = collect_site_secrets(&request);
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let deadline = Instant::now() + request.timeout;
-        let result = self
-            .site_get_inner(&state, &request, deadline)
-            .await
-            .map_err(|error| error.redact_secrets(&secret_refs));
-        match &result {
+        // 外层 Err = HTTP/传输层结果；外层 Ok(Err(..)) = 2xx 但 parse 失败。
+        let outcome = self
+            .site_get_inner(&state, &request, deadline, &secret_refs, parse)
+            .await;
+        match &outcome {
             Ok(_) => permit.record_success(),
             Err(error) if error.counts_as_provider_failure() => permit.record_failure(),
             Err(ClientError::Status { status, .. }) if (400..500).contains(status) => {
@@ -418,15 +430,29 @@ impl HttpClient {
             // 本地限流/并发等待失败或 3xx 等边缘响应不结算，直接释放许可。
             Err(_) => {}
         }
-        result
+        let result = match outcome {
+            Ok(parsed) => parsed,
+            Err(error) => Err(error),
+        };
+        result.map_err(|error| error.redact_secrets(&secret_refs))
     }
 
-    async fn site_get_inner(
+    /// 站点请求核心：限流 → 信号量 → 发送 → 读取响应体 → 在许可仍被持有时调用 `parse`。
+    ///
+    /// 外层 `Err` 表示 HTTP/传输层失败；外层 `Ok(Err(..))` 表示 2xx 但 `parse`
+    /// 失败；外层 `Ok(Ok(..))` 表示完整成功。`secrets` 用于在截断前对错误响应体
+    /// 做精确脱敏。
+    async fn site_get_inner<T, F>(
         &self,
         state: &SiteControlState,
         request: &SiteHttpRequest<'_>,
         deadline: Instant,
-    ) -> Result<SiteHttpResponse, ClientError> {
+        secrets: &[&str],
+        parse: F,
+    ) -> Result<Result<T, ClientError>, ClientError>
+    where
+        F: FnOnce(SiteHttpResponse) -> Result<T, ClientError>,
+    {
         state.limiter.acquire(&request.limits, deadline).await?;
         let site_permit =
             acquire_owned_until(&state.semaphore, deadline, "site concurrency").await?;
@@ -481,17 +507,19 @@ impl HttpClient {
         let limit = self.inner.max_response_bytes;
         if status.is_success() {
             let body = read_limited(response, limit).await?;
-            Ok(SiteHttpResponse {
+            let response = SiteHttpResponse {
                 status: status.as_u16(),
                 final_url,
                 content_type,
                 body,
-            })
+            };
+            // `_permits` 直到 `parse` 返回后才释放（解析在许可持有期间完成）。
+            Ok(parse(response))
         } else {
             let body = read_limited(response, limit).await.unwrap_or_default();
             Err(ClientError::Status {
                 status: status.as_u16(),
-                message: truncate_for_message(&body),
+                message: truncate_for_message(&body, secrets),
             })
         }
     }
@@ -576,14 +604,21 @@ async fn read_limited(
     Ok(body)
 }
 
-fn truncate_for_message(body: &[u8]) -> String {
+/// 错误响应体摘要：先在**完整原文**上做精确脱敏（配置的凭据）与通用参数脱敏，
+/// 最后才截断到 [`MAX_ERROR_MESSAGE_CHARS`] 个字符。
+///
+/// 顺序很重要：若先截断，跨过 256 字符边界的 cookie/apikey 只会剩下前缀，后续的
+/// 精确脱敏便无法匹配完整 secret，导致凭据前缀残留在错误信息里。
+fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
     let text = String::from_utf8_lossy(body);
     let trimmed = text.trim();
-    let mut message: String = trimmed.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
-    if trimmed.chars().count() > MAX_ERROR_MESSAGE_CHARS {
+    let exact = redact_known_secrets(trimmed, secrets);
+    let redacted = redact_secrets_in_text(&exact);
+    let mut message: String = redacted.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
+    if redacted.chars().count() > MAX_ERROR_MESSAGE_CHARS {
         message.push('…');
     }
-    redact_secrets_in_text(&message)
+    message
 }
 
 #[cfg(test)]
@@ -597,23 +632,57 @@ mod tests {
     }
 
     #[test]
-    fn redirect_allowed_only_same_host_without_downgrade() {
+    fn redirect_allowed_only_same_origin_or_standard_upgrade() {
+        // 同源（同 scheme / host / port）允许。
         assert!(redirect_allowed(
             &url("https://api.example.com/a"),
             &url("https://api.example.com/b")
         ));
+        assert!(redirect_allowed(
+            &url("https://api.example.com:443/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(redirect_allowed(
+            &url("http://api.example.com/a"),
+            &url("http://api.example.com/b")
+        ));
+        // 唯一允许的 scheme 变化：http:80 → https:443。
         assert!(redirect_allowed(
             &url("http://api.example.com/a"),
             &url("https://api.example.com/b")
         ));
         assert!(redirect_allowed(
+            &url("http://api.example.com:80/a"),
+            &url("https://api.example.com:443/b")
+        ));
+        // 同 host 不同端口必须拒绝。
+        assert!(!redirect_allowed(
             &url("https://api.example.com/a"),
             &url("https://api.example.com:8443/b")
         ));
         assert!(!redirect_allowed(
+            &url("http://api.example.com:8080/a"),
+            &url("http://api.example.com/b")
+        ));
+        // 非标准 http 端口不能升级到 https（即便端口相同）。
+        assert!(!redirect_allowed(
+            &url("http://api.example.com:8080/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(!redirect_allowed(
+            &url("http://api.example.com:8080/a"),
+            &url("https://api.example.com:8080/b")
+        ));
+        assert!(!redirect_allowed(
+            &url("http://api.example.com/a"),
+            &url("https://api.example.com:8443/b")
+        ));
+        // HTTPS → HTTP 降级拒绝。
+        assert!(!redirect_allowed(
             &url("https://api.example.com/a"),
             &url("http://api.example.com/b")
         ));
+        // 跨 host 拒绝。
         assert!(!redirect_allowed(
             &url("https://api.example.com/a"),
             &url("https://evil.example.com/b")

@@ -275,7 +275,15 @@ mod tests {
         .fetch_all(database.pool())
         .await
         .expect("site indexes are queryable");
-        assert_eq!(site_indexes, ["ix_site_active_pri", "ix_site_domain"]);
+        assert_eq!(site_indexes, ["ix_site_active_pri", "ux_site_domain"]);
+
+        let site_domain_index: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT name, \"unique\" FROM pragma_index_list('site') WHERE name = 'ux_site_domain'",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("site index metadata is queryable");
+        assert_eq!(site_domain_index, [("ux_site_domain".to_owned(), 1)]);
 
         let site_defaults: Vec<(String, Option<String>)> = sqlx::query_as(
             "SELECT name, dflt_value FROM pragma_table_info('site') WHERE name IN ('pri', 'timeout', 'is_active', 'proxy', 'render', 'public') ORDER BY name",

@@ -1,7 +1,8 @@
 //! 站点 URL 安全校验与页面链接解析。
 //!
 //! 站点配置的根地址必须是绝对 `http`/`https` URL 且不带 query/fragment；从页面
-//! 解析出的链接只允许同主机、且禁止 HTTPS → HTTP 降级，避免凭据被带到外站。
+//! 解析出的链接必须同源（scheme/host/port 一致，仅允许 `http:80 → https:443` 标准
+//! 升级），避免凭据被带到外站或其它端口。
 
 use url::Url;
 
@@ -25,6 +26,32 @@ fn authority_has_at(raw: &str) -> bool {
     };
     let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
     authority.contains('@')
+}
+
+/// 是否同源，或属于唯一允许的 `http:80 → https:443` 标准升级。
+///
+/// - host 大小写不敏感相等；
+/// - 同 scheme 时 `port_or_known_default()` 必须相等（`https://host` 与
+///   `https://host:443` 视为同端口）；
+/// - 唯一允许的 scheme 变化是 `http`（默认端口 80）→ `https`（默认端口 443）；
+/// - 禁止 `https → http`，禁止任何其他端口变化（同 host 不同端口、`http:8080 →
+///   https:8080` 等都不允许）。
+#[must_use]
+pub fn same_origin_or_standard_upgrade(previous: &Url, next: &Url) -> bool {
+    let same_host = match (previous.host_str(), next.host_str()) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => return false,
+    };
+    if !same_host {
+        return false;
+    }
+    let previous_port = previous.port_or_known_default();
+    let next_port = next.port_or_known_default();
+    match (previous.scheme(), next.scheme()) {
+        ("http", "http") | ("https", "https") => previous_port == next_port,
+        ("http", "https") => previous_port == Some(80) && next_port == Some(443),
+        _ => false,
+    }
 }
 
 /// 校验站点根地址：绝对 `http`/`https` URL，必须有主机名，不含 userinfo
@@ -71,11 +98,12 @@ pub fn validate_site_url(raw: &str) -> Result<Url, ClientError> {
     Ok(parsed)
 }
 
-/// 把页面中的链接解析为同主机、无降级的绝对 URL。
+/// 把页面中的链接解析为同源（或 `http:80 → https:443` 标准升级）的绝对 URL。
 ///
 /// 拒绝空串、控制字符、userinfo 与非 `http`/`https` 协议（`javascript:`、
-/// `file:`、`data:` 等）；相对地址按 `base` 解析；跨主机或 HTTPS → HTTP
-/// 降级返回 `None`；fragment 被移除，query 保留。
+/// `file:`、`data:` 等）；相对地址按 `base` 解析；跨主机、跨端口、HTTPS → HTTP
+/// 降级返回 `None`（判定见 [`same_origin_or_standard_upgrade`]）；fragment 被移除，
+/// query 保留。
 pub fn resolve_site_url(base: &Url, href: &str) -> Option<Url> {
     if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none_or(str::is_empty) {
         return None;
@@ -95,14 +123,7 @@ pub fn resolve_site_url(base: &Url, href: &str) -> Option<Url> {
     if !matches!(resolved.scheme(), "http" | "https") {
         return None;
     }
-    let same_host = match (base.host_str(), resolved.host_str()) {
-        (Some(base_host), Some(host)) => host.eq_ignore_ascii_case(base_host),
-        _ => false,
-    };
-    if !same_host {
-        return None;
-    }
-    if base.scheme() == "https" && resolved.scheme() == "http" {
+    if !same_origin_or_standard_upgrade(base, &resolved) {
         return None;
     }
     if !resolved.username().is_empty() || resolved.password().is_some() {
@@ -252,5 +273,98 @@ mod tests {
             .expect("http to https upgrade allowed");
         assert_eq!(upgraded.as_str(), "https://tracker.example.com/x");
         assert!(resolve_site_url(&http_base, "/plain").is_some());
+    }
+
+    #[test]
+    fn resolve_rejects_any_port_change() {
+        // 同 host 不同端口：默认 443 → 显式 8443，显式 8443 → 默认 443。
+        assert!(resolve_site_url(&base(), "https://tracker.example.com:8443/x").is_none());
+        let explicit = Url::parse("https://tracker.example.com:8443/torrents.php")
+            .expect("explicit port base");
+        assert!(resolve_site_url(&explicit, "https://tracker.example.com/x").is_none());
+        // 非标准 http 端口不能升级到 https。
+        let http_8080 = Url::parse("http://tracker.example.com:8080/").expect("http base");
+        assert!(resolve_site_url(&http_8080, "https://tracker.example.com/x").is_none());
+        assert!(resolve_site_url(&http_8080, "https://tracker.example.com:8080/x").is_none());
+        // 同端口的相对链接仍然允许。
+        let same_port = resolve_site_url(&http_8080, "/details.php").expect("same origin");
+        assert_eq!(
+            same_port.as_str(),
+            "http://tracker.example.com:8080/details.php"
+        );
+        // 显式 :443 与默认端口等价。
+        assert!(resolve_site_url(&base(), "https://tracker.example.com:443/x").is_some());
+        assert!(resolve_site_url(&base(), "http://tracker.example.com:80/x").is_none());
+    }
+
+    #[test]
+    fn same_origin_or_standard_upgrade_enforces_scheme_host_and_port() {
+        use super::same_origin_or_standard_upgrade as allowed;
+        let url = |raw: &str| Url::parse(raw).expect("test url parses");
+
+        // 同源（host 大小写不敏感，默认端口与显式端口等价）。
+        assert!(allowed(
+            &url("https://api.example.com/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(allowed(
+            &url("https://api.example.com/a"),
+            &url("https://API.EXAMPLE.COM:443/b")
+        ));
+        assert!(allowed(
+            &url("http://api.example.com:80/a"),
+            &url("http://api.example.com/b")
+        ));
+        assert!(allowed(
+            &url("http://127.0.0.1:8080/a"),
+            &url("http://127.0.0.1:8080/b")
+        ));
+
+        // 唯一允许的升级：http:80 → https:443。
+        assert!(allowed(
+            &url("http://api.example.com/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(allowed(
+            &url("http://api.example.com:80/a"),
+            &url("https://api.example.com:443/b")
+        ));
+
+        // 禁止 https → http。
+        assert!(!allowed(
+            &url("https://api.example.com/a"),
+            &url("http://api.example.com/b")
+        ));
+        // 禁止任何其他端口变化。
+        assert!(!allowed(
+            &url("https://api.example.com/a"),
+            &url("https://api.example.com:8443/b")
+        ));
+        assert!(!allowed(
+            &url("https://api.example.com:8443/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(!allowed(
+            &url("http://api.example.com:8080/a"),
+            &url("https://api.example.com/b")
+        ));
+        assert!(!allowed(
+            &url("http://api.example.com:8080/a"),
+            &url("https://api.example.com:8080/b")
+        ));
+        assert!(!allowed(
+            &url("http://api.example.com/a"),
+            &url("https://api.example.com:8443/b")
+        ));
+        // 跨 host。
+        assert!(!allowed(
+            &url("https://api.example.com/a"),
+            &url("https://evil.example.com/b")
+        ));
+        // 非 http(s) scheme 一律拒绝。
+        assert!(!allowed(
+            &url("ftp://api.example.com/a"),
+            &url("ftp://api.example.com/b")
+        ));
     }
 }

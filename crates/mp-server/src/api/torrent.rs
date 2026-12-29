@@ -5,19 +5,19 @@ use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use mp_core::ApiResponse;
-use mp_engine::{TorrentCacheData, TorrentCacheItem, TorrentReidentifyData};
+use mp_engine::{TorrentCacheData, TorrentReidentifyData};
 use serde::Deserialize;
 
 use crate::api::media::attach_page_headers;
 use crate::api::search::map_search_error;
 use crate::api::validation::{
-    field_error, parse_count, parse_page, path_rejection, query_rejection,
+    field_error, normalize_media_source, paginate, parse_query_token, path_rejection,
+    query_rejection,
 };
 use crate::auth::Superuser;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-const DEFAULT_TORRENT_PAGE: u32 = 1;
 const DEFAULT_TORRENT_PAGE_SIZE: u32 = 20;
 const MAX_TORRENT_PAGE_SIZE: u32 = 200;
 const MAX_TITLE_FILTER_BYTES: usize = 256;
@@ -41,19 +41,13 @@ pub(crate) struct TorrentCacheQuery {
     brief: Option<bool>,
 }
 
-/// `GET /api/v1/torrent/cache`：按页返回筛选后的种子缓存与分页头。
+/// `GET /api/v1/torrent/cache`：返回筛选后的种子缓存与分页头。
 pub(crate) async fn list_torrent_cache(
     State(state): State<AppState>,
     _admin: Superuser,
     query: Result<Query<TorrentCacheQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(|_| query_rejection())?;
-    let page = parse_page(query.page, DEFAULT_TORRENT_PAGE, false)?;
-    let page_size = parse_count(
-        query.count,
-        DEFAULT_TORRENT_PAGE_SIZE,
-        MAX_TORRENT_PAGE_SIZE,
-    )?;
     let title = query
         .title
         .as_deref()
@@ -82,19 +76,21 @@ pub(crate) async fn list_torrent_cache(
         .search
         .torrent_cache()
         .list(title, site, query.brief.unwrap_or(false));
-    let filtered_total = cache.total;
-    let offset = (page - 1) as usize * page_size as usize;
-    let page_items: Vec<TorrentCacheItem> = cache
-        .data
-        .into_iter()
-        .skip(offset)
-        .take(page_size as usize)
-        .collect();
-    let result_count = page_items.len();
+    let window = paginate(
+        cache.data,
+        query.page,
+        query.count,
+        DEFAULT_TORRENT_PAGE_SIZE,
+        MAX_TORRENT_PAGE_SIZE,
+    )?;
+    let filtered_total = window.total;
+    let result_count = window.items.len();
+    let page = window.page;
+    let page_size = window.page_size;
     let payload = TorrentCacheData {
         count: cache.count,
         sites: cache.sites,
-        data: page_items,
+        data: window.items,
         total: cache.total,
         site_names: cache.site_names,
     };
@@ -132,7 +128,7 @@ fn validate_cache_key(domain: &str, torrent_hash: &str) -> Result<(String, Strin
     Ok((domain, torrent_hash.to_owned()))
 }
 
-/// `DELETE /api/v1/torrent/cache/{domain}/{torrent_hash}`：缓存项不存在也视为成功。
+/// `DELETE /api/v1/torrent/cache/{domain}/{torrent_hash}`：删除缓存项，不存在返回 404。
 pub(crate) async fn delete_torrent_cache_entry(
     State(state): State<AppState>,
     _admin: Superuser,
@@ -140,7 +136,10 @@ pub(crate) async fn delete_torrent_cache_entry(
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
     let Path((domain, torrent_hash)) = path.map_err(|_| path_rejection())?;
     let (domain, torrent_hash) = validate_cache_key(&domain, &torrent_hash)?;
-    let _removed = state.search.torrent_cache().delete(&domain, &torrent_hash);
+    let removed = state.search.torrent_cache().delete(&domain, &torrent_hash);
+    if !removed {
+        return Err(ApiError::not_found("种子缓存不存在"));
+    }
     Ok(Json(ApiResponse::success()))
 }
 
@@ -186,14 +185,13 @@ pub(crate) async fn reidentify_torrent(
         .filter(|text| !text.is_empty());
     let explicit = match (media_source, media_id) {
         (Some(source), Some(media_id)) => {
-            let source = source.to_ascii_lowercase();
-            if !matches!(source.as_str(), "tmdb" | "douban") {
+            let Some(source) = normalize_media_source(source) else {
                 return Err(field_error(
                     "query",
                     "media_source",
-                    "media_source 仅支持 tmdb 或 douban",
+                    "media_source 仅支持 tmdb、themoviedb 或 douban",
                 ));
-            }
+            };
             if media_id.len() > MAX_MEDIA_ID_BYTES {
                 return Err(field_error(
                     "query",
@@ -201,7 +199,7 @@ pub(crate) async fn reidentify_torrent(
                     format!("media_id 长度不能超过 {MAX_MEDIA_ID_BYTES} 字节"),
                 ));
             }
-            Some((source, media_id.to_owned()))
+            Some((source.to_owned(), media_id.to_owned()))
         }
         (None, None) => None,
         (Some(_), None) => {
@@ -219,22 +217,15 @@ pub(crate) async fn reidentify_torrent(
             ));
         }
     };
-    let music_type = query
-        .music_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    if music_type.is_some_and(|text| text.len() > MAX_MUSIC_TYPE_BYTES) {
-        return Err(field_error(
-            "query",
-            "music_type",
-            format!("music_type 长度不能超过 {MAX_MUSIC_TYPE_BYTES} 字节"),
-        ));
-    }
+    let music_type = parse_query_token(
+        query.music_type.as_deref(),
+        "music_type",
+        MAX_MUSIC_TYPE_BYTES,
+    )?;
 
     let identified = state
         .search
-        .reidentify_torrent(&domain, &torrent_hash, explicit, music_type)
+        .reidentify_torrent(&domain, &torrent_hash, explicit, music_type.as_deref())
         .await
         .map_err(map_search_error)?;
     match identified {

@@ -26,6 +26,8 @@ pub fn normalize_title_for_match(raw: &str) -> String {
 ///
 /// 键带前缀区分来源：`ih:<hex>`（infohash）、`url:<normalized>`（规范化
 /// 种子链接）、`t:<domain>|<normalized-title>|<size>`（回退键）。
+/// 回退键在 `size == 0` 且无 enclosure 时额外纳入规范化 `page_url`
+/// （无则规范化 description），避免把不同版本误合并为同一条。
 #[must_use]
 pub fn dedup_key(context: &SearchContext) -> String {
     let Some(torrent) = context.torrent_info.as_ref() else {
@@ -38,7 +40,25 @@ pub fn dedup_key(context: &SearchContext) -> String {
         return format!("url:{url}");
     }
     let title = normalize_title_for_match(torrent.title.as_deref().unwrap_or(""));
-    format!("t:{}|{title}|{}", torrent_domain(torrent), torrent.size)
+    let mut key = format!("t:{}|{title}|{}", torrent_domain(torrent), torrent.size);
+    if torrent.size == 0 {
+        let extra = torrent
+            .page_url
+            .as_deref()
+            .and_then(normalized_enclosure)
+            .or_else(|| {
+                torrent
+                    .description
+                    .as_deref()
+                    .map(normalize_title_for_match)
+                    .filter(|value| !value.is_empty())
+            });
+        if let Some(extra) = extra {
+            key.push('|');
+            key.push_str(&extra);
+        }
+    }
+    key
 }
 
 /// 推导种子的站点域名（用于去重回退键与种子缓存键）。
@@ -440,6 +460,43 @@ mod tests {
                 .and_then(|t| t.title.clone()),
             Some("Alpha".to_owned())
         );
+    }
+
+    #[test]
+    fn zero_size_fallback_includes_page_url() {
+        let mut first = context("Show 2024", "", 0, 10, 0, 5);
+        let mut second = context("Show 2024", "", 0, 10, 0, 5);
+        if let Some(torrent) = first.torrent_info.as_mut() {
+            torrent.page_url = Some("https://site-a.example/details.php?id=1".to_owned());
+        }
+        if let Some(torrent) = second.torrent_info.as_mut() {
+            torrent.page_url = Some("https://site-a.example/details.php?id=2".to_owned());
+        }
+        assert_ne!(dedup_key(&first), dedup_key(&second));
+        if let Some(torrent) = second.torrent_info.as_mut() {
+            torrent.page_url = Some("https://site-a.example/details.php?id=1".to_owned());
+        }
+        assert_eq!(dedup_key(&first), dedup_key(&second));
+        assert!(dedup_key(&first).ends_with("|https://site-a.example/details.php?id=1"));
+    }
+
+    #[test]
+    fn zero_size_fallback_uses_description_without_page_url() {
+        let mut first = context("Show 2024", "", 0, 10, 0, 5);
+        let mut second = context("Show 2024", "", 0, 10, 0, 5);
+        if let Some(torrent) = first.torrent_info.as_mut() {
+            torrent.page_url = None;
+            torrent.description = Some("1080p WEB-DL".to_owned());
+        }
+        if let Some(torrent) = second.torrent_info.as_mut() {
+            torrent.page_url = None;
+            torrent.description = Some("2160p BluRay".to_owned());
+        }
+        assert_ne!(dedup_key(&first), dedup_key(&second));
+        if let Some(torrent) = second.torrent_info.as_mut() {
+            torrent.description = Some("1080p WEB-DL".to_owned());
+        }
+        assert_eq!(dedup_key(&first), dedup_key(&second));
     }
 
     #[test]

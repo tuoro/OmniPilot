@@ -1049,7 +1049,7 @@ async fn tmdb_saturation_does_not_block_douban() {
         let http = http.clone();
         let url = tmdb_url.clone();
         async move {
-            http.get_bytes(ProviderKind::Tmdb, &url, &[], Duration::from_secs(5))
+            http.get_bytes(ProviderKind::Tmdb, &url, &[], Duration::from_secs(5), &[])
                 .await
         }
     });
@@ -1064,7 +1064,7 @@ async fn tmdb_saturation_does_not_block_douban() {
         let http = http.clone();
         let url = tmdb_url.clone();
         async move {
-            http.get_bytes(ProviderKind::Tmdb, &url, &[], Duration::from_secs(5))
+            http.get_bytes(ProviderKind::Tmdb, &url, &[], Duration::from_secs(5), &[])
                 .await
         }
     });
@@ -1077,6 +1077,7 @@ async fn tmdb_saturation_does_not_block_douban() {
             &douban_url,
             &[],
             Duration::from_secs(5),
+            &[],
         ),
     )
     .await;

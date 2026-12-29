@@ -93,9 +93,19 @@ pub(crate) async fn recognize(
             "subtitle 长度不能超过 4096 字节",
         ));
     }
-    let rules = parse_custom_words(query.custom_words.as_deref())?;
+    let lines = parse_custom_words(query.custom_words.as_deref())?;
     let (sources, explicit_sources) = parse_sources(query.sources.as_deref())?;
-    let meta = omni_meta::recognize_title(title, subtitle, &rules);
+    let permit = acquire_recognize_permit(&state)?;
+    let title = title.to_owned();
+    let subtitle = subtitle.to_owned();
+    let meta = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let rules = CustomWordRules::try_compile(&lines)
+            .map_err(|message| field_error("query", "custom_words", message))?;
+        Ok::<MetaInfo, ApiError>(omni_meta::recognize_title(&title, &subtitle, &rules))
+    })
+    .await
+    .map_err(ApiError::internal)??;
     Ok(Json(
         recognize_and_scrape(&state, meta, sources, explicit_sources).await?,
     ))
@@ -115,9 +125,18 @@ pub(crate) async fn recognize_path(
     if path.len() > MAX_TITLE_BYTES {
         return Err(field_error("query", "path", "path 长度不能超过 4096 字节"));
     }
-    let rules = parse_custom_words(query.custom_words.as_deref())?;
+    let lines = parse_custom_words(query.custom_words.as_deref())?;
     let (sources, explicit_sources) = parse_sources(query.sources.as_deref())?;
-    let meta = omni_meta::recognize_path(path, &rules);
+    let permit = acquire_recognize_permit(&state)?;
+    let path = path.to_owned();
+    let meta = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let rules = CustomWordRules::try_compile(&lines)
+            .map_err(|message| field_error("query", "custom_words", message))?;
+        Ok::<MetaInfo, ApiError>(omni_meta::recognize_path(&path, &rules))
+    })
+    .await
+    .map_err(ApiError::internal)??;
     Ok(Json(
         recognize_and_scrape(&state, meta, sources, explicit_sources).await?,
     ))
@@ -215,9 +234,19 @@ async fn recognize_and_scrape(
     })
 }
 
-fn parse_custom_words(raw: Option<&str>) -> Result<CustomWordRules, ApiError> {
+fn acquire_recognize_permit(
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    state
+        .recognize_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::rate_limited("服务器繁忙，请稍后再试", Some(1)))
+}
+
+fn parse_custom_words(raw: Option<&str>) -> Result<Vec<String>, ApiError> {
     let Some(raw) = raw.filter(|value| !value.trim().is_empty()) else {
-        return Ok(CustomWordRules::empty());
+        return Ok(Vec::new());
     };
     if raw.len() > MAX_CUSTOM_WORDS_BYTES {
         return Err(field_error(
@@ -239,7 +268,7 @@ fn parse_custom_words(raw: Option<&str>) -> Result<CustomWordRules, ApiError> {
             "custom_words 最多包含 128 行",
         ));
     }
-    Ok(CustomWordRules::compile(&lines))
+    Ok(lines)
 }
 
 fn parse_sources(raw: Option<&str>) -> Result<(MediaSources, bool), ApiError> {

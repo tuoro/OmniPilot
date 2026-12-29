@@ -24,6 +24,7 @@ async fn oversized_content_length_is_rejected_before_buffering() {
             &mock_url(&server, "/oversized"),
             &[],
             Duration::from_secs(5),
+            &[],
         )
         .await
         .expect_err("oversized Content-Length must be rejected");
@@ -48,6 +49,7 @@ async fn oversized_streaming_body_is_rejected_without_content_length() {
             &mock_url(&server, "/streamed"),
             &[],
             Duration::from_secs(5),
+            &[],
         )
         .await
         .expect_err("chunked body over the limit must be rejected");
@@ -72,7 +74,13 @@ async fn body_at_and_under_limit_succeeds() {
     let timeout = Duration::from_secs(10);
 
     let at_limit = client
-        .get_bytes(ProviderKind::Tmdb, &mock_url(&server, "/at"), &[], timeout)
+        .get_bytes(
+            ProviderKind::Tmdb,
+            &mock_url(&server, "/at"),
+            &[],
+            timeout,
+            &[],
+        )
         .await
         .expect("body at the limit succeeds");
     assert_eq!(at_limit.len(), MAX_RESPONSE_BYTES);
@@ -83,6 +91,7 @@ async fn body_at_and_under_limit_succeeds() {
             &mock_url(&server, "/under"),
             &[],
             timeout,
+            &[],
         )
         .await
         .expect("body under the limit succeeds");
@@ -94,6 +103,7 @@ async fn body_at_and_under_limit_succeeds() {
             &mock_url(&server, "/chunked-at"),
             &[],
             timeout,
+            &[],
         )
         .await
         .expect("chunked body at the limit succeeds");
@@ -119,6 +129,7 @@ async fn statuses_map_to_typed_errors_and_json_parses() {
             &mock_url(&server, "/missing"),
             &[],
             timeout,
+            &[],
         )
         .await
         .expect_err("404 maps to an error");
@@ -130,6 +141,7 @@ async fn statuses_map_to_typed_errors_and_json_parses() {
             &mock_url(&server, "/boom"),
             &[],
             timeout,
+            &[],
         )
         .await
         .expect_err("500 maps to an error");
@@ -145,6 +157,7 @@ async fn statuses_map_to_typed_errors_and_json_parses() {
             &mock_url(&server, "/rate"),
             &[],
             timeout,
+            &[],
         )
         .await
         .expect_err("429 maps to an error");
@@ -155,7 +168,13 @@ async fn statuses_map_to_typed_errors_and_json_parses() {
     assert!(!rate.counts_as_provider_failure());
 
     let value = client
-        .get_json(ProviderKind::Tmdb, &mock_url(&server, "/ok"), &[], timeout)
+        .get_json(
+            ProviderKind::Tmdb,
+            &mock_url(&server, "/ok"),
+            &[],
+            timeout,
+            &[],
+        )
         .await
         .expect("json parses");
     assert_eq!(value["ok"], true);
@@ -177,7 +196,7 @@ async fn per_source_semaphore_serializes_same_source_requests() {
         let url = mock_url(&server, "/slow");
         handles.push(tokio::spawn(async move {
             client
-                .get_json(ProviderKind::Tmdb, &url, &[], Duration::from_secs(5))
+                .get_json(ProviderKind::Tmdb, &url, &[], Duration::from_secs(5), &[])
                 .await
         }));
     }

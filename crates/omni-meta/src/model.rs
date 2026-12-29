@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 /// [`MetaInfo::episode_list`]. Ranges beyond this bound are truncated so a
 /// hostile input such as `S01-S999999` cannot exhaust memory.
 pub const MAX_LIST_ENTRIES: usize = 1000;
+/// 允许的最大季号（超过视为恶意/脏数据并拒绝）。
+pub(crate) const MAX_SEASON: i64 = 10_000;
+/// 允许的最大集号（超过视为恶意/脏数据并拒绝）。
+pub(crate) const MAX_EPISODE: i64 = 100_000;
 
 /// Recognised metadata for one media title or file path.
 ///
@@ -142,11 +146,11 @@ impl MetaInfo {
             String::new()
         };
 
-        self.season_list = build_range(self.begin_season, self.end_season);
+        self.season_list = build_range(self.begin_season, self.end_season, MAX_SEASON);
         if self.season_list.is_empty() && self.media_type == MediaType::Tv {
             self.season_list.push(1);
         }
-        self.episode_list = build_range(self.begin_episode, self.end_episode);
+        self.episode_list = build_range(self.begin_episode, self.end_episode, MAX_EPISODE);
         if self.total_episode.is_none() && !self.episode_list.is_empty() {
             self.total_episode = Some(self.episode_list.len() as i64);
         }
@@ -165,16 +169,29 @@ impl MetaInfo {
     }
 }
 
-fn build_range(begin: Option<i64>, end: Option<i64>) -> Vec<i64> {
+fn build_range(begin: Option<i64>, end: Option<i64>, max_value: i64) -> Vec<i64> {
     let Some(start) = begin else {
         return Vec::new();
     };
-    let finish = end.unwrap_or(start);
-    if finish < start || start < 0 {
+    if start < 0 || start > max_value {
         return Vec::new();
     }
-    let count = (finish - start + 1).min(MAX_LIST_ENTRIES as i64);
-    (start..start + count).collect()
+    let finish = end.unwrap_or(start).min(max_value);
+    if finish < start {
+        return Vec::new();
+    }
+    let count = finish
+        .saturating_sub(start)
+        .saturating_add(1)
+        .min(MAX_LIST_ENTRIES as i64);
+    let count = usize::try_from(count).unwrap_or(0);
+    (0..count)
+        .filter_map(|offset| {
+            i64::try_from(offset)
+                .ok()
+                .and_then(|offset| start.checked_add(offset))
+        })
+        .collect()
 }
 
 impl fmt::Display for MetaInfo {

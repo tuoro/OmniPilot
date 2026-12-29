@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use omni_clients::{HttpClient, MediaScraper, ScraperConfig};
@@ -12,13 +13,21 @@ use omni_storage::{
 };
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::ApiError;
 use crate::throttle::LoginThrottle;
 
 /// 全局 SSE 流并发上限；超出的流式请求立即返回 429。
 pub(crate) const MAX_CONCURRENT_SSE_STREAMS: usize = 16;
+/// 单个用户允许同时持有的 SSE 流数量上限。
+pub(crate) const MAX_SSE_STREAMS_PER_USER: usize = 4;
+/// 自定义规则识别/编译阻塞任务的最大并发数（满载立即 429，不排队）。
+pub(crate) const MAX_RECOGNIZE_CONCURRENCY: usize = 8;
+/// Argon2 许可等待队列上限（不含正在计算的 2 个许可）。
+const MAX_ARGON2_WAITERS: usize = 16;
+/// Argon2 许可等待超时。
+const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 服务端启动错误。
 #[derive(Debug, Error)]
@@ -120,6 +129,12 @@ pub struct AppState {
     pub(crate) config_epoch: Arc<AtomicU64>,
     /// Argon2id 并发上限（2）。
     pub(crate) argon2_semaphore: Arc<Semaphore>,
+    /// 正在等待 Argon2 许可的有界等待者数量。
+    pub(crate) argon2_waiters: Arc<AtomicUsize>,
+    /// 自定义规则编译/识别阻塞任务并发上限（8）。
+    pub(crate) recognize_semaphore: Arc<Semaphore>,
+    /// 每用户活跃 SSE 流计数（无活跃连接时条目即删除，天然有界）。
+    pub(crate) sse_per_user: Arc<std::sync::Mutex<HashMap<i64, usize>>>,
     /// 串行化首次初始化。
     pub(crate) initialization_lock: Arc<Mutex<()>>,
     /// 登录失败限流（64 shard）。
@@ -154,17 +169,41 @@ pub async fn invalidate_setting_cache(state: &AppState, key: &str) {
     state.cache.invalidate(&key.to_owned()).await;
 }
 
+/// 获取 Argon2 许可：先非阻塞尝试，失败后进入有界等待队列（最多 16 个等待者，
+/// 单次等待最多 2 秒）；队列满或超时立即返回 429，绝不无界堆积或饿死其它接口。
+pub(crate) async fn acquire_argon2_permit(
+    state: &AppState,
+) -> Result<OwnedSemaphorePermit, ApiError> {
+    acquire_bounded_semaphore(&state.argon2_semaphore, &state.argon2_waiters).await
+}
+
+async fn acquire_bounded_semaphore(
+    semaphore: &Arc<Semaphore>,
+    waiters: &Arc<AtomicUsize>,
+) -> Result<OwnedSemaphorePermit, ApiError> {
+    if let Ok(permit) = semaphore.clone().try_acquire_owned() {
+        return Ok(permit);
+    }
+    let waiting = waiters.fetch_add(1, Ordering::SeqCst);
+    if waiting >= MAX_ARGON2_WAITERS {
+        waiters.fetch_sub(1, Ordering::SeqCst);
+        return Err(ApiError::rate_limited("服务器繁忙，请稍后再试", Some(1)));
+    }
+    let result =
+        tokio::time::timeout(ARGON2_ACQUIRE_TIMEOUT, semaphore.clone().acquire_owned()).await;
+    waiters.fetch_sub(1, Ordering::SeqCst);
+    match result {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(ApiError::rate_limited("服务器繁忙，请稍后再试", Some(1))),
+    }
+}
+
 /// 在 Argon2 并发许可下异步计算密码哈希。
 pub(crate) async fn hash_password_bounded(
     state: &AppState,
     password: String,
 ) -> Result<String, ApiError> {
-    let permit = state
-        .argon2_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(ApiError::internal)?;
+    let permit = acquire_argon2_permit(state).await?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         omni_storage::hash_password(&password)
@@ -180,18 +219,56 @@ pub(crate) async fn verify_password_bounded(
     password: String,
     encoded_hash: String,
 ) -> Result<bool, ApiError> {
-    let permit = state
-        .argon2_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(ApiError::internal)?;
+    let permit = acquire_argon2_permit(state).await?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         omni_storage::verify_password(&password, &encoded_hash)
     })
     .await
     .map_err(ApiError::internal)
+}
+
+/// 每用户 SSE 并发槽位守卫；Drop 时归还计数，计数归零即删除条目。
+pub(crate) struct SseUserSlotGuard {
+    slots: Arc<std::sync::Mutex<HashMap<i64, usize>>>,
+    user_id: i64,
+}
+
+impl SseUserSlotGuard {
+    pub(crate) fn acquire(state: &AppState, user_id: i64) -> Result<Self, ApiError> {
+        let mut slots = state
+            .sse_per_user
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = slots.entry(user_id).or_insert(0);
+        if *count >= MAX_SSE_STREAMS_PER_USER {
+            return Err(ApiError::rate_limited(
+                "SSE 并发连接数已达上限，请稍后重试",
+                Some(1),
+            ));
+        }
+        *count += 1;
+        Ok(Self {
+            slots: Arc::clone(&state.sse_per_user),
+            user_id,
+        })
+    }
+}
+
+impl Drop for SseUserSlotGuard {
+    fn drop(&mut self) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = slots.get_mut(&self.user_id) {
+            if *count <= 1 {
+                slots.remove(&self.user_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 /// 创建数据目录、解析持久密钥、初始化数据库并装配应用状态。
@@ -286,6 +363,9 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         cache,
         config_epoch: Arc::new(AtomicU64::new(0)),
         argon2_semaphore,
+        argon2_waiters: Arc::new(AtomicUsize::new(0)),
+        recognize_semaphore: Arc::new(Semaphore::new(MAX_RECOGNIZE_CONCURRENCY)),
+        sse_per_user: Arc::new(std::sync::Mutex::new(HashMap::new())),
         initialization_lock: Arc::new(Mutex::new(())),
         login_throttle: Arc::new(LoginThrottle::new()),
         dummy_password_hash: Arc::new(dummy_password_hash),
@@ -314,5 +394,54 @@ mod tests {
         assert!(!rendered.contains("resource-secret-value"));
         assert!(!rendered.contains("env-token-value"));
         assert_eq!(rendered.matches("[REDACTED]").count(), 3);
+    }
+    #[tokio::test]
+    async fn argon2_wait_queue_is_bounded_and_rejects_overflow() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use axum::http::StatusCode;
+        use tokio::sync::Semaphore;
+
+        use super::{MAX_ARGON2_WAITERS, acquire_bounded_semaphore};
+
+        let semaphore = Arc::new(Semaphore::new(2));
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let held_one = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("first permit");
+        let held_two = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("second permit");
+        let mut tasks = Vec::new();
+        for _ in 0..MAX_ARGON2_WAITERS {
+            let semaphore = Arc::clone(&semaphore);
+            let waiters = Arc::clone(&waiters);
+            tasks.push(tokio::spawn(async move {
+                acquire_bounded_semaphore(&semaphore, &waiters).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(waiters.load(Ordering::SeqCst), MAX_ARGON2_WAITERS);
+        let error = acquire_bounded_semaphore(&semaphore, &waiters)
+            .await
+            .expect_err("overflow waiter must be rejected immediately");
+        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(waiters.load(Ordering::SeqCst), MAX_ARGON2_WAITERS);
+        drop(held_one);
+        drop(held_two);
+        for task in tasks {
+            let permit = task
+                .await
+                .expect("waiter task joins")
+                .expect("queued waiter acquires a permit");
+            drop(permit);
+        }
+        assert_eq!(waiters.load(Ordering::SeqCst), 0);
     }
 }

@@ -57,7 +57,8 @@ pub(crate) fn redact_exact_secrets(text: &str, secrets: &[&str]) -> String {
     let mut variants: Vec<String> = Vec::new();
     for secret in secrets {
         let trimmed = secret.trim();
-        if trimmed.is_empty() {
+        // 少于 4 字节的串（单字符/短数字）不做全文替换，避免错误体被放大或误伤正常文本。
+        if trimmed.len() < 4 {
             continue;
         }
         let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
@@ -112,23 +113,13 @@ fn lowercase_percent_hex(input: &str) -> String {
 ///
 /// 例：`...?api_key=SECRET&language=zh-CN` → `...?api_key=[REDACTED]&language=zh-CN`。
 pub(crate) fn redact_secrets_in_text(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
     let bytes = text.as_bytes();
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0_usize;
+    let mut search = 0_usize;
 
     loop {
-        let mut next: Option<(usize, usize)> = None;
-        for needle in SECRET_QUERY_KEYS {
-            if let Some(relative) = find_bytes(&lower_bytes[cursor..], needle.as_bytes()) {
-                let position = cursor + relative;
-                if next.is_none_or(|(best, _)| position < best) {
-                    next = Some((position, needle.len()));
-                }
-            }
-        }
-        let Some((position, needle_len)) = next else {
+        let Some((position, needle_len)) = find_next_secret_key(bytes, search) else {
             output.push_str(&text[cursor..]);
             break;
         };
@@ -139,7 +130,9 @@ pub(crate) fn redact_secrets_in_text(text: &str) -> String {
             value_start += 1;
         }
         // `authorization: Bearer <token>`：连同 Bearer 前缀一起跳过。
-        if lower_bytes[value_start..].starts_with(b"bearer ") {
+        if bytes[value_start..].len() >= b"bearer ".len()
+            && bytes[value_start..value_start + b"bearer ".len()].eq_ignore_ascii_case(b"bearer ")
+        {
             value_start += b"bearer ".len();
             while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') {
                 value_start += 1;
@@ -147,7 +140,7 @@ pub(crate) fn redact_secrets_in_text(text: &str) -> String {
         }
         let mut value_end = value_start;
         if value_start < bytes.len() && matches!(bytes[value_start], b'"' | b'\'') {
-            // JSON/引号包裹的值：一直吞到配对的结束引号（支持反斜杠转义）。
+            // JSON / 引号包裹的值：一直吞到配对的结束引号（支持反斜杠转义）。
             let quote = bytes[value_start];
             value_end = value_start + 1;
             while value_end < bytes.len() {
@@ -171,17 +164,41 @@ pub(crate) fn redact_secrets_in_text(text: &str) -> String {
         if cursor >= bytes.len() {
             break;
         }
+        search = cursor;
     }
     output
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+/// 在 `bytes[pos..]` 处匹配任一凭据参数名，返回命中的 needle 长度。
+///
+/// 首字节过滤后按原数组顺序逐项做 ASCII 大小写不敏感比较，保证与旧实现
+/// “同一位置取数组中第一个 needle”的语义一致；整体扫描为单遍 O(n)。
+fn secret_needle_len_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    let first = bytes[pos].to_ascii_lowercase();
+    if !matches!(first, b'a' | b't' | b'p' | b's' | b'"') {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    for needle in SECRET_QUERY_KEYS {
+        let needle_bytes = needle.as_bytes();
+        if needle_bytes[0] != first || bytes.len() - pos < needle_bytes.len() {
+            continue;
+        }
+        if bytes[pos..pos + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes) {
+            return Some(needle_bytes.len());
+        }
+    }
+    None
+}
+
+fn find_next_secret_key(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut position = from;
+    while position < bytes.len() {
+        if let Some(len) = secret_needle_len_at(bytes, position) {
+            return Some((position, len));
+        }
+        position += 1;
+    }
+    None
 }
 
 fn is_secret_delimiter(byte: u8) -> bool {
@@ -282,5 +299,38 @@ mod tests {
         assert!(!sanitized.contains('\u{0007}'));
         assert!(sanitized.contains("\\n"));
         assert!(sanitized.contains("\\r"));
+    }
+    #[test]
+    fn redacts_four_mib_token_repeats_linearly() {
+        let body = "token=a ".repeat((4 * 1024 * 1024) / 8);
+        let started = std::time::Instant::now();
+        let redacted = redact_secrets_in_text(&body);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "4 MiB secret redaction took too long: {elapsed:?}"
+        );
+        assert!(
+            !redacted.contains("token=a"),
+            "token parameter value leaked"
+        );
+        assert_eq!(
+            redacted.matches("[REDACTED]").count(),
+            body.matches("token=").count()
+        );
+    }
+
+    #[test]
+    fn exact_redaction_ignores_secrets_shorter_than_four_bytes() {
+        assert_eq!(redact_exact_secrets("111111", &["1"]), "111111");
+        assert_eq!(redact_exact_secrets("aaaa", &["ab"]), "aaaa");
+        assert_eq!(
+            redact_exact_secrets("key=abcd", &["abcd"]),
+            "key=[REDACTED]"
+        );
+        assert_eq!(
+            redact_exact_secrets("key=12345", &["12345"]),
+            "key=[REDACTED]"
+        );
     }
 }

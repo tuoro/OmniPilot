@@ -139,6 +139,33 @@ impl TestApp {
         request
     }
 
+    pub fn build_request_from_ip(
+        &self,
+        ip: [u8; 4],
+        method: Method,
+        path: &str,
+        auth: Auth<'_>,
+        body: Option<&Value>,
+    ) -> Request<Body> {
+        let mut request = self.build_request(method, path, auth, body);
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((ip, 40_000))));
+        request
+    }
+
+    pub async fn request_from_ip(
+        &self,
+        ip: [u8; 4],
+        method: Method,
+        path: &str,
+        auth: Auth<'_>,
+        body: Option<&Value>,
+    ) -> HttpResponse {
+        let request = self.build_request_from_ip(ip, method, path, auth, body);
+        self.execute(request).await
+    }
+
     pub async fn request(
         &self,
         method: Method,
@@ -147,6 +174,10 @@ impl TestApp {
         body: Option<&Value>,
     ) -> HttpResponse {
         let request = self.build_request(method, path, auth, body);
+        self.execute(request).await
+    }
+
+    async fn execute(&self, request: Request<Body>) -> HttpResponse {
         let response = self
             .app
             .clone()

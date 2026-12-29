@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use omni_core::MediaType;
 use regex::Regex;
 
-use crate::model::{MetaInfo, Tracer};
+use crate::model::{MAX_EPISODE, MAX_SEASON, MetaInfo, Tracer};
 use crate::tags::scan_tags;
 
 fn rx(pattern: &str) -> Regex {
@@ -24,6 +24,14 @@ fn rx(pattern: &str) -> Regex {
 
 static RE_SEASON_FULL: LazyLock<Regex> =
     LazyLock::new(|| rx(r"(?i)^(?:Season\s+|S)(\d{1,3})(?:\s*\(\d{4}\))?$"));
+fn valid_season(value: i64) -> bool {
+    (0..=MAX_SEASON).contains(&value)
+}
+
+fn valid_episode(value: i64) -> bool {
+    (0..=MAX_EPISODE).contains(&value)
+}
+
 static RE_BRACKET_DOT: LazyLock<Regex> = LazyLock::new(|| rx(r"[A-Za-z]+\..+(?:19|20)\d{2}"));
 static RE_BRACKET_RESOURCE: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"(?i)(?:2160|1080|720|480)[PIpi]|4K|UHD|Blu[\-.]?ray|REMUX|WEB[\-.]?DL|HDTV")
@@ -761,7 +769,9 @@ fn init_season(state: &mut VideoState, token: &str) -> bool {
     for caps in RE_SEASON_TOKEN.captures_iter(token) {
         if let Some(group) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) {
             if let Ok(value) = group.as_str().parse::<i64>() {
-                values.push(value);
+                if valid_season(value) {
+                    values.push(value);
+                }
             }
         }
     }
@@ -840,7 +850,9 @@ fn init_episode(state: &mut VideoState, token: &str) -> bool {
             .or_else(|| caps.get(4))
         {
             if let Ok(value) = group.as_str().parse::<i64>() {
-                values.push(value);
+                if valid_episode(value) {
+                    values.push(value);
+                }
             }
         }
     }
@@ -853,6 +865,9 @@ fn init_episode(state: &mut VideoState, token: &str) -> bool {
     }
     if all_digits(token) {
         let value = token.parse::<i64>().unwrap_or(i64::MAX);
+        if !valid_episode(value) {
+            return false;
+        }
         if state.begin_episode.is_some()
             && state.end_episode.is_none()
             && token.len() < 5
@@ -1143,8 +1158,10 @@ fn parse_video(title: &str, subtitle: &str, isfile: bool, tracer: &mut Tracer) -
         meta.media_type = MediaType::Tv;
         if let Some(group) = caps.get(1) {
             if let Ok(value) = group.as_str().parse::<i64>() {
-                meta.begin_season = Some(value);
-                meta.total_episode = Some(0);
+                if valid_season(value) {
+                    meta.begin_season = Some(value);
+                    meta.total_episode = Some(0);
+                }
             }
         }
         meta.title = original_title.to_string();
@@ -1421,7 +1438,10 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
         if let Some(caps) = RE_SUB_SEASON_ALL.captures(&padded) {
             if let Some(group) = caps.get(1) {
                 if let Some(total) = cn_to_i64(group.as_str()) {
-                    if meta.begin_season.is_none() && meta.begin_episode.is_none() {
+                    if (1..=MAX_SEASON).contains(&total)
+                        && meta.begin_season.is_none()
+                        && meta.begin_episode.is_none()
+                    {
                         meta.begin_season = Some(1);
                         meta.end_season = Some(total);
                         meta.media_type = MediaType::Tv;
@@ -1519,7 +1539,7 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
             let value = caps.get(1).or_else(|| caps.get(2));
             if let Some(group) = value {
                 if let Some(total) = cn_to_i64(group.as_str()) {
-                    if meta.begin_episode.is_none() {
+                    if (1..=MAX_EPISODE).contains(&total) && meta.begin_episode.is_none() {
                         meta.total_episode = Some(total);
                         meta.media_type = MediaType::Tv;
                         tracer.add(
@@ -1540,7 +1560,7 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
                 caps.get(2)
                     .and_then(|item| item.as_str().parse::<i64>().ok()),
             ) {
-                if meta.begin_episode.is_none() {
+                if valid_episode(begin) && valid_episode(end) && meta.begin_episode.is_none() {
                     meta.begin_episode = Some(begin);
                     if end > begin {
                         meta.end_episode = Some(end);
@@ -1559,7 +1579,7 @@ fn parse_subtitle(meta: &mut MetaInfo, text: &str, tracer: &mut Tracer) {
             caps.get(2)
                 .and_then(|item| item.as_str().parse::<i64>().ok()),
         ) {
-            if meta.begin_episode.is_none() {
+            if valid_episode(begin) && valid_episode(end) && meta.begin_episode.is_none() {
                 meta.begin_episode = Some(begin);
                 if end > begin {
                     meta.end_episode = Some(end);
@@ -1771,17 +1791,21 @@ fn anime_episode(title: &str) -> (Option<i64>, Option<i64>) {
     if let Some(caps) = RE_ANIME_EP_CN.captures(title) {
         if let Some(group) = caps.get(1) {
             if let Ok(value) = group.as_str().parse::<i64>() {
-                return (Some(value), None);
+                if valid_episode(value) {
+                    return (Some(value), None);
+                }
             }
         }
     }
     if let Some(caps) = RE_ANIME_TV_EP.captures(title) {
         let begin = caps
             .get(1)
-            .and_then(|item| item.as_str().parse::<i64>().ok());
+            .and_then(|item| item.as_str().parse::<i64>().ok())
+            .filter(|value| valid_episode(*value));
         let end = caps
             .get(2)
-            .and_then(|item| item.as_str().parse::<i64>().ok());
+            .and_then(|item| item.as_str().parse::<i64>().ok())
+            .filter(|value| valid_episode(*value));
         if let Some(begin) = begin {
             return (Some(begin), end);
         }
@@ -1789,7 +1813,9 @@ fn anime_episode(title: &str) -> (Option<i64>, Option<i64>) {
     if let Some(caps) = RE_ANIME_DASH_EP.captures(title) {
         if let Some(group) = caps.get(1) {
             if let Ok(value) = group.as_str().parse::<i64>() {
-                return (Some(value), None);
+                if valid_episode(value) {
+                    return (Some(value), None);
+                }
             }
         }
     }
@@ -1798,10 +1824,12 @@ fn anime_episode(title: &str) -> (Option<i64>, Option<i64>) {
         if let Some(caps) = RE_ANIME_BRACKET_EP.captures(trimmed) {
             let begin = caps
                 .get(1)
-                .and_then(|item| item.as_str().parse::<i64>().ok());
+                .and_then(|item| item.as_str().parse::<i64>().ok())
+                .filter(|value| valid_episode(*value));
             let end = caps
                 .get(2)
-                .and_then(|item| item.as_str().parse::<i64>().ok());
+                .and_then(|item| item.as_str().parse::<i64>().ok())
+                .filter(|value| valid_episode(*value));
             if let Some(begin) = begin {
                 if (1900..2050).contains(&begin) || matches!(begin, 480 | 720 | 1080 | 1440 | 2160)
                 {
@@ -1818,21 +1846,27 @@ fn anime_season(title: &str) -> Option<i64> {
     if let Some(caps) = RE_ANIME_CN_SEASON.captures(title) {
         if let Some(group) = caps.get(1) {
             if let Some(value) = cn_to_i64(group.as_str()) {
-                return Some(value);
+                if valid_season(value) {
+                    return Some(value);
+                }
             }
         }
     }
     if let Some(caps) = RE_ANIME_SEASON_WORD.captures(title) {
         if let Some(group) = caps.get(1) {
             if let Ok(value) = group.as_str().parse::<i64>() {
-                return Some(value);
+                if valid_season(value) {
+                    return Some(value);
+                }
             }
         }
     }
     if let Some(caps) = RE_ANIME_S_SEASON.captures(title) {
         if let Some(group) = caps.get(1) {
             if let Ok(value) = group.as_str().parse::<i64>() {
-                return Some(value);
+                if valid_season(value) {
+                    return Some(value);
+                }
             }
         }
     }

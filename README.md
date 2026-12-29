@@ -88,19 +88,20 @@ python3 scripts/rss_benchmark.py
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | **521 passed, 0 failed**（34 个测试目标，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、P0 端到端闭环与安全测试） |
+| 工作区测试 | **587 passed, 0 failed**（35 个测试目标，含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、P0 端到端闭环、安全测试与 P0 加固回归） |
 | `omni-meta` release 单核吞吐 | **227,001 标题/秒**（200,000 次解析，0.881s） |
-| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **25.59 MB**（≤ 26 MB） |
-| 稳态首末增长 | **672 KB**（< 2 MB） |
-| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **25.72 MB**（≤ 29 MB） |
-| 恶意轮结束 RSS | **25.72 MB** |
+| RSS 稳态峰值（2 轮预热 + 6 轮采样） | **26.00 MB**（≤ 26 MB） |
+| 稳态首末增长 | **1024 KB**（< 2 MB） |
+| 运行期采样峰值（含 500 行嵌套 HTML 恶意轮） | **26.22 MB**（≤ 29 MB） |
+| 恶意轮结束 RSS | **26.25 MB** |
 
-> 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 4 里程碑](docs/milestones/phase-4.md) 与 [PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md)。
+> 基准脚本使用 3 个本地 Mock 站点（HTML/RSS/JSON，各 60 条）与有状态 Mock qBittorrent/Transmission 下载器，每轮 12 路并发标题搜索 + 3 路并发 SSE + 种子缓存删除/回填 + 站点 CRUD + 下载器推送/进度/暂停/恢复/更新/删除回合，最后执行 500 行、2000 层嵌套 HTML 的恶意轮。RSS 数值受平台、分配器与测量时点影响，仅代表本次实测。完整方法、门禁与残余风险见 [Phase 4 里程碑](docs/milestones/phase-4.md)、[PR #5 Route A 里程碑](docs/milestones/pr5-route-a.md) 与 [P0 地基加固里程碑](docs/milestones/p0-hardening.md)。
 
 ## 文档
 
 - [Phase 4 下载器与「搜・刮・下」闭环里程碑](docs/milestones/phase-4.md)
 - [PR #5 Route A 里程碑与验收](docs/milestones/pr5-route-a.md)
+- [P0 地基加固里程碑](docs/milestones/p0-hardening.md)
 - 历史冻结参考（仅供对照，不代表当前契约）：
   - [旧上游 v3 契约基线](docs/archive/v3-contract.md)
   - [媒体识别黄金夹具来源](docs/archive/upstream-metainfo-fixtures.md)

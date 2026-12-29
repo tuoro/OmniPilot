@@ -562,3 +562,52 @@ fn reverse_ranges_are_never_negative_or_reversed() {
     assert!(meta.end_episode.is_none());
     assert_eq!(meta.episode, "E10");
 }
+
+#[test]
+fn exploding_custom_word_regex_is_rejected_quickly() {
+    let started = Instant::now();
+    let compiled = rules(&["((?:a?){100000})b => x"]);
+    assert!(
+        compiled.is_empty(),
+        "exploding NFA rule must be rejected instead of compiled"
+    );
+    let owned = vec!["((?:a?){100000})b => x".to_string()];
+    assert!(
+        CustomWordRules::try_compile(&owned).is_err(),
+        "strict compile must surface a clear validation error"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "exploding regex rejection took too long: {elapsed:?}"
+    );
+    let legit = rules(&["测试词 => 替换词"]);
+    assert_eq!(legit.len(), 1, "legitimate rules must still compile");
+    let (title, _subtitle, applied) = legit.apply("测试词 1080p", "");
+    assert_eq!(title, "替换词 1080p");
+    assert_eq!(applied.len(), 1);
+}
+
+#[test]
+fn extreme_season_and_episode_numbers_do_not_panic_or_overflow() {
+    let meta = recognize_title("第9223372036854775807季", "", &empty());
+    assert!(
+        meta.season_list.len() <= MAX_LIST_ENTRIES,
+        "season list must stay bounded"
+    );
+    assert!(meta.season_list.iter().all(|season| *season <= 10_000));
+    assert_eq!(meta.begin_season, None);
+
+    let meta = recognize_title("全共9223372036854775807季", "", &empty());
+    assert!(meta.season_list.len() <= MAX_LIST_ENTRIES);
+    assert_eq!(meta.end_season, None);
+
+    let meta = recognize_title("Show S01-S999999 第9999999999999999999集", "", &empty());
+    assert!(meta.season_list.len() <= MAX_LIST_ENTRIES);
+    assert!(meta.episode_list.len() <= MAX_LIST_ENTRIES);
+    assert!(meta.episode_list.iter().all(|episode| *episode <= 100_000));
+    assert!(
+        meta.season_list.iter().all(|season| *season <= 10_000),
+        "season values must be capped at 10000"
+    );
+}

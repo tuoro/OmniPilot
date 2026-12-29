@@ -1,0 +1,408 @@
+//! P0 地基加固回归：token_version 原子撤销、登录限流/超长密码、自定义规则拒绝、
+//! 站点变更驱逐与初始化用户名校验。
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use axum::http::{Method, StatusCode};
+use common::{Auth, TestApp};
+use futures_util::future::join_all;
+use serde_json::json;
+use tower::ServiceExt as _;
+
+async fn me_status(app: &TestApp, auth: Auth<'_>) -> StatusCode {
+    app.request(Method::GET, "/api/v1/users/me", auth, None)
+        .await
+        .status
+}
+
+#[tokio::test]
+async fn token_version_revokes_old_tokens_on_sensitive_changes_and_logout() {
+    let app = TestApp::new("p0-token-revocation").await;
+    let (admin, _) = app.bootstrap_admin("p0-token-revocation").await;
+    let admin_id = admin.user["id"].as_i64().expect("admin id");
+
+    // 改密码：旧 Bearer 与旧 Cookie 立即 401。
+    let changed = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/users/{admin_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"password": "NewAdminPass123!"})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text());
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&admin.access_token)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        me_status(&app, Auth::Cookie(&admin.cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // logout：服务端撤销当前用户全部旧 Bearer 与旧 Cookie。
+    let admin = app.login("admin", "NewAdminPass123!").await;
+    let logout = app
+        .request(
+            Method::POST,
+            "/api/v1/auth/logout",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&admin.access_token)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        me_status(&app, Auth::Cookie(&admin.cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 创建普通用户，验证停用再启用、改名再改回、升降权都不会让旧 token 复活。
+    let admin = app.login("admin", "NewAdminPass123!").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/users",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"name": "alice", "password": "AlicePass123!"})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let alice_id = created.json()["id"].as_i64().expect("alice id");
+    let alice = app.login("alice", "AlicePass123!").await;
+
+    let deactivated = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/users/{alice_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"is_active": false})),
+        )
+        .await;
+    assert_eq!(deactivated.status, StatusCode::OK, "{}", deactivated.text());
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&alice.access_token)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        me_status(&app, Auth::Cookie(&alice.cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let reactivated = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/users/{alice_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"is_active": true})),
+        )
+        .await;
+    assert_eq!(reactivated.status, StatusCode::OK, "{}", reactivated.text());
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&alice.access_token)).await,
+        StatusCode::UNAUTHORIZED,
+        "old token must not revive after reactivation"
+    );
+
+    let alice = app.login("alice", "AlicePass123!").await;
+    let renamed = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/users/{alice_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"name": "alice-renamed"})),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&alice.access_token)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let restored = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/users/{alice_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"name": "alice"})),
+        )
+        .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.text());
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&alice.access_token)).await,
+        StatusCode::UNAUTHORIZED,
+        "old token must not revive after renaming back"
+    );
+
+    let alice = app.login("alice", "AlicePass123!").await;
+    let promoted = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/users/{alice_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"is_superuser": true})),
+        )
+        .await;
+    assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.text());
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&alice.access_token)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let alice = app.login("alice", "AlicePass123!").await;
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&alice.access_token)).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn overlong_password_is_rejected_before_argon2() {
+    let app = TestApp::new("p0-long-password").await;
+    let _ = app.bootstrap_admin("p0-long-password").await;
+    let long_password = "x".repeat(129);
+    let started = Instant::now();
+    let response = app
+        .request(
+            Method::POST,
+            "/api/v1/auth/login",
+            Auth::None,
+            Some(&json!({"username": "admin", "password": long_password})),
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "overlong password must be rejected before Argon2: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn initialization_rejects_control_characters_in_username() {
+    let app = TestApp::new("p0-init-control").await;
+    let response = app
+        .initialize("bad\u{0007}name", "AdminPass123!", "api-key-control")
+        .await;
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        response.json().get("code").is_some(),
+        "error body must be structured JSON: {}",
+        response.text()
+    );
+    let newline = app
+        .initialize("bad\nname", "AdminPass123!", "api-key-control-2")
+        .await;
+    assert_eq!(newline.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn ip_flood_does_not_block_another_ip_and_returns_429() {
+    let app = TestApp::new("p0-ip-flood").await;
+    let _ = app.bootstrap_admin("p0-ip-flood").await;
+    let flooding_ip = [203, 0, 113, 7];
+    let legitimate_ip = [198, 51, 100, 9];
+    for index in 0..30 {
+        let response = app
+            .request_from_ip(
+                flooding_ip,
+                Method::POST,
+                "/api/v1/auth/login",
+                Auth::None,
+                Some(&json!({
+                    "username": format!("spray-{index}"),
+                    "password": "SprayPass123!"
+                })),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    }
+
+    let flood_requests = (0..16).map(|index| {
+        let app = &app;
+        async move {
+            app.request_from_ip(
+                flooding_ip,
+                Method::POST,
+                "/api/v1/auth/login",
+                Auth::None,
+                Some(&json!({
+                    "username": format!("flood-{index}"),
+                    "password": "FloodPass123!"
+                })),
+            )
+            .await
+        }
+    });
+    let legitimate_body = json!({"username": "admin", "password": "AdminPass123!"});
+    let legitimate = app.request_from_ip(
+        legitimate_ip,
+        Method::POST,
+        "/api/v1/auth/login",
+        Auth::None,
+        Some(&legitimate_body),
+    );
+    let (flood_responses, legitimate_response) = tokio::join!(join_all(flood_requests), legitimate);
+    for response in flood_responses {
+        assert_eq!(
+            response.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "flooding ip must be locked: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["code"], "rate_limited");
+    }
+    assert_eq!(
+        legitimate_response.status,
+        StatusCode::OK,
+        "other ip must not be blocked: {}",
+        legitimate_response.text()
+    );
+}
+
+#[tokio::test]
+async fn exploding_custom_word_rules_return_422_quickly() {
+    let app = TestApp::new("p0-custom-rules").await;
+    let (admin, _) = app.bootstrap_admin("p0-custom-rules").await;
+    let encoded = "%28%28%3F%3Aa%3F%29%7B100000%7D%29b%20%3D%3E%20x";
+    for path in [
+        format!("/api/v1/media/recognize?title=Fight.Club.1999&custom_words={encoded}"),
+        format!(
+            "/api/v1/media/recognize-path?path=/downloads/Fight.Club.1999.mkv&custom_words={encoded}"
+        ),
+    ] {
+        let started = Instant::now();
+        let response = app
+            .request(Method::GET, &path, Auth::Bearer(&admin.access_token), None)
+            .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "path {path}: {}",
+            response.text()
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "exploding rule rejection took too long for {path}: {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn site_mutations_evict_cached_http_control_state() {
+    let app = TestApp::new("p0-site-evict").await;
+    let (admin, _) = app.bootstrap_admin("p0-site-evict").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/sites",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "Mock Evict",
+                "domain": "mock-evict.example",
+                "url": "https://mock-evict.example/",
+                "note": {"schema": "json", "search_path": "/api/torrents?search={keyword}&page={page}"}
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let site_id = created.json()["id"].as_i64().expect("site id");
+    let controls = app.state.http.controls();
+
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    assert_eq!(controls.len(), 1);
+    let patched = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/sites/{site_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"priority": 7})),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    assert_eq!(controls.len(), 0, "PATCH must evict site control state");
+
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    let cookie = app
+        .request(
+            Method::PUT,
+            &format!("/api/v1/sites/{site_id}/cookie"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"cookie": "sid=abc"})),
+        )
+        .await;
+    assert_eq!(cookie.status, StatusCode::NO_CONTENT, "{}", cookie.text());
+    assert_eq!(
+        controls.len(),
+        0,
+        "set_cookie must evict site control state"
+    );
+
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    let priorities = app
+        .request(
+            Method::PUT,
+            "/api/v1/sites/priorities",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!([{"id": site_id, "priority": 3}])),
+        )
+        .await;
+    assert_eq!(
+        priorities.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        priorities.text()
+    );
+    assert_eq!(
+        controls.len(),
+        0,
+        "priorities must evict site control state"
+    );
+
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    let deleted = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/sites/{site_id}"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+    assert_eq!(controls.len(), 0, "DELETE must evict site control state");
+}
+
+#[tokio::test]
+async fn logout_with_invalid_bearer_still_revokes_valid_cookie() {
+    let app = TestApp::new("p0-logout-fallback").await;
+    let (admin, _) = app.bootstrap_admin("p0-logout-fallback").await;
+    let mut request = app.build_request(
+        Method::POST,
+        "/api/v1/auth/logout",
+        Auth::Cookie(&admin.cookie),
+        None,
+    );
+    request.headers_mut().insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer not-a-valid-jwt"),
+    );
+    let response = app
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        me_status(&app, Auth::Cookie(&admin.cookie)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        me_status(&app, Auth::Bearer(&admin.access_token)).await,
+        StatusCode::UNAUTHORIZED
+    );
+}

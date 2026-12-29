@@ -45,6 +45,8 @@ pub(crate) struct TokenClaims {
     pub super_user: bool,
     /// 令牌用途：`authentication` 或 `resource`。
     pub purpose: String,
+    /// 签发时的用户 `token_version`；服务端撤销旧令牌时递增。
+    pub tv: i64,
 }
 
 /// 普通 JSON API 的已认证用户 Extractor。
@@ -214,10 +216,49 @@ async fn load_user_from_claims(claims: &TokenClaims, state: &AppState) -> Result
     if !user.is_active {
         return Err(ApiError::unauthorized("用户未激活"));
     }
+    if claims.tv != user.token_version {
+        return Err(ApiError::unauthorized("令牌身份已失效"));
+    }
     if claims.username != user.name || claims.super_user != user.is_superuser {
         return Err(ApiError::unauthorized("令牌身份已失效"));
     }
     Ok(user)
+}
+
+/// 可选认证：供 logout 等服务端撤销端点使用；无凭据或凭据失效时返回 `None`，
+/// 绝不返回错误（仍允许调用方清除 Cookie）。
+pub(crate) async fn authenticate_optional_headers(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Option<User> {
+    let bearer_user = match headers.get(AUTHORIZATION) {
+        Some(value) => authenticate_bearer_optional(value, state).await,
+        None => None,
+    };
+    if let Some(user) = bearer_user {
+        return Some(user);
+    }
+    let token = cookie_value(headers, RESOURCE_COOKIE_NAME)?;
+    let now = current_timestamp().ok()?;
+    let claims = decode_and_verify(
+        &token,
+        &state.security.resource_secret_key,
+        PURPOSE_RESOURCE,
+        now,
+    )?;
+    load_user_from_claims(&claims, state).await.ok()
+}
+
+async fn authenticate_bearer_optional(value: &HeaderValue, state: &AppState) -> Option<User> {
+    let token = value.to_str().ok().and_then(bearer_token)?;
+    let now = current_timestamp().ok()?;
+    let claims = decode_and_verify(
+        token,
+        &state.security.secret_key,
+        PURPOSE_AUTHENTICATION,
+        now,
+    )?;
+    load_user_from_claims(&claims, state).await.ok()
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -256,6 +297,7 @@ pub(crate) fn issue_token(
         username: user.name.clone(),
         super_user: user.is_superuser,
         purpose: purpose.to_owned(),
+        tv: user.token_version,
     };
     sign_claims(&claims, secret)
 }
@@ -393,7 +435,8 @@ pub(crate) async fn refresh_resource_cookie(
             Some(resource_claims) => {
                 let identity_matches = resource_claims.sub == user.id.to_string()
                     && resource_claims.username == user.name
-                    && resource_claims.super_user == user.is_superuser;
+                    && resource_claims.super_user == user.is_superuser
+                    && resource_claims.tv == user.token_version;
                 let remaining = resource_claims.exp.saturating_sub(now);
                 !identity_matches || remaining.saturating_mul(3) < ttl
             }
@@ -491,6 +534,7 @@ mod tests {
             avatar: None,
             is_otp: false,
             otp_secret: None,
+            token_version: 1,
         }
     }
 
@@ -514,6 +558,7 @@ mod tests {
         assert_eq!(claims.sub, "7");
         assert_eq!(claims.username, "alice");
         assert!(claims.super_user);
+        assert_eq!(claims.tv, 1);
         assert!(
             decode_and_verify(&token, "secret-key-0123456789abcdef", PURPOSE_RESOURCE, 100)
                 .is_none()

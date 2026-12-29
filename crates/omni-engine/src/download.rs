@@ -890,7 +890,7 @@ impl DownloadService {
                 ));
             }
             self.http
-                .get_bytes(ProviderKind::Site, url, &[], Duration::from_secs(20))
+                .get_bytes(ProviderKind::Site, url, &[], Duration::from_secs(20), &[])
                 .await
                 .map_err(|error| map_torrent_fetch_error(&error))
         }

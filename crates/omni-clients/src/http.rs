@@ -23,6 +23,9 @@ pub const DEFAULT_PER_SOURCE_CONCURRENCY: usize = 8;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_MESSAGE_CHARS: usize = 256;
+/// 进入脱敏流程的响应体窗口上限：只取前 64 KiB（UTF-8 安全边界），避免 4 MiB
+/// 响应体在摘要路径上被整段复制/脱敏放大。
+const MAX_REDACT_WINDOW_BYTES: usize = 64 * 1024;
 const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 8;
 const MAX_REDIRECTS: usize = 5;
 
@@ -482,8 +485,11 @@ impl HttpClient {
         url: &Url,
         headers: &[(&str, &str)],
         timeout: Duration,
+        secrets: &[&str],
     ) -> Result<Value, ClientError> {
-        let bytes = self.get_bytes(provider, url, headers, timeout).await?;
+        let bytes = self
+            .get_bytes(provider, url, headers, timeout, secrets)
+            .await?;
         serde_json::from_slice(&bytes).map_err(|error| {
             ClientError::InvalidResponse(format!(
                 "{} returned invalid json: {error}",
@@ -499,9 +505,10 @@ impl HttpClient {
         url: &Url,
         headers: &[(&str, &str)],
         timeout: Duration,
+        secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
         let permits = self.acquire(provider).await?;
-        self.send_get_bytes(provider.as_str(), permits, url, headers, timeout)
+        self.send_get_bytes(provider.as_str(), permits, url, headers, timeout, secrets)
             .await
     }
 
@@ -512,6 +519,7 @@ impl HttpClient {
         url: &Url,
         headers: &[(&str, &str)],
         timeout: Duration,
+        secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
         let global_permit = Arc::clone(&self.inner.global)
             .acquire_owned()
@@ -526,6 +534,7 @@ impl HttpClient {
             url,
             headers,
             timeout,
+            secrets,
         )
         .await
     }
@@ -537,6 +546,7 @@ impl HttpClient {
         url: &Url,
         headers: &[(&str, &str)],
         timeout: Duration,
+        secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
         let mut request = self.inner.client.get(url.clone()).timeout(timeout);
         for (name, value) in headers {
@@ -555,7 +565,7 @@ impl HttpClient {
             read_limited(response, limit).await
         } else {
             let body = read_limited(response, limit).await.unwrap_or_default();
-            let message = truncate_for_message(&body, &[]);
+            let message = truncate_for_message(&body, secrets);
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(ClientError::NotFound(format!(
                     "{provider_label} returned 404: {message}"
@@ -661,7 +671,10 @@ impl HttpClient {
     where
         F: FnOnce(SiteHttpResponse) -> Result<T, ClientError>,
     {
-        state.limiter.acquire(&request.limits, deadline).await?;
+        let rate_reservation = state
+            .limiter
+            .acquire_reservation(&request.limits, deadline)
+            .await?;
         let site_permit =
             acquire_owned_until(&state.semaphore, deadline, "site concurrency").await?;
         let source_permit = acquire_owned_until(
@@ -704,6 +717,9 @@ impl HttpClient {
         for (name, value) in request.extra_headers {
             builder = builder.header(*name, *value);
         }
+        // 全部并发许可均已拿到且确认即将真正发出请求，才提交限流时间戳；
+        // 此前任意错误/取消都会由 Drop 自动退还配额。
+        rate_reservation.commit();
         let response = builder.send().await.map_err(ClientError::from_reqwest)?;
         let status = response.status();
         let final_url = response.url().clone();
@@ -848,13 +864,17 @@ async fn read_limited(
     Ok(body)
 }
 
-/// 错误响应体摘要：先在**完整原文**上做精确脱敏（配置的凭据）与通用参数脱敏，
+/// 错误响应体摘要：先把进入脱敏的 body 限定在 UTF-8 安全的有界窗口（最多前
+/// [`MAX_REDACT_WINDOW_BYTES`] 字节），在窗口上完成精确凭据脱敏与通用参数脱敏，
 /// 最后才截断到 [`MAX_ERROR_MESSAGE_CHARS`] 个字符。
 ///
-/// 顺序很重要：若先截断，跨过 256 字符边界的 cookie/apikey 只会剩下前缀，后续的
-/// 精确脱敏便无法匹配完整 secret，导致凭据前缀残留在错误信息里。
+/// 顺序很重要：若先截断，跨过 256 字符边界的 cookie / apikey 只会剩下前缀，后续的
+/// 精确脱敏便无法匹配完整 secret，导致凭据前缀残留在错误信息里；而先取 64 KiB
+/// 窗口既保留该不变式（窗口远大于 256 字符），又杜绝 4 MiB 响应体在摘要路径上的
+/// 内存与 CPU 放大。
 fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
-    let text = String::from_utf8_lossy(body);
+    let window = bounded_utf8_prefix(body, MAX_REDACT_WINDOW_BYTES);
+    let text = String::from_utf8_lossy(window);
     let trimmed = text.trim();
     let exact = redact_exact_secrets(trimmed, secrets);
     let redacted = redact_secrets_in_text(&exact);
@@ -865,11 +885,26 @@ fn truncate_for_message(body: &[u8], secrets: &[&str]) -> String {
     message
 }
 
+/// 返回 `body` 中不超过 `limit` 字节的最长 UTF-8 合法前缀。
+fn bounded_utf8_prefix(body: &[u8], limit: usize) -> &[u8] {
+    if body.len() <= limit {
+        return body;
+    }
+    let mut end = limit;
+    while end > 0 && (body[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    &body[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use url::Url;
 
-    use super::{redirect_allowed, validate_base_url};
+    use super::{
+        MAX_REDACT_WINDOW_BYTES, bounded_utf8_prefix, redirect_allowed, truncate_for_message,
+        validate_base_url,
+    };
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).expect("test url parses")
@@ -968,5 +1003,59 @@ mod tests {
                 "expected base_url to be rejected: {invalid:?}"
             );
         }
+    }
+    #[test]
+    fn truncate_for_message_redacts_boundary_secrets_before_truncating() {
+        let secret = "BOUNDARY-SECRET-0123456789";
+        let mut body = "x".repeat(240);
+        body.push_str(secret);
+        body.push_str(" tail");
+        let message = truncate_for_message(body.as_bytes(), &[secret]);
+        assert!(
+            !message.contains("BOUNDARY"),
+            "secret prefix leaked: {message}"
+        );
+        assert!(message.contains("[REDACTED]"));
+        assert!(message.chars().count() <= 257);
+    }
+
+    #[test]
+    fn truncate_for_message_bounds_four_mib_token_body() {
+        let body = "token=a ".repeat((4 * 1024 * 1024) / 8);
+        let started = std::time::Instant::now();
+        let message = truncate_for_message(body.as_bytes(), &[]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "4 MiB error body truncation took too long: {elapsed:?}"
+        );
+        assert!(!message.contains("token=a"), "token parameter value leaked");
+        assert!(message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn truncate_for_message_does_not_redact_numeric_ones_or_amplify() {
+        let body = "1".repeat(4 * 1024 * 1024);
+        let started = std::time::Instant::now();
+        let message = truncate_for_message(body.as_bytes(), &["1"]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "numeric error body truncation took too long: {elapsed:?}"
+        );
+        assert!(!message.contains("[REDACTED]"), "digit 1 was over-redacted");
+        assert!(message.starts_with("1111"));
+        assert_eq!(message.chars().count(), 257);
+    }
+
+    #[test]
+    fn truncate_for_message_handles_utf8_boundary_window() {
+        let body = "中".repeat(MAX_REDACT_WINDOW_BYTES);
+        let prefix = bounded_utf8_prefix(body.as_bytes(), MAX_REDACT_WINDOW_BYTES);
+        assert!(std::str::from_utf8(prefix).is_ok());
+        assert!(prefix.len() <= MAX_REDACT_WINDOW_BYTES);
+        let message = truncate_for_message(body.as_bytes(), &[]);
+        assert!(message.chars().count() <= 257);
+        assert!(message.starts_with('中'));
     }
 }

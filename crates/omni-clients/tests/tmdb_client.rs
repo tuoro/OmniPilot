@@ -268,3 +268,33 @@ async fn missing_credentials_fail_without_network() {
     assert!(matches!(error, ClientError::Config(_)));
     assert_eq!(client.circuit_state(), CircuitState::Closed);
 }
+
+#[tokio::test]
+async fn tmdb_status_error_redacts_secret_crossing_truncation_boundary() {
+    let secret = "TMDB-SECRET-0123456789ABCDEF";
+    let body = format!("{} {} tail", "x".repeat(240), secret);
+    let server = MockServer::start(move |_| MockResponse::text(500, &body)).await;
+    let client = TmdbClient::new(TmdbConfig {
+        base_url: server.base_url(),
+        api_key: Some(secret.to_owned()),
+        ..TmdbConfig::default()
+    })
+    .expect("client builds");
+    let error = client
+        .search_multi("Fight Club", 1)
+        .await
+        .expect_err("500 is an error");
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    for text in [&display, &debug] {
+        assert!(!text.contains(secret), "tmdb secret leaked: {text}");
+        assert!(
+            !text.contains("TMDB-SECRET"),
+            "tmdb secret prefix leaked: {text}"
+        );
+        assert!(
+            text.contains("[REDACTED]"),
+            "tmdb error not redacted: {text}"
+        );
+    }
+}

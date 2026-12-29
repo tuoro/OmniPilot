@@ -217,7 +217,13 @@ impl DoubanClient {
         };
         let result = self
             .http
-            .get_json(ProviderKind::Douban, &url, &headers, self.config.timeout)
+            .get_json(
+                ProviderKind::Douban,
+                &url,
+                &headers,
+                self.config.timeout,
+                &[],
+            )
             .await;
         match &result {
             Ok(_) => permit.record_success(),

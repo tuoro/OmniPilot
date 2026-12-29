@@ -1,0 +1,241 @@
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use mp_core::{AppConfig, Error as CoreError, EventBus};
+use mp_storage::{BoundedCache, Database, StorageError, SystemConfigRepo, UserRepo};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::error::ApiError;
+use crate::throttle::LoginThrottle;
+
+/// 服务端启动错误。
+#[derive(Debug, Error)]
+pub enum ServerError {
+    /// 配置无效。
+    #[error("configuration error: {0}")]
+    Config(#[from] CoreError),
+    /// 数据库初始化或迁移失败。
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    /// 监听或运行期 I/O 失败。
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    /// 阻塞任务执行失败。
+    #[error("blocking task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+/// 运行期安全与路由配置。
+#[derive(Clone)]
+pub struct SecurityConfig {
+    /// 已归一化的 API 挂载前缀。
+    pub api_prefix: String,
+    /// 访问令牌签名密钥。
+    pub secret_key: String,
+    /// 资源 Cookie 签名密钥。
+    pub resource_secret_key: String,
+    /// 环境变量提供的可选 API Token。
+    pub env_api_token: Option<String>,
+    /// 访问令牌有效分钟数。
+    pub access_token_expire_minutes: u64,
+    /// 资源 Cookie 有效秒数。
+    pub resource_token_expire_seconds: u64,
+}
+
+impl fmt::Debug for SecurityConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SecurityConfig")
+            .field("api_prefix", &self.api_prefix)
+            .field("secret_key", &"[REDACTED]")
+            .field("resource_secret_key", &"[REDACTED]")
+            .field("env_api_token", &"[REDACTED]")
+            .field(
+                "access_token_expire_minutes",
+                &self.access_token_expire_minutes,
+            )
+            .field(
+                "resource_token_expire_seconds",
+                &self.resource_token_expire_seconds,
+            )
+            .finish()
+    }
+}
+
+/// 所有 HTTP 处理器共享的应用状态。
+#[derive(Clone)]
+pub struct AppState {
+    /// SQLite 数据库句柄。
+    pub db: Database,
+    /// 用户仓储。
+    pub users: UserRepo,
+    /// 系统配置仓储。
+    pub system_config: SystemConfigRepo,
+    /// 有界异步事件总线。
+    pub events: EventBus,
+    /// 安全与路由配置。
+    pub security: Arc<SecurityConfig>,
+    /// 统一有界缓存；缓存 `None` 表示配置键缺失，区分于未命中。
+    pub cache: BoundedCache<String, Option<Value>>,
+    /// 配置失效代数；写后递增，防止并发读穿回填把旧值重新写回缓存。
+    config_epoch: Arc<AtomicU64>,
+    /// 限制 Argon2 并发度的信号量（最多 2 个并行哈希/校验）。
+    pub(crate) argon2_semaphore: Arc<Semaphore>,
+    /// 串行化首次初始化流程的进程内互斥锁。
+    pub(crate) initialization_lock: Arc<Mutex<()>>,
+    /// 登录失败限流器。
+    pub(crate) login_throttle: Arc<LoginThrottle>,
+    /// 固定 dummy Argon2id 哈希，用于未知/未激活用户等时校验。
+    pub(crate) dummy_password_hash: Arc<String>,
+}
+
+/// 从系统配置缓存读取键；未命中时回源数据库并回填缓存。
+///
+/// 回填前后校验配置失效代数：若期间发生过写入/失效，则不把可能读取到的旧值
+/// 写回缓存；若并发失效恰好发生在回填期间，回填后再次失效以清除旧值。
+pub async fn get_config_cached(state: &AppState, key: &str) -> Result<Option<Value>, StorageError> {
+    let key_owned = key.to_owned();
+    if let Some(cached) = state.cache.get(&key_owned).await {
+        return Ok(cached);
+    }
+    let epoch_before = state.config_epoch.load(Ordering::SeqCst);
+    let value = state.system_config.get(key).await?;
+    if state.config_epoch.load(Ordering::SeqCst) == epoch_before {
+        state.cache.insert(key_owned.clone(), value.clone()).await;
+        if state.config_epoch.load(Ordering::SeqCst) != epoch_before {
+            state.cache.invalidate(&key_owned).await;
+        }
+    }
+    Ok(value)
+}
+
+/// 使指定配置键的缓存失效，并递增全局失效代数以阻止并发旧值回填。
+pub async fn invalidate_config_cache(state: &AppState, key: &str) {
+    state.config_epoch.fetch_add(1, Ordering::SeqCst);
+    state.cache.invalidate(&key.to_owned()).await;
+}
+
+/// 在 Argon2 并发许可下异步计算密码哈希。
+pub(crate) async fn hash_password_bounded(
+    state: &AppState,
+    password: String,
+) -> Result<String, ApiError> {
+    let permit = state
+        .argon2_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(ApiError::internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mp_storage::hash_password(&password)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)
+}
+
+/// 在 Argon2 并发许可下异步校验密码。
+pub(crate) async fn verify_password_bounded(
+    state: &AppState,
+    password: String,
+    encoded_hash: String,
+) -> Result<bool, ApiError> {
+    let permit = state
+        .argon2_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(ApiError::internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mp_storage::verify_password(&password, &encoded_hash)
+    })
+    .await
+    .map_err(ApiError::internal)
+}
+
+/// 创建数据目录、解析持久密钥、初始化数据库并装配应用状态。
+pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> {
+    std::fs::create_dir_all(&config.data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    config.ensure_secrets()?;
+    let api_prefix = config.normalized_api_prefix()?;
+    let database_url = config.database_url();
+    let db = Database::init(&database_url, 2).await?;
+    let pool = db.pool().clone();
+    let users = UserRepo::new(pool.clone());
+    let system_config = SystemConfigRepo::new(pool);
+    let secret_key = config.secret_key.clone().ok_or_else(|| {
+        CoreError::Config("secret_key was not resolved by ensure_secrets".to_owned())
+    })?;
+    let resource_secret_key = config.resource_secret_key.clone().ok_or_else(|| {
+        CoreError::Config("resource_secret_key was not resolved by ensure_secrets".to_owned())
+    })?;
+    let cache = BoundedCache::new(config.cache_max_capacity, Duration::from_secs(300));
+    let security = Arc::new(SecurityConfig {
+        api_prefix,
+        secret_key,
+        resource_secret_key,
+        env_api_token: config.api_token.clone(),
+        access_token_expire_minutes: config.access_token_expire_minutes,
+        resource_token_expire_seconds: config.resource_token_expire_seconds,
+    });
+
+    let argon2_semaphore = Arc::new(Semaphore::new(2));
+    let dummy_permit = argon2_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|error| CoreError::Config(format!("argon2 semaphore closed: {error}")))?;
+    let dummy_password_hash = tokio::task::spawn_blocking(move || {
+        let _permit = dummy_permit;
+        mp_storage::hash_password("omnipilot-dummy-password-for-timing")
+    })
+    .await??;
+
+    Ok(AppState {
+        db,
+        users,
+        system_config,
+        events: EventBus::default(),
+        security,
+        cache,
+        config_epoch: Arc::new(AtomicU64::new(0)),
+        argon2_semaphore,
+        initialization_lock: Arc::new(Mutex::new(())),
+        login_throttle: Arc::new(LoginThrottle::new()),
+        dummy_password_hash: Arc::new(dummy_password_hash),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SecurityConfig;
+
+    #[test]
+    fn security_config_debug_redacts_credentials() {
+        let config = SecurityConfig {
+            api_prefix: "/api/v1".to_owned(),
+            secret_key: "secret-key-value".to_owned(),
+            resource_secret_key: "resource-secret-value".to_owned(),
+            env_api_token: Some("env-token-value".to_owned()),
+            access_token_expire_minutes: 60,
+            resource_token_expire_seconds: 90,
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("secret-key-value"));
+        assert!(!rendered.contains("resource-secret-value"));
+        assert!(!rendered.contains("env-token-value"));
+        assert_eq!(rendered.matches("[REDACTED]").count(), 3);
+    }
+}

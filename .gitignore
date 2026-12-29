@@ -1,4 +1,7 @@
 /target
+/data/
+.secret_key
+.resource_secret_key
 **/*.rs.bk
 *.db
 *.db-shm

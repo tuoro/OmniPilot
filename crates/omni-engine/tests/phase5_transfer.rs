@@ -1374,6 +1374,135 @@ async fn artwork_redirect_to_loopback_is_never_followed() {
     assert!(!dst.join("poster.jpg").exists());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_first_start_does_not_retransfer_previously_handled_files() {
+    let harness = Harness::new("first-start-dedupe", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    let watch = harness
+        .add_watch(
+            "first-start-dedupe",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Overwrite,
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+    let handled_name = "Handled Movie (2020).mkv";
+    let rolled_name = "Rolled Movie (2021).mkv";
+    let handled_bytes = b"handled movie bytes";
+    let rolled_bytes = b"rolled movie bytes";
+    write_file(&src.join(handled_name), handled_bytes);
+    write_file(&src.join(rolled_name), rolled_bytes);
+    let handled_record = harness
+        .transfers
+        .transfer_file(watch.id, handled_name, None)
+        .await
+        .expect("handled transfer");
+    assert_eq!(handled_record.status, TransferStatus::Completed);
+    let rolled_record = harness
+        .transfers
+        .transfer_file(watch.id, rolled_name, None)
+        .await
+        .expect("rolled transfer");
+    assert_eq!(rolled_record.status, TransferStatus::Completed);
+    let rolled_back = harness
+        .transfers
+        .rollback_transfer(rolled_record.id)
+        .await
+        .expect("rollback succeeds");
+    assert_eq!(rolled_back.status, TransferStatus::RolledBack);
+    let (records, total) = harness
+        .records
+        .list_page(None, None, 1, 50)
+        .await
+        .expect("initial records");
+    assert_eq!(total, 2, "initial records: {records:?}");
+
+    // 全新 DirectoryWatcher：recent 为空，模拟服务重启后 FSEvents 首次启动
+    // 重放监听建立前已有文件的事件。
+    let watcher = harness.watcher(40);
+    watcher.start().await.expect("watcher starts");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // 主动触发同路径事件：completed 与 rolled_back 两种已处理状态都必须被幂等跳过。
+    write_file(&src.join(handled_name), handled_bytes);
+    write_file(&src.join(rolled_name), rolled_bytes);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (records, total) = harness
+        .records
+        .list_page(None, None, 1, 50)
+        .await
+        .expect("records after replay");
+    assert_eq!(
+        total, 2,
+        "first start must not retransfer previously handled files: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|record| record.id == handled_record.id || record.id == rolled_record.id)
+    );
+
+    // 新文件仍须正常自动转移。
+    write_file(&src.join("New Movie (2022).mkv"), b"new movie bytes");
+    let new_target = dst.join("New Movie (2022).mkv");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !new_target.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(new_target.exists(), "new file must transfer automatically");
+    assert_eq!(
+        std::fs::read(&new_target).expect("new target readable"),
+        b"new movie bytes"
+    );
+    let (_, total) = harness
+        .records
+        .list_page(None, None, 1, 50)
+        .await
+        .expect("records after new file");
+    assert_eq!(total, 3, "new file must create exactly one new record");
+
+    // 同路径替换为不同大小的新版本：file_size 变化必须正常重新转移并覆写。
+    let updated_bytes = b"handled movie bytes version two is larger";
+    write_file(&src.join(handled_name), updated_bytes);
+    let handled_target = std::path::PathBuf::from(&handled_record.target_path);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read(&handled_target).ok().as_deref() != Some(updated_bytes.as_slice())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        std::fs::read(&handled_target).expect("updated target readable"),
+        updated_bytes,
+        "size-changed source must be retransferred"
+    );
+    let (_, total) = harness
+        .records
+        .list_page(None, None, 1, 50)
+        .await
+        .expect("records after size change");
+    assert_eq!(
+        total, 4,
+        "size-changed source must create exactly one new record"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, total) = harness
+        .records
+        .list_page(None, None, 1, 50)
+        .await
+        .expect("records settled");
+    assert_eq!(total, 4, "no duplicate records after settling");
+    watcher.shutdown().await;
+}
+
 #[derive(Clone)]
 struct SlowPosterMock {
     base: String,

@@ -92,17 +92,17 @@
 
 ## 5. 测试与门禁
 
-- 新增测试（62 个，含 Fix Round 1 回归 22 个 + Fix Round 2 回归 8 个 + Fix Round 3 回归 2 个）：
+- 新增测试（63 个，含 Fix Round 1 回归 22 个 + Fix Round 2 回归 8 个 + Fix Round 3 回归 2 个 + Fix Round 4 回归 1 个）：
   - `omni-storage` `tests/phase5.rs`（9）：迁移、密钥加密与篡改 fail-closed、PATCH 语义、监控目录校验、订阅唯一冲突与 owner 隔离、到期查询、路径重叠/活跃源冲突/模板扩展名、停用所有者调度过滤与集数上限、同秒 PATCH 严格单调 CAS 与 Completed 不可逆终态。
   - `omni-clients` `tests/media_server.rs`（8）：Emby/Jellyfin/Plex 头与端点、判存、4 MiB 限制、Debug/错误脱敏、registry 有界与驱逐、单服务器并发 ≤ 4、前导空白 64 KiB 边界密钥前缀零泄漏；`tests/pinned_proxy.rs`（2）：非 loopback 域名固定到本地 mock，在 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 环境变量存在时仍直连固定 IP（代理命中为 0）；`http.rs` 单测含 VT/NBSP/全角空格 Unicode 空白边界零前缀泄漏。
   - `omni-engine` `nfo.rs` 单元测试（7）：XML 转义 round-trip、剧集 NFO 与本地降级、路径/URL 安全、非法 XML 控制字符剥离、`imdb_id`/`poster_path` 含 C0 控制字符的 `uniqueid`/`thumb` 合法 XML、私网/回环封面字面量与本地域名 SSRF 拒绝；`watcher.rs` 单元测试（1）：全局排除任一活跃 target 子树。
-  - `omni-engine` `tests/phase5_transfer.rs`（16）：四种模式与回滚、覆盖策略、模板清洗与缺失变量、路径穿越/符号链接逃逸/临时后缀、TMDB 封面 + NFO + Emby 刷新与离线隔离、watcher 去抖/忽略临时文件/停机/重载/扫描、Drop 取消、`{title}.nfo`/`poster.jpg` 目标拒绝与 CJK 字节预算、默认封面 SSRF 零发包、1024 个 0 字节文件洪峰下真实媒体仍转移、debounce 中 reload 迁移且无重复记录、慢转移期间有界 shutdown、默认无模板长中文/Emoji/组合字符保留 `.mkv`、302 跳转回环零命中、慢封面期间 reload 等待 in-flight 完成且仅 1 条 Completed、空载惰性启动与新增目录后即时启动。
+  - `omni-engine` `tests/phase5_transfer.rs`（17）：四种模式与回滚、覆盖策略、模板清洗与缺失变量、路径穿越/符号链接逃逸/临时后缀、TMDB 封面 + NFO + Emby 刷新与离线隔离、watcher 去抖/忽略临时文件/停机/重载/扫描、Drop 取消、`{title}.nfo`/`poster.jpg` 目标拒绝与 CJK 字节预算、默认封面 SSRF 零发包、1024 个 0 字节文件洪峰下真实媒体仍转移、debounce 中 reload 迁移且无重复记录、慢转移期间有界 shutdown、默认无模板长中文/Emoji/组合字符保留 `.mkv`、302 跳转回环零命中、慢封面期间 reload 等待 in-flight 完成且仅 1 条 Completed、空载惰性启动与新增目录后即时启动、首次启动持久化幂等去重（completed/rolled_back 跳过，新文件与大小变化仍转移）。
   - `omni-engine` `tests/phase5_subscribe.rs`（13）：TV 两集订阅闭环与完成态、媒体库已存在跳过、多用户隔离与暂停恢复、调度器到期检查与停机（含 Clone drop 不取消）、搜索期间 pause 不推种、提交期间 pause 不被 CAS 覆盖、超限合并集数不推种不死循环、未知总集数整季包完成后不再推种、停用所有者不饿死调度、停用下载器拒绝、慢检查有界 shutdown、调度器停机宽限期完成 qB add 后 upsert + CAS 写回且二次检查成功。
   - `omni-server` `tests/phase5.rs`（4）：媒体服务器 CRUD/权限/脱敏/连通性、watcher 与 transfer 生命周期/权限（含路径重叠 422、同源活跃规则 409、轮询等待实时记录 Completed 而非仅 total）、订阅 HTTP 闭环/隔离/校验（含 HTTP 请求后调度器持续 tick、completed 不可 pause/resume）、16 个阻塞任务完全占满 Tokio blocking 池时专用线程 Argon2 登录快速完成。
 - 全量门禁（macOS arm64）：
   - `cargo fmt --all -- --check`：通过。
   - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
-  - `cargo test --workspace`：**651 passed, 0 failed**（基线 589 + 新增 62，其中 Fix Round 1 回归 22、Fix Round 2 回归 8、Fix Round 3 回归 2）。
+  - `cargo test --workspace`：**652 passed, 0 failed**（基线 589 + 新增 63，其中 Fix Round 1 回归 22、Fix Round 2 回归 8、Fix Round 3 回归 2、Fix Round 4 回归 1）。
   - `cargo build --release -p omni-server && cargo run --release -p omni-server --example rss_benchmark -- --rounds 6 --warmup-rounds 2`：本机多次实测稳态峰值 **29.17–29.70 MB**（最近一次 29.70 MB）、运行期峰值 **30.06–30.31 MB**、稳态首末增长 **112–656 KB**；同环境基线 `f3fbadf` 实测稳态 **29.38 MB** / 运行期 **29.58 MB**（脚本默认 26/29 MB 预算在本机基线上亦 FAIL，本分支未引入 RSS 回归；运行期峰值满足 ≤32 MB，稳态受平台分配器影响仍高于 28 MB；空载 watcher 在 HEAD 已提前返回不创建 notify，本次显式前置并补充行为测试）。
 
 ## 6. 设计决策与残余风险
@@ -155,3 +155,9 @@
 - **R2-6 / Flaky**：`recent` 去重表（1024 条、10 秒窗口）提升为 `DirectoryWatcher` 级 `Arc<Mutex<...>>`，跨 generation 共享、仅 `shutdown()` 清空；dispatcher 派发时写入并在 worker 完成 `transfer_file` 后以完成时刻刷新 `(path, size)`；`reload()` 迁移 pending 时过滤已记录同路径同大小的未过期项（从未开始执行的队列回流任务 `requeued` 不受误过滤）；worker 仍只回放尚未开始的队列任务。慢封面回归延长至超过 debounce、在慢转移期间重复写入同路径并 reload，断言最终仅 1 条 `Completed`、0 条多余 `Skipped`；`watchers_and_transfers_lifecycle_and_permissions` 连续 10 次运行 **10/10 通过**。
 - **R2-S1**：`HttpClient::get_bytes_pinned` 显式 `.no_proxy()`，即使宿主存在 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 也直连 `resolve_to_addrs` 固定地址；`tests/pinned_proxy.rs` 通过子进程注入代理环境验证代理命中 0 且请求命中固定 mock。
 - **残余风险记录**：已在第 6 节记录调度器宽限期超时强制 `abort()` 的有界停机取舍，明确依赖 Phase 4 C1 原生种子认领/去重防护且不得削弱。
+
+
+## 10. Fix Round 4（红队独立探针）
+
+- **持久化幂等去重**：`TransferRecordRepo::has_handled_source(watch_directory_id, source_path, file_size)` 走 `ix_transfer_records_source_path` 索引查询 `completed`/`skipped`/`rolled_back`（`failed` 允许重试；大小变化视为新版本）；watcher worker 在执行自动转移前用与落盘一致的 canonical source 路径 + `job.size` 查询，命中则直接跳过、不调用 `transfer_file`、不产生记录，并刷新内存 `recent`；手动 `POST /api/v1/transfers/run` 路径不受影响。
+- **回归**：新增 `watcher_first_start_does_not_retransfer_previously_handled_files`，覆盖首次启动空 `recent` 下 `completed` 与 `rolled_back` 同路径事件零新增记录、新文件正常转移、同路径大小变化重新转移；`watchers_and_transfers_lifecycle_and_permissions` 连续 10 次 **10/10 通过**。

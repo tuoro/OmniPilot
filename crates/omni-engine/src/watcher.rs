@@ -395,6 +395,35 @@ impl DirectoryWatcher {
                         requeue_buffered(&mut guard, &worker_pending, debounce);
                         break;
                     }
+                    // 持久化幂等去重：macOS FSEvents 首次启动/重启可能重放监听建立前
+                    // 的已有文件事件。使用与 transfer_records.source_path 落盘一致的
+                    // 规范路径 + 当前大小查询，已处理（completed/skipped/rolled_back）
+                    // 则直接跳过，不调用 transfer_file、不产生任何新记录。
+                    let canonical_source = match tokio::fs::canonicalize(&job.path).await {
+                        Ok(canonical) => canonical.to_string_lossy().into_owned(),
+                        Err(_) => job.path.to_string_lossy().into_owned(),
+                    };
+                    let file_size = i64::try_from(job.size).unwrap_or(i64::MAX);
+                    match transfer
+                        .has_handled_source(job.watch_dir_id, &canonical_source, file_size)
+                        .await
+                    {
+                        Ok(true) => {
+                            record_recent(
+                                &worker_recent,
+                                job.path.clone(),
+                                job.size,
+                                Instant::now(),
+                            );
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                "watcher handled-source lookup failed; proceeding: {error}"
+                            );
+                        }
+                    }
                     let path = job.path.to_string_lossy().into_owned();
                     // 不在 select! 中取消正在执行的 transfer_file：一旦开始就必须
                     // 写完 NFO/封面并更新记录为 Completed；仅由 shutdown_timeout

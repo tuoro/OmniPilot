@@ -140,6 +140,20 @@ impl TransferService {
         self
     }
 
+    /// 查询该监控目录下同一规范源路径与大小是否已有已处理记录。
+    ///
+    /// 仅供 watcher 持久化幂等去重使用；手动转移入口不受此查询影响。
+    pub async fn has_handled_source(
+        &self,
+        watch_directory_id: i64,
+        source_path: &str,
+        file_size: i64,
+    ) -> Result<bool, StorageError> {
+        self.transfer_records
+            .has_handled_source(watch_directory_id, source_path, file_size)
+            .await
+    }
+
     /// 执行一次单文件转移。
     ///
     /// 参数/安全校验失败返回 `Err`（不会创建记录）；文件系统操作失败会返回

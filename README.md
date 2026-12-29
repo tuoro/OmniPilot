@@ -47,7 +47,7 @@
 - 错误摘要按 UTF-8 字符零分配跳过全部前导 Unicode 空白（含 VT/NBSP/全角空格）后再取 `64 KiB + max_secret_len` 窗口，仅 `trim_end`，精确脱敏→通用脱敏→256 字符截断。
 - 订阅每次写操作（PATCH/pause/resume/检查 CAS）在同一 `BEGIN IMMEDIATE` 事务内令 `updated_at` 严格单调递增，杜绝同秒 PATCH 绕过 CAS；`Completed` 为不可逆终态，暂停/恢复/改状态统一 409。
 - 封面下载对 `lookup_host` 加 5 秒超时，校验全部解析为公网地址后用 `reqwest::ClientBuilder::resolve_to_addrs` 固定连接目标、禁用重定向（302 跳回环也零命中）并显式 `.no_proxy()`（宿主 `HTTP(S)_PROXY` 不可绕过 DNS Pinning）；NFO 的 `uniqueid`/`thumb` 等全部文本节点统一净化非法 XML 控制字符。
-- watcher 的有界 recent 去重表（1024 条/10 秒）跨 generation 共享、仅 shutdown 清空；worker 完成转移后以完成时刻刷新 `(path, size)`，reload 迁移 pending 时过滤重复路径，杜绝慢转移期间重复事件产生多余 `Skipped` 记录。
+- watcher 的有界 recent 去重表（1024 条/10 秒）跨 generation 共享、仅 shutdown 清空；worker 完成转移后以完成时刻刷新 `(path, size)`，reload 迁移 pending 时过滤重复路径，杜绝慢转移期间重复事件产生多余 `Skipped` 记录；自动转移前按规范源路径 + 大小查询持久化 `transfer_records`（completed/skipped/rolled_back），首次启动/重启重放历史事件不重复转移，大小变化或新文件仍正常触发。
 - 监控规则活跃时校验 `target <-> source` 双向跨规则重叠；事件匹配全局排除任一活跃规则的 `target_dir` 子树；watcher 空载（0 活跃目录）不初始化 notify/不拉起任务，新增目录后 reload 即时启动。
 - watcher 重载/停机先停 dispatcher 再等 workers：正在执行的 `transfer_file` 不再被 `select!` 半途丢弃，会写完 NFO/封面与 Completed 记录；未开始任务回流新 generation，超时才 abort。
 - Argon2 哈希/校验在拿到容量 2 的许可后启动专用 OS 线程（`omni-argon2`）并经 oneshot 返回，空闲 0 线程，彻底不受 Tokio `spawn_blocking` 池耗尽影响；调度器停机允许已进入推种的检查在宽限期完成 upsert + CAS 写回。
@@ -103,7 +103,7 @@ cargo build --release -p omni-server && cargo run --release -p omni-server --exa
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | **651 passed, 0 failed**（含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、Fix Round 1/2/3 并发/SSRF/路径/XML/DNS Pinning/代理绕过/跨 generation 去重安全回归与 P0 端到端闭环） |
+| 工作区测试 | **652 passed, 0 failed**（含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、Fix Round 1/2/3/4 并发/SSRF/路径/XML/DNS Pinning/代理绕过/跨 generation 与持久化去重安全回归与 P0 端到端闭环） |
 | `omni-meta` release 单核吞吐 | **227,001 标题/秒**（200,000 次解析，0.881s） |
 | RSS 稳态峰值（2 轮预热 + 6 轮采样） | **29.17–29.70 MB**（最近一次 29.70 MB；同环境基线 29.38 MB；脚本默认 26 MB 预算在本机基线亦未通过） |
 | 稳态首末增长 | **112–656 KB**（最近一次 656 KB，< 2 MB） |

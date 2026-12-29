@@ -302,6 +302,29 @@ impl TransferRecordRepo {
         })
     }
 
+    /// 查询同一监控目录下该源路径与大小是否已有已处理记录。
+    ///
+    /// 已处理状态包含 `completed` / `skipped` / `rolled_back`；`failed` 不计入，
+    /// 允许后续重试；同路径替换为不同大小的新版本会因 `file_size` 不同而返回
+    /// `false`。查询命中现有 `ix_transfer_records_source_path` 索引。
+    pub async fn has_handled_source(
+        &self,
+        watch_directory_id: i64,
+        source_path: &str,
+        file_size: i64,
+    ) -> Result<bool, StorageError> {
+        let handled: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM transfer_records WHERE source_path = ? AND watch_directory_id = ? \
+             AND file_size = ? AND status IN ('completed', 'skipped', 'rolled_back') LIMIT 1",
+        )
+        .bind(source_path)
+        .bind(watch_directory_id)
+        .bind(file_size)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(handled.is_some())
+    }
+
     /// 按主键查询转移记录。
     pub async fn get_by_id(&self, id: i64) -> Result<Option<TransferRecord>, StorageError> {
         let sql = format!("SELECT {TRANSFER_COLUMNS} FROM transfer_records WHERE id = ?");

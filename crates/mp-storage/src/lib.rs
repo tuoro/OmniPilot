@@ -1,3 +1,20 @@
 //! OmniPilot 持久化层。
 //!
-//! Phase 0 只保留 crate 边界；数据库访问、迁移与仓储实现将在后续 Phase 引入。
+//! 提供 SQLite WAL 连接池与迁移、用户/系统配置仓储、Argon2 密码哈希以及
+//! 基于 `moka` 的有界缓存封装。所有数据库访问均通过参数绑定，不拼接外部输入。
+
+mod cache;
+mod database;
+mod error;
+mod password;
+mod system_config;
+#[cfg(test)]
+mod test_support;
+mod user;
+
+pub use cache::BoundedCache;
+pub use database::Database;
+pub use error::StorageError;
+pub use password::{hash_password, verify_password};
+pub use system_config::SystemConfigRepo;
+pub use user::{InitializationOutcome, NewUser, User, UserList, UserRepo};

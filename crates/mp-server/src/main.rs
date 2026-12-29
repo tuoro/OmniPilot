@@ -1,13 +1,13 @@
 //! OmniPilot 服务端二进制入口。
-//!
-//! Phase 0 只提供版本/帮助查询，HTTP 服务与 API 路由将在后续 Phase 接入。
 
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use mimalloc::MiMalloc;
+use mp_core::AppConfig;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -16,36 +16,82 @@ const USAGE: &str = "\
 omnipilot — MoviePilot v3 的纯 Rust 重构
 
 用法:
-  omnipilot --version    输出版本号
-  omnipilot --help       输出本帮助
+  omnipilot serve [--host <addr>] [--port <port>] [--data-dir <dir>]
+  omnipilot --version | -V
+  omnipilot --help | -h
 
-Phase 0 仅提供版本查询，服务端能力在后续阶段接入。";
+说明:
+  serve 启动 HTTP 服务并执行数据库迁移；--port 0 使用系统分配的临时端口。";
+
+#[derive(Debug, PartialEq, Eq)]
+struct ServeOptions {
+    host: Option<String>,
+    port: Option<u16>,
+    data_dir: Option<PathBuf>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Version,
     Help,
+    Serve(ServeOptions),
     Unknown(String),
+    InvalidValue(String),
     InvalidUtf8,
 }
 
-fn main() -> ExitCode {
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
     match parse_args(env::args_os().skip(1)) {
-        Command::Version => write_line(&mut stdout, &version_text()),
-        Command::Help => write_line(&mut stdout, USAGE),
+        Command::Version => print_to_stdout(&version_text()),
+        Command::Help => print_to_stdout(USAGE),
+        Command::Serve(options) => match run_serve(options).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(1)
+            }
+        },
         Command::Unknown(arg) => {
+            let mut stderr = io::stderr().lock();
             let _ = writeln!(stderr, "error: unrecognized argument '{arg}'");
             let _ = writeln!(stderr, "{USAGE}");
             ExitCode::from(2)
         }
+        Command::InvalidValue(message) => {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "error: {message}");
+            let _ = writeln!(stderr, "{USAGE}");
+            ExitCode::from(2)
+        }
         Command::InvalidUtf8 => {
+            let mut stderr = io::stderr().lock();
             let _ = writeln!(stderr, "error: argument is not valid UTF-8");
             let _ = writeln!(stderr, "{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+async fn run_serve(options: ServeOptions) -> Result<(), String> {
+    let mut config = AppConfig::from_env().map_err(|error| error.to_string())?;
+    if let Some(host) = options.host {
+        config.host = host;
+    }
+    if let Some(port) = options.port {
+        config.port = port;
+    }
+    if let Some(data_dir) = options.data_dir {
+        config.data_dir = data_dir;
+    }
+    mp_server::serve(config)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn print_to_stdout(text: &str) -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    write_line(&mut stdout, text)
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Command {
@@ -60,8 +106,78 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Command {
         [] => Command::Help,
         [arg] if arg == "--version" || arg == "-V" => Command::Version,
         [arg] if arg == "--help" || arg == "-h" => Command::Help,
+        [first, rest @ ..] if first == "serve" => parse_serve(rest),
         _ => Command::Unknown(parts.join(" ")),
     }
+}
+
+fn parse_serve(args: &[String]) -> Command {
+    let mut options = ServeOptions {
+        host: None,
+        port: None,
+        data_dir: None,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--help" || arg == "-h" {
+            return Command::Help;
+        }
+        if let Some(value) = arg.strip_prefix("--host=") {
+            if value.is_empty() {
+                return Command::InvalidValue("--host requires a value".to_owned());
+            }
+            options.host = Some(value.to_owned());
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--port=") {
+            match value.parse::<u16>() {
+                Ok(port) => {
+                    options.port = Some(port);
+                    index += 1;
+                    continue;
+                }
+                Err(_) => return Command::InvalidValue(format!("invalid port '{value}'")),
+            }
+        }
+        if let Some(value) = arg.strip_prefix("--data-dir=") {
+            if value.is_empty() {
+                return Command::InvalidValue("--data-dir requires a value".to_owned());
+            }
+            options.data_dir = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--host" => match args.get(index + 1) {
+                Some(value) if !value.is_empty() => {
+                    options.host = Some(value.clone());
+                    index += 2;
+                }
+                _ => return Command::InvalidValue("--host requires a value".to_owned()),
+            },
+            "--port" => match args.get(index + 1) {
+                Some(value) => match value.parse::<u16>() {
+                    Ok(port) => {
+                        options.port = Some(port);
+                        index += 2;
+                    }
+                    Err(_) => return Command::InvalidValue(format!("invalid port '{value}'")),
+                },
+                None => return Command::InvalidValue("--port requires a value".to_owned()),
+            },
+            "--data-dir" => match args.get(index + 1) {
+                Some(value) if !value.is_empty() => {
+                    options.data_dir = Some(PathBuf::from(value));
+                    index += 2;
+                }
+                _ => return Command::InvalidValue("--data-dir requires a value".to_owned()),
+            },
+            _ => return Command::Unknown(format!("serve {arg}")),
+        }
+    }
+    Command::Serve(options)
 }
 
 fn version_text() -> String {
@@ -78,9 +194,10 @@ fn write_line(out: &mut impl Write, text: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::path::PathBuf;
     use std::process::ExitCode;
 
-    use super::{Command, parse_args, version_text, write_line};
+    use super::{Command, ServeOptions, parse_args, version_text, write_line};
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(|value| OsString::from(*value)).collect()
@@ -97,6 +214,7 @@ mod tests {
         assert_eq!(parse_args(args(&["--help"])), Command::Help);
         assert_eq!(parse_args(args(&["-h"])), Command::Help);
         assert_eq!(parse_args(args(&[])), Command::Help);
+        assert_eq!(parse_args(args(&["serve", "--help"])), Command::Help);
     }
 
     #[test]
@@ -108,6 +226,93 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--version", "extra"])),
             Command::Unknown("--version extra".to_owned())
+        );
+        assert_eq!(
+            parse_args(args(&["serve", "--bogus"])),
+            Command::Unknown("serve --bogus".to_owned())
+        );
+    }
+
+    #[test]
+    fn parses_serve_options_in_any_order() {
+        assert_eq!(
+            parse_args(args(&["serve"])),
+            Command::Serve(ServeOptions {
+                host: None,
+                port: None,
+                data_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--data-dir",
+                "/tmp/omnipilot-test",
+            ])),
+            Command::Serve(ServeOptions {
+                host: Some("127.0.0.1".to_owned()),
+                port: Some(0),
+                data_dir: Some(PathBuf::from("/tmp/omnipilot-test")),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "serve",
+                "--data-dir=/tmp/a",
+                "--port=3002",
+                "--host=0.0.0.0",
+            ])),
+            Command::Serve(ServeOptions {
+                host: Some("0.0.0.0".to_owned()),
+                port: Some(3002),
+                data_dir: Some(PathBuf::from("/tmp/a")),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "serve",
+                "--port=3002",
+                "--host=127.0.0.1",
+                "--port",
+                "3003",
+            ])),
+            Command::Serve(ServeOptions {
+                host: Some("127.0.0.1".to_owned()),
+                port: Some(3003),
+                data_dir: None,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_serve_values() {
+        assert_eq!(
+            parse_args(args(&["serve", "--port", "70000"])),
+            Command::InvalidValue("invalid port '70000'".to_owned())
+        );
+        assert_eq!(
+            parse_args(args(&["serve", "--port", "abc"])),
+            Command::InvalidValue("invalid port 'abc'".to_owned())
+        );
+        assert_eq!(
+            parse_args(args(&["serve", "--host"])),
+            Command::InvalidValue("--host requires a value".to_owned())
+        );
+        assert_eq!(
+            parse_args(args(&["serve", "--port"])),
+            Command::InvalidValue("--port requires a value".to_owned())
+        );
+        assert_eq!(
+            parse_args(args(&["serve", "--data-dir"])),
+            Command::InvalidValue("--data-dir requires a value".to_owned())
+        );
+        assert_eq!(
+            parse_args(args(&["serve", "--host="])),
+            Command::InvalidValue("--host requires a value".to_owned())
         );
     }
 

@@ -490,12 +490,9 @@ impl QBittorrentClient {
                 return Ok(Some(existing));
             }
         }
-        // qB 5.x hybrid 的 TorrentID 是截断 v2；仅 btih 的 magnet 只能通过未过滤列表中的
-        // infohash_v1/v2 字段识别同一 hybrid 任务。
-        if normalized.iter().all(|hash| hash.len() == 40) {
-            return self.find_torrent_unfiltered(&normalized).await;
-        }
-        Ok(None)
+        // qB 5.x hybrid 的 TorrentID 是截断 v2；无论候选是纯 btih 还是混合 btih+btmh，
+        // 过滤/extra 未命中后都必须以同一字段感知谓词扫描未过滤列表，保证与 accepted 后扫描对称。
+        self.find_torrent_unfiltered(&normalized).await
     }
 
     async fn find_torrent_unfiltered(
@@ -521,7 +518,7 @@ impl QBittorrentClient {
     /// 解析远端当前 TorrentID。
     ///
     /// qBittorrent 5.x 对 hybrid 种子在 metadata 到达后可能把 TorrentID 从 v1 迁移为
-    /// 截断 40 位 v2；先按传入 hash 过滤查询，未命中且为 40 位时再用流式全量扫描定位。
+    /// 截断 40 位 v2；先按传入 hash 过滤查询，未命中时无论候选长度均用流式未过滤扫描定位。
     pub async fn resolve_torrent_id(&self, info_hash: &str) -> Result<String, ClientError> {
         let Some(hash) = normalize_hash(info_hash) else {
             return Err(ClientError::Config(

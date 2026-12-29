@@ -4145,3 +4145,81 @@ async fn qbittorrent_prefix_crafted_btmh_cannot_claim_native_v1_task() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn qbittorrent_mixed_btih_btmh_preflight_blocks_native_hybrid_claim() {
+    let app = TestApp::new("p4-qb-mixed-hybrid").await;
+    let (admin, _) = app.bootstrap_admin("p4-qb-mixed-hybrid").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let _alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let h1 = "11".repeat(20);
+    let v2 = "22".repeat(32);
+    let prefix = v2[..40].to_owned();
+    let h2 = "33".repeat(32);
+    assert_eq!(h1.len(), 40);
+    assert_eq!(h2.len(), 64);
+    assert_ne!(h2, v2);
+    let native = {
+        let mut native = qb_torrent(&prefix, "Native.Hybrid", "/native", "", "", "downloading");
+        native["infohash_v1"] = json!(h1);
+        native["infohash_v2"] = json!(v2);
+        native
+    };
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents = vec![native.clone()];
+    }
+    for magnet in [
+        format!("magnet:?xt=urn:btih:{h1}&xt=urn:btmh:1220{h2}"),
+        format!("magnet:?xt=urn:btmh:1220{h2}&xt=urn:btih:{h1}"),
+    ] {
+        let denied = app
+            .request(
+                Method::POST,
+                "/api/v1/downloads",
+                Auth::Bearer(&alice.access_token),
+                Some(&json!({"enclosure": magnet, "title": "Native.Hybrid.Claim"})),
+            )
+            .await;
+        assert_eq!(denied.status, StatusCode::CONFLICT, "{}", denied.text());
+        assert_eq!(denied.json()["code"], "torrent_already_exists");
+    }
+    assert_eq!(qb.add_requests(), 0, "preflight must block before POST add");
+    assert_eq!(qb.torrents(), vec![native]);
+    for hash in [&prefix, &h1, &h2] {
+        assert!(
+            app.state
+                .download_tasks
+                .get_by_key_or_alias(qb_id, hash)
+                .await
+                .expect("task lookup")
+                .is_none(),
+            "unexpected local task for {hash}"
+        );
+    }
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 0);
+}

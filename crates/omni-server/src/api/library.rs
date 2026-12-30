@@ -232,6 +232,13 @@ pub(crate) async fn create_root(
     let strm_allowed_hosts =
         validate_strm_allowed_hosts(request.strm_allowed_hosts.unwrap_or_default())?;
     let strm_enabled = request.strm_enabled.unwrap_or(false);
+    if request.kind == LibraryRootKind::Audiobooks && strm_enabled {
+        return Err(field_error(
+            "body",
+            "strm_enabled",
+            "有声书根目录不支持 .strm",
+        ));
+    }
     ensure_strm_whitelist_configured(strm_enabled, &strm_allowed_hosts)?;
     let created = state
         .library
@@ -268,6 +275,14 @@ pub(crate) async fn patch_root(
         .map(validate_strm_allowed_hosts)
         .transpose()?;
     let effective_enabled = request.strm_enabled.unwrap_or(existing.strm_enabled);
+    let effective_kind = request.kind.unwrap_or(existing.kind);
+    if effective_kind == LibraryRootKind::Audiobooks && effective_enabled {
+        return Err(field_error(
+            "body",
+            "strm_enabled",
+            "有声书根目录不支持 .strm",
+        ));
+    }
     let effective_hosts = patch_hosts
         .clone()
         .unwrap_or_else(|| existing.strm_allowed_hosts.clone());

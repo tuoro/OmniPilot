@@ -2,12 +2,20 @@
 //!
 //! 仅接受规范 `*`、`"..."` 或 `W/"..."` 实体标签列表；任意成员语法非法或
 //! 头部总长度超过上限时整组头部不匹配，避免畸形头被逗号误拆后误命中 304。
+//!
+//! 本模块由 `omni-emby`、`omni-subsonic`、`omni-audiobookshelf` 与 `omni-server`
+//! 共用，任何调用方都不得再各自实现宽松的逗号拆分解析。
 
 use axum::http::{HeaderMap, header};
 
-pub(crate) const IF_NONE_MATCH_MAX_BYTES: usize = 4096;
+/// `If-None-Match` 全部字段值合计允许的最大字节数（4096）；超过即判定不匹配。
+pub const IF_NONE_MATCH_MAX_BYTES: usize = 4096;
 
-pub(crate) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+/// 判断请求头中的 `If-None-Match` 是否命中给定 ETag（支持 `*`、弱标签与列表）。
+///
+/// 任一字段值语法非法、非 UTF-8 或全部字段值合计超过 [`IF_NONE_MATCH_MAX_BYTES`]
+/// 时返回 `false`（fail-closed，绝不误判 304）。
+pub fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let mut total = 0_usize;
     let mut matched = false;
     let mut seen_any = false;

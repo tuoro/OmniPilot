@@ -102,6 +102,10 @@ impl TestApp {
             trusted_proxies,
             emby_enabled: false,
             emby_bind: "127.0.0.1:0".to_owned(),
+            subsonic_enabled: false,
+            subsonic_bind: "127.0.0.1:0".to_owned(),
+            abs_enabled: false,
+            abs_bind: "127.0.0.1:0".to_owned(),
         };
         let state = init_state(config).await.expect("test state initializes");
         let app = build_app(state.clone());
@@ -300,4 +304,157 @@ pub async fn spawn_router(router: Router) -> SocketAddr {
         let _ = axum::serve(listener, router).await;
     });
     addr
+}
+
+/// 构造最小合法 M4B（ISOBMFF）测试夹具：ftyp + moov（mvhd/mp4a 音轨/chpl 章节）。
+pub fn synthetic_m4b(duration_secs: u32, chapters: &[(f64, &str)]) -> Vec<u8> {
+    build_m4b(duration_secs, chapters, None)
+}
+
+/// 构造带嵌入封面（`covr`/`data` JPEG）的最小合法 M4B 测试夹具。
+pub fn synthetic_m4b_with_cover(
+    duration_secs: u32,
+    chapters: &[(f64, &str)],
+    cover_jpeg: &[u8],
+) -> Vec<u8> {
+    build_m4b(duration_secs, chapters, Some(cover_jpeg))
+}
+
+fn build_m4b(duration_secs: u32, chapters: &[(f64, &str)], cover_jpeg: Option<&[u8]>) -> Vec<u8> {
+    fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(payload.len() + 8).expect("box fits u32");
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn pack_language(code: &str) -> u16 {
+        let mut value = 0u16;
+        for byte in &code.as_bytes()[..3] {
+            value = (value << 5) | u16::from(byte - 0x60);
+        }
+        value
+    }
+    let timescale = 1_000u32;
+    let duration = duration_secs.saturating_mul(timescale);
+    let mut mvhd_payload = vec![0u8; 4];
+    mvhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_payload.extend_from_slice(&timescale.to_be_bytes());
+    mvhd_payload.extend_from_slice(&duration.to_be_bytes());
+    let mvhd = mp4_box(b"mvhd", &mvhd_payload);
+
+    let mut mdhd_payload = vec![0u8; 4];
+    mdhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_payload.extend_from_slice(&timescale.to_be_bytes());
+    mdhd_payload.extend_from_slice(&duration.to_be_bytes());
+    mdhd_payload.extend_from_slice(&pack_language("eng").to_be_bytes());
+    mdhd_payload.extend_from_slice(&0u16.to_be_bytes());
+    let mdhd = mp4_box(b"mdhd", &mdhd_payload);
+
+    let mut hdlr_payload = vec![0u8; 8];
+    hdlr_payload.extend_from_slice(b"soun");
+    hdlr_payload.extend_from_slice(&[0u8; 12]);
+    let hdlr = mp4_box(b"hdlr", &hdlr_payload);
+
+    let mut mp4a_payload = vec![0u8; 16];
+    mp4a_payload.extend_from_slice(&2u16.to_be_bytes());
+    mp4a_payload.extend_from_slice(&16u16.to_be_bytes());
+    mp4a_payload.extend_from_slice(&0u16.to_be_bytes());
+    mp4a_payload.extend_from_slice(&0u16.to_be_bytes());
+    mp4a_payload.extend_from_slice(&(48_000u32 << 16).to_be_bytes());
+    let mp4a = mp4_box(b"mp4a", &mp4a_payload);
+    let mut stsd_payload = vec![0u8; 4];
+    stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+    stsd_payload.extend_from_slice(&mp4a);
+    let stsd = mp4_box(b"stsd", &stsd_payload);
+    let stbl = mp4_box(b"stbl", &stsd);
+    let minf = mp4_box(b"minf", &stbl);
+    let mut mdia_payload = Vec::new();
+    mdia_payload.extend_from_slice(&mdhd);
+    mdia_payload.extend_from_slice(&hdlr);
+    mdia_payload.extend_from_slice(&minf);
+    let mdia = mp4_box(b"mdia", &mdia_payload);
+    let mut trak_payload = Vec::new();
+    trak_payload.extend_from_slice(&mp4_box(b"tkhd", &[0u8; 8]));
+    trak_payload.extend_from_slice(&mdia);
+    let trak = mp4_box(b"trak", &trak_payload);
+
+    let mut chpl_payload = vec![0u8; 4];
+    chpl_payload.push(u8::try_from(chapters.len()).expect("chapter count fits u8"));
+    for (start_secs, title) in chapters {
+        let ticks = (start_secs * 10_000_000.0) as u64;
+        chpl_payload.extend_from_slice(&ticks.to_be_bytes());
+        let bytes = title.as_bytes();
+        chpl_payload.push(u8::try_from(bytes.len()).expect("title fits u8"));
+        chpl_payload.extend_from_slice(bytes);
+    }
+    let chpl = mp4_box(b"chpl", &chpl_payload);
+    let mut udta_payload = chpl;
+    if let Some(cover) = cover_jpeg {
+        let mut data_payload = vec![0, 0, 0, 13, 0, 0, 0, 0];
+        data_payload.extend_from_slice(cover);
+        let data = mp4_box(b"data", &data_payload);
+        let covr = mp4_box(b"covr", &data);
+        let ilst = mp4_box(b"ilst", &covr);
+        let mut meta_payload = vec![0, 0, 0, 0];
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(b"mdir");
+        hdlr.extend_from_slice(&[0u8; 12]);
+        meta_payload.extend_from_slice(&mp4_box(b"hdlr", &hdlr));
+        meta_payload.extend_from_slice(&ilst);
+        let meta = mp4_box(b"meta", &meta_payload);
+        udta_payload.extend_from_slice(&meta);
+    }
+    let udta = mp4_box(b"udta", &udta_payload);
+
+    let mut moov_payload = Vec::new();
+    moov_payload.extend_from_slice(&mvhd);
+    moov_payload.extend_from_slice(&trak);
+    moov_payload.extend_from_slice(&udta);
+    let moov = mp4_box(b"moov", &moov_payload);
+
+    let mut data = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+    data.extend_from_slice(&moov);
+    data
+}
+
+/// 对任意协议路由器执行一次请求（带 ConnectInfo 供限流使用）。
+pub async fn execute_router(router: &Router, request: Request<Body>) -> HttpResponse {
+    let response = router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .expect("body collects")
+        .to_vec();
+    HttpResponse {
+        status,
+        headers,
+        bytes,
+    }
+}
+
+/// 构造带 JSON / 表单 / 原始 body 的协议请求。
+pub fn protocol_request(
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(Body::from(body)).expect("request builds");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
+    request
 }

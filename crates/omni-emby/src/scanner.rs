@@ -20,7 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::EmbyError;
 use crate::nfo::{NfoMetadata, read_nfo_file_contained};
-use crate::probe::probe_contained_file;
+use crate::probe::{detect_markers, probe_contained_file};
 use crate::strm::read_strm_file_contained;
 use crate::subtitles::discover_subtitles;
 
@@ -136,6 +136,9 @@ fn is_supported_extension(extension: &str, kind: LibraryRootKind, strm_enabled: 
             VIDEO_EXTENSIONS.contains(&extension) || (strm_enabled && extension == "strm")
         }
         LibraryRootKind::Music => omni_music::AUDIO_EXTENSIONS.contains(&extension),
+        LibraryRootKind::Audiobooks => {
+            omni_music::AUDIO_EXTENSIONS.contains(&extension) || extension == "m4b"
+        }
     }
 }
 
@@ -1406,6 +1409,623 @@ fn fallback_title(raw: &str) -> String {
     }
 }
 
+/// 有声书扫描的一个工作单元：单文件书，或一个多文件书目录。
+#[derive(Debug, Clone)]
+enum AudiobookUnit {
+    /// 单个音频文件直接成书。
+    Single(ScannedFile),
+    /// 目录内含多个音频文件：父条目路径为目录，`tracks` 为目录子树内全部音频文件。
+    Folder {
+        /// 多文件书目录（canonical 路径）。
+        directory: PathBuf,
+        /// 目录路径字符串（父条目 `path`）。
+        directory_path: String,
+        /// 目录子树内的全部音频文件（按 `path_string` 排序）。
+        tracks: Vec<ScannedFile>,
+    },
+}
+
+/// 把遍历得到的有声书音频候选分成单文件书与多文件目录书。
+///
+/// 规则：
+/// - 根目录下的音频文件永远是单文件书（根目录自身不能作为条目路径）；
+/// - 非根目录**直接**包含至少 2 个音频文件时，该目录与它子树内的全部音频文件组成一个
+///   多文件书（disc 子目录里的曲目一并归入），子目录不再单独成书；
+/// - 其余文件各自为单文件书（只含 1 个音频文件的目录即单文件书）。
+fn plan_audiobook_units(canonical_root: &Path, files: Vec<ScannedFile>) -> Vec<AudiobookUnit> {
+    let mut direct_counts: HashMap<PathBuf, usize> = HashMap::new();
+    for file in &files {
+        if let Some(parent) = file.path.parent() {
+            if parent != canonical_root {
+                *direct_counts.entry(parent.to_path_buf()).or_default() += 1;
+            }
+        }
+    }
+    let mut folder_dirs: Vec<PathBuf> = direct_counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .map(|(directory, _)| directory)
+        .collect();
+    // 浅层目录先处理：父目录成为多文件书后，其子目录已被消费，不再单独成书。
+    folder_dirs.sort();
+    let mut consumed = vec![false; files.len()];
+    let mut units: Vec<AudiobookUnit> = Vec::new();
+    let mut chosen: Vec<PathBuf> = Vec::new();
+    for directory in folder_dirs {
+        if chosen
+            .iter()
+            .any(|parent| directory.starts_with(parent.as_path()))
+        {
+            continue;
+        }
+        let mut tracks: Vec<ScannedFile> = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            if !consumed[index] && file.path.starts_with(&directory) {
+                consumed[index] = true;
+                tracks.push(file.clone());
+            }
+        }
+        tracks.sort_by(|left, right| left.path_string.cmp(&right.path_string));
+        units.push(AudiobookUnit::Folder {
+            directory_path: directory.to_string_lossy().into_owned(),
+            directory: directory.clone(),
+            tracks,
+        });
+        chosen.push(directory);
+    }
+    for (index, file) in files.into_iter().enumerate() {
+        if !consumed[index] {
+            units.push(AudiobookUnit::Single(file));
+        }
+    }
+    units
+}
+
+/// 单个有声书音频文件（单文件书或目录书曲目）在阻塞任务中的解析结果。
+#[derive(Debug, Clone)]
+struct ParsedAudiobookTrack {
+    /// 时长（ticks）：probe 优先，其次标签秒数。
+    duration_ticks: Option<i64>,
+    /// probe 得到的媒体流。
+    streams: Vec<MediaStream>,
+    /// 曲目内嵌章节（相对曲目起点）。
+    chapters: Vec<Chapter>,
+    /// 由曲目章节派生的片头/片尾标记。
+    markers: Markers,
+    /// 音频标签。
+    tag: omni_music::MusicTag,
+    /// 文件内容 ETag。
+    etag: String,
+}
+
+/// 单文件书在阻塞任务中的解析结果。
+#[derive(Debug, Clone)]
+struct ParsedAudiobookFile {
+    track: ParsedAudiobookTrack,
+    nfo: Option<NfoMetadata>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+}
+
+/// 多文件目录书在阻塞任务中的解析结果（曲目顺序与输入文件一致，排序在非阻塞侧完成）。
+#[derive(Debug, Clone)]
+struct ParsedAudiobookFolder {
+    tracks: Vec<ParsedAudiobookTrack>,
+    nfo: Option<NfoMetadata>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+}
+
+/// 标签读取使用的路径：`omni_music::read_tags_from_file` 只用它校验扩展名白名单
+/// （绝不重新打开该路径）。`.m4b` 与 `.m4a` 同为 MP4 音频容器，这里统一按 `.m4a`
+/// 通过白名单校验，不依赖 `omni_music::AUDIO_EXTENSIONS` 是否收录 `m4b`；真正读取的
+/// 仍是已经过 containment 校验并打开的同一个文件句柄。
+fn audiobook_tag_path(file: &ScannedFile) -> PathBuf {
+    if file.container == "m4b" {
+        let mut alias = file.path.clone();
+        alias.set_extension("m4a");
+        alias
+    } else {
+        file.path.clone()
+    }
+}
+
+/// 标签时长（秒）换算为 100ns ticks。
+fn tag_duration_ticks(tag: &omni_music::MusicTag) -> Option<i64> {
+    tag.duration_secs
+        .and_then(|seconds| i64::try_from(seconds).ok())
+        .map(|seconds| seconds.saturating_mul(10_000_000))
+}
+
+/// 由文件大小与时长（ticks）估算码率（kbps）；时长非正或结果不足 1 kbps 时返回 None。
+fn estimate_bitrate_kbps(size: i64, duration_ticks: Option<i64>) -> Option<i64> {
+    let ticks = duration_ticks?;
+    if ticks <= 0 || size <= 0 {
+        return None;
+    }
+    // 1 tick = 100ns → 1 秒 = 10_000_000 ticks；kbps = size * 8 * 10_000 / ticks。
+    let kbps = i128::from(size) * 80_000 / i128::from(ticks);
+    i64::try_from(kbps).ok().filter(|value| *value > 0)
+}
+
+/// 标签读取失败中哪些可以安全降级为「无标签」：2 GiB 读取上限（`InvalidInput`）、
+/// 标签/容器结构不受支持或损坏（`Tag`/`InvalidExtension`）都属于文件内容属性，probe
+/// 已确认文件可读且可探测，不应让整次扫描失败并阻止清理。`Io`/`InvalidPath`/
+/// `NotFound`/`Busy`/`RateLimited` 等真实 I/O、权限、containment 或资源错误仍必须作为
+/// `Err` 上抛（调用方计入 `file_errors`）。
+fn tag_read_failure_is_optional(error: &omni_music::MusicError) -> bool {
+    matches!(
+        error,
+        omni_music::MusicError::InvalidInput(_)
+            | omni_music::MusicError::Tag(_)
+            | omni_music::MusicError::InvalidExtension
+    )
+}
+
+/// 在阻塞任务中解析单个有声书音频文件：先 probe（fd-relative 打开并复用同一句柄），
+/// 再从已 containment 打开的句柄读取标签。标签是可选元数据：超过 2 GiB 读取上限、容器/
+/// 标签结构不受支持或损坏时降级为默认空标签（时长/章节来自 probe，标题回退到文件名），
+/// 绝不因此计入 `file_errors`；打开、探测或真实 I/O/权限/containment 失败仍返回 `Err`，
+/// 调用方保留旧条目、计入 `file_errors` 并阻止清理。
+fn parse_audiobook_track(
+    canonical_root: &Path,
+    file: &ScannedFile,
+) -> Result<ParsedAudiobookTrack, EmbyError> {
+    let probe = probe_contained_file(canonical_root, &file.path, &file.container)?;
+    let tag_path = audiobook_tag_path(file);
+    let handle = crate::stream::open_contained_handle(canonical_root, &file.path)?;
+    let tag = match omni_music::read_tags_from_file(handle, &tag_path) {
+        Ok(tag) => tag,
+        Err(error) if tag_read_failure_is_optional(&error) => {
+            tracing::warn!(
+                path = %file.path_string,
+                error = %error,
+                "audio tags unavailable; indexing audiobook with probe metadata only"
+            );
+            omni_music::MusicTag::default()
+        }
+        Err(_) => return Err(EmbyError::BadRequest),
+    };
+    let duration_ticks = probe
+        .duration_ticks
+        .filter(|ticks| *ticks > 0)
+        .or_else(|| tag_duration_ticks(&tag));
+    let markers = detect_markers(&probe.chapters);
+    Ok(ParsedAudiobookTrack {
+        duration_ticks,
+        streams: probe.streams,
+        chapters: probe.chapters,
+        markers,
+        tag,
+        etag: compute_etag(&file.path_string, file.size, file.mtime),
+    })
+}
+
+/// 在阻塞任务中解析单文件书：probe + 标签 + 同名 `.nfo` + 本地海报/背景图。
+fn parse_single_audiobook(
+    canonical_root: &Path,
+    file: &ScannedFile,
+) -> Result<ParsedAudiobookFile, EmbyError> {
+    let track = parse_audiobook_track(canonical_root, file)?;
+    let directory = file.path.parent().ok_or(EmbyError::BadRequest)?;
+    let stem = file
+        .path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nfo = read_nfo_file_contained(canonical_root, &directory.join(format!("{stem}.nfo"))).ok();
+    let poster_path = discover_poster(directory, Some(&stem), canonical_root);
+    let backdrop_path = discover_backdrop(directory, Some(&stem), canonical_root);
+    Ok(ParsedAudiobookFile {
+        track,
+        nfo,
+        poster_path,
+        backdrop_path,
+    })
+}
+
+/// 目录书 NFO 候选（按优先级）：目录内 `<目录名>.nfo`、目录内 `folder.nfo`、与目录同级的
+/// `<目录名>.nfo`（与单文件书 `<stem>.nfo` 的兄弟文件约定一致）。
+fn read_audiobook_folder_nfo(
+    canonical_root: &Path,
+    directory: &Path,
+    folder_name: &str,
+) -> Option<NfoMetadata> {
+    let mut candidates = vec![
+        directory.join(format!("{folder_name}.nfo")),
+        directory.join("folder.nfo"),
+    ];
+    if let Some(parent) = directory.parent() {
+        candidates.push(parent.join(format!("{folder_name}.nfo")));
+    }
+    candidates
+        .into_iter()
+        .find_map(|candidate| read_nfo_file_contained(canonical_root, &candidate).ok())
+}
+
+/// 在阻塞任务中解析多文件目录书：逐曲目 probe + 读标签，再读目录 NFO 与本地封面。
+/// 任一曲目解析失败即整体返回 `Err`，绝不写入缺曲的章节偏移。
+fn parse_folder_audiobook(
+    canonical_root: &Path,
+    directory: &Path,
+    folder_name: &str,
+    tracks: &[ScannedFile],
+) -> Result<ParsedAudiobookFolder, EmbyError> {
+    let mut parsed_tracks = Vec::with_capacity(tracks.len());
+    for file in tracks {
+        parsed_tracks.push(parse_audiobook_track(canonical_root, file)?);
+    }
+    let nfo = read_audiobook_folder_nfo(canonical_root, directory, folder_name);
+    let images = discover_album_images(directory, canonical_root);
+    Ok(ParsedAudiobookFolder {
+        tracks: parsed_tracks,
+        nfo,
+        poster_path: images.poster,
+        backdrop_path: images.backdrop,
+    })
+}
+
+/// 曲目标题：标签标题优先，否则由文件名主干清理得到（与音乐曲目一致）。
+fn audiobook_track_title(file: &ScannedFile, track: &ParsedAudiobookTrack) -> String {
+    non_empty(track.tag.title.clone()).unwrap_or_else(|| {
+        let stem = file
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        fallback_title(&stem)
+    })
+}
+
+/// 曲目排序键：`(disc 或 1, track 或 u32::MAX, 文件路径字符串)`。标签缺失时按文件名排序。
+fn audiobook_track_sort_key<'a>(
+    file: &'a ScannedFile,
+    track: &ParsedAudiobookTrack,
+) -> (u32, u32, &'a str) {
+    (
+        track.tag.disc.unwrap_or(1),
+        track.tag.track.unwrap_or(u32::MAX),
+        file.path_string.as_str(),
+    )
+}
+
+/// 为已排序的曲目分配唯一连续的 1 起始 `episode_number`（与 `ordered` 一一对应）：按最终
+/// 排序顺序编号 1..=N。不能用 track 标签值编号——重复的 track 标签会产生重复集数，使 ABS
+/// 按 `(season_number, episode_number, id)` 取子条目时与父条目章节的合成顺序错位。
+/// `season_number` 仍保留 disc（默认 1）。
+fn audiobook_episode_numbers(ordered: &[(&ScannedFile, &ParsedAudiobookTrack)]) -> Vec<i64> {
+    (1..=i64::try_from(ordered.len()).unwrap_or(i64::MAX)).collect()
+}
+
+/// 合成整本有声书的绝对章节：按排序后的曲目累计时长作为 offset；曲目有内嵌章节时
+/// 平移为绝对时间，否则生成一个 `[offset, offset + 曲目时长)` 的回退章节。
+/// 返回 `(chapters, 总时长)`；任一曲目时长缺失时总时长为 None。
+fn synthesize_audiobook_chapters(
+    ordered: &[(&ScannedFile, &ParsedAudiobookTrack)],
+) -> (Vec<Chapter>, Option<i64>) {
+    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut offset: i64 = 0;
+    let mut total: Option<i64> = Some(0);
+    for (file, track) in ordered {
+        let duration = track.duration_ticks;
+        if track.chapters.is_empty() {
+            chapters.push(Chapter {
+                start_ticks: offset,
+                end_ticks: duration.map(|value| offset.saturating_add(value)),
+                title: audiobook_track_title(file, track),
+            });
+        } else {
+            for chapter in &track.chapters {
+                chapters.push(Chapter {
+                    start_ticks: offset.saturating_add(chapter.start_ticks),
+                    end_ticks: chapter.end_ticks.map(|value| offset.saturating_add(value)),
+                    title: chapter.title.clone(),
+                });
+            }
+        }
+        total = match (total, duration) {
+            (Some(sum), Some(duration)) => Some(sum.saturating_add(duration)),
+            _ => None,
+        };
+        if let Some(duration) = duration {
+            offset = offset.saturating_add(duration);
+        }
+    }
+    (chapters, total)
+}
+
+/// 多文件书父条目的确定性 ETag：按曲目顺序串接子文件 ETag（子 ETag 已含
+/// `path|size|mtime`）后取 SHA-256 十六进制摘要并截断为 32 字符，任一曲目变化都会
+/// 改变父条目 ETag。
+fn compute_folder_etag<'a>(track_etags: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = Sha256::new();
+    for etag in track_etags {
+        hasher.update(etag.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex.truncate(32);
+    hex
+}
+
+/// 单文件书是否可因大小与修改时间未变化而跳过。
+fn audiobook_single_is_unchanged(context: &ScanContext<'_>, file: &ScannedFile) -> bool {
+    let Some(existing) = context.existing.get(&file.path_string) else {
+        return false;
+    };
+    existing.item_type == LibraryItemType::Audiobook
+        && existing.file_size == Some(file.size)
+        && existing.file_mtime == Some(file.mtime)
+}
+
+/// 多文件目录书是否可整体跳过：父条目仍是目录书，每个曲目行都是它的 `Audio` 子条目且
+/// 大小/修改时间未变，并且现存 `Audio` 子条目数量与当前曲目数量一致（检测曲目增删，
+/// 避免沿用已失效的章节偏移）。
+fn audiobook_folder_is_unchanged(
+    context: &ScanContext<'_>,
+    directory_path: &str,
+    tracks: &[ScannedFile],
+) -> bool {
+    let Some(parent) = context.existing.get(directory_path) else {
+        return false;
+    };
+    if parent.item_type != LibraryItemType::Audiobook
+        || parent.file_size.is_some()
+        || parent.file_mtime.is_some()
+    {
+        return false;
+    }
+    for track in tracks {
+        let Some(existing) = context.existing.get(&track.path_string) else {
+            return false;
+        };
+        if existing.item_type != LibraryItemType::Audio
+            || existing.parent_id != Some(parent.id)
+            || existing.file_size != Some(track.size)
+            || existing.file_mtime != Some(track.mtime)
+        {
+            return false;
+        }
+    }
+    let stored_children = context
+        .existing
+        .values()
+        .filter(|item| {
+            item.parent_id == Some(parent.id) && item.item_type == LibraryItemType::Audio
+        })
+        .count();
+    stored_children == tracks.len()
+}
+
+/// 由解析结果构建单文件 `Audiobook` 条目草稿。
+fn build_single_audiobook_draft(
+    root_id: i64,
+    file: &ScannedFile,
+    parsed: &ParsedAudiobookFile,
+) -> NewLibraryItem {
+    let track = &parsed.track;
+    let tag = &track.tag;
+    let mut item = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Audiobook,
+        audiobook_track_title(file, track),
+        file.path_string.clone(),
+    );
+    item.overview = parsed
+        .nfo
+        .as_ref()
+        .and_then(|nfo| non_empty(nfo.plot.clone()));
+    item.year = tag.year.map(i64::from);
+    item.artist = non_empty(tag.artist.clone());
+    item.album_artist = non_empty(tag.album_artist.clone());
+    item.genre = non_empty(tag.genre.clone());
+    item.bitrate_kbps = tag
+        .bitrate_kbps
+        .map(i64::from)
+        .or_else(|| estimate_bitrate_kbps(file.size, track.duration_ticks));
+    item.container = Some(file.container.clone());
+    item.file_size = Some(file.size);
+    item.file_mtime = Some(file.mtime);
+    item.duration_ticks = track.duration_ticks;
+    item.media_streams = track.streams.clone();
+    item.chapters = track.chapters.clone();
+    item.markers = track.markers;
+    item.poster_path = parsed.poster_path.clone();
+    item.backdrop_path = parsed.backdrop_path.clone();
+    item.etag = Some(track.etag.clone());
+    item
+}
+
+/// 处理一个单文件有声书候选：未变化则跳过；否则阻塞解析并 upsert 一个 `Audiobook`。
+async fn process_single_audiobook(
+    context: &mut ScanContext<'_>,
+    canonical_root: &Path,
+    file: ScannedFile,
+) -> Result<(), EmbyError> {
+    if audiobook_single_is_unchanged(context, &file) {
+        context.stats.skipped_unchanged = context.stats.skipped_unchanged.saturating_add(1);
+        context.seen.insert(file.path_string.clone());
+        return Ok(());
+    }
+    context.stats.files_scanned = context.stats.files_scanned.saturating_add(1);
+
+    let parse_file = file.clone();
+    let root = canonical_root.to_path_buf();
+    let outcome = run_blocking(move || parse_single_audiobook(&root, &parse_file)).await;
+    let parsed = match outcome {
+        Ok(parsed) => parsed,
+        Err(EmbyError::Busy) => return Err(EmbyError::Busy),
+        Err(error) => {
+            // 单文件读取/解析失败：保留旧 DB 行（跳过 upsert）、把候选路径加入 seen，
+            // 计入 errors 与 file_errors 阻止清理，绝不用空媒体覆盖既有条目。
+            context.stats.errors = context.stats.errors.saturating_add(1);
+            context.stats.file_errors = context.stats.file_errors.saturating_add(1);
+            context.seen.insert(file.path_string.clone());
+            tracing::warn!(
+                path = %file.path_string,
+                error = %error,
+                "skipping unreadable audiobook file; existing item preserved and pruning disabled"
+            );
+            return Ok(());
+        }
+    };
+
+    let draft = build_single_audiobook_draft(context.root_id, &file, &parsed);
+    context.upsert(&draft).await?;
+    Ok(())
+}
+
+/// 处理一个多文件有声书目录：未变化则整体跳过；否则阻塞解析全部曲目，按
+/// disc/track/文件名排序后先 upsert 父条目（路径为目录），再 upsert 每个曲目 `Audio`
+/// （`parent_id` 指向父条目）。任一曲目解析失败则整个目录书保留旧行并阻止清理。
+async fn process_folder_audiobook(
+    context: &mut ScanContext<'_>,
+    canonical_root: &Path,
+    directory: PathBuf,
+    directory_path: String,
+    tracks: Vec<ScannedFile>,
+) -> Result<(), EmbyError> {
+    if audiobook_folder_is_unchanged(context, &directory_path, &tracks) {
+        context.stats.skipped_unchanged = context
+            .stats
+            .skipped_unchanged
+            .saturating_add(u64::try_from(tracks.len()).unwrap_or(u64::MAX));
+        context.seen.insert(directory_path);
+        for track in &tracks {
+            context.seen.insert(track.path_string.clone());
+        }
+        return Ok(());
+    }
+    context.stats.files_scanned = context
+        .stats
+        .files_scanned
+        .saturating_add(u64::try_from(tracks.len()).unwrap_or(u64::MAX));
+
+    let folder_name = directory
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parse_tracks = tracks.clone();
+    let parse_directory = directory.clone();
+    let parse_folder_name = folder_name.clone();
+    let root = canonical_root.to_path_buf();
+    let outcome = run_blocking(move || {
+        parse_folder_audiobook(&root, &parse_directory, &parse_folder_name, &parse_tracks)
+    })
+    .await;
+    let parsed = match outcome {
+        Ok(parsed) => parsed,
+        Err(EmbyError::Busy) => return Err(EmbyError::Busy),
+        Err(error) => {
+            // 任一曲目读取/解析失败：整个目录书保留旧行，父目录与全部曲目路径加入
+            // seen，计入 errors 与 file_errors 阻止清理；绝不用缺曲的章节覆盖父条目。
+            context.stats.errors = context.stats.errors.saturating_add(1);
+            context.stats.file_errors = context.stats.file_errors.saturating_add(1);
+            context.seen.insert(directory_path.clone());
+            for track in &tracks {
+                context.seen.insert(track.path_string.clone());
+            }
+            tracing::warn!(
+                path = %directory_path,
+                error = %error,
+                "skipping unreadable audiobook folder; existing items preserved and pruning disabled"
+            );
+            return Ok(());
+        }
+    };
+
+    let mut ordered: Vec<(&ScannedFile, &ParsedAudiobookTrack)> =
+        tracks.iter().zip(parsed.tracks.iter()).collect();
+    ordered.sort_by(|left, right| {
+        audiobook_track_sort_key(left.0, left.1).cmp(&audiobook_track_sort_key(right.0, right.1))
+    });
+    let (chapters, duration_ticks) = synthesize_audiobook_chapters(&ordered);
+    let markers = detect_markers(&chapters);
+    let etag = compute_folder_etag(
+        ordered
+            .iter()
+            .map(|(_, track)| track.etag.as_str())
+            .collect::<Vec<_>>(),
+    );
+
+    let nfo = parsed.nfo.as_ref();
+    let tag_album = ordered
+        .iter()
+        .find_map(|(_, track)| non_empty(track.tag.album.clone()));
+    let tag_year = ordered
+        .iter()
+        .find_map(|(_, track)| track.tag.year.map(i64::from));
+    let title = nfo
+        .and_then(|nfo| non_empty(nfo.title.clone()))
+        .or(tag_album)
+        .unwrap_or_else(|| fallback_title(&folder_name));
+    let year = nfo.and_then(|nfo| nfo.year).or(tag_year);
+
+    let mut parent = NewLibraryItem::new(
+        context.root_id,
+        LibraryItemType::Audiobook,
+        title,
+        directory_path,
+    );
+    parent.year = year;
+    parent.overview = nfo.and_then(|nfo| non_empty(nfo.plot.clone()));
+    parent.artist = ordered
+        .iter()
+        .find_map(|(_, track)| non_empty(track.tag.artist.clone()));
+    parent.album_artist = ordered
+        .iter()
+        .find_map(|(_, track)| non_empty(track.tag.album_artist.clone()));
+    parent.genre = ordered
+        .iter()
+        .find_map(|(_, track)| non_empty(track.tag.genre.clone()));
+    parent.duration_ticks = duration_ticks;
+    parent.chapters = chapters;
+    parent.markers = markers;
+    parent.poster_path = parsed.poster_path.clone();
+    parent.backdrop_path = parsed.backdrop_path.clone();
+    parent.etag = Some(etag);
+    let parent_id = context.upsert(&parent).await?;
+
+    let episode_numbers = audiobook_episode_numbers(&ordered);
+    for ((file, track), episode_number) in ordered.iter().zip(episode_numbers) {
+        let mut audio = NewLibraryItem::new(
+            context.root_id,
+            LibraryItemType::Audio,
+            audiobook_track_title(file, track),
+            file.path_string.clone(),
+        );
+        audio.parent_id = Some(parent_id);
+        audio.year = track.tag.year.map(i64::from).or(year);
+        audio.season_number = Some(i64::from(track.tag.disc.unwrap_or(1)));
+        audio.episode_number = Some(episode_number);
+        audio.artist = non_empty(track.tag.artist.clone());
+        audio.album_artist = non_empty(track.tag.album_artist.clone());
+        audio.genre = non_empty(track.tag.genre.clone());
+        audio.bitrate_kbps = track
+            .tag
+            .bitrate_kbps
+            .map(i64::from)
+            .or_else(|| estimate_bitrate_kbps(file.size, track.duration_ticks));
+        audio.container = Some(file.container.clone());
+        audio.file_size = Some(file.size);
+        audio.file_mtime = Some(file.mtime);
+        audio.duration_ticks = track.duration_ticks;
+        audio.media_streams = track.streams.clone();
+        audio.chapters = track.chapters.clone();
+        audio.markers = track.markers;
+        audio.poster_path = parsed.poster_path.clone();
+        audio.backdrop_path = parsed.backdrop_path.clone();
+        audio.etag = Some(track.etag.clone());
+        context.upsert(&audio).await?;
+    }
+    Ok(())
+}
+
 /// 每个根目录一把扫描互斥锁：同一根目录并发扫描以 `try_lock` 快速返回
 /// [`EmbyError::ScanInProgress`]，不同根目录互不阻塞。
 fn scan_root_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -1500,12 +2120,38 @@ pub async fn scan_library_root(
     };
 
     let allowed_hosts = root.strm_allowed_hosts.clone();
-    for file in files {
-        match kind {
-            LibraryRootKind::Music => {
+    match kind {
+        LibraryRootKind::Audiobooks => {
+            // 有声书按「工作单元」扫描：单文件书，或目录书（父条目 + 曲目）。
+            for unit in plan_audiobook_units(&canonical_root, files) {
+                match unit {
+                    AudiobookUnit::Single(file) => {
+                        process_single_audiobook(&mut context, &canonical_root, file).await?;
+                    }
+                    AudiobookUnit::Folder {
+                        directory,
+                        directory_path,
+                        tracks,
+                    } => {
+                        process_folder_audiobook(
+                            &mut context,
+                            &canonical_root,
+                            directory,
+                            directory_path,
+                            tracks,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        LibraryRootKind::Music => {
+            for file in files {
                 process_music_candidate(&mut context, &canonical_root, file).await?;
             }
-            LibraryRootKind::Movies | LibraryRootKind::TvShows => {
+        }
+        LibraryRootKind::Movies | LibraryRootKind::TvShows => {
+            for file in files {
                 let tv = if kind == LibraryRootKind::TvShows {
                     match derive_tv_file_info(&file.path, &canonical_root) {
                         Some(info) => Some(info),
@@ -2842,5 +3488,1248 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, original.id);
         assert_eq!(after[0].item_type, LibraryItemType::Movie);
+    }
+
+    // ---- 有声书（Audiobooks）扫描 -------------------------------------------
+
+    fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(payload.len() + 8).expect("box fits u32");
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn mp4_language(code: &str) -> u16 {
+        let mut value = 0u16;
+        for byte in &code.as_bytes()[..3] {
+            value = (value << 5) | u16::from(byte - 0x60);
+        }
+        value
+    }
+
+    /// `ilst` 文本 item：`©nam` / `©ART` / `aART` / `©alb` / `©gen` / `©day` 等。
+    fn mp4_text_atom(fourcc: &[u8; 4], value: &str) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        payload.extend_from_slice(value.as_bytes());
+        mp4_box(fourcc, &mp4_box(b"data", &payload))
+    }
+
+    /// `trkn` / `disk` 数值 item（`number` 为 track/disc，`total` 为总数）。
+    fn mp4_number_atom(fourcc: &[u8; 4], number: u16, total: u16) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        payload.extend_from_slice(&number.to_be_bytes());
+        payload.extend_from_slice(&total.to_be_bytes());
+        mp4_box(fourcc, &mp4_box(b"data", &payload))
+    }
+
+    /// 合成最小可探测/可读标签的 M4B：`ftyp + moov(mvhd + trak(音频 mp4a) + udta(chpl +
+    /// 可选 meta/ilst))`。`duration_secs` 为总时长（秒）；`chapters` 为
+    /// `(start_ticks, title)`（ticks 为 100ns，末章结束时间由 probe 补全）。
+    fn audiobook_m4b_fixture(
+        duration_secs: u32,
+        chapters: &[(u64, &str)],
+        tag_atoms: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let duration_units = duration_secs.saturating_mul(1_000);
+
+        let mut mvhd = vec![0u8; 4];
+        mvhd.extend_from_slice(&0u32.to_be_bytes());
+        mvhd.extend_from_slice(&0u32.to_be_bytes());
+        mvhd.extend_from_slice(&1_000u32.to_be_bytes());
+        mvhd.extend_from_slice(&duration_units.to_be_bytes());
+
+        let mut mdhd = vec![0u8; 4];
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&1_000u32.to_be_bytes());
+        mdhd.extend_from_slice(&duration_units.to_be_bytes());
+        mdhd.extend_from_slice(&mp4_language("eng").to_be_bytes());
+        mdhd.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(b"soun");
+        hdlr.extend_from_slice(&[0u8; 12]);
+
+        let mut mp4a = vec![0u8; 16];
+        mp4a.extend_from_slice(&2u16.to_be_bytes());
+        mp4a.extend_from_slice(&16u16.to_be_bytes());
+        mp4a.extend_from_slice(&0u16.to_be_bytes());
+        mp4a.extend_from_slice(&0u16.to_be_bytes());
+        mp4a.extend_from_slice(&(48_000u32 << 16).to_be_bytes());
+        let mut stsd = vec![0u8; 4];
+        stsd.extend_from_slice(&1u32.to_be_bytes());
+        stsd.extend_from_slice(&mp4_box(b"mp4a", &mp4a));
+
+        let stbl = mp4_box(b"stbl", &mp4_box(b"stsd", &stsd));
+        let minf = mp4_box(b"minf", &stbl);
+        let mut mdia = mp4_box(b"mdhd", &mdhd);
+        mdia.extend(mp4_box(b"hdlr", &hdlr));
+        mdia.extend(minf);
+        let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mdia));
+
+        let mut chpl = vec![0u8; 4];
+        chpl.push(u8::try_from(chapters.len()).expect("chapter count fits u8"));
+        for (start, title) in chapters {
+            chpl.extend_from_slice(&start.to_be_bytes());
+            let title_bytes = title.as_bytes();
+            chpl.push(u8::try_from(title_bytes.len()).expect("chapter title fits u8"));
+            chpl.extend_from_slice(title_bytes);
+        }
+        let mut udta = mp4_box(b"chpl", &chpl);
+        if !tag_atoms.is_empty() {
+            let mut ilst = Vec::new();
+            for atom in tag_atoms {
+                ilst.extend_from_slice(atom);
+            }
+            let mut meta = vec![0u8; 4];
+            meta.extend_from_slice(&mp4_box(b"ilst", &ilst));
+            udta.extend(mp4_box(b"meta", &meta));
+        }
+
+        let mut moov = mp4_box(b"mvhd", &mvhd);
+        moov.extend(trak);
+        moov.extend(mp4_box(b"udta", &udta));
+
+        let mut bytes = mp4_box(b"ftyp", b"M4B \0\0\0\0isommp42");
+        bytes.extend(mp4_box(b"moov", &moov));
+        bytes
+    }
+
+    fn scanned_file(path: &str) -> ScannedFile {
+        ScannedFile {
+            path: PathBuf::from(path),
+            path_string: path.to_owned(),
+            size: 1,
+            mtime: 1,
+            container: "m4b".to_owned(),
+            is_strm: false,
+        }
+    }
+
+    #[test]
+    fn audiobook_units_group_multi_file_directories_and_keep_root_files_single() {
+        let root = Path::new("/library");
+        let files = vec![
+            scanned_file("/library/root-a.m4b"),
+            scanned_file("/library/root-b.m4b"),
+            scanned_file("/library/Author/Book/solo.m4b"),
+            scanned_file("/library/Author/Series/01.m4b"),
+            scanned_file("/library/Author/Series/02.m4b"),
+            scanned_file("/library/Author/Series/disc2/03.m4b"),
+            scanned_file("/library/Author/Series/disc2/04.m4b"),
+            scanned_file("/library/Author/Other/01.m4b"),
+            scanned_file("/library/Author/Other/02.m4b"),
+        ];
+        let units = plan_audiobook_units(root, files);
+        let mut folders: Vec<(String, Vec<String>)> = Vec::new();
+        let mut singles: Vec<String> = Vec::new();
+        for unit in units {
+            match unit {
+                AudiobookUnit::Single(file) => singles.push(file.path_string),
+                AudiobookUnit::Folder {
+                    directory_path,
+                    tracks,
+                    ..
+                } => folders.push((
+                    directory_path,
+                    tracks.into_iter().map(|track| track.path_string).collect(),
+                )),
+            }
+        }
+        folders.sort();
+        assert_eq!(
+            folders,
+            vec![
+                (
+                    "/library/Author/Other".to_owned(),
+                    vec![
+                        "/library/Author/Other/01.m4b".to_owned(),
+                        "/library/Author/Other/02.m4b".to_owned(),
+                    ],
+                ),
+                (
+                    "/library/Author/Series".to_owned(),
+                    vec![
+                        "/library/Author/Series/01.m4b".to_owned(),
+                        "/library/Author/Series/02.m4b".to_owned(),
+                        "/library/Author/Series/disc2/03.m4b".to_owned(),
+                        "/library/Author/Series/disc2/04.m4b".to_owned(),
+                    ],
+                ),
+            ],
+            "a directory with >=2 direct audio files owns its whole subtree (disc subdirs included)"
+        );
+        assert_eq!(
+            singles,
+            vec![
+                "/library/root-a.m4b".to_owned(),
+                "/library/root-b.m4b".to_owned(),
+                "/library/Author/Book/solo.m4b".to_owned(),
+            ],
+            "root-level files and directories with exactly one audio file stay single-file books"
+        );
+    }
+
+    #[tokio::test]
+    async fn audiobooks_scan_single_m4b_uses_probe_chapters_and_duration() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) =
+            setup("audiobook-single", LibraryRootKind::Audiobooks, false, &[]).await;
+        let root_dir = PathBuf::from(&root.path);
+        let book_dir = root_dir.join("Author");
+        let book_path = book_dir.join("solo.m4b");
+        let fixture = audiobook_m4b_fixture(60, &[(0, "Intro"), (500_000_000, "Credits")], &[]);
+        write_file(&book_path, &fixture);
+        write_file(
+            &book_dir.join("solo.nfo"),
+            br#"<movie><title>Ignored NFO title</title><year>1999</year><plot>A lone audiobook.</plot></movie>"#,
+        );
+        write_file(&book_dir.join("cover.jpg"), &[0xFF, 0xD8, 0xFF, 0xE0]);
+        // `.strm` 在有声书库中必须完全忽略（有声书根目录不允许启用 strm，目录里的 .strm 候选也绝不入库）。
+        write_file(
+            &root_dir.join("remote.strm"),
+            b"http://nas.local:8080/remote.m4b\n",
+        );
+
+        let first = scan_library_root(&library, &root)
+            .await
+            .expect("audiobook scan succeeds");
+        assert_eq!(first.files_seen, 1);
+        assert_eq!(first.files_scanned, 1);
+        assert_eq!(first.skipped_unchanged, 0);
+        assert_eq!(first.items_added, 1);
+        assert_eq!(first.items_updated, 0);
+        assert_eq!(first.items_removed, 0);
+        assert_eq!(first.errors, 0);
+        assert_eq!(first.file_errors, 0);
+        assert!(!first.truncated);
+
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 1);
+        let book = &items[0];
+        assert_eq!(book.item_type, LibraryItemType::Audiobook);
+        assert_eq!(book.path, canonical_string(&book_path));
+        assert_eq!(book.parent_id, None);
+        assert_eq!(book.title, "solo");
+        assert_eq!(book.sort_title, "solo");
+        assert_eq!(book.container.as_deref(), Some("m4b"));
+        assert!(!book.is_strm);
+        assert_eq!(
+            book.file_size,
+            Some(i64::try_from(fixture.len()).expect("fixture size fits i64"))
+        );
+        assert!(book.file_mtime.is_some());
+        assert_eq!(book.duration_ticks, Some(600_000_000));
+        assert_eq!(book.season_number, None);
+        assert_eq!(book.episode_number, None);
+        assert_eq!(book.overview.as_deref(), Some("A lone audiobook."));
+        assert_eq!(
+            book.year, None,
+            "single-file year comes from tags; the sibling NFO only contributes the plot"
+        );
+        assert_eq!(book.narrator, None);
+        assert_eq!(
+            book.chapters,
+            vec![
+                Chapter {
+                    start_ticks: 0,
+                    end_ticks: Some(500_000_000),
+                    title: "Intro".to_owned(),
+                },
+                Chapter {
+                    start_ticks: 500_000_000,
+                    end_ticks: Some(600_000_000),
+                    title: "Credits".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            book.markers,
+            Markers {
+                intro_start_ms: Some(0),
+                intro_end_ms: Some(50_000),
+                credits_start_ms: Some(50_000),
+            }
+        );
+        assert_eq!(book.media_streams.len(), 1);
+        assert_eq!(book.media_streams[0].stream_type, MediaStreamType::Audio);
+        assert_eq!(book.media_streams[0].codec, "aac");
+        assert_eq!(book.media_streams[0].channels, Some(2));
+        assert_eq!(book.media_streams[0].sample_rate, Some(48_000));
+        let expected_cover = format!("{}/cover.jpg", canonical_string(&book_dir));
+        assert_eq!(book.poster_path.as_deref(), Some(expected_cover.as_str()));
+        assert_eq!(book.etag.as_ref().map(String::len), Some(32));
+
+        let second = scan_library_root(&library, &root)
+            .await
+            .expect("audiobook rescan succeeds");
+        assert_eq!(second.files_seen, 1);
+        assert_eq!(second.files_scanned, 0);
+        assert_eq!(second.skipped_unchanged, 1);
+        assert_eq!(second.items_added, 0);
+        assert_eq!(second.items_updated, 0);
+        assert_eq!(second.items_removed, 0);
+        assert_eq!(second.errors, 0);
+        let after = all_items(&library, &root).await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, book.id);
+    }
+
+    #[tokio::test]
+    async fn audiobooks_scan_multi_file_folder_creates_parent_and_ordered_children() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) =
+            setup("audiobook-folder", LibraryRootKind::Audiobooks, false, &[]).await;
+        let root_dir = PathBuf::from(&root.path);
+        let book_dir = root_dir.join("My Book");
+        let track_one = book_dir.join("01.m4b");
+        let track_two = book_dir.join("02.m4b");
+        let track_three = book_dir.join("03.m4b");
+        let one_bytes = audiobook_m4b_fixture(60, &[(0, "Intro"), (300_000_000, "Middle")], &[]);
+        let two_bytes = audiobook_m4b_fixture(40, &[], &[]);
+        let three_bytes = audiobook_m4b_fixture(20, &[(0, "Ending")], &[]);
+        write_file(&track_one, &one_bytes);
+        write_file(&track_two, &two_bytes);
+        write_file(&track_three, &three_bytes);
+        write_file(&book_dir.join("cover.jpg"), &[0xFF, 0xD8, 0xFF, 0xE0]);
+        // 根目录另有单文件书，保证删除整目录后 seen 非空、清理能发生。
+        let standalone = root_dir.join("standalone.m4b");
+        write_file(&standalone, &audiobook_m4b_fixture(10, &[], &[]));
+
+        let first = scan_library_root(&library, &root)
+            .await
+            .expect("audiobook folder scan succeeds");
+        assert_eq!(first.files_seen, 4);
+        assert_eq!(first.files_scanned, 4);
+        assert_eq!(first.items_added, 5, "parent + 3 tracks + standalone book");
+        assert_eq!(first.items_updated, 0);
+        assert_eq!(first.items_removed, 0);
+        assert_eq!(first.errors, 0);
+
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 5);
+        let canonical_book_dir = canonical_string(&book_dir);
+        let parent = items
+            .iter()
+            .find(|item| {
+                item.item_type == LibraryItemType::Audiobook && item.path == canonical_book_dir
+            })
+            .expect("folder book parent exists");
+        assert_eq!(parent.title, "My Book");
+        assert_eq!(parent.sort_title, "my book");
+        assert_eq!(parent.container, None);
+        assert_eq!(parent.file_size, None);
+        assert_eq!(parent.file_mtime, None);
+        assert_eq!(parent.parent_id, None);
+        assert_eq!(parent.season_number, None);
+        assert_eq!(parent.episode_number, None);
+        assert!(parent.media_streams.is_empty());
+        assert_eq!(parent.duration_ticks, Some(1_200_000_000));
+        assert_eq!(
+            parent.chapters,
+            vec![
+                Chapter {
+                    start_ticks: 0,
+                    end_ticks: Some(300_000_000),
+                    title: "Intro".to_owned(),
+                },
+                Chapter {
+                    start_ticks: 300_000_000,
+                    end_ticks: Some(600_000_000),
+                    title: "Middle".to_owned(),
+                },
+                Chapter {
+                    start_ticks: 600_000_000,
+                    end_ticks: Some(1_000_000_000),
+                    title: "02".to_owned(),
+                },
+                Chapter {
+                    start_ticks: 1_000_000_000,
+                    end_ticks: Some(1_200_000_000),
+                    title: "Ending".to_owned(),
+                },
+            ],
+            "embedded chapters are offset by cumulative durations; tracks without chapters get one fallback chapter"
+        );
+        assert_eq!(
+            parent.markers,
+            Markers {
+                intro_start_ms: Some(0),
+                intro_end_ms: Some(30_000),
+                credits_start_ms: Some(100_000),
+            }
+        );
+        let expected_cover = format!("{canonical_book_dir}/cover.jpg");
+        assert_eq!(parent.poster_path.as_deref(), Some(expected_cover.as_str()));
+        assert_eq!(parent.etag.as_ref().map(String::len), Some(32));
+
+        let children: Vec<&LibraryItem> = items
+            .iter()
+            .filter(|item| item.item_type == LibraryItemType::Audio)
+            .collect();
+        assert_eq!(children.len(), 3);
+        let child_one = children
+            .iter()
+            .find(|item| item.path == canonical_string(&track_one))
+            .expect("track 01 exists");
+        assert_eq!(child_one.parent_id, Some(parent.id));
+        assert_eq!(child_one.title, "01");
+        assert_eq!(child_one.container.as_deref(), Some("m4b"));
+        assert_eq!(
+            child_one.file_size,
+            Some(i64::try_from(one_bytes.len()).expect("len fits i64"))
+        );
+        assert!(child_one.file_mtime.is_some());
+        assert_eq!(child_one.duration_ticks, Some(600_000_000));
+        assert_eq!(child_one.season_number, Some(1));
+        assert_eq!(child_one.episode_number, Some(1));
+        assert_eq!(child_one.chapters.len(), 2);
+        assert_eq!(child_one.chapters[0].start_ticks, 0);
+        assert_eq!(
+            child_one.chapters[1].start_ticks, 300_000_000,
+            "child chapters stay track-local"
+        );
+        assert_eq!(child_one.markers.intro_start_ms, Some(0));
+        assert_eq!(
+            child_one.poster_path.as_deref(),
+            Some(expected_cover.as_str())
+        );
+        assert_eq!(child_one.etag.as_ref().map(String::len), Some(32));
+        assert_eq!(child_one.media_streams.len(), 1);
+
+        let child_two = children
+            .iter()
+            .find(|item| item.path == canonical_string(&track_two))
+            .expect("track 02 exists");
+        assert_eq!(child_two.parent_id, Some(parent.id));
+        assert_eq!(child_two.title, "02");
+        assert_eq!(child_two.duration_ticks, Some(400_000_000));
+        assert_eq!(child_two.season_number, Some(1));
+        assert_eq!(child_two.episode_number, Some(2));
+        assert!(child_two.chapters.is_empty());
+        assert_eq!(child_two.markers, Markers::default());
+
+        let child_three = children
+            .iter()
+            .find(|item| item.path == canonical_string(&track_three))
+            .expect("track 03 exists");
+        assert_eq!(child_three.parent_id, Some(parent.id));
+        assert_eq!(child_three.episode_number, Some(3));
+        assert_eq!(child_three.duration_ticks, Some(200_000_000));
+        assert_eq!(child_three.chapters.len(), 1);
+        assert_eq!(child_three.chapters[0].start_ticks, 0);
+        assert_eq!(
+            child_three.markers.credits_start_ms,
+            Some(0),
+            "local track markers come from local chapters"
+        );
+
+        let ids_before: Vec<(String, i64)> = items
+            .iter()
+            .map(|item| (item.path.clone(), item.id))
+            .collect();
+
+        // 重扫：全部未变化，id 不变且无重复条目。
+        let second = scan_library_root(&library, &root)
+            .await
+            .expect("audiobook folder rescan succeeds");
+        assert_eq!(second.files_seen, 4);
+        assert_eq!(second.files_scanned, 0);
+        assert_eq!(second.skipped_unchanged, 4);
+        assert_eq!(second.items_added, 0);
+        assert_eq!(second.items_updated, 0);
+        assert_eq!(second.items_removed, 0);
+        assert_eq!(second.errors, 0);
+        let after_rescan = all_items(&library, &root).await;
+        assert_eq!(after_rescan.len(), 5);
+        let ids_after: Vec<(String, i64)> = after_rescan
+            .iter()
+            .map(|item| (item.path.clone(), item.id))
+            .collect();
+        assert_eq!(
+            ids_after, ids_before,
+            "rescan preserves ids and creates no duplicates"
+        );
+
+        // 删除一首曲目：目录仍含 2 个音频文件 → 仍是目录书；父条目章节重算，被删曲目行清理。
+        std::fs::remove_file(&track_three).expect("track 03 is removed");
+        let third = scan_library_root(&library, &root)
+            .await
+            .expect("scan after removing one track succeeds");
+        assert_eq!(third.files_seen, 3);
+        assert_eq!(third.files_scanned, 2);
+        assert_eq!(third.skipped_unchanged, 1);
+        assert_eq!(third.items_added, 0);
+        assert_eq!(third.items_updated, 1, "only the parent changes");
+        assert_eq!(third.items_removed, 1, "the removed track row is pruned");
+        assert_eq!(third.errors, 0);
+        let after_removal = all_items(&library, &root).await;
+        assert_eq!(after_removal.len(), 4);
+        let parent_after = after_removal
+            .iter()
+            .find(|item| item.path == canonical_book_dir)
+            .expect("parent preserved");
+        assert_eq!(parent_after.id, parent.id);
+        assert_eq!(parent_after.duration_ticks, Some(1_000_000_000));
+        assert_eq!(parent_after.chapters.len(), 3);
+        assert_eq!(parent_after.chapters[2].start_ticks, 600_000_000);
+        assert_eq!(parent_after.chapters[2].end_ticks, Some(1_000_000_000));
+        assert_eq!(parent_after.markers.credits_start_ms, None);
+        assert_ne!(parent_after.etag, parent.etag);
+
+        // 删除整个目录：父条目与全部曲目行一起清理（根目录仍有 standalone 书 → seen 非空）。
+        std::fs::remove_dir_all(&book_dir).expect("book directory is removed");
+        let fourth = scan_library_root(&library, &root)
+            .await
+            .expect("scan after removing the folder succeeds");
+        assert_eq!(fourth.files_seen, 1);
+        assert_eq!(fourth.skipped_unchanged, 1);
+        assert_eq!(fourth.items_removed, 3);
+        assert_eq!(fourth.errors, 0);
+        let after_folder_removal = all_items(&library, &root).await;
+        assert_eq!(after_folder_removal.len(), 1);
+        assert_eq!(
+            after_folder_removal[0].item_type,
+            LibraryItemType::Audiobook
+        );
+        assert_eq!(after_folder_removal[0].path, canonical_string(&standalone));
+
+        // 空挂载保护：最后一个文件被删除（seen 为空但仍有旧条目）时不清理。
+        std::fs::remove_file(&standalone).expect("standalone book is removed");
+        let fifth = scan_library_root(&library, &root)
+            .await
+            .expect("empty audiobook root scan succeeds");
+        assert_eq!(fifth.files_seen, 0);
+        assert_eq_empty_mount(&fifth);
+        assert_eq!(all_items(&library, &root).await.len(), 1);
+    }
+
+    fn assert_eq_empty_mount(stats: &ScanStats) {
+        assert!(stats.prune_skipped, "empty mount must skip pruning");
+        assert_eq!(stats.items_removed, 0);
+    }
+
+    #[tokio::test]
+    async fn audiobooks_scan_prefers_disc_track_tags_for_ordering_and_metadata() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) =
+            setup("audiobook-tags", LibraryRootKind::Audiobooks, false, &[]).await;
+        let root_dir = PathBuf::from(&root.path);
+        let book_dir = root_dir.join("Folder Name");
+        let first_bytes = audiobook_m4b_fixture(
+            20,
+            &[],
+            &[
+                mp4_text_atom(b"\xa9nam", "Chapter One"),
+                mp4_text_atom(b"\xa9ART", "Author Name"),
+                mp4_text_atom(b"aART", "Author Name"),
+                mp4_text_atom(b"\xa9alb", "Tagged Book"),
+                mp4_text_atom(b"\xa9gen", "Fantasy"),
+                mp4_text_atom(b"\xa9day", "2020"),
+                mp4_number_atom(b"trkn", 1, 2),
+                mp4_number_atom(b"disk", 1, 1),
+            ],
+        );
+        let second_bytes = audiobook_m4b_fixture(
+            30,
+            &[],
+            &[
+                mp4_text_atom(b"\xa9nam", "Chapter Two"),
+                mp4_text_atom(b"\xa9ART", "Author Name"),
+                mp4_text_atom(b"\xa9alb", "Tagged Book"),
+                mp4_text_atom(b"\xa9gen", "Fantasy"),
+                mp4_text_atom(b"\xa9day", "2020"),
+                mp4_number_atom(b"trkn", 2, 2),
+                mp4_number_atom(b"disk", 1, 1),
+            ],
+        );
+        // 文件名顺序与 track 标签相反：b.m4b 是第 1 章、a.m4b 是第 2 章。
+        write_file(&book_dir.join("b.m4b"), &first_bytes);
+        write_file(&book_dir.join("a.m4b"), &second_bytes);
+        write_file(
+            &book_dir.join("folder.nfo"),
+            br#"<movie><plot>Tagged plot.</plot></movie>"#,
+        );
+
+        let stats = scan_library_root(&library, &root)
+            .await
+            .expect("tagged audiobook scan succeeds");
+        assert_eq!(stats.files_seen, 2);
+        assert_eq!(stats.items_added, 3);
+        assert_eq!(stats.errors, 0);
+
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 3);
+        let parent = items
+            .iter()
+            .find(|item| item.item_type == LibraryItemType::Audiobook)
+            .expect("folder book parent exists");
+        assert_eq!(parent.path, canonical_string(&book_dir));
+        assert_eq!(
+            parent.title, "Tagged Book",
+            "tag album beats the folder name"
+        );
+        assert_eq!(parent.year, Some(2020));
+        assert_eq!(parent.artist.as_deref(), Some("Author Name"));
+        assert_eq!(parent.album_artist.as_deref(), Some("Author Name"));
+        assert_eq!(parent.genre.as_deref(), Some("Fantasy"));
+        assert_eq!(parent.overview.as_deref(), Some("Tagged plot."));
+        assert_eq!(parent.narrator, None);
+        assert_eq!(parent.duration_ticks, Some(500_000_000));
+        assert_eq!(
+            parent.chapters,
+            vec![
+                Chapter {
+                    start_ticks: 0,
+                    end_ticks: Some(200_000_000),
+                    title: "Chapter One".to_owned(),
+                },
+                Chapter {
+                    start_ticks: 200_000_000,
+                    end_ticks: Some(500_000_000),
+                    title: "Chapter Two".to_owned(),
+                },
+            ],
+            "tracks are ordered by disc/track tags (b.m4b first), not by filename"
+        );
+
+        let child_one = items
+            .iter()
+            .find(|item| item.path == canonical_string(&book_dir.join("b.m4b")))
+            .expect("b.m4b is indexed");
+        assert_eq!(child_one.item_type, LibraryItemType::Audio);
+        assert_eq!(child_one.parent_id, Some(parent.id));
+        assert_eq!(child_one.title, "Chapter One");
+        assert_eq!(child_one.season_number, Some(1));
+        assert_eq!(child_one.episode_number, Some(1));
+        assert_eq!(child_one.year, Some(2020));
+        assert_eq!(child_one.artist.as_deref(), Some("Author Name"));
+        assert_eq!(child_one.album_artist.as_deref(), Some("Author Name"));
+        assert_eq!(child_one.genre.as_deref(), Some("Fantasy"));
+
+        let child_two = items
+            .iter()
+            .find(|item| item.path == canonical_string(&book_dir.join("a.m4b")))
+            .expect("a.m4b is indexed");
+        assert_eq!(child_two.title, "Chapter Two");
+        assert_eq!(child_two.season_number, Some(1));
+        assert_eq!(child_two.episode_number, Some(2));
+
+        let second = scan_library_root(&library, &root)
+            .await
+            .expect("tagged audiobook rescan succeeds");
+        assert_eq!(second.files_scanned, 0);
+        assert_eq!(second.skipped_unchanged, 2);
+        assert_eq!(second.items_updated, 0);
+    }
+
+    #[tokio::test]
+    async fn audiobooks_mixed_tagged_and_untagged_tracks_keep_child_order_aligned_with_chapters() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) =
+            setup("audiobook-mixed", LibraryRootKind::Audiobooks, false, &[]).await;
+        let root_dir = PathBuf::from(&root.path);
+        let book_dir = root_dir.join("Mixed Book");
+        write_file(
+            &book_dir.join("a.m4b"),
+            &audiobook_m4b_fixture(10, &[], &[]),
+        );
+        write_file(
+            &book_dir.join("b.m4b"),
+            &audiobook_m4b_fixture(10, &[], &[]),
+        );
+        write_file(
+            &book_dir.join("c.m4b"),
+            &audiobook_m4b_fixture(
+                20,
+                &[],
+                &[
+                    mp4_text_atom(b"\xa9nam", "Tagged Five"),
+                    mp4_number_atom(b"trkn", 5, 7),
+                    mp4_number_atom(b"disk", 1, 1),
+                ],
+            ),
+        );
+
+        let stats = scan_library_root(&library, &root)
+            .await
+            .expect("mixed-tag audiobook scan succeeds");
+        assert_eq!(stats.items_added, 4);
+        assert_eq!(stats.errors, 0);
+
+        let items = all_items(&library, &root).await;
+        let parent = items
+            .iter()
+            .find(|item| item.item_type == LibraryItemType::Audiobook)
+            .expect("folder book parent exists");
+        assert_eq!(parent.path, canonical_string(&book_dir));
+        // 排序键 (disc, track 或 MAX, path)：已打标 track=5 的 c.m4b 在前，未打标的 a/b 按文件名在后。
+        let chapter_titles: Vec<&str> = parent
+            .chapters
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect();
+        assert_eq!(chapter_titles, vec!["Tagged Five", "a", "b"]);
+        assert_eq!(parent.chapters[0].start_ticks, 0);
+        assert_eq!(parent.chapters[0].end_ticks, Some(200_000_000));
+        assert_eq!(parent.chapters[1].start_ticks, 200_000_000);
+        assert_eq!(parent.chapters[2].start_ticks, 300_000_000);
+        assert_eq!(parent.duration_ticks, Some(400_000_000));
+
+        // 模拟 ABS load_children 的排序：(season_number, episode_number, id)。
+        let mut children: Vec<&LibraryItem> = items
+            .iter()
+            .filter(|item| item.item_type == LibraryItemType::Audio)
+            .collect();
+        assert_eq!(children.len(), 3);
+        children.sort_by_key(|child| {
+            (
+                child.season_number.unwrap_or(0),
+                child.episode_number.unwrap_or(0),
+                child.id,
+            )
+        });
+        let child_titles: Vec<&str> = children.iter().map(|child| child.title.as_str()).collect();
+        assert_eq!(
+            child_titles, chapter_titles,
+            "ABS child order must equal parent chapter synthesis order"
+        );
+        let episodes: Vec<Option<i64>> =
+            children.iter().map(|child| child.episode_number).collect();
+        assert_eq!(
+            episodes,
+            vec![Some(1), Some(2), Some(3)],
+            "episode numbers are unique sequential 1..=N in sorted order, not tag-derived"
+        );
+        assert!(
+            children.iter().all(|child| child.season_number == Some(1)),
+            "untagged tracks fall back to season 1"
+        );
+        assert_eq!(children[0].path, canonical_string(&book_dir.join("c.m4b")));
+        assert_eq!(children[1].path, canonical_string(&book_dir.join("a.m4b")));
+        assert_eq!(children[1].title, "a");
+        assert_eq!(children[2].path, canonical_string(&book_dir.join("b.m4b")));
+        assert_eq!(children[2].title, "b");
+    }
+
+    #[tokio::test]
+    async fn audiobooks_folder_nfo_supplies_title_year_and_overview() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) =
+            setup("audiobook-nfo", LibraryRootKind::Audiobooks, false, &[]).await;
+        let root_dir = PathBuf::from(&root.path);
+        let book_dir = root_dir.join("Nfo Folder");
+        write_file(
+            &book_dir.join("01.m4b"),
+            &audiobook_m4b_fixture(10, &[], &[]),
+        );
+        write_file(
+            &book_dir.join("02.m4b"),
+            &audiobook_m4b_fixture(10, &[], &[]),
+        );
+        write_file(
+            &book_dir.join("folder.nfo"),
+            br#"<movie><title>NFO Title</title><year>1998</year><plot>NFO plot.</plot></movie>"#,
+        );
+
+        let stats = scan_library_root(&library, &root)
+            .await
+            .expect("audiobook NFO scan succeeds");
+        assert_eq!(stats.items_added, 3);
+        assert_eq!(stats.errors, 0);
+        let items = all_items(&library, &root).await;
+        let parent = items
+            .iter()
+            .find(|item| item.item_type == LibraryItemType::Audiobook)
+            .expect("folder book parent exists");
+        assert_eq!(parent.title, "NFO Title");
+        assert_eq!(parent.sort_title, "nfo title");
+        assert_eq!(parent.year, Some(1998));
+        assert_eq!(parent.overview.as_deref(), Some("NFO plot."));
+        assert_eq!(parent.narrator, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audiobook_symlinked_files_and_directories_are_skipped() {
+        use std::os::unix::fs::symlink;
+
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (dir, _database, library, root) = setup(
+            "audiobook-symlinks",
+            LibraryRootKind::Audiobooks,
+            false,
+            &[],
+        )
+        .await;
+        let root_dir = PathBuf::from(&root.path);
+        let outside_dir = dir.path().join("outside");
+        write_file(
+            &outside_dir.join("secret.m4b"),
+            &audiobook_m4b_fixture(10, &[], &[]),
+        );
+        write_file(
+            &root_dir.join("real.m4b"),
+            &audiobook_m4b_fixture(10, &[], &[]),
+        );
+        symlink(outside_dir.join("secret.m4b"), root_dir.join("linked.m4b"))
+            .expect("file symlink is created");
+        symlink(&outside_dir, root_dir.join("linked-dir")).expect("dir symlink is created");
+
+        let stats = scan_library_root(&library, &root)
+            .await
+            .expect("audiobook scan completes");
+        assert_eq!(stats.files_seen, 1);
+        assert_eq!(stats.files_scanned, 1);
+        assert_eq!(stats.items_added, 1);
+        assert!(
+            stats.traversal_errors >= 1,
+            "symlinked directories must be counted as traversal errors"
+        );
+        assert!(stats.prune_skipped);
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, canonical_string(&root_dir.join("real.m4b")));
+        assert_eq!(items[0].title, "real");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audiobook_symlink_root_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (dir, _database, library, _root) = setup(
+            "audiobook-root-link",
+            LibraryRootKind::Audiobooks,
+            false,
+            &[],
+        )
+        .await;
+        let real_root = dir.path().join("real-root");
+        std::fs::create_dir_all(&real_root).expect("real root");
+        let link = dir.path().join("link-root");
+        symlink(&real_root, &link).expect("root symlink");
+        let root = library
+            .create_root(&NewLibraryRoot {
+                name: "Symlinked Audiobook Root".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: format!("{}/", link.display()),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root created");
+        let result = scan_library_root(&library, &root).await;
+        assert!(
+            matches!(result, Err(EmbyError::Forbidden)),
+            "trailing slash must not let O_NOFOLLOW follow a symlink root: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_audiobook_preserves_item_and_blocks_pruning() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) = setup(
+            "audiobook-unreadable",
+            LibraryRootKind::Audiobooks,
+            false,
+            &[],
+        )
+        .await;
+        let root_dir = PathBuf::from(&root.path);
+        let book_path = root_dir.join("book.m4b");
+        write_file(&book_path, &audiobook_m4b_fixture(30, &[(0, "Intro")], &[]));
+        let first = scan_library_root(&library, &root)
+            .await
+            .expect("first audiobook scan");
+        assert_eq!(first.errors, 0);
+        assert_eq!(first.items_added, 1);
+        let original = all_items(&library, &root)
+            .await
+            .into_iter()
+            .next()
+            .expect("audiobook indexed");
+        assert!(original.duration_ticks.is_some());
+        assert!(!original.chapters.is_empty());
+
+        // touch：把 mtime 推到未来强制重新解析，再把文件权限改为 000（瞬时 I/O 错误）。
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+        std::fs::File::options()
+            .read(true)
+            .open(&book_path)
+            .expect("open for set_modified")
+            .set_modified(future)
+            .expect("touch mtime");
+        std::fs::set_permissions(&book_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let restore = RestorePermissions(book_path.clone());
+        if std::fs::File::open(&book_path).is_err() {
+            let second = scan_library_root(&library, &root)
+                .await
+                .expect("scan with unreadable audiobook completes");
+            assert!(second.errors >= 1);
+            assert!(second.file_errors >= 1);
+            assert!(second.prune_skipped);
+            assert_eq!(second.items_removed, 0);
+            assert_eq!(second.items_updated, 0);
+            let after = all_items(&library, &root).await;
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].id, original.id);
+            assert_eq!(after[0].duration_ticks, original.duration_ticks);
+            assert_eq!(after[0].chapters, original.chapters);
+            assert_eq!(after[0].file_mtime, original.file_mtime);
+        }
+        drop(restore);
+
+        let third = scan_library_root(&library, &root)
+            .await
+            .expect("scan after restoring permissions");
+        assert_eq!(third.errors, 0);
+        assert_eq!(third.file_errors, 0);
+        let final_items = all_items(&library, &root).await;
+        assert_eq!(final_items.len(), 1);
+        assert_eq!(final_items[0].id, original.id);
+    }
+
+    #[test]
+    fn tag_read_failure_classification_only_degrades_content_errors() {
+        use omni_music::MusicError;
+
+        for optional in [
+            MusicError::InvalidInput("audio file exceeds 2 GiB read limit".to_owned()),
+            MusicError::Tag("failed to read audio tags: corrupt ilst".to_owned()),
+            MusicError::InvalidExtension,
+        ] {
+            assert!(
+                tag_read_failure_is_optional(&optional),
+                "content-level tag error must be optional: {optional:?}"
+            );
+        }
+        for genuine in [
+            MusicError::Io("permission denied".to_owned()),
+            MusicError::InvalidPath("audio path must be a regular file".to_owned()),
+            MusicError::NotFound("removed while scanning".to_owned()),
+            MusicError::Busy,
+            MusicError::RateLimited("slow down".to_owned()),
+            MusicError::Scrape("remote".to_owned()),
+            MusicError::Conflict("conflict".to_owned()),
+        ] {
+            assert!(
+                !tag_read_failure_is_optional(&genuine),
+                "genuine I/O/path/resource error must stay fatal: {genuine:?}"
+            );
+        }
+    }
+
+    /// 写入最小 M4B 并把逻辑大小扩展到 `len` 字节（稀疏文件，不实际占用磁盘；`moov`
+    /// 位于扩展空洞之前，probe 仍能读到时长/章节，而标签读取会命中 2 GiB 上限）。
+    fn write_sparse_oversize_m4b(
+        path: &Path,
+        len: u64,
+        duration_secs: u32,
+        chapters: &[(u64, &str)],
+    ) {
+        write_file(path, &audiobook_m4b_fixture(duration_secs, chapters, &[]));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("sparse audiobook fixture opens for set_len");
+        file.set_len(len)
+            .expect("sparse audiobook fixture extends past the 2 GiB tag read limit");
+    }
+
+    #[tokio::test]
+    async fn audiobooks_scan_oversize_m4b_indexes_without_tags_and_keeps_pruning() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) = setup(
+            "audiobook-oversize",
+            LibraryRootKind::Audiobooks,
+            false,
+            &[],
+        )
+        .await;
+        let root_dir = PathBuf::from(&root.path);
+        let huge_path = root_dir.join("Huge Book.m4b");
+        let huge_len = omni_music::MAX_AUDIO_FILE_BYTES + 1;
+        write_sparse_oversize_m4b(
+            &huge_path,
+            huge_len,
+            60,
+            &[(0, "Intro"), (300_000_000, "Part Two")],
+        );
+        let small_path = root_dir.join("Small Book.m4b");
+        write_file(&small_path, &audiobook_m4b_fixture(10, &[], &[]));
+
+        let first = scan_library_root(&library, &root)
+            .await
+            .expect("oversize audiobook scan succeeds");
+        assert_eq!(first.files_seen, 2);
+        assert_eq!(first.files_scanned, 2);
+        assert_eq!(first.items_added, 2);
+        assert_eq!(first.errors, 0);
+        assert_eq!(first.file_errors, 0);
+        assert!(
+            !first.prune_skipped,
+            "tag fallback for an oversize book must not disable pruning"
+        );
+
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 2);
+        let huge = items
+            .iter()
+            .find(|item| item.path == canonical_string(&huge_path))
+            .expect("oversize audiobook is indexed");
+        assert_eq!(huge.item_type, LibraryItemType::Audiobook);
+        assert_eq!(
+            huge.title, "Huge Book",
+            "without tags the title falls back to the filename stem"
+        );
+        assert_eq!(huge.artist, None);
+        assert_eq!(huge.narrator, None);
+        assert_eq!(huge.season_number, None);
+        assert_eq!(huge.episode_number, None);
+        assert_eq!(
+            huge.duration_ticks,
+            Some(600_000_000),
+            "duration still comes from the probe when tags are unreadable"
+        );
+        assert_eq!(
+            huge.chapters,
+            vec![
+                Chapter {
+                    start_ticks: 0,
+                    end_ticks: Some(300_000_000),
+                    title: "Intro".to_owned(),
+                },
+                Chapter {
+                    start_ticks: 300_000_000,
+                    end_ticks: Some(600_000_000),
+                    title: "Part Two".to_owned(),
+                },
+            ],
+            "probe chapters survive the tag fallback"
+        );
+        assert_eq!(
+            huge.file_size,
+            Some(i64::try_from(huge_len).expect("oversize len fits i64"))
+        );
+        assert_eq!(huge.media_streams.len(), 1);
+
+        // 删除超大书后重扫：必须照常清理旧条目（若标签失败计入 file_errors，清理会被全局阻止）。
+        std::fs::remove_file(&huge_path).expect("oversize audiobook is removed");
+        let second = scan_library_root(&library, &root)
+            .await
+            .expect("rescan after removing the oversize book succeeds");
+        assert_eq!(second.files_seen, 1);
+        assert_eq!(second.errors, 0);
+        assert_eq!(second.file_errors, 0);
+        assert!(
+            !second.prune_skipped,
+            "a tag fallback must never disable pruning on later scans"
+        );
+        assert_eq!(
+            second.items_removed, 1,
+            "the oversize book is pruned like any other removed item"
+        );
+        let remaining = all_items(&library, &root).await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, canonical_string(&small_path));
+    }
+
+    #[tokio::test]
+    async fn audiobooks_scan_oversize_folder_tracks_fall_back_to_probe_metadata() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) = setup(
+            "audiobook-oversize-folder",
+            LibraryRootKind::Audiobooks,
+            false,
+            &[],
+        )
+        .await;
+        let root_dir = PathBuf::from(&root.path);
+        let book_dir = root_dir.join("Folder Book");
+        let first_path = book_dir.join("01.m4b");
+        let second_path = book_dir.join("02.m4b");
+        write_sparse_oversize_m4b(&first_path, omni_music::MAX_AUDIO_FILE_BYTES + 1, 10, &[]);
+        write_sparse_oversize_m4b(
+            &second_path,
+            omni_music::MAX_AUDIO_FILE_BYTES + 4096,
+            10,
+            &[],
+        );
+
+        let stats = scan_library_root(&library, &root)
+            .await
+            .expect("oversize folder audiobook scan succeeds");
+        assert_eq!(stats.files_seen, 2);
+        assert_eq!(stats.items_added, 3, "parent + 2 tracks");
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.file_errors, 0);
+        assert!(!stats.prune_skipped);
+
+        let items = all_items(&library, &root).await;
+        let parent = items
+            .iter()
+            .find(|item| item.item_type == LibraryItemType::Audiobook)
+            .expect("folder book parent exists");
+        assert_eq!(
+            parent.title, "Folder Book",
+            "without tags the title falls back to the folder name"
+        );
+        assert_eq!(parent.artist, None);
+        assert_eq!(parent.narrator, None);
+        assert_eq!(parent.duration_ticks, Some(200_000_000));
+        let chapter_titles: Vec<&str> = parent
+            .chapters
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect();
+        assert_eq!(
+            chapter_titles,
+            vec!["01", "02"],
+            "untagged tracks get one fallback chapter titled by filename stem"
+        );
+
+        // 模拟 ABS load_children 的排序：(season_number, episode_number, id)。
+        let mut children: Vec<&LibraryItem> = items
+            .iter()
+            .filter(|item| item.item_type == LibraryItemType::Audio)
+            .collect();
+        children.sort_by_key(|child| {
+            (
+                child.season_number.unwrap_or(0),
+                child.episode_number.unwrap_or(0),
+                child.id,
+            )
+        });
+        let child_titles: Vec<&str> = children.iter().map(|child| child.title.as_str()).collect();
+        assert_eq!(
+            child_titles, chapter_titles,
+            "ABS child order must equal parent chapter synthesis order"
+        );
+        let episodes: Vec<Option<i64>> =
+            children.iter().map(|child| child.episode_number).collect();
+        assert_eq!(episodes, vec![Some(1), Some(2)]);
+        assert!(children.iter().all(|child| child.season_number == Some(1)));
+        assert_eq!(children[0].path, canonical_string(&first_path));
+        assert_eq!(children[1].path, canonical_string(&second_path));
+        assert_eq!(children[0].artist, None);
+        assert_eq!(children[0].narrator, None);
+        assert_eq!(children[0].duration_ticks, Some(100_000_000));
+    }
+
+    #[tokio::test]
+    async fn audiobooks_duplicate_track_tags_get_unique_sequential_episode_numbers() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) = setup(
+            "audiobook-duplicate-tracks",
+            LibraryRootKind::Audiobooks,
+            false,
+            &[],
+        )
+        .await;
+        let root_dir = PathBuf::from(&root.path);
+        let book_dir = root_dir.join("Duplicate Tracks Book");
+        // 三首曲目都标 track=1：旧实现按标签编号会得到重复的 [1, 1, 1]。
+        let first = audiobook_m4b_fixture(
+            10,
+            &[],
+            &[
+                mp4_text_atom(b"\xa9nam", "First"),
+                mp4_number_atom(b"trkn", 1, 3),
+                mp4_number_atom(b"disk", 1, 1),
+            ],
+        );
+        let second = audiobook_m4b_fixture(
+            20,
+            &[],
+            &[
+                mp4_text_atom(b"\xa9nam", "Second"),
+                mp4_number_atom(b"trkn", 1, 3),
+                mp4_number_atom(b"disk", 1, 1),
+            ],
+        );
+        let third = audiobook_m4b_fixture(
+            30,
+            &[],
+            &[
+                mp4_text_atom(b"\xa9nam", "Third"),
+                mp4_number_atom(b"trkn", 1, 3),
+                mp4_number_atom(b"disk", 1, 1),
+            ],
+        );
+        write_file(&book_dir.join("a.m4b"), &first);
+        write_file(&book_dir.join("b.m4b"), &second);
+        write_file(&book_dir.join("c.m4b"), &third);
+
+        let stats = scan_library_root(&library, &root)
+            .await
+            .expect("duplicate-track audiobook scan succeeds");
+        assert_eq!(stats.items_added, 4, "parent + 3 tracks");
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.file_errors, 0);
+
+        let items = all_items(&library, &root).await;
+        let parent = items
+            .iter()
+            .find(|item| item.item_type == LibraryItemType::Audiobook)
+            .expect("folder book parent exists");
+        let chapter_titles: Vec<&str> = parent
+            .chapters
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect();
+        assert_eq!(
+            chapter_titles,
+            vec!["First", "Second", "Third"],
+            "duplicate track tags tie-break by path, so a.m4b/b.m4b/c.m4b keep their order"
+        );
+        assert_eq!(parent.duration_ticks, Some(600_000_000));
+
+        // 模拟 ABS load_children 的排序：(season_number, episode_number, id)。
+        let mut children: Vec<&LibraryItem> = items
+            .iter()
+            .filter(|item| item.item_type == LibraryItemType::Audio)
+            .collect();
+        assert_eq!(children.len(), 3);
+        children.sort_by_key(|child| {
+            (
+                child.season_number.unwrap_or(0),
+                child.episode_number.unwrap_or(0),
+                child.id,
+            )
+        });
+        let child_titles: Vec<&str> = children.iter().map(|child| child.title.as_str()).collect();
+        assert_eq!(
+            child_titles, chapter_titles,
+            "ABS child order must equal parent chapter synthesis order"
+        );
+        let episodes: Vec<Option<i64>> =
+            children.iter().map(|child| child.episode_number).collect();
+        assert_eq!(
+            episodes,
+            vec![Some(1), Some(2), Some(3)],
+            "duplicate track tags must not duplicate episode numbers"
+        );
+        assert!(
+            children.iter().all(|child| child.season_number == Some(1)),
+            "season_number stays the disc tag (default 1)"
+        );
+        let child_paths: Vec<String> = children.iter().map(|child| child.path.clone()).collect();
+        assert_eq!(
+            child_paths,
+            vec![
+                canonical_string(&book_dir.join("a.m4b")),
+                canonical_string(&book_dir.join("b.m4b")),
+                canonical_string(&book_dir.join("c.m4b")),
+            ],
+            "episode numbers follow the final (disc, track, path) sort order"
+        );
     }
 }

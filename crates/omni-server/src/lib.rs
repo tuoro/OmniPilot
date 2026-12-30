@@ -7,7 +7,6 @@
 mod api;
 mod auth;
 mod error;
-mod etag;
 mod scraper_config;
 mod state;
 mod web_ui;
@@ -226,6 +225,13 @@ pub fn build_app(state: AppState) -> Router {
             &path("/library/items/{id}/markers"),
             patch(api::library::patch_markers),
         )
+        // Subsonic 隔离凭据（每用户仅管理自己的凭据）
+        .route(
+            &path("/subsonic/credentials"),
+            get(api::subsonic::get_credentials)
+                .post(api::subsonic::create_credentials)
+                .delete(api::subsonic::delete_credentials),
+        )
         // 监控目录（超管）
         .route(
             &path("/watchers"),
@@ -349,9 +355,7 @@ impl omni_emby::EmbyAuth for ServerEmbyAuth {
         Box::pin(async move {
             crate::state::verify_password_bounded(&self.state, password, encoded_hash)
                 .await
-                .map_err(|_| {
-                    omni_emby::EmbyError::Internal("password verification failed".to_owned())
-                })
+                .map_err(map_auth_backend_error)
         })
     }
 
@@ -367,8 +371,18 @@ impl omni_emby::EmbyAuth for ServerEmbyAuth {
             )
             .await
             .map(|_| ())
-            .map_err(|_| omni_emby::EmbyError::Internal("password verification failed".to_owned()))
+            .map_err(map_auth_backend_error)
         })
+    }
+}
+
+/// 把宿主 Argon2 有界校验的失败映射为协议层错误：并发饱和/排队超时的 429 必须
+/// 原样保留为 `RateLimited`，不得被压平成 500 内部错误。
+fn map_auth_backend_error(error: ApiError) -> omni_emby::EmbyError {
+    if error.status() == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        omni_emby::EmbyError::RateLimited(error.retry_after().unwrap_or(1))
+    } else {
+        omni_emby::EmbyError::Internal("password verification failed".to_owned())
     }
 }
 
@@ -385,6 +399,54 @@ pub fn build_emby_state(state: &AppState) -> omni_emby::EmbyState {
     )
     .with_trusted_proxies(state.security.trusted_proxies.clone())
     .with_login_throttle(state.login_throttle.clone())
+}
+
+/// 构造共享的 Argon2 密码校验适配器（Emby / Subsonic / Audiobookshelf 复用）。
+fn shared_emby_auth(state: &AppState) -> Arc<dyn omni_emby::EmbyAuth> {
+    Arc::new(ServerEmbyAuth {
+        state: state.clone(),
+    })
+}
+
+/// 使用已初始化的应用状态构造内置 OpenSubsonic 共享状态。
+pub fn build_subsonic_state(state: &AppState) -> omni_subsonic::SubsonicState {
+    omni_subsonic::SubsonicState::new(
+        state.users.clone(),
+        state.library.clone(),
+        state.play_states.clone(),
+        state.subsonic_stars.clone(),
+        state.subsonic_credentials.clone(),
+        shared_emby_auth(state),
+    )
+    .with_trusted_proxies(state.security.trusted_proxies.clone())
+    .with_login_throttle(state.login_throttle.clone())
+}
+
+/// 使用已初始化的应用状态构造内置 OpenSubsonic 协议路由。
+///
+/// 仅在显式启用独立 Subsonic 监听端口时由 [`serve`] 挂载；不启动任何后台任务。
+pub fn build_subsonic_app(state: &AppState) -> Router {
+    omni_subsonic::build_subsonic_router(build_subsonic_state(state))
+}
+
+/// 使用已初始化的应用状态构造内置 Audiobookshelf 共享状态。
+pub fn build_abs_state(state: &AppState) -> omni_audiobookshelf::AbsState {
+    omni_audiobookshelf::AbsState::new(
+        state.users.clone(),
+        state.library.clone(),
+        state.abs_sessions.clone(),
+        state.audiobook_progress.clone(),
+        shared_emby_auth(state),
+    )
+    .with_trusted_proxies(state.security.trusted_proxies.clone())
+    .with_login_throttle(state.login_throttle.clone())
+}
+
+/// 使用已初始化的应用状态构造内置 Audiobookshelf 协议路由。
+///
+/// 仅在显式启用独立 Audiobookshelf 监听端口时由 [`serve`] 挂载；不启动任何后台任务。
+pub fn build_abs_app(state: &AppState) -> Router {
+    omni_audiobookshelf::build_abs_router(build_abs_state(state))
 }
 
 /// 使用已初始化的应用状态构造内置 Emby 协议路由。
@@ -411,8 +473,8 @@ async fn wait_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
 
 /// 启动共享停机信号任务：收到 `SIGINT`/`SIGTERM` 后通知所有服务优雅停机。
 ///
-/// 返回的 `JoinHandle` 必须由调用方在 `serve` 返回前 `abort()`，避免嵌入场景下
-/// 留下孤儿信号任务。
+/// 返回的 `JoinHandle` 必须由调用方包装进 [`AbortOnDrop`]（或在返回前 `abort()`），
+/// 避免嵌入场景下留下孤儿信号任务。
 fn spawn_shutdown_signal_task(
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -422,19 +484,46 @@ fn spawn_shutdown_signal_task(
     })
 }
 
+/// 信号任务 `JoinHandle` 的 RAII 守卫：被丢弃时自动 `abort()` 后台任务。
+///
+/// 即使 `serve`/`run_servers` future 在启动或运行途中被取消（调用方 drop、启动失败），
+/// 守卫的 `Drop` 也会中止信号任务，不会留下等待 `SIGINT`/`SIGTERM` 的孤儿任务。
+/// 正常返回路径调用 [`AbortOnDrop::abort_and_wait`] 中止并等待任务结束。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    /// 中止被守卫的任务并等待其结束（正常返回路径使用）。
+    async fn abort_and_wait(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// 双服务同时运行时，一方退出后等待兄弟服务优雅收尾的最长宽限期。
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 初始化数据库并启动 HTTP 服务，支持 `SIGINT`/`SIGTERM` 优雅停机。
 ///
-/// 仅当 `config.emby_enabled` 为真时额外绑定 `config.emby_bind` 并挂载 Emby 路由；
-/// 禁用时不绑定端口也不启动任何 Emby 任务（不额外 spawn 共享停机信号任务）。
-/// 两个监听端口都在 `init_state` 之前绑定：任一绑定失败立即返回，不遗留任何后台服务。
+/// 仅当对应的 `*_enabled` 为真时额外绑定 Emby / Subsonic / Audiobookshelf 监听端口
+/// 并挂载各自路由；禁用时不绑定端口、不构造路由、不启动任何额外任务。所有监听端口
+/// 都在 `init_state` 之前绑定：任一绑定失败立即返回，不遗留任何后台服务。所有已启用
+/// 监听共享同一个优雅停机协调器；任一服务异常退出时立即通知兄弟服务并在有界宽限期
+/// 内等待收尾，超时后中止。
 pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
     let host = config.host.clone();
     let port = config.port;
     let emby_enabled = config.emby_enabled;
     let emby_bind = config.emby_bind.clone();
+    let subsonic_enabled = config.subsonic_enabled;
+    let subsonic_bind = config.subsonic_bind.clone();
+    let abs_enabled = config.abs_enabled;
+    let abs_bind = config.abs_bind.clone();
     // 先绑定全部监听端口（失败即返回，尚未初始化数据库/后台任务）。
     let listener = TcpListener::bind((host.as_str(), port)).await?;
     let local_addr = listener.local_addr()?;
@@ -443,79 +532,150 @@ pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
     } else {
         None
     };
+    let subsonic_listener = if subsonic_enabled {
+        Some(TcpListener::bind(&subsonic_bind).await?)
+    } else {
+        None
+    };
+    let abs_listener = if abs_enabled {
+        Some(TcpListener::bind(&abs_bind).await?)
+    } else {
+        None
+    };
     let state = init_state(config).await?;
     println!("omnipilot listening on http://{local_addr}");
     let _ = std::io::stdout().flush();
-    if let Some(listener) = &emby_listener {
-        let addr = listener.local_addr()?;
-        println!("omnipilot emby listening on http://{addr}");
-        let _ = std::io::stdout().flush();
+    for (label, listener) in [
+        ("emby", emby_listener.as_ref()),
+        ("subsonic", subsonic_listener.as_ref()),
+        ("audiobookshelf", abs_listener.as_ref()),
+    ] {
+        if let Some(listener) = listener {
+            let addr = listener.local_addr()?;
+            println!("omnipilot {label} listening on http://{addr}");
+            let _ = std::io::stdout().flush();
+        }
     }
 
-    let app = build_app(state.clone());
-    let main_service = app.into_make_service_with_connect_info::<SocketAddr>();
-    let (main_result, emby_result) = match emby_listener {
-        Some(emby_listener) => {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            let signal_tx = shutdown_tx.clone();
-            let signal_task = spawn_shutdown_signal_task(signal_tx);
-            let main_server = std::future::IntoFuture::into_future(
-                axum::serve(listener, main_service)
-                    .with_graceful_shutdown(wait_shutdown(shutdown_rx.clone())),
-            );
-            let emby_server = std::future::IntoFuture::into_future(
-                axum::serve(
-                    emby_listener,
-                    build_emby_app(&state).into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(wait_shutdown(shutdown_rx)),
-            );
-            tokio::pin!(main_server, emby_server);
-            // 任一服务先退出（含绑定后运行期错误）立即通知兄弟服务优雅停机，
-            // 并在有界宽限期内等待其收尾，绝不在 `tokio::join!` 中无限挂起。
-            let outcome = tokio::select! {
-                result = &mut main_server => {
-                    let _ = shutdown_tx.send(true);
-                    let emby_result = tokio::time::timeout(SHUTDOWN_GRACE, emby_server)
-                        .await
-                        .unwrap_or_else(|_| {
-                            tracing::warn!("emby server did not shut down within grace period");
-                            Ok(())
-                        });
-                    (result, emby_result)
-                }
-                result = &mut emby_server => {
-                    let _ = shutdown_tx.send(true);
-                    let main_result = tokio::time::timeout(SHUTDOWN_GRACE, main_server)
-                        .await
-                        .unwrap_or_else(|_| {
-                            tracing::warn!("main server did not shut down within grace period");
-                            Ok(())
-                        });
-                    (main_result, result)
-                }
-            };
-            // 服务结束（正常停机或嵌入方 drop）后中止共享信号任务，避免孤儿任务泄漏。
-            signal_task.abort();
-            let _ = signal_task.await;
-            outcome
-        }
-        None => {
-            // 未启用 Emby：不 spawn 共享停机任务，直接以信号 future 驱动优雅停机。
-            let main_result = axum::serve(listener, main_service)
-                .with_graceful_shutdown(shutdown_signal())
-                .await;
-            (main_result, Ok(()))
-        }
-    };
+    let mut servers: Vec<(&'static str, TcpListener, Router)> =
+        vec![("main", listener, build_app(state.clone()))];
+    if let Some(listener) = emby_listener {
+        servers.push(("emby", listener, build_emby_app(&state)));
+    }
+    if let Some(listener) = subsonic_listener {
+        servers.push(("subsonic", listener, build_subsonic_app(&state)));
+    }
+    if let Some(listener) = abs_listener {
+        servers.push(("audiobookshelf", listener, build_abs_app(&state)));
+    }
+    let outcome = run_servers(servers).await;
     state.subscription_scheduler.shutdown().await;
     state.module_runtime.shutdown().await;
     state.watcher.shutdown().await;
     state.db.close().await;
-    if let Err(error) = main_result {
-        return Err(ServerError::from(error));
+    outcome
+}
+
+/// 运行主服务与可选协议服务，共享单一优雅停机协调器。
+///
+/// 仅主服务时直接以信号 future 驱动（零额外任务）；多服务时共享 watch 停机信号，
+/// 任一服务先退出（正常或错误）或外部停机信号到达，都会立即通知全部兄弟服务并在
+/// [`SHUTDOWN_GRACE`] 内等待收尾，超时后 `abort_all` 并等待任务结束；共享信号任务
+/// 由 [`AbortOnDrop`] 守卫，正常返回前中止并等待，future 被取消时随 drop 自动中止。
+type ProtocolServiceFuture = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
+
+async fn run_servers(servers: Vec<(&'static str, TcpListener, Router)>) -> Result<(), ServerError> {
+    if servers.len() <= 1 {
+        let Some((_, listener, router)) = servers.into_iter().next() else {
+            return Ok(());
+        };
+        return axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(ServerError::from);
     }
-    emby_result.map_err(ServerError::from)
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_task = AbortOnDrop(spawn_shutdown_signal_task(shutdown_tx.clone()));
+    let mut services: Vec<(&'static str, ProtocolServiceFuture)> =
+        Vec::with_capacity(servers.len());
+    for (name, listener, router) in servers {
+        let receiver = shutdown_rx.clone();
+        services.push((
+            name,
+            Box::pin(async move {
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(wait_shutdown(receiver))
+                .await
+            }),
+        ));
+    }
+    drop(shutdown_rx);
+    let outcome = drive_services(services, &shutdown_tx, SHUTDOWN_GRACE).await;
+    signal_task.abort_and_wait().await;
+    outcome
+}
+
+/// 驱动多个已启动的服务 future，共享同一个 watch 停机信号。
+///
+/// 任一服务先退出（正常或错误）或外部停机信号（`SIGINT`/`SIGTERM`）到达，都会立即
+/// 向全部兄弟发送停机通知，并在 `grace` 内等待收尾；超时后 `abort_all` 并等待所有
+/// 任务结束，确保不泄漏后台任务。只有首个退出的服务错误会向上传播；停机信号先到
+/// 达时宽限期内的服务结果不再影响返回值。
+pub async fn drive_services<F>(
+    services: Vec<(&'static str, F)>,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    grace: std::time::Duration,
+) -> Result<(), ServerError>
+where
+    F: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    for (name, future) in services {
+        set.spawn(async move { (name, future.await) });
+    }
+    let shutdown_rx = shutdown_tx.subscribe();
+    let mut first_error: Option<ServerError> = None;
+
+    // 等待首个触发事件：任一服务退出，或外部停机信号到达。不能无条件阻塞在
+    // `join_next()` 上：信号到达后若兄弟监听被慢速流式客户端卡在优雅停机里，
+    // 永远不会启动宽限期计时器，进程将无限挂住。
+    let first_exit = tokio::select! {
+        joined = set.join_next() => joined,
+        () = wait_shutdown(shutdown_rx) => None,
+    };
+    if let Some(joined) = first_exit {
+        match joined {
+            Ok((name, result)) => {
+                if let Err(error) = result {
+                    tracing::warn!(server = name, "protocol server exited with error");
+                    first_error = Some(ServerError::from(error));
+                }
+            }
+            Err(join_error) => {
+                tracing::warn!("protocol server task failed");
+                first_error = Some(ServerError::Task(join_error));
+            }
+        }
+    }
+    // 通知兄弟服务优雅停机，并在有界宽限期内等待收尾。
+    let _ = shutdown_tx.send(true);
+    let drained =
+        tokio::time::timeout(grace, async { while set.join_next().await.is_some() {} }).await;
+    if drained.is_err() {
+        tracing::warn!("sibling servers did not shut down within grace period; aborting");
+        set.abort_all();
+        while set.join_next().await.is_some() {}
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 async fn shutdown_signal() {
@@ -543,7 +703,34 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::spawn_shutdown_signal_task;
+    use std::time::Duration;
+
+    use super::{AbortOnDrop, drive_services, spawn_shutdown_signal_task};
+
+    type ServiceFuture = super::ProtocolServiceFuture;
+
+    #[tokio::test]
+    async fn abort_on_drop_guard_aborts_signal_task_on_drop() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let guard = AbortOnDrop(spawn_shutdown_signal_task(shutdown_tx));
+        let abort_handle = guard.0.abort_handle();
+        assert!(!abort_handle.is_finished());
+        drop(guard);
+        let finished = tokio::time::timeout(Duration::from_secs(1), async {
+            while !abort_handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            finished.is_ok(),
+            "dropping the guard must abort the spawned signal task"
+        );
+        assert!(
+            !*shutdown_rx.borrow(),
+            "aborted signal task must not send a shutdown notification"
+        );
+    }
 
     #[tokio::test]
     async fn shutdown_signal_task_can_be_aborted_and_does_not_leak() {
@@ -556,6 +743,82 @@ mod tests {
         assert!(
             !*shutdown_rx.borrow(),
             "aborted signal task must not send a shutdown notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_coordinator_notifies_and_joins_siblings_on_normal_exit() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let services: Vec<(&'static str, ServiceFuture)> = vec![
+            ("exits", Box::pin(async { Ok(()) })),
+            (
+                "observes",
+                Box::pin(async move {
+                    let mut receiver = shutdown_rx;
+                    let _ = receiver.changed().await;
+                    Ok(())
+                }),
+            ),
+        ];
+        let outcome = drive_services(services, &shutdown_tx, Duration::from_millis(500)).await;
+        assert!(outcome.is_ok(), "normal exit must not be reported as error");
+        assert!(
+            *shutdown_tx.borrow(),
+            "sibling shutdown notification must be sent when one server exits"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_coordinator_propagates_error_and_aborts_stuck_siblings() {
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let services: Vec<(&'static str, ServiceFuture)> = vec![
+            (
+                "failing",
+                Box::pin(async { Err(std::io::Error::other("listener failed")) }),
+            ),
+            (
+                "stuck",
+                Box::pin(std::future::pending::<std::io::Result<()>>()),
+            ),
+        ];
+        let started = std::time::Instant::now();
+        let outcome = drive_services(services, &shutdown_tx, Duration::from_millis(50)).await;
+        assert!(
+            outcome.is_err(),
+            "listener error must be propagated to the caller"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stuck sibling must be aborted after the bounded grace period"
+        );
+        assert!(
+            *shutdown_tx.borrow(),
+            "siblings must receive the shutdown notification before abort"
+        );
+    }
+
+    #[test]
+    fn auth_backend_429_is_preserved_as_emby_rate_limited() {
+        let mapped = super::map_auth_backend_error(crate::error::ApiError::rate_limited(
+            "argon2 saturated",
+            Some(7),
+        ));
+        assert!(
+            matches!(mapped, omni_emby::EmbyError::RateLimited(7)),
+            "Argon2 saturation must surface as RateLimited with Retry-After, not 500: {mapped:?}"
+        );
+        let without_header = super::map_auth_backend_error(crate::error::ApiError::rate_limited(
+            "argon2 saturated",
+            None,
+        ));
+        assert!(
+            matches!(without_header, omni_emby::EmbyError::RateLimited(1)),
+            "429 without Retry-After must still map to RateLimited"
+        );
+        let internal = super::map_auth_backend_error(crate::error::ApiError::internal("boom"));
+        assert!(
+            matches!(internal, omni_emby::EmbyError::Internal(_)),
+            "non-429 backend errors remain internal errors"
         );
     }
 }

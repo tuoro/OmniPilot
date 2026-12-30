@@ -15,13 +15,14 @@ use sqlx::sqlite::{SqlitePool, SqliteRow};
 
 use crate::clock::unix_now;
 use crate::error::StorageError;
+use crate::vault::CredentialVault;
 
 /// Emby 会话默认有效期（30 天）。
 pub const DEFAULT_EMBY_SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
 const ROOT_COLUMNS: &str =
     "id, name, kind, path, strm_enabled, strm_allowed_hosts_json, enabled, created_at, updated_at";
-const ITEM_COLUMNS: &str = "id, root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, markers_locked, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at";
+const ITEM_COLUMNS: &str = "id, root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, markers_locked, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps";
 const SESSION_COLUMNS: &str = "id, user_id, token_hash, token_version, client_name, device_id, device_name, created_at, last_active_at, expires_at";
 
 /// 媒体库根目录类型。
@@ -34,6 +35,8 @@ pub enum LibraryRootKind {
     TvShows,
     /// 音乐库。
     Music,
+    /// 有声书库。
+    Audiobooks,
 }
 
 impl LibraryRootKind {
@@ -44,6 +47,7 @@ impl LibraryRootKind {
             Self::Movies => "movies",
             Self::TvShows => "tvshows",
             Self::Music => "music",
+            Self::Audiobooks => "audiobooks",
         }
     }
 
@@ -54,6 +58,7 @@ impl LibraryRootKind {
             "movies" => Some(Self::Movies),
             "tvshows" => Some(Self::TvShows),
             "music" => Some(Self::Music),
+            "audiobooks" => Some(Self::Audiobooks),
             _ => None,
         }
     }
@@ -132,6 +137,8 @@ pub enum LibraryItemType {
     MusicAlbum,
     /// 音频曲目。
     Audio,
+    /// 有声书（单文件或包含多个音频曲目的目录容器）。
+    Audiobook,
 }
 
 impl LibraryItemType {
@@ -145,6 +152,7 @@ impl LibraryItemType {
             Self::Episode => "Episode",
             Self::MusicAlbum => "MusicAlbum",
             Self::Audio => "Audio",
+            Self::Audiobook => "Audiobook",
         }
     }
 
@@ -158,6 +166,7 @@ impl LibraryItemType {
             "Episode" => Some(Self::Episode),
             "MusicAlbum" => Some(Self::MusicAlbum),
             "Audio" => Some(Self::Audio),
+            "Audiobook" => Some(Self::Audiobook),
             _ => None,
         }
     }
@@ -365,6 +374,16 @@ pub struct LibraryItem {
     pub created_at: i64,
     /// 更新时间（Unix 秒）；更新时保证单调递增以支持增量同步。
     pub updated_at: i64,
+    /// 艺术家（音乐曲目/有声书作者）。
+    pub artist: Option<String>,
+    /// 专辑艺术家（有声书作者优先取此字段）。
+    pub album_artist: Option<String>,
+    /// 有声书朗读者。
+    pub narrator: Option<String>,
+    /// 流派。
+    pub genre: Option<String>,
+    /// 音频码率（kbps）。
+    pub bitrate_kbps: Option<i64>,
 }
 
 /// 新增或覆盖媒体条目的输入（按 `root_id + path` 唯一）。
@@ -426,6 +445,16 @@ pub struct NewLibraryItem {
     pub backdrop_url: Option<String>,
     /// ETag。
     pub etag: Option<String>,
+    /// 艺术家。
+    pub artist: Option<String>,
+    /// 专辑艺术家。
+    pub album_artist: Option<String>,
+    /// 有声书朗读者。
+    pub narrator: Option<String>,
+    /// 流派。
+    pub genre: Option<String>,
+    /// 音频码率（kbps）。
+    pub bitrate_kbps: Option<i64>,
 }
 
 impl NewLibraryItem {
@@ -468,6 +497,11 @@ impl NewLibraryItem {
             poster_url: None,
             backdrop_url: None,
             etag: None,
+            artist: None,
+            album_artist: None,
+            narrator: None,
+            genre: None,
+            bitrate_kbps: None,
         }
     }
 
@@ -505,6 +539,11 @@ impl NewLibraryItem {
             etag: self.etag.clone(),
             created_at,
             updated_at,
+            artist: self.artist.clone(),
+            album_artist: self.album_artist.clone(),
+            narrator: self.narrator.clone(),
+            genre: self.genre.clone(),
+            bitrate_kbps: self.bitrate_kbps,
         }
     }
 }
@@ -540,7 +579,8 @@ pub struct LibraryItemFilter {
     pub top_level_only: bool,
     /// 限定条目类型；空表示全部。
     pub item_types: Vec<LibraryItemType>,
-    /// 标题搜索关键字。
+    /// 标题/元数据搜索关键字：匹配 `title`、`original_title`、`sort_title`、
+    /// `artist`、`album_artist` 与 `narrator`（`LIKE`，`%`/`_` 已转义）。
     pub search: Option<String>,
     /// 仅返回 `updated_at >= min_updated_at` 的条目。
     pub min_updated_at: Option<i64>,
@@ -569,6 +609,8 @@ pub struct LibraryCounts {
     pub music_albums: u64,
     /// 音频数量。
     pub audio: u64,
+    /// 有声书数量。
+    pub audiobooks: u64,
     /// 全部条目数量。
     pub total: u64,
 }
@@ -655,6 +697,13 @@ impl LibraryRepo {
             .clone()
             .unwrap_or(existing.strm_allowed_hosts);
         let enabled = patch.enabled.unwrap_or(existing.enabled);
+        // 与 SQL `CHECK (kind != 'audiobooks' OR strm_enabled = 0)` 保持同一不变量：
+        // 有声书根目录永远不允许开启 `.strm`（.strm 仅属于 Emby 影视/音乐面）。
+        if kind == LibraryRootKind::Audiobooks && strm_enabled {
+            return Err(StorageError::InvalidData(
+                "audiobooks roots cannot enable .strm".to_owned(),
+            ));
+        }
         if kind != existing.kind || path != existing.path {
             let item_count: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM library_items WHERE root_id = ?")
@@ -754,6 +803,41 @@ impl LibraryRepo {
         Ok(items)
     }
 
+    /// 批量加载一组父条目的直接子条目，按 `parent_id` 分组返回（避免逐条 `parent_id = ?`
+    /// 的 N+1 查询）。
+    ///
+    /// 每批最多绑定 500 个父 ID（`WHERE parent_id IN (...)`），任意长度的输入都不会触发
+    /// SQLite 变量上限。每组子条目按 `(season_number, episode_number, id)` 升序排列，
+    /// 与 Audiobookshelf 子条目顺序一致。
+    pub async fn list_children_by_parent_ids(
+        &self,
+        parent_ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<LibraryItem>>, StorageError> {
+        let mut grouped: HashMap<i64, Vec<LibraryItem>> = HashMap::new();
+        for chunk in parent_ids.chunks(500) {
+            let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+                "SELECT {ITEM_COLUMNS} FROM library_items WHERE parent_id IN ("
+            ));
+            for (index, parent_id) in chunk.iter().enumerate() {
+                if index > 0 {
+                    builder.push(", ");
+                }
+                builder.push_bind(*parent_id);
+            }
+            builder.push(
+                ") ORDER BY parent_id ASC, COALESCE(season_number, 0) ASC, COALESCE(episode_number, 0) ASC, id ASC",
+            );
+            let rows = builder.build().fetch_all(&self.pool).await?;
+            for row in &rows {
+                let item = item_from_row(row)?;
+                if let Some(parent_id) = item.parent_id {
+                    grouped.entry(parent_id).or_default().push(item);
+                }
+            }
+        }
+        Ok(grouped)
+    }
+
     /// 按 `root_id + path` 原子新增或更新条目；内容未变化时不推进 `updated_at`。
     ///
     /// 使用单条 `INSERT ... ON CONFLICT(root_id, path) DO UPDATE`，并发扫描/写入不会
@@ -769,8 +853,8 @@ impl LibraryRepo {
         let markers_json = serde_json::to_string(&item.markers)
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
         sqlx::query(
-            "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(root_id, path) DO UPDATE SET \
              parent_id = excluded.parent_id, \
              item_type = excluded.item_type, \
@@ -798,6 +882,11 @@ impl LibraryRepo {
              poster_url = excluded.poster_url, \
              backdrop_url = excluded.backdrop_url, \
              etag = excluded.etag, \
+             artist = excluded.artist, \
+             album_artist = excluded.album_artist, \
+             narrator = excluded.narrator, \
+             genre = excluded.genre, \
+             bitrate_kbps = excluded.bitrate_kbps, \
              updated_at = CASE WHEN \
                  library_items.parent_id IS excluded.parent_id \
                  AND library_items.item_type = excluded.item_type \
@@ -825,6 +914,11 @@ impl LibraryRepo {
                  AND library_items.poster_url IS excluded.poster_url \
                  AND library_items.backdrop_url IS excluded.backdrop_url \
                  AND library_items.etag IS excluded.etag \
+                 AND library_items.artist IS excluded.artist \
+                 AND library_items.album_artist IS excluded.album_artist \
+                 AND library_items.narrator IS excluded.narrator \
+                 AND library_items.genre IS excluded.genre \
+                 AND library_items.bitrate_kbps IS excluded.bitrate_kbps \
              THEN library_items.updated_at \
              ELSE MAX(excluded.updated_at, library_items.updated_at + 1) END",
         )
@@ -858,6 +952,11 @@ impl LibraryRepo {
         .bind(&item.etag)
         .bind(now)
         .bind(now)
+        .bind(&item.artist)
+        .bind(&item.album_artist)
+        .bind(&item.narrator)
+        .bind(&item.genre)
+        .bind(item.bitrate_kbps)
         .execute(&self.pool)
         .await?;
         self.find_item_by_path(draft.root_id, &draft.path)
@@ -1010,6 +1109,7 @@ impl LibraryRepo {
                 "Episode" => counts.episodes = count,
                 "MusicAlbum" => counts.music_albums = count,
                 "Audio" => counts.audio = count,
+                "Audiobook" => counts.audiobooks = count,
                 _ => {}
             }
         }
@@ -1064,6 +1164,12 @@ fn push_conditions(
                 .push(" ESCAPE '\\' OR COALESCE(original_title, '') LIKE ")
                 .push_bind(pattern.clone())
                 .push(" ESCAPE '\\' OR sort_title LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR COALESCE(artist, '') LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR COALESCE(album_artist, '') LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR COALESCE(narrator, '') LIKE ")
                 .push_bind(pattern)
                 .push(" ESCAPE '\\')");
         }
@@ -1179,6 +1285,11 @@ fn item_from_row(row: &SqliteRow) -> Result<LibraryItem, StorageError> {
         etag: row.try_get("etag")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+        artist: row.try_get("artist")?,
+        album_artist: row.try_get("album_artist")?,
+        narrator: row.try_get("narrator")?,
+        genre: row.try_get("genre")?,
+        bitrate_kbps: row.try_get("bitrate_kbps")?,
     })
 }
 
@@ -1327,7 +1438,28 @@ impl PlayStateRepo {
             .ok_or_else(|| StorageError::NotFound("play state".to_owned()))
     }
 
+    /// 列出指定用户最近播放过的条目（按最近播放时间倒序，含已播放完成项）。
+    pub async fn list_recent(
+        &self,
+        user_id: i64,
+        limit: u64,
+    ) -> Result<Vec<UserPlayState>, StorageError> {
+        let limit = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
+        let rows = sqlx::query(
+            "SELECT user_id, item_id, position_ticks, played, play_count, last_played_at, updated_at FROM user_play_states WHERE user_id = ? AND last_played_at IS NOT NULL ORDER BY last_played_at DESC, item_id ASC LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(play_state_from_row).collect()
+    }
+
     /// 返回续播列表（未完成且位置大于 0，按最近播放时间倒序）。
+    ///
+    /// 仅返回位于非 `audiobooks` 根目录中的 Movie/Episode/Audio 条目：有声书根目录下的
+    /// `Audio` 子条目属于 Audiobookshelf 协议面，绝不能混入 Emby 续播列表，也不能占用
+    /// Emby 的 `limit` 名额。
     pub async fn list_resume(
         &self,
         user_id: i64,
@@ -1340,7 +1472,7 @@ impl PlayStateRepo {
             sql.push_str(column);
             sql.push_str(", ");
         }
-        sql.push_str("p.user_id AS ps_user_id, p.position_ticks AS ps_position_ticks, p.played AS ps_played, p.play_count AS ps_play_count, p.last_played_at AS ps_last_played_at, p.updated_at AS ps_updated_at FROM user_play_states p JOIN library_items i ON i.id = p.item_id WHERE p.user_id = ? AND p.played = 0 AND p.position_ticks > 0 AND i.item_type IN ('Movie', 'Episode', 'Audio') ORDER BY COALESCE(p.last_played_at, 0) DESC, i.id ASC LIMIT ?");
+        sql.push_str("p.user_id AS ps_user_id, p.position_ticks AS ps_position_ticks, p.played AS ps_played, p.play_count AS ps_play_count, p.last_played_at AS ps_last_played_at, p.updated_at AS ps_updated_at FROM user_play_states p JOIN library_items i ON i.id = p.item_id JOIN library_roots r ON r.id = i.root_id WHERE p.user_id = ? AND p.played = 0 AND p.position_ticks > 0 AND i.item_type IN ('Movie', 'Episode', 'Audio') AND r.kind != 'audiobooks' ORDER BY COALESCE(p.last_played_at, 0) DESC, i.id ASC LIMIT ?");
         let rows = sqlx::query(&sql)
             .bind(user_id)
             .bind(limit)
@@ -1436,12 +1568,22 @@ pub struct NewEmbySession {
 }
 
 /// 一次性返回的已签发会话（`token` 为明文，仅此一次可见）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IssuedEmbySession {
     /// 明文访问令牌。
     pub token: String,
     /// 持久化的会话记录（仅含摘要）。
     pub session: EmbySession,
+}
+
+impl std::fmt::Debug for IssuedEmbySession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IssuedEmbySession")
+            .field("token", &omni_core::REDACTED)
+            .field("session", &self.session)
+            .finish()
+    }
 }
 
 /// 校验通过后的会话与用户快照。
@@ -1519,7 +1661,7 @@ impl EmbySessionRepo {
         }
         let token_hash = sha256_hex(token.as_bytes());
         let row = sqlx::query(
-            "SELECT s.id, s.user_id, s.token_hash, s.token_version, s.client_name, s.device_id, s.device_name, s.created_at, s.last_active_at, s.expires_at, u.name AS user_name, u.is_active AS user_is_active, u.is_superuser AS user_is_superuser, u.token_version AS user_token_version, u.avatar AS user_avatar FROM emby_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+            "SELECT s.id, s.user_id, s.token_hash, s.token_version, s.client_name, s.device_id, s.device_name, s.created_at, s.last_active_at, s.expires_at, u.name AS user_name, u.is_active AS user_is_active, u.is_superuser AS user_is_superuser, u.token_version AS user_token_version, u.avatar AS user_avatar, u.is_otp AS user_is_otp FROM emby_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
         )
         .bind(&token_hash)
         .fetch_optional(&self.pool)
@@ -1547,9 +1689,11 @@ impl EmbySessionRepo {
             token_version: row.try_get("user_token_version")?,
             avatar: row.try_get("user_avatar")?,
         };
+        let is_otp: bool = row.try_get("user_is_otp")?;
         let now = unix_now();
         if session.expires_at <= now
             || !user.is_active
+            || is_otp
             || session.token_version != user.token_version
         {
             return Ok(None);
@@ -1638,6 +1782,641 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(output, "{byte:02x}");
     }
     output
+}
+
+/// Subsonic 隔离凭据的公开元数据（不含 API Key 明文、password 密文或明文）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct SubsonicCredential {
+    /// 用户 ID。
+    pub user_id: i64,
+    /// 一次性展示的 `opsub_...` API Key 的 SHA-256 十六进制摘要。
+    pub api_key_hash: String,
+    /// 创建时间（Unix 秒）。
+    pub created_at: i64,
+    /// 最近轮换时间（Unix 秒）。
+    pub updated_at: i64,
+}
+
+impl std::fmt::Debug for SubsonicCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SubsonicCredential")
+            .field("user_id", &self.user_id)
+            .field("api_key_hash", &omni_core::REDACTED)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// 每用户隔离的 Subsonic 凭据仓储。
+///
+/// `app_password` 仅用于传统 Subsonic MD5+salt 认证，使用
+/// [`CredentialVault`] 以 AAD `subsonic_credentials:app_password_enc:{user_id}`
+/// 加密存储；用户主登录 password 永不进入本表。
+#[derive(Clone)]
+pub struct SubsonicCredentialRepo {
+    pool: SqlitePool,
+    vault: CredentialVault,
+}
+
+impl std::fmt::Debug for SubsonicCredentialRepo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SubsonicCredentialRepo")
+            .field("vault", &self.vault)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SubsonicCredentialRepo {
+    /// 使用现有连接池与凭据加密器构造仓储。
+    #[must_use]
+    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
+        Self { pool, vault }
+    }
+
+    /// 查询用户是否已配置 Subsonic 凭据（只返回公开元数据）。
+    pub async fn get(&self, user_id: i64) -> Result<Option<SubsonicCredential>, StorageError> {
+        let row = sqlx::query(
+            "SELECT user_id, api_key_hash, created_at, updated_at FROM subsonic_credentials WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(subsonic_credential_from_row).transpose()
+    }
+
+    /// 生成或轮换隔离凭据：API Key 仅存 SHA-256 摘要，`app_password` 以 AAD 绑定
+    /// `user_id` 的 AEAD 密文存储；保留原 `created_at`。
+    pub async fn upsert(
+        &self,
+        user_id: i64,
+        api_key_hash: &str,
+        app_password: &str,
+    ) -> Result<SubsonicCredential, StorageError> {
+        let encrypted = self.vault.encrypt_field(
+            "subsonic_credentials",
+            "app_password_enc",
+            user_id,
+            app_password,
+        )?;
+        let now = unix_now();
+        sqlx::query(
+            "INSERT INTO subsonic_credentials (user_id, api_key_hash, app_password_enc, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET api_key_hash = excluded.api_key_hash, app_password_enc = excluded.app_password_enc, updated_at = MAX(excluded.updated_at, subsonic_credentials.updated_at + 1)",
+        )
+        .bind(user_id)
+        .bind(api_key_hash)
+        .bind(&encrypted)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| map_unique_conflict(error, "subsonic api key already exists"))?;
+        self.get(user_id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound("subsonic credentials".to_owned()))
+    }
+
+    /// 撤销用户全部 Subsonic 凭据（API Key 与隔离 password 立即失效）。
+    pub async fn delete(&self, user_id: i64) -> Result<bool, StorageError> {
+        let result = sqlx::query("DELETE FROM subsonic_credentials WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 按 API Key 的 SHA-256 摘要查找所属用户。
+    pub async fn find_user_id_by_api_key_hash(
+        &self,
+        api_key_hash: &str,
+    ) -> Result<Option<i64>, StorageError> {
+        let user_id: Option<i64> =
+            sqlx::query_scalar("SELECT user_id FROM subsonic_credentials WHERE api_key_hash = ?")
+                .bind(api_key_hash)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(user_id)
+    }
+
+    /// 解密用户的隔离 `app_password`（仅用于传统 Subsonic MD5+salt 认证）。
+    pub async fn get_decrypted_app_password(
+        &self,
+        user_id: i64,
+    ) -> Result<Option<String>, StorageError> {
+        let encrypted: Option<String> = sqlx::query_scalar(
+            "SELECT app_password_enc FROM subsonic_credentials WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(encrypted) = encrypted else {
+            return Ok(None);
+        };
+        let decrypted = self.vault.decrypt_field(
+            "subsonic_credentials",
+            "app_password_enc",
+            user_id,
+            &encrypted,
+        )?;
+        Ok(Some(decrypted))
+    }
+}
+
+fn subsonic_credential_from_row(row: &SqliteRow) -> Result<SubsonicCredential, StorageError> {
+    Ok(SubsonicCredential {
+        user_id: row.try_get("user_id")?,
+        api_key_hash: row.try_get("api_key_hash")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+/// 音乐收藏（Subsonic star）仓储：严格按 `user_id` 隔离。
+#[derive(Debug, Clone)]
+pub struct SubsonicStarRepo {
+    pool: SqlitePool,
+}
+
+impl SubsonicStarRepo {
+    /// 使用现有连接池构造仓储。
+    #[must_use]
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    /// 收藏条目（重复收藏保持首次时间或刷新为当前时间，幂等）。
+    pub async fn star(&self, user_id: i64, item_id: i64) -> Result<(), StorageError> {
+        let now = unix_now();
+        sqlx::query(
+            "INSERT INTO subsonic_stars (user_id, item_id, starred_at) VALUES (?, ?, ?) ON CONFLICT(user_id, item_id) DO UPDATE SET starred_at = excluded.starred_at",
+        )
+        .bind(user_id)
+        .bind(item_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 取消收藏；返回是否确有删除。
+    pub async fn unstar(&self, user_id: i64, item_id: i64) -> Result<bool, StorageError> {
+        let result = sqlx::query("DELETE FROM subsonic_stars WHERE user_id = ? AND item_id = ?")
+            .bind(user_id)
+            .bind(item_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 判断条目是否已被该用户收藏。
+    pub async fn is_starred(&self, user_id: i64, item_id: i64) -> Result<bool, StorageError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM subsonic_stars WHERE user_id = ? AND item_id = ?",
+        )
+        .bind(user_id)
+        .bind(item_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
+    /// 列出该用户收藏的全部条目 ID（最近收藏在前）。
+    pub async fn list_for_user(&self, user_id: i64) -> Result<Vec<i64>, StorageError> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT item_id FROM subsonic_stars WHERE user_id = ? ORDER BY starred_at DESC, item_id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+}
+
+/// Audiobookshelf 会话默认有效期（30 天）。
+pub const DEFAULT_ABS_SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+/// 单用户最多保留的活跃 Audiobookshelf 会话数。
+pub const MAX_ABS_SESSIONS_PER_USER: usize = 32;
+
+/// Audiobookshelf 会话记录（仅含令牌摘要，绝不保存明文令牌）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AbsSession {
+    /// 自增主键。
+    pub id: i64,
+    /// 用户 ID。
+    pub user_id: i64,
+    /// 令牌 SHA-256 十六进制摘要。
+    pub token_hash: String,
+    /// 签发时的用户令牌版本。
+    pub token_version: i64,
+    /// 过期时间（Unix 秒）。
+    pub expires_at: i64,
+    /// 创建时间（Unix 秒）。
+    pub created_at: i64,
+}
+
+/// 签发 Audiobookshelf 会话的输入。
+#[derive(Debug, Clone)]
+pub struct NewAbsSession {
+    /// 用户 ID。
+    pub user_id: i64,
+    /// 用户当前令牌版本。
+    pub token_version: i64,
+    /// 有效期（秒）。
+    pub ttl_secs: i64,
+}
+
+/// 一次性返回的已签发 Audiobookshelf 会话。
+#[derive(Clone)]
+pub struct IssuedAbsSession {
+    /// 明文访问令牌（仅此一次可见）。
+    pub token: String,
+    /// 持久化的会话记录（仅含摘要）。
+    pub session: AbsSession,
+}
+
+impl std::fmt::Debug for IssuedAbsSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IssuedAbsSession")
+            .field("token", &omni_core::REDACTED)
+            .field("session", &self.session)
+            .finish()
+    }
+}
+
+/// 校验通过后的 Audiobookshelf 会话与用户快照。
+#[derive(Debug, Clone)]
+pub struct AuthenticatedAbsSession {
+    /// 会话记录。
+    pub session: AbsSession,
+    /// 用户快照。
+    pub user: EmbyUser,
+}
+
+/// Audiobookshelf Bearer 会话仓储：签发/校验/撤销/清理。
+#[derive(Debug, Clone)]
+pub struct AbsSessionRepo {
+    pool: SqlitePool,
+}
+
+impl AbsSessionRepo {
+    /// 使用现有连接池构造仓储。
+    #[must_use]
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    /// 签发新会话：256-bit CSPRNG 令牌仅返回一次，数据库只保存 SHA-256 摘要。
+    pub async fn issue(&self, new: &NewAbsSession) -> Result<IssuedAbsSession, StorageError> {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|error| {
+            StorageError::InvalidData(format!("token generation failed: {error}"))
+        })?;
+        let token = URL_SAFE_NO_PAD.encode(bytes);
+        let token_hash = sha256_hex(token.as_bytes());
+        let now = unix_now();
+        let expires_at = now.saturating_add(new.ttl_secs.max(1));
+        let result = sqlx::query(
+            "INSERT INTO abs_sessions (user_id, token_hash, token_version, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(new.user_id)
+        .bind(&token_hash)
+        .bind(new.token_version)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        let session = self
+            .get_by_id(result.last_insert_rowid())
+            .await?
+            .ok_or_else(|| StorageError::NotFound("abs session".to_owned()))?;
+        Ok(IssuedAbsSession { token, session })
+    }
+
+    /// 按 ID 查询会话。
+    pub async fn get_by_id(&self, id: i64) -> Result<Option<AbsSession>, StorageError> {
+        let row = sqlx::query(
+            "SELECT id, user_id, token_hash, token_version, expires_at, created_at FROM abs_sessions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(abs_session_from_row).transpose()
+    }
+
+    /// 校验明文令牌：联查 `users.is_active` 与 `users.token_version`，并检查过期时间。
+    ///
+    /// 主登录改密/登出/停用（`token_version` 递增或 `is_active = 0`）后旧会话立即失效。
+    pub async fn authenticate(
+        &self,
+        token: &str,
+    ) -> Result<Option<AuthenticatedAbsSession>, StorageError> {
+        if token.is_empty() || token.len() > 512 {
+            return Ok(None);
+        }
+        let token_hash = sha256_hex(token.as_bytes());
+        let row = sqlx::query(
+            "SELECT s.id, s.user_id, s.token_hash, s.token_version, s.expires_at, s.created_at, u.name AS user_name, u.is_active AS user_is_active, u.is_superuser AS user_is_superuser, u.token_version AS user_token_version, u.avatar AS user_avatar, u.is_otp AS user_is_otp FROM abs_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let session = abs_session_from_row(&row)?;
+        let user = EmbyUser {
+            id: session.user_id,
+            name: row.try_get("user_name")?,
+            is_active: row.try_get("user_is_active")?,
+            is_superuser: row.try_get("user_is_superuser")?,
+            token_version: row.try_get("user_token_version")?,
+            avatar: row.try_get("user_avatar")?,
+        };
+        let is_otp: bool = row.try_get("user_is_otp")?;
+        let now = unix_now();
+        if session.expires_at <= now
+            || !user.is_active
+            || is_otp
+            || session.token_version != user.token_version
+        {
+            return Ok(None);
+        }
+        Ok(Some(AuthenticatedAbsSession { session, user }))
+    }
+
+    /// 撤销单个令牌（登出）。
+    pub async fn revoke(&self, token: &str) -> Result<bool, StorageError> {
+        let token_hash = sha256_hex(token.as_bytes());
+        let result = sqlx::query("DELETE FROM abs_sessions WHERE token_hash = ?")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 撤销某用户的全部会话。
+    pub async fn revoke_user(&self, user_id: i64) -> Result<u64, StorageError> {
+        let result = sqlx::query("DELETE FROM abs_sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 清理所有已过期会话。
+    pub async fn prune_expired(&self) -> Result<u64, StorageError> {
+        let result = sqlx::query("DELETE FROM abs_sessions WHERE expires_at <= ?")
+            .bind(unix_now())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 限制单用户最多保留 `max_sessions` 个活跃会话，超出时删除最旧会话。
+    pub async fn trim_user_sessions(
+        &self,
+        user_id: i64,
+        max_sessions: usize,
+    ) -> Result<u64, StorageError> {
+        let keep = i64::try_from(max_sessions).unwrap_or(i64::MAX);
+        let result = sqlx::query(
+            "DELETE FROM abs_sessions WHERE user_id = ? AND id NOT IN (SELECT id FROM abs_sessions WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?)",
+        )
+        .bind(user_id)
+        .bind(user_id)
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+}
+
+fn abs_session_from_row(row: &SqliteRow) -> Result<AbsSession, StorageError> {
+    Ok(AbsSession {
+        id: row.try_get("id")?,
+        user_id: row.try_get("user_id")?,
+        token_hash: row.try_get("token_hash")?,
+        token_version: row.try_get("token_version")?,
+        expires_at: row.try_get("expires_at")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// 有声书精确秒级续播进度记录。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AudiobookProgress {
+    /// 用户 ID。
+    pub user_id: i64,
+    /// 有声书条目 ID。
+    pub item_id: i64,
+    /// 当前播放位置（秒）。
+    pub current_time_secs: f64,
+    /// 总时长（秒）。
+    pub duration_secs: f64,
+    /// 完成比例（0.0–1.0）。
+    pub progress: f64,
+    /// 是否已完成。
+    pub is_finished: bool,
+    /// 最近更新时间（Unix 毫秒）。
+    pub last_update_ms: i64,
+}
+
+/// 有声书进度仓储（按 `(user_id, item_id)` 隔离）。
+#[derive(Debug, Clone)]
+pub struct AudiobookProgressRepo {
+    pool: SqlitePool,
+}
+
+impl AudiobookProgressRepo {
+    /// 使用现有连接池构造仓储。
+    #[must_use]
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    /// 查询指定用户对指定有声书的进度。
+    pub async fn get(
+        &self,
+        user_id: i64,
+        item_id: i64,
+    ) -> Result<Option<AudiobookProgress>, StorageError> {
+        let row = sqlx::query(
+            "SELECT user_id, item_id, current_time_secs, duration_secs, progress, is_finished, last_update_ms FROM audiobook_progress WHERE user_id = ? AND item_id = ?",
+        )
+        .bind(user_id)
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(audiobook_progress_from_row).transpose()
+    }
+
+    /// 列出用户全部有声书进度（最近更新在前）。
+    pub async fn list_for_user(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<AudiobookProgress>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT user_id, item_id, current_time_secs, duration_secs, progress, is_finished, last_update_ms FROM audiobook_progress WHERE user_id = ? ORDER BY last_update_ms DESC, item_id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(audiobook_progress_from_row).collect()
+    }
+
+    /// 列出用户最近更新的至多 `limit` 条有声书进度（`last_update_ms` 倒序，`item_id` 升序）。
+    ///
+    /// 仅按用户与条数截断，不做可见性过滤；需要「仅启用有声书根目录内条目」的调用方应使用
+    /// [`Self::list_recent_visible_for_user`]。
+    pub async fn list_recent_for_user(
+        &self,
+        user_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AudiobookProgress>, StorageError> {
+        let limit = i64::try_from(limit.clamp(1, 5000)).unwrap_or(500);
+        let rows = sqlx::query(
+            "SELECT user_id, item_id, current_time_secs, duration_secs, progress, is_finished, last_update_ms FROM audiobook_progress WHERE user_id = ? ORDER BY last_update_ms DESC, item_id ASC LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(audiobook_progress_from_row).collect()
+    }
+
+    /// 列出用户最近更新的、位于已启用有声书根目录内 `Audiobook` 条目的至多 `limit` 条进度
+    /// （`last_update_ms` 倒序，`item_id` 升序）。
+    ///
+    /// 用于 `/login`、`/authorize`、`/api/me` 与 `/personalized` 响应内嵌的进度摘要：
+    /// 可见性谓词（条目类型、根目录启用与种类）全部在 `ORDER BY ... LIMIT` 之前下推到 SQL，
+    /// 因此禁用根目录或非有声书条目上的海量新近进度不会挤占限额、截掉更早的可见进度。
+    pub async fn list_recent_visible_for_user(
+        &self,
+        user_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AudiobookProgress>, StorageError> {
+        let limit = i64::try_from(limit.clamp(1, 5000)).unwrap_or(500);
+        let rows = sqlx::query(
+            "SELECT p.user_id, p.item_id, p.current_time_secs, p.duration_secs, p.progress, p.is_finished, p.last_update_ms \
+             FROM audiobook_progress p \
+             JOIN library_items i ON i.id = p.item_id \
+             JOIN library_roots r ON r.id = i.root_id \
+             WHERE p.user_id = ? \
+               AND i.item_type = 'Audiobook' \
+               AND r.enabled = 1 \
+               AND r.kind = 'audiobooks' \
+             ORDER BY p.last_update_ms DESC, p.item_id ASC \
+             LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(audiobook_progress_from_row).collect()
+    }
+
+    /// 列出用户处于「继续收听」状态的至多 `limit` 条有声书进度及其条目，按
+    /// `last_update_ms` 倒序、`item_id` 升序。
+    ///
+    /// 「继续收听」= 未完成且已播放超过 0 秒，并且条目是位于已启用有声书根目录内的
+    /// `Audiobook`。`root_id` 为 `Some` 时仅返回该根目录内的条目。所有过滤谓词都在
+    /// `ORDER BY ... LIMIT` 之前下推到 SQL：已听完或其它根目录/类型的新近进度行不会
+    /// 挤占限额，从而不会把更早的未完成有声书从结果里截掉。
+    pub async fn list_in_progress_for_user(
+        &self,
+        user_id: i64,
+        root_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<(AudiobookProgress, LibraryItem)>, StorageError> {
+        let limit = limit.clamp(1, 5000);
+        let rows = sqlx::query(
+            "SELECT p.user_id, p.item_id, p.current_time_secs, p.duration_secs, p.progress, p.is_finished, p.last_update_ms, i.* \
+             FROM audiobook_progress p \
+             JOIN library_items i ON i.id = p.item_id \
+             JOIN library_roots r ON r.id = i.root_id \
+             WHERE p.user_id = ? \
+               AND p.is_finished = 0 \
+               AND p.current_time_secs > 0 \
+               AND i.item_type = 'Audiobook' \
+               AND r.enabled = 1 \
+               AND r.kind = 'audiobooks' \
+               AND (? IS NULL OR i.root_id = ?) \
+             ORDER BY p.last_update_ms DESC, p.item_id ASC \
+             LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(root_id)
+        .bind(root_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok((audiobook_progress_from_row(row)?, item_from_row(row)?)))
+            .collect()
+    }
+
+    /// 写入或覆盖进度；负值归零、`progress` 钳制到 0.0–1.0。
+    pub async fn upsert(
+        &self,
+        progress: &AudiobookProgress,
+    ) -> Result<AudiobookProgress, StorageError> {
+        let current_time_secs = if progress.current_time_secs.is_finite() {
+            progress.current_time_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let duration_secs = if progress.duration_secs.is_finite() {
+            progress.duration_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let ratio = if progress.progress.is_finite() {
+            progress.progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        sqlx::query(
+            "INSERT INTO audiobook_progress (user_id, item_id, current_time_secs, duration_secs, progress, is_finished, last_update_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, item_id) DO UPDATE SET current_time_secs = excluded.current_time_secs, duration_secs = excluded.duration_secs, progress = excluded.progress, is_finished = excluded.is_finished, last_update_ms = excluded.last_update_ms",
+        )
+        .bind(progress.user_id)
+        .bind(progress.item_id)
+        .bind(current_time_secs)
+        .bind(duration_secs)
+        .bind(ratio)
+        .bind(progress.is_finished)
+        .bind(progress.last_update_ms.max(0))
+        .execute(&self.pool)
+        .await?;
+        self.get(progress.user_id, progress.item_id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound("audiobook progress".to_owned()))
+    }
+
+    /// 删除用户对指定有声书的进度；返回是否确有删除。
+    pub async fn delete(&self, user_id: i64, item_id: i64) -> Result<bool, StorageError> {
+        let result =
+            sqlx::query("DELETE FROM audiobook_progress WHERE user_id = ? AND item_id = ?")
+                .bind(user_id)
+                .bind(item_id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
+fn audiobook_progress_from_row(row: &SqliteRow) -> Result<AudiobookProgress, StorageError> {
+    Ok(AudiobookProgress {
+        user_id: row.try_get("user_id")?,
+        item_id: row.try_get("item_id")?,
+        current_time_secs: row.try_get("current_time_secs")?,
+        duration_secs: row.try_get("duration_secs")?,
+        progress: row.try_get("progress")?,
+        is_finished: row.try_get("is_finished")?,
+        last_update_ms: row.try_get("last_update_ms")?,
+    })
 }
 
 #[cfg(test)]
@@ -2211,5 +2990,1063 @@ mod tests {
         .await
         .expect("query sqlite_master");
         assert_eq!(count, 1);
+    }
+    async fn phase8b_user(users: &UserRepo, name: &str) -> crate::user::User {
+        users
+            .create(&NewUser {
+                name: name.to_owned(),
+                email: None,
+                hashed_password: None,
+                is_active: true,
+                is_superuser: false,
+                avatar: None,
+                is_otp: false,
+                otp_secret: None,
+            })
+            .await
+            .expect("user")
+    }
+
+    #[tokio::test]
+    async fn phase8b_subsonic_credentials_encrypt_aad_and_revoke() {
+        let (database, _dir) = test_database("phase8b-subsonic-cred").await;
+        let vault = CredentialVault::generate().expect("vault");
+        let users = UserRepo::new(database.pool().clone(), vault.clone());
+        let alice = phase8b_user(&users, "alice-subsonic").await;
+        let bob = phase8b_user(&users, "bob-subsonic").await;
+        let repo = SubsonicCredentialRepo::new(database.pool().clone(), vault);
+        let api_hash = "a".repeat(64);
+        let credential = repo
+            .upsert(alice.id, &api_hash, "isolated-app-password-123456")
+            .await
+            .expect("upsert");
+        assert_eq!(credential.user_id, alice.id);
+        assert_eq!(credential.api_key_hash, api_hash);
+        assert_eq!(
+            repo.find_user_id_by_api_key_hash(&api_hash)
+                .await
+                .expect("find"),
+            Some(alice.id)
+        );
+        assert_eq!(
+            repo.get_decrypted_app_password(alice.id)
+                .await
+                .expect("decrypt"),
+            Some("isolated-app-password-123456".to_owned())
+        );
+        let stored: String = sqlx::query_scalar(
+            "SELECT app_password_enc FROM subsonic_credentials WHERE user_id = ?",
+        )
+        .bind(alice.id)
+        .fetch_one(database.pool())
+        .await
+        .expect("ciphertext");
+        assert!(!stored.contains("isolated-app-password"));
+        // AAD 绑定 user_id：把 alice 的密文挪给 bob 必须解密失败。
+        sqlx::query(
+            "INSERT INTO subsonic_credentials (user_id, api_key_hash, app_password_enc, created_at, updated_at) VALUES (?, ?, ?, 1, 1)",
+        )
+        .bind(bob.id)
+        .bind("b".repeat(64))
+        .bind(&stored)
+        .execute(database.pool())
+        .await
+        .expect("copy ciphertext");
+        assert!(
+            repo.get_decrypted_app_password(bob.id).await.is_err(),
+            "ciphertext must be bound to the owning user id"
+        );
+        // 轮换保留 created_at 并更新摘要。
+        let rotated = repo
+            .upsert(alice.id, &"c".repeat(64), "new-isolated-app-password")
+            .await
+            .expect("rotate");
+        assert_eq!(rotated.created_at, credential.created_at);
+        assert_eq!(
+            repo.find_user_id_by_api_key_hash(&api_hash)
+                .await
+                .expect("old key revoked"),
+            None
+        );
+        assert!(repo.delete(alice.id).await.expect("delete"));
+        assert!(repo.get(alice.id).await.expect("get").is_none());
+        assert!(!repo.delete(alice.id).await.expect("delete missing"));
+    }
+
+    #[tokio::test]
+    async fn phase8b_subsonic_stars_are_user_scoped() {
+        let (database, _dir) = test_database("phase8b-stars").await;
+        let vault = CredentialVault::generate().expect("vault");
+        let users = UserRepo::new(database.pool().clone(), vault);
+        let alice = phase8b_user(&users, "alice-stars").await;
+        let bob = phase8b_user(&users, "bob-stars").await;
+        let library = LibraryRepo::new(database.pool().clone());
+        let root = library
+            .create_root(&NewLibraryRoot {
+                name: "music".to_owned(),
+                kind: LibraryRootKind::Music,
+                path: "/library/stars".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root");
+        let item = library
+            .upsert_item(&NewLibraryItem::new(
+                root.id,
+                LibraryItemType::Audio,
+                "Track",
+                "/library/stars/track.flac",
+            ))
+            .await
+            .expect("item");
+        let stars = SubsonicStarRepo::new(database.pool().clone());
+        stars.star(alice.id, item.id).await.expect("star");
+        assert!(stars.is_starred(alice.id, item.id).await.expect("check"));
+        assert!(!stars.is_starred(bob.id, item.id).await.expect("check"));
+        assert_eq!(
+            stars.list_for_user(alice.id).await.expect("list"),
+            vec![item.id]
+        );
+        assert!(stars.list_for_user(bob.id).await.expect("list").is_empty());
+        assert!(!stars.unstar(bob.id, item.id).await.expect("unstar"));
+        assert!(stars.unstar(alice.id, item.id).await.expect("unstar"));
+        assert!(
+            stars
+                .list_for_user(alice.id)
+                .await
+                .expect("list")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn phase8b_abs_sessions_honor_version_revoke_and_trim() {
+        let (database, _dir) = test_database("phase8b-abs").await;
+        let vault = CredentialVault::generate().expect("vault");
+        let users = UserRepo::new(database.pool().clone(), vault);
+        let alice = phase8b_user(&users, "alice-abs").await;
+        let sessions = AbsSessionRepo::new(database.pool().clone());
+        let issued = sessions
+            .issue(&NewAbsSession {
+                user_id: alice.id,
+                token_version: alice.token_version,
+                ttl_secs: 600,
+            })
+            .await
+            .expect("issue");
+        assert_eq!(issued.session.token_hash.len(), 64);
+        let stored: Vec<String> = sqlx::query_scalar("SELECT token_hash FROM abs_sessions")
+            .fetch_all(database.pool())
+            .await
+            .expect("rows");
+        assert_eq!(stored, vec![issued.session.token_hash.clone()]);
+        assert!(!stored[0].contains(&issued.token));
+        let authenticated = sessions
+            .authenticate(&issued.token)
+            .await
+            .expect("auth")
+            .expect("valid");
+        assert_eq!(authenticated.user.id, alice.id);
+        // 主用户 token_version 递增后旧会话立即失效。
+        assert!(users.bump_token_version(alice.id).await.expect("bump"));
+        assert!(
+            sessions
+                .authenticate(&issued.token)
+                .await
+                .expect("auth")
+                .is_none()
+        );
+        let reissued = sessions
+            .issue(&NewAbsSession {
+                user_id: alice.id,
+                token_version: alice.token_version + 1,
+                ttl_secs: 600,
+            })
+            .await
+            .expect("issue2");
+        assert!(sessions.revoke(&reissued.token).await.expect("revoke"));
+        assert!(
+            sessions
+                .authenticate(&reissued.token)
+                .await
+                .expect("auth")
+                .is_none()
+        );
+        for _ in 0..35 {
+            sessions
+                .issue(&NewAbsSession {
+                    user_id: alice.id,
+                    token_version: alice.token_version + 1,
+                    ttl_secs: 600,
+                })
+                .await
+                .expect("issue many");
+        }
+        assert!(
+            sessions
+                .trim_user_sessions(alice.id, 32)
+                .await
+                .expect("trim")
+                >= 1
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM abs_sessions WHERE user_id = ?")
+            .bind(alice.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("count");
+        assert_eq!(count, 32);
+    }
+
+    #[tokio::test]
+    async fn phase8b_audiobook_progress_is_scoped_and_clamped() {
+        let (database, _dir) = test_database("phase8b-progress").await;
+        let vault = CredentialVault::generate().expect("vault");
+        let users = UserRepo::new(database.pool().clone(), vault);
+        let alice = phase8b_user(&users, "alice-progress").await;
+        let bob = phase8b_user(&users, "bob-progress").await;
+        let library = LibraryRepo::new(database.pool().clone());
+        let root = library
+            .create_root(&NewLibraryRoot {
+                name: "books".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: "/library/books".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root");
+        let item = library
+            .upsert_item(&NewLibraryItem::new(
+                root.id,
+                LibraryItemType::Audiobook,
+                "Book",
+                "/library/books/book.m4b",
+            ))
+            .await
+            .expect("item");
+        assert_eq!(
+            library
+                .item_counts(Some(&[root.id]))
+                .await
+                .expect("counts")
+                .audiobooks,
+            1
+        );
+        let progress = AudiobookProgressRepo::new(database.pool().clone());
+        let saved = progress
+            .upsert(&AudiobookProgress {
+                user_id: alice.id,
+                item_id: item.id,
+                current_time_secs: 12.5,
+                duration_secs: 100.0,
+                progress: 1.5,
+                is_finished: false,
+                last_update_ms: 1_000,
+            })
+            .await
+            .expect("upsert");
+        assert!((saved.progress - 1.0).abs() < f64::EPSILON);
+        assert_eq!(
+            progress
+                .get(alice.id, item.id)
+                .await
+                .expect("get")
+                .expect("row")
+                .current_time_secs,
+            12.5
+        );
+        assert!(progress.get(bob.id, item.id).await.expect("get").is_none());
+        assert!(
+            progress
+                .list_for_user(bob.id)
+                .await
+                .expect("list")
+                .is_empty()
+        );
+        assert!(!progress.delete(bob.id, item.id).await.expect("delete"));
+        assert!(!progress.delete(bob.id, item.id).await.expect("delete"));
+        assert!(progress.delete(alice.id, item.id).await.expect("delete"));
+        assert!(
+            progress
+                .get(alice.id, item.id)
+                .await
+                .expect("get")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_children_group_chunk_and_sort_by_season_episode_id() {
+        let (database, _dir) = test_database("batch-children").await;
+        let library = LibraryRepo::new(database.pool().clone());
+        let root = test_root(&library, "batch-children").await;
+        let mut parents = Vec::new();
+        for index in 0..3 {
+            let book = library
+                .upsert_item(&NewLibraryItem::new(
+                    root.id,
+                    LibraryItemType::Audiobook,
+                    format!("Book {index}"),
+                    format!("/library/batch-children/book-{index}.m4b"),
+                ))
+                .await
+                .expect("book");
+            parents.push(book);
+        }
+        // 两个子条目故意使用相同 season/episode，验证组内按 (season, episode, id) 稳定排序。
+        for (index, book) in parents.iter().enumerate() {
+            for child_index in 0..2 {
+                let mut draft = NewLibraryItem::new(
+                    root.id,
+                    LibraryItemType::Audio,
+                    format!("Track {index}-{child_index}"),
+                    format!("/library/batch-children/book-{index}/track-{child_index}.mp3"),
+                );
+                draft.parent_id = Some(book.id);
+                draft.season_number = Some(1);
+                draft.episode_number = Some(1);
+                library.upsert_item(&draft).await.expect("child");
+            }
+        }
+        // 501 个父 ID（其中 498 个不存在）迫使实现按 500 分块，且不触发 SQLite 变量上限。
+        let mut query_ids: Vec<i64> = parents.iter().map(|parent| parent.id).collect();
+        query_ids.extend((0..498).map(|offset| 1_000_000 + offset));
+        assert_eq!(query_ids.len(), 501);
+        let grouped = library
+            .list_children_by_parent_ids(&query_ids)
+            .await
+            .expect("batch children");
+        assert_eq!(grouped.len(), 3);
+        for parent in &parents {
+            let children = grouped.get(&parent.id).expect("parent group");
+            assert_eq!(children.len(), 2);
+            assert!(
+                children
+                    .iter()
+                    .all(|child| child.parent_id == Some(parent.id))
+            );
+            assert!(children.windows(2).all(|pair| pair[0].id < pair[1].id));
+        }
+        assert!(
+            library
+                .list_children_by_parent_ids(&[])
+                .await
+                .expect("empty")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn search_filter_escapes_like_wildcards_matches_metadata_and_honors_limit() {
+        let (database, _dir) = test_database("search-escape").await;
+        let library = LibraryRepo::new(database.pool().clone());
+        let root = test_root(&library, "search-escape").await;
+        for (title, artist, narrator) in [
+            ("Alpha 100%", None, None),
+            ("Alpha 200", None, None),
+            ("Beta_One", None, None),
+            ("Gamma", Some("Dune Author"), None),
+            ("Delta", None, Some("Great Narrator")),
+        ] {
+            let mut draft = NewLibraryItem::new(
+                root.id,
+                LibraryItemType::Audiobook,
+                title,
+                format!("/library/search-escape/{}.m4b", title.replace(' ', "-")),
+            );
+            draft.artist = artist.map(str::to_owned);
+            draft.narrator = narrator.map(str::to_owned);
+            library.upsert_item(&draft).await.expect("item");
+        }
+        let search = |needle: &str| LibraryItemFilter {
+            root_ids: Some(vec![root.id]),
+            search: Some(needle.to_owned()),
+            ..LibraryItemFilter::default()
+        };
+        let percent = library.list_items(&search("%")).await.expect("percent");
+        assert_eq!(percent.len(), 1);
+        assert_eq!(percent[0].title, "Alpha 100%");
+        let underscore = library.list_items(&search("_")).await.expect("underscore");
+        assert_eq!(underscore.len(), 1);
+        assert_eq!(underscore[0].title, "Beta_One");
+        let artist = library
+            .list_items(&search("dune author"))
+            .await
+            .expect("artist");
+        assert_eq!(artist.len(), 1);
+        assert_eq!(artist[0].title, "Gamma");
+        let narrator = library
+            .list_items(&search("great narrator"))
+            .await
+            .expect("narrator");
+        assert_eq!(narrator.len(), 1);
+        assert_eq!(narrator[0].title, "Delta");
+        let alpha = library.list_items(&search("alpha")).await.expect("alpha");
+        assert_eq!(alpha.len(), 2);
+        let mut limited = search("alpha");
+        limited.limit = Some(1);
+        assert_eq!(
+            library.list_items(&limited).await.expect("limited").len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_list_recent_for_user_caps_at_limit_most_recent_first() {
+        let (database, _dir) = test_database("progress-recent-cap").await;
+        let users = UserRepo::new(
+            database.pool().clone(),
+            CredentialVault::generate().expect("vault"),
+        );
+        let alice = phase8b_user(&users, "alice-recent").await;
+        let library = LibraryRepo::new(database.pool().clone());
+        let root = library
+            .create_root(&NewLibraryRoot {
+                name: "books".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: "/library/progress-recent".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root");
+        let progress = AudiobookProgressRepo::new(database.pool().clone());
+        let total: i64 = 505;
+        for index in 0..total {
+            let item = library
+                .upsert_item(&NewLibraryItem::new(
+                    root.id,
+                    LibraryItemType::Audiobook,
+                    format!("Book {index}"),
+                    format!("/library/progress-recent/book-{index}.m4b"),
+                ))
+                .await
+                .expect("item");
+            progress
+                .upsert(&AudiobookProgress {
+                    user_id: alice.id,
+                    item_id: item.id,
+                    current_time_secs: 1.0,
+                    duration_secs: 10.0,
+                    progress: 0.1,
+                    is_finished: false,
+                    last_update_ms: 1_000 + index,
+                })
+                .await
+                .expect("progress");
+        }
+        let recent = progress
+            .list_recent_for_user(alice.id, 500)
+            .await
+            .expect("recent");
+        assert_eq!(recent.len(), 500);
+        assert_eq!(recent[0].last_update_ms, 1_000 + total - 1);
+        assert_eq!(recent[499].last_update_ms, 1_000 + total - 500);
+        assert!(
+            recent
+                .windows(2)
+                .all(|pair| pair[0].last_update_ms >= pair[1].last_update_ms)
+        );
+        let small = progress
+            .list_recent_for_user(alice.id, 10)
+            .await
+            .expect("small");
+        assert_eq!(small.len(), 10);
+        assert_eq!(
+            progress.list_for_user(alice.id).await.expect("all").len(),
+            usize::try_from(total).expect("total")
+        );
+    }
+
+    async fn seed_progress_item(
+        library: &LibraryRepo,
+        progress: &AudiobookProgressRepo,
+        user_id: i64,
+        root_id: i64,
+        item_type: LibraryItemType,
+        title: &str,
+        state: (f64, bool, i64),
+    ) -> i64 {
+        let (current_time_secs, is_finished, last_update_ms) = state;
+        let item = library
+            .upsert_item(&NewLibraryItem::new(
+                root_id,
+                item_type,
+                title,
+                format!("/library/{root_id}/{title}.m4b"),
+            ))
+            .await
+            .expect("seed item");
+        progress
+            .upsert(&AudiobookProgress {
+                user_id,
+                item_id: item.id,
+                current_time_secs,
+                duration_secs: 600.0,
+                progress: if is_finished { 1.0 } else { 0.1 },
+                is_finished,
+                last_update_ms,
+            })
+            .await
+            .expect("seed progress");
+        item.id
+    }
+
+    #[tokio::test]
+    async fn progress_list_in_progress_for_user_filters_before_limit_and_scopes_root() {
+        let (database, _dir) = test_database("progress-in-progress-filter").await;
+        let users = UserRepo::new(
+            database.pool().clone(),
+            CredentialVault::generate().expect("vault"),
+        );
+        let alice = phase8b_user(&users, "alice-in-progress").await;
+        let library = LibraryRepo::new(database.pool().clone());
+        let progress = AudiobookProgressRepo::new(database.pool().clone());
+        let root_a = library
+            .create_root(&NewLibraryRoot {
+                name: "books-a".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: "/library/progress-in-progress-a".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root a");
+        let root_b = library
+            .create_root(&NewLibraryRoot {
+                name: "books-b".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: "/library/progress-in-progress-b".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root b");
+        let disabled_root = library
+            .create_root(&NewLibraryRoot {
+                name: "books-disabled".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: "/library/progress-in-progress-disabled".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: false,
+            })
+            .await
+            .expect("disabled root");
+
+        // 回归 1：1 本较旧的未完成有声书 + 510 本更新的已听完有声书（同一库）。
+        let old_id = seed_progress_item(
+            &library,
+            &progress,
+            alice.id,
+            root_a.id,
+            LibraryItemType::Audiobook,
+            "Old Unfinished",
+            (5.0, false, 1_000),
+        )
+        .await;
+        let tie_id = seed_progress_item(
+            &library,
+            &progress,
+            alice.id,
+            root_a.id,
+            LibraryItemType::Audiobook,
+            "Tie Unfinished",
+            (6.0, false, 1_000),
+        )
+        .await;
+        for index in 0..510 {
+            seed_progress_item(
+                &library,
+                &progress,
+                alice.id,
+                root_a.id,
+                LibraryItemType::Audiobook,
+                &format!("Finished {index}"),
+                (600.0, true, 10_000 + index),
+            )
+            .await;
+        }
+        // 更新的干扰行：非有声书类型、零播放位置、禁用根目录，全部必须被 SQL 过滤。
+        let audio_id = seed_progress_item(
+            &library,
+            &progress,
+            alice.id,
+            root_a.id,
+            LibraryItemType::Audio,
+            "Audio Child",
+            (7.0, false, 500_000),
+        )
+        .await;
+        let zero_id = seed_progress_item(
+            &library,
+            &progress,
+            alice.id,
+            root_a.id,
+            LibraryItemType::Audiobook,
+            "Zero Position",
+            (0.0, false, 600_000),
+        )
+        .await;
+        let disabled_id = seed_progress_item(
+            &library,
+            &progress,
+            alice.id,
+            disabled_root.id,
+            LibraryItemType::Audiobook,
+            "Disabled Root Book",
+            (8.0, false, 700_000),
+        )
+        .await;
+
+        let scoped_a = progress
+            .list_in_progress_for_user(alice.id, Some(root_a.id), 50)
+            .await
+            .expect("scoped a");
+        let scoped_a_ids: Vec<i64> = scoped_a.iter().map(|(row, _)| row.item_id).collect();
+        assert_eq!(
+            scoped_a_ids,
+            vec![old_id, tie_id],
+            "unfinished audiobooks in root A must survive 510 newer finished rows; ties order by item_id ASC"
+        );
+        assert_eq!(scoped_a[0].1.id, old_id);
+        assert_eq!(scoped_a[0].1.title, "Old Unfinished");
+        assert_eq!(scoped_a[0].0.current_time_secs, 5.0);
+        assert!(
+            scoped_a.iter().all(|(_, item)| item.root_id == root_a.id
+                && item.item_type == LibraryItemType::Audiobook)
+        );
+        for hidden_id in [audio_id, zero_id, disabled_id] {
+            assert!(!scoped_a_ids.contains(&hidden_id));
+        }
+
+        let global_before_b = progress
+            .list_in_progress_for_user(alice.id, None, 50)
+            .await
+            .expect("global before b");
+        assert_eq!(
+            global_before_b
+                .iter()
+                .map(|(row, _)| row.item_id)
+                .collect::<Vec<_>>(),
+            vec![old_id, tie_id]
+        );
+
+        // 回归 2：510 本更新的未完成有声书都在 Library B，限定 Library A 仍返回 A 的书。
+        for index in 0..510 {
+            seed_progress_item(
+                &library,
+                &progress,
+                alice.id,
+                root_b.id,
+                LibraryItemType::Audiobook,
+                &format!("Other Library {index}"),
+                (4.0, false, 100_000 + index),
+            )
+            .await;
+        }
+        let scoped_a_after_b = progress
+            .list_in_progress_for_user(alice.id, Some(root_a.id), 50)
+            .await
+            .expect("scoped a after b");
+        assert_eq!(
+            scoped_a_after_b
+                .iter()
+                .map(|(row, _)| row.item_id)
+                .collect::<Vec<_>>(),
+            vec![old_id, tie_id],
+            "root filter must run before ORDER BY/LIMIT"
+        );
+
+        let scoped_b = progress
+            .list_in_progress_for_user(alice.id, Some(root_b.id), 50)
+            .await
+            .expect("scoped b");
+        assert_eq!(scoped_b.len(), 50);
+        assert!(scoped_b.iter().all(|(_, item)| item.root_id == root_b.id));
+        assert_eq!(scoped_b[0].0.last_update_ms, 100_000 + 509);
+        assert_eq!(scoped_b[49].0.last_update_ms, 100_000 + 460);
+        assert!(
+            scoped_b
+                .windows(2)
+                .all(|pair| pair[0].0.last_update_ms > pair[1].0.last_update_ms)
+        );
+
+        let global = progress
+            .list_in_progress_for_user(alice.id, None, 50)
+            .await
+            .expect("global");
+        assert_eq!(global.len(), 50);
+        assert!(
+            global.iter().all(|(_, item)| item.root_id == root_b.id),
+            "newest unfinished rows across roots fill the page"
+        );
+
+        let all = progress
+            .list_in_progress_for_user(alice.id, None, 1_000)
+            .await
+            .expect("all");
+        assert_eq!(
+            all.len(),
+            512,
+            "only unfinished, played, enabled audiobook rows are returned"
+        );
+        assert!(
+            !all.iter()
+                .any(|(row, _)| [audio_id, zero_id, disabled_id].contains(&row.item_id))
+        );
+
+        let disabled = progress
+            .list_in_progress_for_user(alice.id, Some(disabled_root.id), 50)
+            .await
+            .expect("disabled root");
+        assert!(
+            disabled.is_empty(),
+            "disabled root must never contribute in-progress rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_list_recent_visible_for_user_filters_before_limit() {
+        let (database, _dir) = test_database("progress-visible-filter").await;
+        let users = UserRepo::new(
+            database.pool().clone(),
+            CredentialVault::generate().expect("vault"),
+        );
+        let alice = phase8b_user(&users, "alice-visible").await;
+        let library = LibraryRepo::new(database.pool().clone());
+        let progress = AudiobookProgressRepo::new(database.pool().clone());
+        let visible_root = library
+            .create_root(&NewLibraryRoot {
+                name: "visible-books".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: "/library/progress-visible".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("visible root");
+        let disabled_root = library
+            .create_root(&NewLibraryRoot {
+                name: "hidden-books".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: "/library/progress-visible-disabled".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: false,
+            })
+            .await
+            .expect("disabled root");
+        let movies_root = library
+            .create_root(&NewLibraryRoot {
+                name: "hidden-movies".to_owned(),
+                kind: LibraryRootKind::Movies,
+                path: "/library/progress-visible-movies".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("movies root");
+
+        let old_visible = seed_progress_item(
+            &library,
+            &progress,
+            alice.id,
+            visible_root.id,
+            LibraryItemType::Audiobook,
+            "Old Visible",
+            (5.0, false, 1_000),
+        )
+        .await;
+        let old_finished = seed_progress_item(
+            &library,
+            &progress,
+            alice.id,
+            visible_root.id,
+            LibraryItemType::Audiobook,
+            "Old Finished",
+            (600.0, true, 900),
+        )
+        .await;
+        let old_zero = seed_progress_item(
+            &library,
+            &progress,
+            alice.id,
+            visible_root.id,
+            LibraryItemType::Audiobook,
+            "Old Zero Position",
+            (0.0, false, 800),
+        )
+        .await;
+
+        // 510 条更新的进度全部落在不可见条目上：禁用根目录、启用根内的 Audio、电影根。
+        for index in 0..170 {
+            seed_progress_item(
+                &library,
+                &progress,
+                alice.id,
+                disabled_root.id,
+                LibraryItemType::Audiobook,
+                &format!("Hidden Disabled {index}"),
+                (10.0, false, 10_000 + index),
+            )
+            .await;
+            seed_progress_item(
+                &library,
+                &progress,
+                alice.id,
+                visible_root.id,
+                LibraryItemType::Audio,
+                &format!("Hidden Audio {index}"),
+                (10.0, false, 20_000 + index),
+            )
+            .await;
+            seed_progress_item(
+                &library,
+                &progress,
+                alice.id,
+                movies_root.id,
+                LibraryItemType::Movie,
+                &format!("Hidden Movie {index}"),
+                (10.0, false, 30_000 + index),
+            )
+            .await;
+        }
+
+        let unfiltered = progress
+            .list_recent_for_user(alice.id, 500)
+            .await
+            .expect("unfiltered");
+        assert_eq!(unfiltered.len(), 500);
+        assert!(
+            !unfiltered.iter().any(|row| row.item_id == old_visible),
+            "the unfiltered recent page is crowded out by invisible rows (old behavior)"
+        );
+
+        let visible = progress
+            .list_recent_visible_for_user(alice.id, 500)
+            .await
+            .expect("visible");
+        let visible_ids: Vec<i64> = visible.iter().map(|row| row.item_id).collect();
+        assert_eq!(
+            visible_ids,
+            vec![old_visible, old_finished, old_zero],
+            "visibility filter must run before LIMIT"
+        );
+        // 可见的 finished 与零播放位置进度仍属于摘要（/api/me mediaProgress 语义不变）。
+        assert!(visible[1].is_finished);
+        assert_eq!(visible[2].current_time_secs, 0.0);
+
+        // 再加 505 条更新的可见进度：LIMIT 500 按 last_update_ms 倒序截断。
+        let mut newest_ids = Vec::with_capacity(505);
+        for index in 0..505 {
+            newest_ids.push(
+                seed_progress_item(
+                    &library,
+                    &progress,
+                    alice.id,
+                    visible_root.id,
+                    LibraryItemType::Audiobook,
+                    &format!("New Visible {index}"),
+                    (3.0, false, 100_000 + index),
+                )
+                .await,
+            );
+        }
+        let capped = progress
+            .list_recent_visible_for_user(alice.id, 500)
+            .await
+            .expect("capped");
+        assert_eq!(capped.len(), 500);
+        assert_eq!(capped[0].item_id, newest_ids[504]);
+        assert_eq!(capped[0].last_update_ms, 100_000 + 504);
+        assert_eq!(capped[499].item_id, newest_ids[5]);
+        assert_eq!(capped[499].last_update_ms, 100_000 + 5);
+        assert!(
+            capped
+                .windows(2)
+                .all(|pair| pair[0].last_update_ms >= pair[1].last_update_ms)
+        );
+        assert!(
+            !capped.iter().any(|row| row.item_id == old_visible),
+            "older visible rows beyond the limit are dropped"
+        );
+
+        let small = progress
+            .list_recent_visible_for_user(alice.id, 10)
+            .await
+            .expect("small");
+        assert_eq!(small.len(), 10);
+        assert_eq!(small[0].item_id, newest_ids[504]);
+        assert_eq!(small[9].item_id, newest_ids[495]);
+    }
+
+    #[tokio::test]
+    async fn update_root_rejects_strm_on_audiobooks_root_atomically() {
+        let (database, _dir) = test_database("root-strm-audiobooks").await;
+        let library = LibraryRepo::new(database.pool().clone());
+        let books = library
+            .create_root(&NewLibraryRoot {
+                name: "books".to_owned(),
+                kind: LibraryRootKind::Audiobooks,
+                path: "/library/books-strm".to_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root");
+        let error = library
+            .update_root(
+                books.id,
+                &LibraryRootPatch {
+                    strm_enabled: Some(true),
+                    ..LibraryRootPatch::default()
+                },
+            )
+            .await
+            .expect_err("audiobooks root must reject strm");
+        assert!(matches!(error, StorageError::InvalidData(_)));
+        let unchanged = library
+            .get_root(books.id)
+            .await
+            .expect("get")
+            .expect("root");
+        assert!(!unchanged.strm_enabled);
+
+        let movies = test_root(&library, "movies-strm").await;
+        library
+            .update_root(
+                movies.id,
+                &LibraryRootPatch {
+                    strm_enabled: Some(true),
+                    ..LibraryRootPatch::default()
+                },
+            )
+            .await
+            .expect("movies root allows strm");
+        let error = library
+            .update_root(
+                movies.id,
+                &LibraryRootPatch {
+                    kind: Some(LibraryRootKind::Audiobooks),
+                    ..LibraryRootPatch::default()
+                },
+            )
+            .await
+            .expect_err("changing to audiobooks with strm enabled must be rejected");
+        assert!(matches!(error, StorageError::InvalidData(_)));
+        let unchanged = library
+            .get_root(movies.id)
+            .await
+            .expect("get")
+            .expect("root");
+        assert_eq!(unchanged.kind, LibraryRootKind::Movies);
+        assert!(unchanged.strm_enabled);
+    }
+
+    #[tokio::test]
+    async fn issued_session_debug_redacts_plaintext_tokens() {
+        let (database, _dir) = test_database("issued-debug").await;
+        let users = UserRepo::new(
+            database.pool().clone(),
+            CredentialVault::generate().expect("vault"),
+        );
+        let alice = phase8b_user(&users, "alice-debug").await;
+        let emby = EmbySessionRepo::new(database.pool().clone());
+        let emby_issued = emby
+            .issue(&NewEmbySession {
+                user_id: alice.id,
+                token_version: alice.token_version,
+                client_name: Some("client".to_owned()),
+                device_id: Some("device".to_owned()),
+                device_name: Some("name".to_owned()),
+                ttl_secs: 60,
+            })
+            .await
+            .expect("emby issue");
+        let rendered = format!("{emby_issued:?}");
+        assert!(rendered.contains(omni_core::REDACTED));
+        assert!(!rendered.contains(emby_issued.token.as_str()));
+        assert!(rendered.contains("IssuedEmbySession"));
+
+        let abs = AbsSessionRepo::new(database.pool().clone());
+        let abs_issued = abs
+            .issue(&NewAbsSession {
+                user_id: alice.id,
+                token_version: alice.token_version,
+                ttl_secs: 60,
+            })
+            .await
+            .expect("abs issue");
+        let rendered = format!("{abs_issued:?}");
+        assert!(rendered.contains(omni_core::REDACTED));
+        assert!(!rendered.contains(abs_issued.token.as_str()));
+        assert!(rendered.contains("IssuedAbsSession"));
+    }
+
+    #[tokio::test]
+    async fn session_authenticate_rejects_otp_users_for_emby_and_abs() {
+        let (database, _dir) = test_database("session-otp").await;
+        let users = UserRepo::new(
+            database.pool().clone(),
+            CredentialVault::generate().expect("vault"),
+        );
+        let otp_user = users
+            .create(&NewUser {
+                name: "otp-user".to_owned(),
+                email: None,
+                hashed_password: None,
+                is_active: true,
+                is_superuser: false,
+                avatar: None,
+                is_otp: true,
+                otp_secret: None,
+            })
+            .await
+            .expect("otp user");
+        let emby = EmbySessionRepo::new(database.pool().clone());
+        let emby_issued = emby
+            .issue(&NewEmbySession {
+                user_id: otp_user.id,
+                token_version: otp_user.token_version,
+                client_name: None,
+                device_id: None,
+                device_name: None,
+                ttl_secs: 60,
+            })
+            .await
+            .expect("emby issue");
+        assert!(
+            emby.authenticate(&emby_issued.token)
+                .await
+                .expect("emby auth")
+                .is_none(),
+            "OTP users must not authenticate with a bare Emby session"
+        );
+        let abs = AbsSessionRepo::new(database.pool().clone());
+        let abs_issued = abs
+            .issue(&NewAbsSession {
+                user_id: otp_user.id,
+                token_version: otp_user.token_version,
+                ttl_secs: 60,
+            })
+            .await
+            .expect("abs issue");
+        assert!(
+            abs.authenticate(&abs_issued.token)
+                .await
+                .expect("abs auth")
+                .is_none(),
+            "OTP users must not authenticate with a bare ABS session"
+        );
     }
 }

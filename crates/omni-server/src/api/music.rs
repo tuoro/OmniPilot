@@ -20,8 +20,8 @@ use crate::api::validation::{
 };
 use crate::auth::{AuthUser, ResourceAuth, Superuser};
 use crate::error::ApiError;
-use crate::etag::if_none_match_matches;
 use crate::state::AppState;
+use omni_emby::if_none_match_matches;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

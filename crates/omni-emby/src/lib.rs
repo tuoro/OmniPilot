@@ -4,6 +4,7 @@
 //! `O_NOFOLLOW | O_NONBLOCK` + 根目录 containment 校验并受字节预算约束。
 //! 本 crate 不启动任何后台任务；仅由调用方在显式启用独立 Emby 监听端口时挂载。
 
+mod etag;
 mod nfo;
 mod probe;
 mod router;
@@ -23,6 +24,7 @@ use omni_storage::{EmbySessionRepo, LibraryRepo, PlayStateRepo, StorageError, Us
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
+pub use etag::{IF_NONE_MATCH_MAX_BYTES, if_none_match_matches};
 pub use nfo::{
     MAX_NFO_BYTES, NfoMetadata, parse_nfo_bytes, read_nfo_file, read_nfo_file_contained,
 };
@@ -34,6 +36,11 @@ pub use probe::{
 pub use router::build_emby_router;
 pub use scanner::{
     MAX_SCAN_DEPTH, MAX_SCAN_DIRS, MAX_SCAN_ENTRIES, MAX_SCAN_FILES, ScanStats, scan_library_root,
+};
+pub use stream::{
+    LocalMediaFile, RangeOutcome, build_stream_response, media_content_type, normalize_root_path,
+    open_contained_file, open_contained_handle, permit_bytes_body, read_contained_bounded,
+    resolve_range, sniff_image_mime,
 };
 pub use strm::{
     MAX_STRM_BYTES, StrmAllowedHost, StrmError, StrmTarget, normalize_strm_allowed_hosts,

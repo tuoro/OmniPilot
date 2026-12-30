@@ -8,6 +8,8 @@ members = [
     "crates/omni-engine",
     "crates/omni-music",
     "crates/omni-emby",
+    "crates/omni-subsonic",
+    "crates/omni-audiobookshelf",
     "crates/omni-agent",
     "crates/omni-plugin",
     "crates/omni-server",
@@ -30,6 +32,7 @@ hkdf = "0.12"
 hmac = "0.12"
 ipnet = "2"
 lofty = { version = "0.24", default-features = false }
+md-5 = "0.10"
 mimalloc = "0.1"
 moka = { version = "0.12", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }

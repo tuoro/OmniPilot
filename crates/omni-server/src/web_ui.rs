@@ -107,7 +107,7 @@ mod embedded {
     use sha2::{Digest, Sha256};
 
     use crate::error;
-    use crate::etag::if_none_match_matches;
+    use omni_emby::if_none_match_matches;
 
     /// 编译进二进制的 `web/dist/` 静态资源集合。
     #[derive(RustEmbed)]

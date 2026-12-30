@@ -13,6 +13,8 @@ use crate::proxy::TrustedProxies;
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 3001;
 const DEFAULT_EMBY_BIND: &str = "0.0.0.0:8096";
+const DEFAULT_SUBSONIC_BIND: &str = "0.0.0.0:4533";
+const DEFAULT_ABS_BIND: &str = "0.0.0.0:13378";
 const DEFAULT_DATA_DIR: &str = "./data";
 const DEFAULT_API_PREFIX: &str = "/api/v1";
 const DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES: u64 = 11_520;
@@ -67,6 +69,14 @@ pub struct AppConfig {
     pub emby_enabled: bool,
     /// 内置 Emby 独立监听地址，`OMNIPILOT_EMBY_BIND`，默认 `0.0.0.0:8096`。
     pub emby_bind: String,
+    /// 是否启用内置 OpenSubsonic 独立监听，`OMNIPILOT_SUBSONIC_ENABLED`，默认 `false`。
+    pub subsonic_enabled: bool,
+    /// 内置 OpenSubsonic 独立监听地址，`OMNIPILOT_SUBSONIC_BIND`，默认 `0.0.0.0:4533`。
+    pub subsonic_bind: String,
+    /// 是否启用内置 Audiobookshelf 独立监听，`OMNIPILOT_ABS_ENABLED`，默认 `false`。
+    pub abs_enabled: bool,
+    /// 内置 Audiobookshelf 独立监听地址，`OMNIPILOT_ABS_BIND`，默认 `0.0.0.0:13378`。
+    pub abs_bind: String,
 }
 
 impl fmt::Debug for AppConfig {
@@ -94,6 +104,10 @@ impl fmt::Debug for AppConfig {
             .field("trusted_proxies", &self.trusted_proxies)
             .field("emby_enabled", &self.emby_enabled)
             .field("emby_bind", &self.emby_bind)
+            .field("subsonic_enabled", &self.subsonic_enabled)
+            .field("subsonic_bind", &self.subsonic_bind)
+            .field("abs_enabled", &self.abs_enabled)
+            .field("abs_bind", &self.abs_bind)
             .finish()
     }
 }
@@ -116,6 +130,10 @@ impl Default for AppConfig {
             trusted_proxies: TrustedProxies::empty(),
             emby_enabled: false,
             emby_bind: DEFAULT_EMBY_BIND.to_owned(),
+            subsonic_enabled: false,
+            subsonic_bind: DEFAULT_SUBSONIC_BIND.to_owned(),
+            abs_enabled: false,
+            abs_bind: DEFAULT_ABS_BIND.to_owned(),
         }
     }
 }
@@ -173,7 +191,24 @@ impl AppConfig {
         let emby_bind =
             value("OMNIPILOT_EMBY_BIND").unwrap_or_else(|| DEFAULT_EMBY_BIND.to_owned());
         if emby_enabled {
-            validate_emby_bind(&emby_bind)?;
+            validate_bind("OMNIPILOT_EMBY_BIND", &emby_bind)?;
+        }
+        let subsonic_enabled = match value("OMNIPILOT_SUBSONIC_ENABLED") {
+            Some(raw) => parse_bool("OMNIPILOT_SUBSONIC_ENABLED", &raw)?,
+            None => false,
+        };
+        let subsonic_bind =
+            value("OMNIPILOT_SUBSONIC_BIND").unwrap_or_else(|| DEFAULT_SUBSONIC_BIND.to_owned());
+        if subsonic_enabled {
+            validate_bind("OMNIPILOT_SUBSONIC_BIND", &subsonic_bind)?;
+        }
+        let abs_enabled = match value("OMNIPILOT_ABS_ENABLED") {
+            Some(raw) => parse_bool("OMNIPILOT_ABS_ENABLED", &raw)?,
+            None => false,
+        };
+        let abs_bind = value("OMNIPILOT_ABS_BIND").unwrap_or_else(|| DEFAULT_ABS_BIND.to_owned());
+        if abs_enabled {
+            validate_bind("OMNIPILOT_ABS_BIND", &abs_bind)?;
         }
         let config = Self {
             host,
@@ -191,6 +226,10 @@ impl AppConfig {
             trusted_proxies,
             emby_enabled,
             emby_bind,
+            subsonic_enabled,
+            subsonic_bind,
+            abs_enabled,
+            abs_bind,
         };
         validate_explicit_credentials(&config)?;
         config.normalized_api_prefix()?;
@@ -260,21 +299,15 @@ fn parse_bool(key: &str, raw: &str) -> Result<bool> {
     }
 }
 
-fn validate_emby_bind(raw: &str) -> Result<()> {
+fn validate_bind(key: &str, raw: &str) -> Result<()> {
     let Some((host, port)) = raw.rsplit_once(':') else {
-        return Err(Error::Config(
-            "OMNIPILOT_EMBY_BIND must be in host:port form".to_owned(),
-        ));
+        return Err(Error::Config(format!("{key} must be in host:port form")));
     };
     if host.trim().is_empty() {
-        return Err(Error::Config(
-            "OMNIPILOT_EMBY_BIND host must not be empty".to_owned(),
-        ));
+        return Err(Error::Config(format!("{key} host must not be empty")));
     }
     if port.parse::<u16>().is_err() {
-        return Err(Error::Config(
-            "OMNIPILOT_EMBY_BIND must contain a valid port".to_owned(),
-        ));
+        return Err(Error::Config(format!("{key} must contain a valid port")));
     }
     Ok(())
 }
@@ -531,6 +564,10 @@ mod tests {
         assert_eq!(config.trusted_proxies, crate::TrustedProxies::empty());
         assert!(!config.emby_enabled);
         assert_eq!(config.emby_bind, "0.0.0.0:8096");
+        assert!(!config.subsonic_enabled);
+        assert_eq!(config.subsonic_bind, "0.0.0.0:4533");
+        assert!(!config.abs_enabled);
+        assert_eq!(config.abs_bind, "0.0.0.0:13378");
         assert_eq!(config.database_url(), "sqlite://./data/omnipilot.db");
     }
 
@@ -560,6 +597,10 @@ mod tests {
             ("OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY", "16"),
             ("OMNIPILOT_EMBY_ENABLED", "true"),
             ("OMNIPILOT_EMBY_BIND", "127.0.0.1:18096"),
+            ("OMNIPILOT_SUBSONIC_ENABLED", "true"),
+            ("OMNIPILOT_SUBSONIC_BIND", "127.0.0.1:14533"),
+            ("OMNIPILOT_ABS_ENABLED", "true"),
+            ("OMNIPILOT_ABS_BIND", "127.0.0.1:13379"),
         ]);
         let config = AppConfig::from_lookup(|key| values.get(key).map(|value| (*value).to_owned()))
             .expect("explicit config is valid");
@@ -590,6 +631,10 @@ mod tests {
         assert_eq!(config.config_cache_max_capacity, 16);
         assert!(config.emby_enabled);
         assert_eq!(config.emby_bind, "127.0.0.1:18096");
+        assert!(config.subsonic_enabled);
+        assert_eq!(config.subsonic_bind, "127.0.0.1:14533");
+        assert!(config.abs_enabled);
+        assert_eq!(config.abs_bind, "127.0.0.1:13379");
         assert_eq!(config.database_url(), "sqlite://custom.db");
     }
 
@@ -617,6 +662,8 @@ mod tests {
             ("OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY", "0"),
             ("OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY", "many"),
             ("OMNIPILOT_EMBY_ENABLED", "maybe"),
+            ("OMNIPILOT_SUBSONIC_ENABLED", "maybe"),
+            ("OMNIPILOT_ABS_ENABLED", "maybe"),
         ];
         for (key, value) in cases {
             let values = HashMap::from([(key, value)]);
@@ -656,6 +703,45 @@ mod tests {
                 .expect("valid enabled bind");
         assert!(config.emby_enabled);
         assert_eq!(config.emby_bind, "127.0.0.1:8096");
+    }
+
+    #[test]
+    fn subsonic_and_abs_bind_are_validated_only_when_enabled() {
+        for (enable_key, bind_key, valid_bind) in [
+            (
+                "OMNIPILOT_SUBSONIC_ENABLED",
+                "OMNIPILOT_SUBSONIC_BIND",
+                "127.0.0.1:4533",
+            ),
+            (
+                "OMNIPILOT_ABS_ENABLED",
+                "OMNIPILOT_ABS_BIND",
+                "127.0.0.1:13378",
+            ),
+        ] {
+            for invalid in ["0.0.0.0", "0.0.0.0:99999", ":4533"] {
+                let disabled = HashMap::from([(bind_key, invalid)]);
+                let config = AppConfig::from_lookup(|name| {
+                    disabled.get(name).map(|found| (*found).to_owned())
+                })
+                .unwrap_or_else(|error| panic!("disabled {bind_key} {invalid:?}: {error}"));
+                assert!(!config.subsonic_enabled && !config.abs_enabled);
+
+                let enabled = HashMap::from([(enable_key, "true"), (bind_key, invalid)]);
+                let result = AppConfig::from_lookup(|name| {
+                    enabled.get(name).map(|found| (*found).to_owned())
+                });
+                assert!(
+                    result.is_err(),
+                    "enabled {bind_key} {invalid:?} must be rejected"
+                );
+            }
+            let valid = HashMap::from([(enable_key, "true"), (bind_key, valid_bind)]);
+            let config =
+                AppConfig::from_lookup(|name| valid.get(name).map(|found| (*found).to_owned()))
+                    .expect("valid enabled bind");
+            assert!(config.subsonic_enabled || config.abs_enabled);
+        }
     }
 
     #[test]

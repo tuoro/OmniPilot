@@ -30,7 +30,7 @@ pub use tag::{MusicCover, MusicTag, MusicTagPatch, read_cover_from_file, read_ta
 use std::path::Path;
 
 /// 支持的音频扩展名白名单（小写）。
-pub const AUDIO_EXTENSIONS: [&str; 6] = ["flac", "mp3", "m4a", "opus", "ogg", "wav"];
+pub const AUDIO_EXTENSIONS: [&str; 7] = ["flac", "mp3", "m4a", "m4b", "opus", "ogg", "wav"];
 /// 单次目录扫描最多返回的音频文件数。
 pub const MAX_SCAN_FILES: usize = 2000;
 /// 单次目录扫描最多访问的目录条目数。

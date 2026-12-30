@@ -2,7 +2,8 @@
 //!
 //! 安全边界：
 //! - 普通用户提交 HTTP(S) 种子链接必须携带同源站点，且站点必须处于启用状态；
-//!   未携带站点的裸 HTTP(S) 抓取仅允许超级管理员；
+//!   未携带站点的裸 HTTP(S) 抓取仅允许超级管理员，且固定走 `external_get`：
+//!   仅公网地址、DNS pinning、禁止重定向/代理、4 MiB 上限与 20 秒总预算；
 //! - `.torrent` 与站点凭据的拉取复用共享 [`HttpClient`] 的同源重定向与 4 MiB
 //!   流式上限；
 //! - 实时进度聚合按下载器并发、超时隔离，普通用户只能看到自己提交的任务。
@@ -14,8 +15,8 @@ use std::time::Duration;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use omni_clients::{
     AddTorrentRequest, ClientError, DownloaderAddOutcome, DownloaderDriver, DownloaderTaskUpdate,
-    HttpClient, ProviderKind, SiteHttpRequest, SiteRateLimits, TorrentSource, normalize_info_hash,
-    parse_magnet_infohashes_checked, parse_torrent, resolve_site_url,
+    HttpClient, SiteHttpRequest, SiteRateLimits, TorrentSource, normalize_info_hash,
+    parse_magnet_infohashes_checked, parse_torrent, resolve_site_url, validate_external_url,
 };
 use omni_core::{Event, EventBus, MediaType};
 use omni_storage::{
@@ -889,8 +890,28 @@ impl DownloadService {
                     "普通用户提交 HTTP 种子链接必须指定站点".to_owned(),
                 ));
             }
+            validate_external_url(url).map_err(|_| DownloadError::InvalidInput {
+                field: "enclosure",
+                message: "种子链接必须为不含用户信息与 fragment 的公网 http(s) 地址".to_owned(),
+            })?;
+            // 完整 URL 与全部非空查询参数值都纳入精确脱敏集合，避免错误响应回显
+            // passkey / token 等凭据。
+            let query_values: Vec<String> = url
+                .query_pairs()
+                .map(|(_, value)| value.into_owned())
+                .filter(|value| !value.is_empty())
+                .collect();
+            let mut secrets: Vec<&str> = vec![url.as_str()];
+            secrets.extend(query_values.iter().map(String::as_str));
             self.http
-                .get_bytes(ProviderKind::Site, url, &[], Duration::from_secs(20), &[])
+                .external_get(
+                    "torrent",
+                    url,
+                    &[],
+                    Duration::from_secs(20),
+                    &secrets,
+                    false,
+                )
                 .await
                 .map_err(|error| map_torrent_fetch_error(&error))
         }
@@ -1527,6 +1548,15 @@ fn map_torrent_fetch_error(error: &ClientError) -> DownloadError {
             field: "enclosure",
             message: "种子文件超过 4 MiB 上限".to_owned(),
         },
+        // 私网/回环/云元数据/非法地址等安全策略拒绝：清晰映射为 4xx，绝不伪装成 502。
+        ClientError::Config(_) => DownloadError::InvalidInput {
+            field: "enclosure",
+            message: "种子链接必须为公网 http(s) 地址".to_owned(),
+        },
+        // 外部抓取禁止重定向；3xx 一律拒绝，不跟随 Location。
+        ClientError::Status { status, .. } if (300..400).contains(status) => {
+            DownloadError::Forbidden("种子链接不允许重定向".to_owned())
+        }
         _ => DownloadError::Upstream("torrent_fetch_failed", "种子文件拉取失败".to_owned()),
     }
 }
@@ -1571,5 +1601,50 @@ fn client_error_message(error: &ClientError) -> String {
         ClientError::NotFound(_) => "下载器中不存在该资源".to_owned(),
         ClientError::Busy(_) => "下载器繁忙".to_owned(),
         _ => "下载器请求失败".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DownloadError, map_torrent_fetch_error};
+    use omni_clients::ClientError;
+
+    #[test]
+    fn torrent_fetch_error_maps_security_rejections_to_4xx_and_never_leaks() {
+        let private =
+            ClientError::Config("external url resolves to a non-public address".to_owned());
+        let mapped = map_torrent_fetch_error(&private);
+        assert!(matches!(mapped, DownloadError::InvalidInput { .. }));
+        assert!(!matches!(mapped, DownloadError::Upstream(..)));
+        assert!(!format!("{mapped:?}").contains("non-public"));
+
+        let redirect = ClientError::Status {
+            status: 302,
+            message: "Location: http://example.com/?passkey=LEAK".to_owned(),
+        };
+        let mapped = map_torrent_fetch_error(&redirect);
+        assert!(matches!(mapped, DownloadError::Forbidden(_)));
+        assert_eq!(mapped.code(), "forbidden");
+        assert!(!format!("{mapped:?}").contains("LEAK"));
+
+        let too_large = ClientError::ResponseTooLarge {
+            limit: 4 * 1024 * 1024,
+        };
+        let mapped = map_torrent_fetch_error(&too_large);
+        assert!(matches!(mapped, DownloadError::InvalidInput { .. }));
+        assert!(mapped.to_string().contains("4 MiB"));
+
+        let upstream = ClientError::Status {
+            status: 500,
+            message: "body with passkey=LEAK".to_owned(),
+        };
+        let mapped = map_torrent_fetch_error(&upstream);
+        assert!(matches!(
+            mapped,
+            DownloadError::Upstream("torrent_fetch_failed", _)
+        ));
+        assert_eq!(mapped.message(), "种子文件拉取失败");
+        assert_eq!(mapped.code(), "torrent_fetch_failed");
+        assert!(!format!("{mapped:?}").contains("LEAK"));
     }
 }

@@ -8,6 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::error::{Error, Result};
+use crate::proxy::TrustedProxies;
 
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 3001;
@@ -59,6 +60,8 @@ pub struct AppConfig {
     pub resource_token_expire_seconds: u64,
     /// 全局有界缓存最大容量，`OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY`，默认 `2048`。
     pub config_cache_max_capacity: u64,
+    /// 可信反向代理集合，`OMNIPILOT_TRUSTED_PROXIES`；默认空集合（不信任任何代理）。
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl fmt::Debug for AppConfig {
@@ -69,11 +72,11 @@ impl fmt::Debug for AppConfig {
             .field("port", &self.port)
             .field("data_dir", &self.data_dir)
             .field("api_prefix", &self.api_prefix)
-            .field("db_url", &"[REDACTED]")
-            .field("secret_key", &"[REDACTED]")
-            .field("resource_secret_key", &"[REDACTED]")
-            .field("vault_key", &"[REDACTED]")
-            .field("api_token", &"[REDACTED]")
+            .field("db_url", &crate::REDACTED)
+            .field("secret_key", &crate::REDACTED)
+            .field("resource_secret_key", &crate::REDACTED)
+            .field("vault_key", &crate::REDACTED)
+            .field("api_token", &crate::REDACTED)
             .field(
                 "access_token_expire_minutes",
                 &self.access_token_expire_minutes,
@@ -83,6 +86,7 @@ impl fmt::Debug for AppConfig {
                 &self.resource_token_expire_seconds,
             )
             .field("config_cache_max_capacity", &self.config_cache_max_capacity)
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -102,6 +106,7 @@ impl Default for AppConfig {
             access_token_expire_minutes: DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES,
             resource_token_expire_seconds: DEFAULT_RESOURCE_TOKEN_EXPIRE_SECONDS,
             config_cache_max_capacity: DEFAULT_CACHE_MAX_CAPACITY,
+            trusted_proxies: TrustedProxies::empty(),
         }
     }
 }
@@ -148,6 +153,10 @@ impl AppConfig {
         )?
         .unwrap_or(DEFAULT_CACHE_MAX_CAPACITY);
 
+        let trusted_proxies = match lookup("OMNIPILOT_TRUSTED_PROXIES") {
+            Some(raw) => TrustedProxies::parse(&raw)?,
+            None => TrustedProxies::empty(),
+        };
         let config = Self {
             host,
             port,
@@ -161,6 +170,7 @@ impl AppConfig {
             access_token_expire_minutes,
             resource_token_expire_seconds,
             config_cache_max_capacity,
+            trusted_proxies,
         };
         validate_explicit_credentials(&config)?;
         config.normalized_api_prefix()?;
@@ -469,6 +479,7 @@ mod tests {
         assert_eq!(config.access_token_expire_minutes, 11_520);
         assert_eq!(config.resource_token_expire_seconds, 1_800);
         assert_eq!(config.config_cache_max_capacity, 2_048);
+        assert_eq!(config.trusted_proxies, crate::TrustedProxies::empty());
         assert_eq!(config.database_url(), "sqlite://./data/omnipilot.db");
     }
 
@@ -707,6 +718,64 @@ mod tests {
             assert!(
                 result.is_err(),
                 "vault key must differ from {jwt_env} when explicitly configured"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_are_parsed_and_invalid_values_rejected() {
+        let values = HashMap::from([(
+            "OMNIPILOT_TRUSTED_PROXIES",
+            "127.0.0.1, 10.0.0.0/8, ::1, 2001:db8::/32",
+        )]);
+        let config = AppConfig::from_lookup(|key| values.get(key).map(|value| (*value).to_owned()))
+            .expect("valid trusted proxies");
+        assert!(
+            config
+                .trusted_proxies
+                .is_trusted("127.0.0.1".parse().expect("ip"))
+        );
+        assert!(
+            config
+                .trusted_proxies
+                .is_trusted("10.1.2.3".parse().expect("ip"))
+        );
+        assert!(
+            config
+                .trusted_proxies
+                .is_trusted("::1".parse().expect("ip"))
+        );
+        assert!(
+            !config
+                .trusted_proxies
+                .is_trusted("192.0.2.1".parse().expect("ip"))
+        );
+
+        for raw in ["", "   "] {
+            let values = HashMap::from([("OMNIPILOT_TRUSTED_PROXIES", raw)]);
+            let config =
+                AppConfig::from_lookup(|key| values.get(key).map(|value| (*value).to_owned()))
+                    .expect("blank trusted proxies are empty");
+            assert_eq!(config.trusted_proxies, crate::TrustedProxies::empty());
+        }
+
+        for raw in [
+            "127.0.0.1,",
+            ",127.0.0.1",
+            "127.0.0.1,,10.0.0.1",
+            "localhost",
+            "fe80::1%eth0",
+            "10.0.0.0/33",
+            "0.0.0.0/0",
+            "::/0",
+            "::ffff:127.0.0.0/104",
+        ] {
+            let values = HashMap::from([("OMNIPILOT_TRUSTED_PROXIES", raw)]);
+            let result =
+                AppConfig::from_lookup(|key| values.get(key).map(|value| (*value).to_owned()));
+            assert!(
+                result.is_err(),
+                "OMNIPILOT_TRUSTED_PROXIES={raw:?} must be rejected"
             );
         }
     }

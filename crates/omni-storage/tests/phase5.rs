@@ -133,9 +133,9 @@ async fn migration_creates_phase5_tables_and_encrypts_api_key() {
 
     // 序列化与 Debug 统一脱敏。
     let json = serde_json::to_value(&created).expect("serializes");
-    assert_eq!(json["api_key"], "[REDACTED");
+    assert_eq!(json["api_key"], "[REDACTED]");
     let debug = format!("{created:?}");
-    assert!(debug.contains("[REDACTED"));
+    assert!(debug.contains("[REDACTED]"));
     assert!(!debug.contains("super-secret-api-key"));
 
     // 名称不区分大小写唯一。
@@ -183,7 +183,7 @@ async fn media_server_patch_semantics_and_eviction_ready_update() {
         .update(
             created.id,
             &MediaServerPatch {
-                api_key: Some(Some("[REDACTED".to_owned())),
+                api_key: Some(Some("[REDACTED]".to_owned())),
                 name: Some("Emby Renamed".to_owned()),
                 ..MediaServerPatch::default()
             },

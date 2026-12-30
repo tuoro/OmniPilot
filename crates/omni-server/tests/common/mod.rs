@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use omni_core::AppConfig;
+use omni_core::{AppConfig, TrustedProxies};
 use omni_server::{AppState, build_app, init_state};
 use serde_json::Value;
 use tower::ServiceExt as _;
@@ -81,6 +81,10 @@ pub enum Auth<'a> {
 
 impl TestApp {
     pub async fn new(label: &str) -> Self {
+        Self::new_with_trusted_proxies(label, TrustedProxies::empty()).await
+    }
+
+    pub async fn new_with_trusted_proxies(label: &str, trusted_proxies: TrustedProxies) -> Self {
         let dir = TempDir::new(label);
         let config = AppConfig {
             host: "127.0.0.1".to_owned(),
@@ -95,6 +99,7 @@ impl TestApp {
             access_token_expire_minutes: 60,
             resource_token_expire_seconds: 90,
             config_cache_max_capacity: 128,
+            trusted_proxies,
         };
         let state = init_state(config).await.expect("test state initializes");
         let app = build_app(state.clone());
@@ -139,6 +144,19 @@ impl TestApp {
         request
     }
 
+    pub fn build_request_from_addr(
+        &self,
+        addr: SocketAddr,
+        method: Method,
+        path: &str,
+        auth: Auth<'_>,
+        body: Option<&Value>,
+    ) -> Request<Body> {
+        let mut request = self.build_request(method, path, auth, body);
+        request.extensions_mut().insert(ConnectInfo(addr));
+        request
+    }
+
     pub fn build_request_from_ip(
         &self,
         ip: [u8; 4],
@@ -147,11 +165,19 @@ impl TestApp {
         auth: Auth<'_>,
         body: Option<&Value>,
     ) -> Request<Body> {
-        let mut request = self.build_request(method, path, auth, body);
-        request
-            .extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from((ip, 40_000))));
-        request
+        self.build_request_from_addr(SocketAddr::from((ip, 40_000)), method, path, auth, body)
+    }
+
+    pub async fn request_from_addr(
+        &self,
+        addr: SocketAddr,
+        method: Method,
+        path: &str,
+        auth: Auth<'_>,
+        body: Option<&Value>,
+    ) -> HttpResponse {
+        let request = self.build_request_from_addr(addr, method, path, auth, body);
+        self.execute(request).await
     }
 
     pub async fn request_from_ip(

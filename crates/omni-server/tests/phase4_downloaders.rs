@@ -18,7 +18,7 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::{Auth, HttpResponse, TestApp, spawn_router};
-use omni_clients::{parse_magnet_infohash, parse_torrent};
+use omni_clients::{ClientError, HttpClient, parse_magnet_infohash, parse_torrent};
 use omni_core::MediaType;
 use omni_storage::{DownloadStatus, NewDownloadTask};
 use serde_json::{Value, json};
@@ -1888,7 +1888,7 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
     let alice_hash = legit.json()["info_hash"].as_str().expect("hash").to_owned();
     assert_eq!(legit.json()["user_id"], alice_id);
 
-    // 裸 HTTP 链接仅超管可用。
+    // 超管裸 HTTP 链接也不得访问回环/私网：必须走 external_get 的公网安全边界。
     let admin_bare = app
         .request(
             Method::POST,
@@ -1900,13 +1900,20 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
             })),
         )
         .await;
-    assert_eq!(
+    assert!(
+        matches!(
+            admin_bare.status,
+            StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
+        ),
+        "bare loopback link must be rejected: {} {}",
         admin_bare.status,
-        StatusCode::CREATED,
-        "{}",
         admin_bare.text()
     );
-    assert_eq!(internal_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        internal_hits.load(Ordering::SeqCst),
+        1,
+        "bare loopback link must never be fetched"
+    );
 
     // Bob 看不到 Alice 的任务，也无法操作；重复提交同一 hash 返回 409。
     let bob_live = app
@@ -1987,9 +1994,10 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
         .await
         .json();
     assert_eq!(
-        alice_live["total"], 0,
-        "superuser duplicate submission explicitly takes over ownership"
+        alice_live["total"], 1,
+        "rejected bare link must not take over ownership from alice"
     );
+    assert_eq!(alice_live["items"][0]["user_id"], alice_id);
     let admin_live = app
         .request(
             Method::GET,
@@ -2000,9 +2008,9 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
         .await
         .json();
     assert_eq!(admin_live["total"], 1);
-    assert_eq!(admin_live["items"][0]["user_id"], admin.user["id"]);
+    assert_eq!(admin_live["items"][0]["user_id"], alice_id);
 
-    // 超管接管后可操作该任务。
+    // 超管仍可操作他人任务。
     let admin_pause = app
         .request(
             Method::POST,
@@ -2031,7 +2039,7 @@ async fn ssrf_inactive_site_foreign_tasks_and_offline_downloader_isolation() {
     let live = live.json();
     assert_eq!(live["total"], 1);
     assert_eq!(live["items"][0]["downloader_id"], qb_id);
-    assert_eq!(live["items"][0]["user_id"], admin.user["id"]);
+    assert_eq!(live["items"][0]["user_id"], alice_id);
     let warnings = live["warnings"].as_array().expect("warnings");
     assert!(
         warnings
@@ -4222,4 +4230,230 @@ async fn qbittorrent_mixed_btih_btmh_preflight_blocks_native_hybrid_claim() {
         .await
         .json();
     assert_eq!(history["total"], 0);
+}
+
+#[tokio::test]
+async fn superuser_bare_torrent_links_enforce_public_network_boundary() {
+    let app = TestApp::new("p4-bare-boundary").await;
+    let (admin, _) = app.bootstrap_admin("p4-bare-boundary").await;
+    let (internal_router, internal_hits) = internal_router();
+    let internal_addr = spawn_router(internal_router).await;
+    let port = internal_addr.port();
+    let leak = "BARE-PASSKEY-DO-NOT-ECHO";
+    let cases = [
+        (format!("http://{internal_addr}/secret.torrent"), "loopback"),
+        ("http://10.0.0.1/secret.torrent".to_owned(), "private"),
+        (
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/x.torrent".to_owned(),
+            "cloud-metadata-v4",
+        ),
+        (
+            "http://[fd00:ec2::254]/latest/meta-data/x.torrent".to_owned(),
+            "cloud-metadata-v6",
+        ),
+        ("http://[::1]/secret.torrent".to_owned(), "loopback-v6"),
+        (
+            format!("http://{internal_addr}/secret.torrent#fragment"),
+            "fragment",
+        ),
+        (
+            format!("http://user:{leak}@127.0.0.1:{port}/secret.torrent"),
+            "userinfo",
+        ),
+        (
+            format!("http://{internal_addr}/secret.torrent?passkey={leak}"),
+            "passkey",
+        ),
+        ("ftp://example.com/x.torrent".to_owned(), "scheme"),
+    ];
+    for (url, label) in cases {
+        let response = app
+            .request(
+                Method::POST,
+                "/api/v1/downloads",
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({"enclosure": url, "media_type": "movie"})),
+            )
+            .await;
+        let body = response.text();
+        assert!(
+            matches!(
+                response.status,
+                StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "{label} must be rejected with 4xx: {} {body}",
+            response.status
+        );
+        assert!(
+            !body.contains(leak),
+            "{label} response must not echo URL credentials: {body}"
+        );
+    }
+    assert_eq!(
+        internal_hits.load(Ordering::SeqCst),
+        0,
+        "no bare link may reach loopback/metadata"
+    );
+
+    // 显式配置的私网站点仍可通过 site_id 正常工作（管理员显式授权边界）。
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let internal_site = create_site(
+        &app,
+        &admin.access_token,
+        "InternalPT",
+        internal_addr,
+        None,
+        true,
+    )
+    .await;
+    let allowed = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": format!("http://{internal_addr}/secret.torrent"),
+                "site_id": internal_site,
+                "media_type": "movie"
+            })),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::CREATED, "{}", allowed.text());
+    assert_eq!(internal_hits.load(Ordering::SeqCst), 1);
+}
+
+async fn counted_target_router() -> (Router, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let target_hits = Arc::clone(&hits);
+    let router = Router::new()
+        .route(
+            "/x.torrent",
+            get(move || {
+                let hits = Arc::clone(&target_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "TORRENT-BYTES").into_response()
+                }
+            }),
+        )
+        .route(
+            "/redirect",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/x.torrent")],
+                )
+                    .into_response()
+            }),
+        );
+    (router, hits)
+}
+
+#[tokio::test]
+async fn bare_external_get_proxy_child() {
+    if std::env::var("BARE_EXTERNAL_PROXY_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let (target_router, target_hits) = counted_target_router().await;
+    let target_addr = spawn_router(target_router).await;
+    let url = url::Url::parse(&format!(
+        "http://{target_addr}/x.torrent?passkey=CHILD-PASSKEY"
+    ))
+    .expect("url parses");
+    let client = HttpClient::new(4, 2).expect("http client creates");
+    let bytes = client
+        .external_get(
+            "torrent",
+            &url,
+            &[],
+            std::time::Duration::from_secs(5),
+            &["CHILD-PASSKEY", url.as_str()],
+            true,
+        )
+        .await
+        .expect("external_get bypasses host proxy");
+    assert_eq!(bytes, b"TORRENT-BYTES".to_vec());
+    assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+    println!("BARE_EXTERNAL_PROXY_OK");
+}
+
+#[tokio::test]
+async fn bare_external_get_rejects_redirect_and_ignores_proxy_environment() {
+    // 302 重定向：external_get 禁止跟随，且不得请求 Location 目标。
+    let (target_router, target_hits) = counted_target_router().await;
+    let target_addr = spawn_router(target_router).await;
+    let redirect_url =
+        url::Url::parse(&format!("http://{target_addr}/redirect")).expect("url parses");
+    let client = HttpClient::new(4, 2).expect("http client creates");
+    let error = client
+        .external_get(
+            "torrent",
+            &redirect_url,
+            &[],
+            std::time::Duration::from_secs(5),
+            &[],
+            true,
+        )
+        .await
+        .expect_err("redirect must be rejected");
+    assert!(
+        matches!(error, ClientError::Status { status: 302, .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must not be fetched"
+    );
+
+    // 环境代理：子进程中设置 HTTP(S)_PROXY/ALL_PROXY，external_get 必须直连目标。
+    let (proxy_router, proxy_hits) = counted_target_router().await;
+    let proxy_addr = spawn_router(proxy_router).await;
+    let proxy_url = format!("http://{proxy_addr}");
+    let exe = std::env::current_exe().expect("current test exe");
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args(["--exact", "bare_external_get_proxy_child", "--nocapture"])
+            .env("BARE_EXTERNAL_PROXY_CHILD", "1")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .output()
+    })
+    .await
+    .expect("child task joins")
+    .expect("child process runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "bare external child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("BARE_EXTERNAL_PROXY_OK"),
+        "child did not report external_get success\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "external_get must not connect to HTTP_PROXY"
+    );
 }

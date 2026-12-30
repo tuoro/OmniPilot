@@ -12,7 +12,6 @@ use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
 const SITE_COLUMNS: &str = "id, name, domain, url, priority, rss, cookie, ua, apikey, token, \"filter\", note, limit_interval, limit_count, limit_seconds, timeout, is_active, updated_at";
-const REDACTED: &str = "[REDACTED]";
 
 /// 将域名/站点地址归一化为小写域名键。
 #[must_use]
@@ -274,7 +273,7 @@ impl Serialize for SiteRecord {
 
 fn redact_option(value: &Option<String>) -> Option<&'static str> {
     match value {
-        Some(inner) if !inner.is_empty() => Some(REDACTED),
+        Some(inner) if !inner.is_empty() => Some(omni_core::REDACTED),
         _ => None,
     }
 }
@@ -314,7 +313,7 @@ fn redact_sensitive_query(input: &str) -> String {
             Some((key, separator, _)) if is_sensitive_query_key(key) => {
                 output.push_str(key);
                 output.push_str(separator);
-                output.push_str(REDACTED);
+                output.push_str(omni_core::REDACTED);
             }
             Some((key, separator, value)) => {
                 if key.contains('?') {

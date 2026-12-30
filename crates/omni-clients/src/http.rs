@@ -209,12 +209,12 @@ pub struct SiteHttpRequest<'a> {
 impl fmt::Debug for SiteHttpRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // URL 查询串可能携带 RSS passkey，额外请求头也可能携带凭据，Debug 一律不输出原文。
-        let redacted_presence = |value: Option<&str>| value.map(|_| "[REDACTED]");
+        let redacted_presence = |value: Option<&str>| value.map(|_| omni_core::REDACTED);
         let header_keys: Vec<&str> = self.extra_headers.iter().map(|(key, _)| *key).collect();
         let secret_count = self.secrets.len();
         f.debug_struct("SiteHttpRequest")
             .field("site_id", &self.site_id)
-            .field("url", &"[REDACTED]")
+            .field("url", &omni_core::REDACTED)
             .field("cookie", &redacted_presence(self.cookie))
             .field("user_agent", &redacted_presence(self.user_agent))
             .field("apikey", &redacted_presence(self.apikey))
@@ -245,7 +245,7 @@ impl fmt::Debug for SiteHttpResponse {
         // 最终 URL 的查询串可能携带 RSS passkey，响应体也可能回显登录凭据。
         f.debug_struct("SiteHttpResponse")
             .field("status", &self.status)
-            .field("final_url", &"[REDACTED]")
+            .field("final_url", &omni_core::REDACTED)
             .field("content_type", &self.content_type)
             .field("body_len", &self.body.len())
             .finish()
@@ -288,7 +288,7 @@ impl fmt::Debug for DownloaderHttpRequest<'_> {
         f.debug_struct("DownloaderHttpRequest")
             .field("downloader_id", &self.downloader_id)
             .field("method", &self.method)
-            .field("url", &"[REDACTED]")
+            .field("url", &omni_core::REDACTED)
             .field("header_names", &header_names)
             .field("body_len", &self.body.map_or(0, <[u8]>::len))
             .field("timeout", &self.timeout)
@@ -322,7 +322,7 @@ impl fmt::Debug for MediaServerHttpRequest<'_> {
         f.debug_struct("MediaServerHttpRequest")
             .field("server_id", &self.server_id)
             .field("method", &self.method)
-            .field("url", &"[REDACTED")
+            .field("url", &omni_core::REDACTED)
             .field("header_names", &header_names)
             .field("timeout", &self.timeout)
             .field("secret_count", &self.secrets.len())
@@ -1906,7 +1906,7 @@ mod tests {
             "secret partial leaked: {message}"
         );
         assert!(
-            message.contains("[REDACTED"),
+            message.contains("[REDACTED]"),
             "unexpected message: {message}"
         );
     }
@@ -1929,7 +1929,7 @@ mod tests {
                 );
             }
             assert!(
-                message.contains("[REDACTED"),
+                message.contains("[REDACTED]"),
                 "unexpected message for pad {pad:?}: {message}"
             );
             assert!(message.chars().count() <= 257);
@@ -1947,7 +1947,7 @@ mod tests {
             !message.contains("BOUNDARY"),
             "secret prefix leaked: {message}"
         );
-        assert!(message.contains("[REDACTED]"));
+        assert!(message.contains(omni_core::REDACTED));
         assert!(message.chars().count() <= 257);
     }
 
@@ -1962,7 +1962,7 @@ mod tests {
             "4 MiB error body truncation took too long: {elapsed:?}"
         );
         assert!(!message.contains("token=a"), "token parameter value leaked");
-        assert!(message.contains("[REDACTED]"));
+        assert!(message.contains(omni_core::REDACTED));
     }
 
     #[test]
@@ -1975,7 +1975,10 @@ mod tests {
             elapsed < std::time::Duration::from_secs(1),
             "numeric error body truncation took too long: {elapsed:?}"
         );
-        assert!(!message.contains("[REDACTED]"), "digit 1 was over-redacted");
+        assert!(
+            !message.contains(omni_core::REDACTED),
+            "digit 1 was over-redacted"
+        );
         assert!(message.starts_with("1111"));
         assert_eq!(message.chars().count(), 257);
     }

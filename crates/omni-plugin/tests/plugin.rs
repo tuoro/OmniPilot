@@ -927,7 +927,7 @@ fn config_and_url_redaction_covers_path_tokens_userinfo_and_sensitive_keys() {
         assert!(!text.contains(secret), "leaked {secret} in {text}");
     }
     assert_eq!(redacted["safe"], "visible");
-    assert_eq!(redacted["device_key"], "[REDACTED");
+    assert_eq!(redacted["device_key"], "[REDACTED]");
     assert!(text.contains("https://api.example.com/"), "{text}");
 
     let parsed = url::Url::parse(raw_url).expect("url");

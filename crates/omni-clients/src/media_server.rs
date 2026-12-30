@@ -191,7 +191,10 @@ impl fmt::Debug for MediaServerClient {
             .field("server_id", &self.server_id)
             .field("kind", &self.kind)
             .field("base_url", &self.base_url.as_str())
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED"))
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map(|_| omni_core::REDACTED),
+            )
             .field("timeout", &self.timeout)
             .finish()
     }

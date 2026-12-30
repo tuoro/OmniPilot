@@ -313,7 +313,7 @@ async fn rejects_unsafe_base_url_and_redacts_debug_and_errors() {
     }
     let media = client(MediaServerKind::Emby, "http://127.0.0.1:1");
     let debug = format!("{media:?}");
-    assert!(debug.contains("[REDACTED"));
+    assert!(debug.contains("[REDACTED]"));
     assert!(!debug.contains(API_KEY));
 
     // 错误响应体包含密钥：错误信息必须脱敏且截断。
@@ -323,7 +323,7 @@ async fn rejects_unsafe_base_url_and_redacts_debug_and_errors() {
     let error = media.test_connection().await.expect_err("500");
     let text = error.to_string();
     assert!(!text.contains(API_KEY), "api key leaked: {text}");
-    assert!(text.contains("[REDACTED"));
+    assert!(text.contains("[REDACTED]"));
     assert!(
         text.chars().count() < 600,
         "error must be truncated: {text}"
@@ -441,7 +441,7 @@ async fn server_error_with_leading_spaces_never_leaks_key_prefix() {
         );
     }
     assert!(
-        display.contains("[REDACTED"),
+        display.contains("[REDACTED]"),
         "unexpected message: {display}"
     );
 }

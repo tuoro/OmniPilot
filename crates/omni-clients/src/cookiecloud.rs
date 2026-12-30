@@ -157,8 +157,8 @@ impl fmt::Debug for CookieCloudConfig {
         formatter
             .debug_struct("CookieCloudConfig")
             .field("host", &self.host)
-            .field("key", &"[REDACTED]")
-            .field("password", &"[REDACTED]")
+            .field("key", &omni_core::REDACTED)
+            .field("password", &omni_core::REDACTED)
             .field("blacklist", &self.blacklist)
             .finish()
     }
@@ -182,7 +182,7 @@ impl fmt::Debug for CookieCloudSync {
         // Cookie 值是站点登录凭据，Debug 只输出域名数量与过滤计数。
         f.debug_struct("CookieCloudSync")
             .field("domain_count", &self.cookies.len())
-            .field("cookies", &"[REDACTED]")
+            .field("cookies", &omni_core::REDACTED)
             .field("skipped_expired", &self.skipped_expired)
             .field("skipped_blacklisted", &self.skipped_blacklisted)
             .field("skipped_cloudflare", &self.skipped_cloudflare)

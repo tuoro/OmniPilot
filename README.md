@@ -34,12 +34,15 @@
 | `omni-storage` | SQLite WAL 仓储、0004 规范化迁移与 0007 整理订阅迁移、全凭据 AEAD 保管库、启动期凭据迁移与明文清理 |
 | `omni-clients` | TMDB/豆瓣/站点 HTTP 客户端、NexusPHP/JSON/Torznab 站点索引、Emby/Jellyfin/Plex 媒体服务器客户端、CookieCloud、缓存与熔断 |
 | `omni-engine` | 标题/媒体聚合搜索、SSE 事件流、确定性评分、种子缓存与重新识别、NFO 生成、整理转移与回滚、目录监控、订阅检查与调度 |
+| `omni-music` | 纯 Rust 音频标签解析、音乐目录扫描、文件整理与 AudioDB/MusicBrainz 刮削客户端 |
+| `omni-agent` | 原生 MCP Server：Scoped API Key、强类型权限、工具最小暴露、限流与审计、输出脱敏 |
+| `omni-plugin` | 五个内置可开关模块、通知渠道与外部 Webhook；复用 DNS-pinned + 禁代理/禁重定向外部请求安全边界 |
 | `omni-server` | Axum REST/SSE 服务、认证/授权、统一错误、限流与优雅停机；二进制名 `omnipilot` |
 
 ## 安全与资源边界
 
 - 工作区禁止 `unsafe`，`clippy::unwrap_used` 与 `clippy::mem_forget` 为 deny；全局分配器为 mimalloc；许可证 GPL-3.0-only。
-- 用户密码使用 Argon2id（全局并发信号量 2），登录失败指数退避；`LoginThrottle` 为 64-shard 有界结构。
+- 用户密码使用 Argon2id（全局并发信号量 2），登录失败指数退避；`LoginThrottle` 为单互斥锁有界结构（无分片，固定统计窗口）；登录与 MCP 限流键均使用经可信代理链解析后的客户端 IP。
 - 站点凭据、用户 OTP、系统敏感设置全部 AEAD 加密；AAD 绑定表/列/行主键，篡改或跨行搬运 fail-closed。旧 JWT claim 被防御性拒绝。启动期凭据迁移分三阶段：只读 preflight 验证全部已有密文（错 key 不改库）、单事务回填、`secure_delete + VACUUM + WAL TRUNCATE`（checkpoint `busy == 0`，checkpoint 总墙钟硬限 3 秒且专用连接临时 `busy_timeout=100` 后恢复）全部成功后才写 `schema_meta.credential_backfill_v1=done`。仅当本次启动刚应用 0004 迁移或 data_dir 中存在外部 `.credential_backfill_pending` 崩溃恢复标记（由程序以 `0600` 创建）时允许一次明文回填；执行前写 pending，全部成功后删除 pending。常态启动即使 `schema_meta` 行被删除或篡改也绝不进入明文回填，只做严格 `validate_all_credentials`，明文/旧 AAD 篡改 fail-closed。0004 迁移丢弃 `BANGUMI_*`、`*_IMAGE_DOMAIN`、`WALLPAPER_*` 废键，归一化域名小写并保留 `users`/`sites`/`site_statistics` 的 `sqlite_sequence` 高水位；0001/0003 仅清理了历史品牌头部注释（0002 未改动），升级旧库时按精确旧 SHA-384 校验和对齐，其他漂移仍 fail-closed。
 - 错误响应摘要先零分配跳过前导 ASCII 空白，再取 `64 KiB + max_secret_len` UTF-8 安全窗口完成精确凭据脱敏，最后截断到 256 字符；杜绝前导空白把 API Key 挤出窗口造成前缀泄漏。
 - 封面 URL 默认只允许公网：相对路径固定映射 TMDB 图片域；绝对 `http(s)` URL 拒绝回环/私网/链路本地/未指定/ULA/保留地址，域名在请求前经 `lookup_host` 校验全部解析结果为全局公网 IP；共享客户端仅允许同源重定向；测试夹具需显式 `with_private_artwork_for_tests` 才允许回环（生产默认严格禁止）。
@@ -51,7 +54,7 @@
 - 监控规则活跃时校验 `target <-> source` 双向跨规则重叠；事件匹配全局排除任一活跃规则的 `target_dir` 子树；watcher 空载（0 活跃目录）不初始化 notify/不拉起任务，新增目录后 reload 即时启动。
 - watcher 重载/停机先停 dispatcher 再等 workers：正在执行的 `transfer_file` 不再被 `select!` 半途丢弃，会写完 NFO/封面与 Completed 记录；未开始任务回流新 generation，超时才 abort。
 - Argon2 哈希/校验在拿到容量 2 的许可后启动专用 OS 线程（`omni-argon2`）并经 oneshot 返回，空闲 0 线程，彻底不受 Tokio `spawn_blocking` 池耗尽影响；调度器停机允许已进入推种的检查在宽限期完成 upsert + CAS 写回。
-- 媒体服务器 API Key 经 AEAD 加密（AAD 绑定 `media_servers.api_key` 与行主键），读取非 `enc:v1:` fail-closed，列表选项不解密；Key 仅走 `X-Emby-Token`/`X-Plex-Token` 请求头，不进入 URL；PATCH 缺省或 `"[REDACTED"` 保留旧密文、`null` 清空；每个服务器独立熔断与 `Semaphore(4)`，注册表容量 64、空闲 30 分钟过期，变更后立即驱逐。
+- 媒体服务器 API Key 经 AEAD 加密（AAD 绑定 `media_servers.api_key` 与行主键），读取非 `enc:v1:` fail-closed，列表选项不解密；Key 仅走 `X-Emby-Token`/`X-Plex-Token` 请求头，不进入 URL；PATCH 缺省或 `"[REDACTED]"` 统一哨兵保留旧密文、`null` 清空；每个服务器独立熔断与 `Semaphore(4)`，注册表容量 64、空闲 30 分钟过期，变更后立即驱逐。
 - 整理转移：源/目标根 canonicalize 后校验边界，拒绝 `..`、绝对路径、非媒体/临时后缀、符号链接源与父链符号链接；模板变量清洗 + 逐段校验（空段/点段/Windows 保留名/尾点）；`Move` 跨文件系统使用临时文件 + `sync_all` + 原子重命名；回滚仅允许 `completed` 记录并再次校验目标位于 `target_dir` 内。
 - 目录监控：notify 回调只 `try_send` 有界通道（256）；单 dispatcher 去抖（pending 上限 1024、最长 600 秒、同路径同大小 10 秒去重窗口）+ 任务队列 64 + 2 个 worker；`scan` 不跟随符号链接、深度 ≤ 16、单次 ≤ 2000 条；`reload/shutdown` 等待旧任务退出。
 - 订阅：`update/delete` 在 SQL 中同时绑定 `id + user_id` 原子隔离，越权返回 404；`CheckGuard` 防止同一订阅并发检查重复推种；已完成订阅不再搜索/推种，暂停检查返回 409；调度器单循环 + `FuturesUnordered` + `Semaphore(并发上限)`，默认 60 秒 tick、批量 16、并发 2，优雅停机等待退出。
@@ -59,6 +62,11 @@
 - SSE 在轻量参数校验后立即记录 wall-clock deadline 并 acquire 并发许可（上限 16，满载直接 `429` 且不触发上游），再在剩余预算内准备数据；`site_ids` 去重后先截断到 64 再查库解密；SSE 使用绝对 deadline 与预留终态槽，防止慢消费者阻塞终态。
 - 缓存锁边界：`SearchResultCache` 槽位持有 `Arc<SearchLastContext>`，`get` 锁内仅 Arc clone，权重用轻量字段长度估算（含 episode_type 与 trace）；`TorrentCache::list/update_identity` 锁内只读写 `Arc<str>`，JSON 编解码在锁外完成；`update_identity` 带 generation CAS，删除/清空后绝不复活。
 - 精确缓存边界：`SearchResultCache` 总量 4 MiB、单条 256 KiB、64 条、TTL 15 分钟（超过 256 条结果直接跳过）；`TorrentCache` 总量 4 MiB、2000 条、TTL 1 小时（按 JSON 载荷+固定常驻开销计重）；`SiteFilterCache` 128 条 FIFO、模式长度 ≤ 64 KiB、正则 size/dfa 上限各 1 MiB、无 TTL；`BoundedCache` 为 moka 容量上限（`OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY`，默认 2048）+ TTL 300 秒。搜索最多 64 个站点、并发 8 个站点请求。
+- 脱敏统一：全仓只使用 `omni_core::REDACTED` 唯一权威常量（`"[REDACTED]"`，含闭合方括号），不保留旧版缺失闭合方括号的兼容分支；日志、Debug、错误响应、媒体服务器哨兵与工具输出全部引用同一常量，方括号包裹值（如 `api_key=[secret]`）完整消费到配对 `]` 后只输出单个哨兵，避免下游 URL 扫描提前终止泄漏后续参数。
+- 反向代理信任边界：`OMNIPILOT_TRUSTED_PROXIES` 为逗号分隔的 IP/CIDR（支持 IPv4/IPv6，单 IP 视为 `/32` 或 `/128`）；默认空集合 fail-closed，完全忽略 `X-Forwarded-For` 与 `X-Forwarded-Proto`。启动期严格拒绝空条目/首尾逗号、hostname、zone id、非法前缀、`0.0.0.0/0`/`::/0` 与 IPv4-mapped IPv6 CIDR；IP 统一经 `to_canonical()` 归一化。仅当直连 peer 命中可信集合时，登录限流与 MCP 限流才按逆序遍历全部 XFF 头/逗号 token（最多 64 跳，畸形 token 回退最后一个可信跳）解析客户端 IP，资源 Cookie 的 `Secure` 才采信合并后的 XFP（≤ 16 token 且全部为 `http`/`https`，否则 fail-closed）；不读取 `Forwarded`/`X-Real-IP`。
+- 认证头 fail-closed：`Authorization` 与 `X-API-Key` 按“恰好一个且 UTF-8 合法”读取，重复头或非 UTF-8 直接 401（可选认证返回 `None`），绝不挑选其中一个或降级回退 Cookie；logout/refresh 遇到重复 `Authorization` 不撤销、不刷新。
+- 超管裸 HTTP `.torrent` 链接：仅超级管理员可用，且固定走 `external_get`（仅公网地址、DNS pinning、禁止重定向与宿主代理、4 MiB 上限、20 秒总预算、独立 `ProviderKind::External`）；私网/回环/云元数据/重定向映射为 4xx，不伪装成 502，错误响应不回显 URL/passkey/上游响应体。局域网源（Jackett/Prowlarr 等）必须由管理员显式配置 Site 并使用 `site_id`。
+- 设置写入校验：`cookiecloud.blacklist` 仅允许 `null`/字符串/数组，数组最多 64 个字符串元素且不按逗号再拆分，字符串按逗号拆分；每项 trim 后 ≤ 253 字节、有效条目总字节 ≤ 16192，非字符串数组元素 422 精确定位 `["body","value",i]`，写入保持原存储形态、读时继续宽松兼容旧库/env；`auth.api_token` 拒绝全空白及含首尾空白的值。
 - `EventBus` 为有界事件总线，当前内部发布设置/站点/搜索/下载/转移/订阅事件；仍保留供后续 Webhook 等模块消费。
 
 ## 快速开始
@@ -87,7 +95,7 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/auth/login \
   -d '{"username":"admin","password":"<strong-password>"}'
 ```
 
-生产部署请显式提供 `OMNIPILOT_SECRET_KEY`、`OMNIPILOT_RESOURCE_SECRET_KEY`、`OMNIPILOT_VAULT_KEY`（或允许服务在数据目录持久化生成的密钥文件），并妥善保护数据目录。
+生产部署请显式提供 `OMNIPILOT_SECRET_KEY`、`OMNIPILOT_RESOURCE_SECRET_KEY`、`OMNIPILOT_VAULT_KEY`（或允许服务在数据目录持久化生成的密钥文件），并妥善保护数据目录。部署在反向代理之后时，用 `OMNIPILOT_TRUSTED_PROXIES=10.0.0.0/8,127.0.0.1` 这类逗号分隔 IP/CIDR 显式声明可信代理；未配置时不信任任何 `X-Forwarded-*`。
 
 ## 验证与基准
 
@@ -103,7 +111,7 @@ cargo build --release -p omni-server && cargo run --release -p omni-server --exa
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | **652 passed, 0 failed**（含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、Fix Round 1/2/3/4 并发/SSRF/路径/XML/DNS Pinning/代理绕过/跨 generation 与持久化去重安全回归与 P0 端到端闭环） |
+| 工作区测试 | **828 passed, 0 failed**（含 Bencode/InfoHash 向量、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、Fix Round 1/2/3/4 并发/SSRF/路径/XML/DNS Pinning/代理绕过/跨 generation 与持久化去重安全回归、P0 端到端闭环，以及外部评审加固轮次：方括号按行/跨行延展单趟配对脱敏与 URL 连续闭合符扫描、长/多行 JSON 数组与未闭合引号线性脱敏、统一 `omni_core::REDACTED`、可信代理边界与 mapped IPv6/主机位 CIDR 拒绝、左侧非 UTF-8 XFF 隔离、认证头组合 fail-closed、黑名单写时校验与控制字符拒绝、API Token 统一校验、camelCase 脱敏与裸链公网边界） |
 | `omni-meta` release 单核吞吐 | **227,001 标题/秒**（200,000 次解析，0.881s） |
 | RSS 稳态峰值（2 轮预热 + 6 轮采样） | **29.17–29.70 MB**（最近一次 29.70 MB；同环境基线 29.38 MB；脚本默认 26 MB 预算在本机基线亦未通过） |
 | 稳态首末增长 | **112–656 KB**（最近一次 656 KB，< 2 MB） |

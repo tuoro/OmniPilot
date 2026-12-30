@@ -23,7 +23,6 @@ use crate::state::AppState;
 const MAX_NAME_CHARS: usize = 128;
 const MAX_URL_BYTES: usize = 2_048;
 const MAX_API_KEY_BYTES: usize = 1_024;
-const REDACTED_API_KEY: &str = "[REDACTED";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -232,7 +231,9 @@ pub(crate) async fn patch_media_server(
     let api_key = match request.api_key {
         None => None,
         Some(None) => Some(None),
-        Some(Some(value)) if value == REDACTED_API_KEY => Some(Some(REDACTED_API_KEY.to_owned())),
+        Some(Some(value)) if value == omni_core::REDACTED => {
+            Some(Some(omni_core::REDACTED.to_owned()))
+        }
         Some(Some(value)) => {
             let value = validate_key_value(&value)?;
             if value.is_empty() {

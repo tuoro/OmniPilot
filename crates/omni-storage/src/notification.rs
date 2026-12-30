@@ -112,7 +112,7 @@ impl fmt::Debug for NotificationChannelRecord {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("kind", &self.kind)
-            .field("config", &"[REDACTED")
+            .field("config", &omni_core::REDACTED)
             .field("events", &self.events)
             .field("enabled", &self.enabled)
             .field("created_at", &self.created_at)

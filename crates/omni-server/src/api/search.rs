@@ -29,7 +29,7 @@ use crate::api::validation::{
     parse_media_type_input, parse_pagination, parse_query_text, parse_site_ids, path_rejection,
     query_rejection,
 };
-use crate::auth::{AuthUser, ResourceAuth};
+use crate::auth::{AuthUser, ResourceCookieAuth};
 use crate::error::ApiError;
 use crate::state::{AppState, SseUserSlotGuard};
 
@@ -837,7 +837,7 @@ pub(crate) async fn search_last_context(
 /// `GET /api/v1/search/title/stream`
 pub(crate) async fn stream_title(
     State(state): State<AppState>,
-    auth: ResourceAuth,
+    auth: ResourceCookieAuth,
     query: Result<Query<TitleStreamParams>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(params) = query.map_err(|_| query_rejection())?;
@@ -869,7 +869,7 @@ pub(crate) async fn stream_title(
 /// `GET /api/v1/search/media/{source}/{id}/stream`
 pub(crate) async fn stream_media(
     State(state): State<AppState>,
-    auth: ResourceAuth,
+    auth: ResourceCookieAuth,
     path: Result<Path<(String, String)>, PathRejection>,
     query: Result<Query<MediaStreamParams>, QueryRejection>,
 ) -> Result<Response, ApiError> {

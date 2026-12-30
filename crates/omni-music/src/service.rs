@@ -17,7 +17,9 @@ use crate::scrape::{
     AudioDbAlbum, AudioDbArtist, MusicBrainzClient, MusicRelease, MusicSearchKind,
     MusicSearchResponse, TheAudioDbClient, validate_music_base_url,
 };
-use crate::tag::{MusicTag, MusicTagPatch, read_tags_sync, write_tags_sync};
+use crate::tag::{
+    MusicCover, MusicTag, MusicTagPatch, read_cover_sync, read_tags_sync, write_tags_sync,
+};
 
 fn global_file_io() -> Arc<Semaphore> {
     static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -327,6 +329,12 @@ impl MusicService {
         run_blocking(Arc::clone(&self.file_io), move || read_tags_sync(&path)).await
     }
 
+    /// 按需读取内嵌专辑封面（不缓存图片字节）。
+    pub async fn read_cover(&self, path: &Path) -> Result<MusicCover, MusicError> {
+        let path = path.to_path_buf();
+        run_blocking(Arc::clone(&self.file_io), move || read_cover_sync(&path)).await
+    }
+
     /// 安全写回标签。
     pub async fn write_tags(
         &self,
@@ -389,6 +397,12 @@ pub async fn scan_directory(root: &Path, max_files: usize) -> Result<ScanResult,
 pub async fn read_tags(path: &Path) -> Result<MusicTag, MusicError> {
     let path = path.to_path_buf();
     run_blocking(global_file_io(), move || read_tags_sync(&path)).await
+}
+
+/// 使用进程级 `Semaphore(2)` 的封面读取快捷入口。
+pub async fn read_cover(path: &Path) -> Result<MusicCover, MusicError> {
+    let path = path.to_path_buf();
+    run_blocking(global_file_io(), move || read_cover_sync(&path)).await
 }
 
 /// 使用进程级 `Semaphore(2)` 的标签写回快捷入口。

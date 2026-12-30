@@ -196,9 +196,18 @@ pub struct Superuser {
     pub user: User,
 }
 
-/// 仅接受 `omnipilot_resource` 资源 Cookie 的 Extractor，供 SSE/流端点使用。
+/// 资源访问 Extractor：支持 `Authorization: Bearer` 访问令牌与 `omnipilot_resource`
+/// 资源 Cookie（显式 Bearer 无效时 fail-closed，不回退 Cookie；本端点不接受 `X-API-Key`，
+/// 出现任意 `X-API-Key`（含重复/非 UTF-8/无效）一律 401，不回退 Cookie），供封面等资源端点使用。
 #[derive(Debug, Clone)]
 pub struct ResourceAuth {
+    /// 令牌对应的激活用户。
+    pub user: User,
+}
+
+/// 仅接受 `omnipilot_resource` 资源 Cookie 的 Extractor，供 SSE/流端点使用。
+#[derive(Debug, Clone)]
+pub struct ResourceCookieAuth {
     /// 资源令牌对应的激活用户。
     pub user: User,
 }
@@ -237,19 +246,57 @@ impl FromRequestParts<AppState> for ResourceAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = cookie_value(&parts.headers, RESOURCE_COOKIE_NAME)
-            .ok_or_else(|| ApiError::unauthorized("资源令牌无效或已过期"))?;
-        let now = current_timestamp()?;
-        let claims = decode_and_verify(
-            &token,
-            &state.security.resource_secret_key,
-            PURPOSE_RESOURCE,
-            now,
-        )
-        .ok_or_else(|| ApiError::unauthorized("资源令牌无效或已过期"))?;
-        let user = load_user_from_claims(&claims, state).await?;
+        let api_key = single_header(&parts.headers, "x-api-key");
+        if !matches!(api_key, SingleHeader::Absent) {
+            return Err(ApiError::unauthorized("API 凭据校验不通过"));
+        }
+        let authorization = single_header(&parts.headers, AUTHORIZATION.as_str());
+        if matches!(authorization, SingleHeader::Invalid) {
+            return Err(ApiError::unauthorized("令牌无效或已过期"));
+        }
+        if let SingleHeader::Single(value) = authorization {
+            let token =
+                bearer_token(value).ok_or_else(|| ApiError::unauthorized("令牌无效或已过期"))?;
+            let now = current_timestamp()?;
+            let claims = decode_and_verify(
+                token,
+                &state.security.secret_key,
+                PURPOSE_AUTHENTICATION,
+                now,
+            )
+            .ok_or_else(|| ApiError::unauthorized("令牌无效或已过期"))?;
+            let user = load_user_from_claims(&claims, state).await?;
+            return Ok(Self { user });
+        }
+        let user = resource_cookie_user(&parts.headers, state).await?;
         Ok(Self { user })
     }
+}
+
+impl FromRequestParts<AppState> for ResourceCookieAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let user = resource_cookie_user(&parts.headers, state).await?;
+        Ok(Self { user })
+    }
+}
+
+async fn resource_cookie_user(headers: &HeaderMap, state: &AppState) -> Result<User, ApiError> {
+    let token = cookie_value(headers, RESOURCE_COOKIE_NAME)
+        .ok_or_else(|| ApiError::unauthorized("资源令牌无效或已过期"))?;
+    let now = current_timestamp()?;
+    let claims = decode_and_verify(
+        &token,
+        &state.security.resource_secret_key,
+        PURPOSE_RESOURCE,
+        now,
+    )
+    .ok_or_else(|| ApiError::unauthorized("资源令牌无效或已过期"))?;
+    load_user_from_claims(&claims, state).await
 }
 
 async fn authenticate_request(parts: &Parts, state: &AppState) -> Result<User, ApiError> {

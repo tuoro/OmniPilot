@@ -113,7 +113,7 @@ cargo build --release -p omni-server && cargo run --release -p omni-server --exa
 
 | 指标 | 结果 |
 | --- | --- |
-| 工作区测试 | **880 passed, 0 failed**（含 Bencode/InfoHash 向量、BEP 52 `file tree` v2-only/hybrid 与 `path.utf-8` 对称校验、qBittorrent/Transmission v2-only 64 位 hash 与 40 位候选前缀全链路、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、唯一共享 `HttpClient` 与原子配置提交、CookieCloud 精准变更检测、Fix Round 1/2/3/4 并发/SSRF/路径/XML/DNS Pinning/代理绕过/跨 generation 与持久化去重安全回归、P0 端到端闭环，以及外部评审加固轮次：方括号按行/跨行延展单趟配对脱敏与 URL 连续闭合符扫描、长/多行 JSON 数组与未闭合引号线性脱敏、统一 `omni_core::REDACTED`、可信代理边界与 mapped IPv6/主机位 CIDR 拒绝、左侧非 UTF-8 XFF 隔离、认证头组合 fail-closed、黑名单写时校验与控制字符拒绝、API Token 统一校验、camelCase 脱敏与裸链公网边界） |
+| 工作区测试 | **907 passed, 0 failed**（含 Bencode/InfoHash 向量、BEP 52 `file tree` v2-only/hybrid 与 `path.utf-8` 对称校验、qBittorrent/Transmission v2-only 64 位 hash 与 40 位候选前缀全链路、AEAD 落盘、Mock 下载器全链路、媒体服务器/转移/监控/订阅闭环、唯一共享 `HttpClient` 与原子配置提交、CookieCloud 精准变更检测、Fix Round 1/2/3/4 并发/SSRF/路径/XML/DNS Pinning/代理绕过/跨 generation 与持久化去重安全回归、P0 端到端闭环，以及外部评审加固轮次：方括号/花括号对象值按行/跨行延展单趟配对脱敏与 URL 连续闭合符扫描、长/多行 JSON 数组与未闭合引号线性脱敏、统一 `omni_core::REDACTED`、可信代理边界与 mapped IPv6/主机位 CIDR 拒绝、左侧非 UTF-8 XFF 隔离、认证头组合 fail-closed、黑名单写时校验与控制字符拒绝、API Token 统一校验、camelCase 脱敏与裸链公网边界、JSON 冒号后换行/全冒号头 HTTP obs-fold 折叠头精确脱敏、全仓统一 `omni_core::is_sensitive_key` 敏感键判定与 `is_sensitive_text_key` 结构化/自由文本分流、敏感词掩码自洽与 JSON 转义/超长键脱敏、多行截断 JSON/缩进续行与未闭合引号线性脱敏、长词根子串复合键与 `private` 布尔标志按值区分、非 JSON 定界符前缀值完整脱敏与嵌套方括号线性推进、`private_key` 等凭据键优先于 `private` 布尔快路径） |
 | `omni-meta` release 单核吞吐 | **227,001 标题/秒**（200,000 次解析，0.881s） |
 | RSS 稳态峰值（2 轮预热 + 6 轮采样） | **29.17–29.70 MB**（最近一次 29.70 MB；同环境基线 29.38 MB；脚本默认 26 MB 预算在本机基线亦未通过） |
 | 稳态首末增长 | **112–656 KB**（最近一次 656 KB，< 2 MB） |

@@ -3,7 +3,7 @@
 use std::str::FromStr;
 
 use omni_clients::{MediaScraper, MediaSources};
-use omni_core::MediaType;
+use omni_core::{MediaType, has_private_segment, is_sensitive_key, normalize_key};
 use omni_engine::{
     DownloadService, LiveDownloadQuery, MediaSearchQuery, PriorityProfileRules, ResourceFilter,
     SearchEngine, SearchQuery, SearchSort, SearchSortBy, SortOrder, SubmitDownloadInput,
@@ -199,98 +199,6 @@ fn validate_limit(field: &str, raw: Option<u64>) -> Result<Option<u64>, ToolErro
         }
     }
     Ok(raw)
-}
-
-fn normalize_key(key: &str) -> String {
-    // O(n) 归一化 kebab-case / snake_case / camelCase / PascalCase 为 snake_case：
-    // `accessToken`、`xApiKey`、`APIKey` 均按词段拆分，避免敏感键漏脱敏。
-    let mut normalized = String::with_capacity(key.len() + 4);
-    let mut previous: Option<char> = None;
-    let mut chars = key.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '-' {
-            normalized.push('_');
-            previous = Some(character);
-            continue;
-        }
-        if character.is_ascii_uppercase() {
-            let next = chars.peek().copied();
-            let boundary = previous.is_some_and(|previous| {
-                (!previous.is_ascii_uppercase() && !matches!(previous, '_' | '-'))
-                    || (previous.is_ascii_uppercase()
-                        && next.is_some_and(|next| next.is_ascii_lowercase()))
-            });
-            if boundary {
-                normalized.push('_');
-            }
-            normalized.push(character.to_ascii_lowercase());
-            previous = Some(character);
-            continue;
-        }
-        normalized.push(character);
-        previous = Some(character);
-    }
-    normalized
-}
-
-fn is_sensitive_key(key: &str) -> bool {
-    let normalized = normalize_key(key);
-    // 简单小写化（仅替换 `-` 为 `_`）与 camelCase 拆分形式同时判定：
-    // `APIkey`/`tokeN`/`secreT` 等非常规大小写形态在任一形式命中时都脱敏。
-    let simple = key.to_ascii_lowercase().replace('-', "_");
-    if matches!(
-        normalized.as_str(),
-        "key"
-            | "headers"
-            | "body"
-            | "passkey"
-            | "device_key"
-            | "access_key"
-            | "signing_key"
-            | "api_key"
-            | "x_api_key"
-            | "private_key"
-    ) {
-        return true;
-    }
-    let sensitive_segments = [
-        "secret",
-        "token",
-        "password",
-        "passwd",
-        "cookie",
-        "passkey",
-        "apikey",
-        "authorization",
-        "credential",
-        "private",
-        "authkey",
-        "key",
-    ];
-    let form_is_sensitive = |form: &str| {
-        let segments: Vec<&str> = form
-            .split('_')
-            .filter(|segment| !segment.is_empty())
-            .collect();
-        if segments.is_empty()
-            || !segments
-                .iter()
-                .any(|segment| sensitive_segments.contains(segment))
-        {
-            return false;
-        }
-        // token_count / secret_count / key_count 等统计字段是普通业务计数，
-        // 不按凭据处理。
-        if segments.last() == Some(&"count")
-            && (segments.contains(&"token")
-                || segments.contains(&"secret")
-                || segments.contains(&"key"))
-        {
-            return false;
-        }
-        true
-    };
-    form_is_sensitive(&normalized) || form_is_sensitive(&simple)
 }
 
 fn is_path_key(key: &str) -> bool {
@@ -838,16 +746,41 @@ pub(crate) fn sanitize_tool_text(raw: &str) -> String {
 }
 
 /// 递归脱敏工具输出：所有字符串扫描并脱敏内嵌 URL、userinfo、路径 token、查询串、
-/// fragment 与宿主机绝对路径；敏感键名归一化 `-`/`_` 后整体脱敏。
+/// fragment 与宿主机绝对路径；敏感键名归一化 `-`/`_` 后整体脱敏。凭据键（如
+/// `private_key`）优先按敏感键整体脱敏，含 `private` 词段的普通键才按值区分：
+/// 布尔标志（如 `private: true` / `isPrivate: false`）原样保留，非布尔、非 `null`
+/// 载荷（字符串/对象/数组）脱敏为 `omni_core::REDACTED`。
 #[must_use]
 pub fn sanitize_tool_output(value: Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut output = serde_json::Map::with_capacity(map.len());
             for (key, item) in map {
-                if is_sensitive_key(&key) || is_path_key(&key) {
+                if is_sensitive_key(&key) {
+                    // 敏感键优先于 `private` 布尔快路径：`private_key: true`
+                    // 同样按凭据脱敏，与 `omni_core::is_sensitive_key` 文档一致。
                     if !item.is_null() {
                         output.insert(key, Value::String(omni_core::REDACTED.to_owned()));
+                    }
+                    continue;
+                }
+                let private_flag = has_private_segment(&key);
+                if private_flag && item.is_boolean() {
+                    // `private` / `isPrivate` 等布尔标志不是凭据，保留原值。
+                    output.insert(key, item);
+                    continue;
+                }
+                if is_path_key(&key) {
+                    if !item.is_null() {
+                        output.insert(key, Value::String(omni_core::REDACTED.to_owned()));
+                    }
+                    continue;
+                }
+                if private_flag {
+                    if !item.is_null() {
+                        output.insert(key, Value::String(omni_core::REDACTED.to_owned()));
+                    } else {
+                        output.insert(key, Value::Null);
                     }
                     continue;
                 }

@@ -10,8 +10,8 @@ use omni_clients::HttpClient;
 use omni_core::{Event, EventBus, OmniEvent};
 use omni_plugin::{
     ModuleRuntime, NotificationDispatcher, PluginContext, PluginError, WebhookDispatcher,
-    config_has_secret, deliver_webhook, redact_config, redact_url, sign_payload, url_secrets,
-    validate_subtitle_filename,
+    config_has_secret, deliver_webhook, is_sensitive_key, redact_config, redact_url, sign_payload,
+    url_secrets, validate_subtitle_filename,
 };
 use omni_storage::{
     BuiltinModulePatch, BuiltinModuleRepo, CredentialVault, Database, MediaServerKind,
@@ -959,6 +959,139 @@ fn config_and_url_redaction_covers_path_tokens_userinfo_and_sensitive_keys() {
         );
     }
     assert!(redacted_url.contains("token="), "{redacted_url}");
+}
+
+#[test]
+fn config_redaction_keeps_defense_in_depth_substring_keys_and_private_flag() {
+    let config = json!({
+        "clientsecret": "client-secret",
+        "mytoken": "my-token",
+        "csrftoken": "csrf-token",
+        "cookiecloud": "cookie-cloud",
+        "dbpassword": "db-password",
+        "myauthkey": "my-authkey",
+        "servicecredential": "service-credential",
+        "requestHeaders": "Bearer header-secret",
+        "responseBody": "body-secret",
+        "token_count": 42,
+        "secretCount": 7,
+        "credential_count": 9,
+        "mytoken_count": 11,
+        "private": true,
+        "safe": "visible"
+    });
+    assert!(config_has_secret(&config));
+    let redacted = redact_config(&config);
+    let text = serde_json::to_string(&redacted).expect("redacted config");
+    for key in [
+        "clientsecret",
+        "mytoken",
+        "csrftoken",
+        "cookiecloud",
+        "dbpassword",
+        "myauthkey",
+        "servicecredential",
+        "requestHeaders",
+        "responseBody",
+    ] {
+        assert_eq!(redacted[key], "[REDACTED]", "{key} must be redacted");
+    }
+    for secret in [
+        "client-secret",
+        "my-token",
+        "csrf-token",
+        "cookie-cloud",
+        "db-password",
+        "my-authkey",
+        "service-credential",
+        "header-secret",
+        "body-secret",
+    ] {
+        assert!(!text.contains(secret), "leaked {secret} in {text}");
+    }
+    assert_eq!(redacted["private"], true);
+    assert_eq!(redacted["token_count"], 42);
+    assert_eq!(redacted["secretCount"], 7);
+    assert_eq!(redacted["credential_count"], 9);
+    assert_eq!(redacted["mytoken_count"], 11);
+    assert_eq!(redacted["safe"], "visible");
+}
+
+#[test]
+fn plugin_sensitive_key_reuses_core_substring_roots_without_short_word_false_positives() {
+    for key in [
+        "mytoken",
+        "clientsecret",
+        "dbpassword",
+        "csrftoken",
+        "cookiecloud",
+        "myauthkey",
+        "servicecredential",
+    ] {
+        assert!(is_sensitive_key(key), "{key} must be sensitive");
+    }
+    for key in [
+        "monkey",
+        "keyboard",
+        "author",
+        "bypass",
+        "design",
+        "assign",
+        "opinion",
+        "somebody",
+        "secretary",
+        "tokenizer",
+        "secretive",
+        "cookiecutter",
+        "token_count",
+        "secretCount",
+        "keyCount",
+        "TOKENCOUNT",
+        "mytoken_count",
+    ] {
+        assert!(!is_sensitive_key(key), "{key} must stay visible");
+    }
+}
+
+#[test]
+fn config_redaction_and_has_secret_distinguish_private_flags_from_payloads() {
+    let flags = json!({
+        "private": true,
+        "isPrivate": false,
+        "nested": {"private_data": false},
+        "safe": "visible"
+    });
+    assert!(!config_has_secret(&flags));
+    assert_eq!(redact_config(&flags), flags);
+
+    for flag in [true, false] {
+        let credential_flag = json!({"private_key": flag});
+        assert!(
+            config_has_secret(&credential_flag),
+            "private_key boolean must be sensitive"
+        );
+        assert_eq!(
+            redact_config(&credential_flag),
+            json!({"private_key": omni_core::REDACTED})
+        );
+    }
+
+    let secret = json!({
+        "private": "SECRET",
+        "isPrivate": true,
+        "private_data": {"nested": "SECRET"},
+        "private_list": ["SECRET"]
+    });
+    assert!(config_has_secret(&secret));
+    let redacted = redact_config(&secret);
+    assert_eq!(redacted["private"], omni_core::REDACTED);
+    assert_eq!(redacted["isPrivate"], true);
+    assert_eq!(redacted["private_data"], omni_core::REDACTED);
+    assert_eq!(redacted["private_list"], omni_core::REDACTED);
+    let text = serde_json::to_string(&redacted).expect("redacted config");
+    assert!(!text.contains("SECRET"), "leaked SECRET: {text}");
+
+    assert!(!config_has_secret(&json!({"private": ""})));
 }
 
 #[tokio::test]

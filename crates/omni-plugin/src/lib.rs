@@ -13,9 +13,7 @@ mod notifications;
 mod runtime;
 mod webhook;
 
-pub use config::{
-    config_has_secret, is_sensitive_key, redact_config, redact_url, truncate_utf8, url_secrets,
-};
+pub use config::{config_has_secret, redact_config, redact_url, truncate_utf8, url_secrets};
 pub use context::PluginContext;
 pub use error::PluginError;
 pub use modules::{
@@ -27,6 +25,7 @@ pub use notifications::{
     NotificationMessage, channel_matches_event, dispatch_to_channel, events_match,
     run_notifications_listener, sign_payload, validate_channel_config,
 };
+pub use omni_core::is_sensitive_key;
 pub use runtime::{ModuleRuntime, RUNTIME_ABORT_DRAIN_TIMEOUT, RUNTIME_SHUTDOWN_TIMEOUT};
 pub use webhook::{
     WEBHOOK_CONCURRENCY, WEBHOOK_MAX_RETRIES, WEBHOOK_QUEUE_CAPACITY, WebhookDeliveryResult,

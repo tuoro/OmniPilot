@@ -607,7 +607,7 @@ fn tool_output_sanitizer_matches_sensitive_keys_by_word_segment() {
         "apikey": "v13",
         "authorization": "v14",
         "credential": "v15",
-        "private": "v16",
+        "private": true,
         "private_key": "v17"
     });
     let output = sanitize_tool_output(input);
@@ -615,6 +615,7 @@ fn tool_output_sanitizer_matches_sensitive_keys_by_word_segment() {
     assert_eq!(output["token_count"], 42);
     assert_eq!(output["secret_count"], 3);
     assert_eq!(output["secretary"], "alice");
+    assert_eq!(output["private"], true);
     for key in [
         "key",
         "api_key",
@@ -632,11 +633,121 @@ fn tool_output_sanitizer_matches_sensitive_keys_by_word_segment() {
         "apikey",
         "authorization",
         "credential",
-        "private",
         "private_key",
     ] {
         assert_eq!(output[key], "[REDACTED]", "{key} must stay redacted");
     }
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_compound_credential_roots_without_short_word_false_positives() {
+    let input = json!({
+        "mytoken": "SECRET_TOKEN",
+        "clientsecret": "SECRET_CLIENT",
+        "dbpassword": "SECRET_DB",
+        "csrftoken": "SECRET_CSRF",
+        "cookiecloud": "SECRET_COOKIE",
+        "myauthkey": "SECRET_AUTHKEY",
+        "servicecredential": "SECRET_CREDENTIAL",
+        "monkey": "visible-monkey",
+        "keyboard": "visible-keyboard",
+        "author": "visible-author",
+        "bypass": "visible-bypass",
+        "design": "visible-design",
+        "assign": "visible-assign",
+        "opinion": "visible-opinion",
+        "somebody": "visible-somebody",
+        "secretary": "visible-secretary",
+        "tokenizer": "visible-tokenizer",
+        "secretive": "visible-secretive",
+        "cookiecutter": "visible-cookiecutter",
+        "token_count": 42,
+        "TOKENCOUNT": 43,
+        "secretCount": 7,
+        "keyCount": 3
+    });
+    let output = sanitize_tool_output(input);
+    for key in [
+        "mytoken",
+        "clientsecret",
+        "dbpassword",
+        "csrftoken",
+        "cookiecloud",
+        "myauthkey",
+        "servicecredential",
+    ] {
+        assert_eq!(output[key], omni_core::REDACTED, "{key} must be redacted");
+    }
+    for (key, expected) in [
+        ("monkey", "visible-monkey"),
+        ("keyboard", "visible-keyboard"),
+        ("author", "visible-author"),
+        ("bypass", "visible-bypass"),
+        ("design", "visible-design"),
+        ("assign", "visible-assign"),
+        ("opinion", "visible-opinion"),
+        ("somebody", "visible-somebody"),
+        ("secretary", "visible-secretary"),
+        ("tokenizer", "visible-tokenizer"),
+        ("secretive", "visible-secretive"),
+        ("cookiecutter", "visible-cookiecutter"),
+    ] {
+        assert_eq!(output[key], expected, "{key} must stay visible");
+    }
+    assert_eq!(output["token_count"], 42);
+    assert_eq!(output["TOKENCOUNT"], 43);
+    assert_eq!(output["secretCount"], 7);
+    assert_eq!(output["keyCount"], 3);
+    let text = serde_json::to_string(&output).expect("serialize");
+    for secret in [
+        "SECRET_TOKEN",
+        "SECRET_CLIENT",
+        "SECRET_DB",
+        "SECRET_CSRF",
+        "SECRET_COOKIE",
+        "SECRET_AUTHKEY",
+        "SECRET_CREDENTIAL",
+    ] {
+        assert!(!text.contains(secret), "leaked {secret}: {text}");
+    }
+}
+
+#[test]
+fn tool_output_sanitizer_distinguishes_private_flags_from_private_payloads() {
+    let output = sanitize_tool_output(json!({
+        "private": "SECRET",
+        "isPrivate": true,
+        "private_data": {"nested": "SECRET"},
+        "private_list": ["SECRET"]
+    }));
+    assert_eq!(output["private"], omni_core::REDACTED);
+    assert_eq!(output["isPrivate"], true);
+    assert_eq!(output["private_data"], omni_core::REDACTED);
+    assert_eq!(output["private_list"], omni_core::REDACTED);
+    let text = serde_json::to_string(&output).expect("serialize");
+    assert!(!text.contains("SECRET"), "leaked SECRET: {text}");
+
+    let flags = sanitize_tool_output(json!({
+        "private": true,
+        "isPrivate": false,
+        "private_null": null
+    }));
+    assert_eq!(flags["private"], true);
+    assert_eq!(flags["isPrivate"], false);
+    assert!(flags["private_null"].is_null());
+
+    for flag in [true, false] {
+        let credential_flag = sanitize_tool_output(json!({"private_key": flag}));
+        assert_eq!(
+            credential_flag,
+            json!({"private_key": omni_core::REDACTED}),
+            "private_key boolean must be redacted"
+        );
+    }
+
+    let output = sanitize_tool_output(json!({"private": "SECRET", "isPrivate": true}));
+    assert_eq!(output["private"], omni_core::REDACTED);
+    assert_eq!(output["isPrivate"], true);
 }
 
 #[test]

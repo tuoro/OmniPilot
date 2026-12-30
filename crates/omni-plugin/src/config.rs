@@ -1,31 +1,8 @@
 //! 配置脱敏与公共校验辅助。
 
+use omni_core::is_sensitive_key;
 use serde_json::{Map, Value};
 use url::Url;
-
-/// 判断配置键名是否属于敏感字段。
-#[must_use]
-pub fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase().replace('-', "_");
-    normalized == "key"
-        || normalized == "headers"
-        || normalized == "body"
-        || normalized == "passkey"
-        || normalized == "device_key"
-        || normalized == "access_key"
-        || normalized == "signing_key"
-        || normalized.contains("secret")
-        || normalized.contains("token")
-        || normalized.contains("password")
-        || normalized.contains("passwd")
-        || normalized.contains("cookie")
-        || normalized.contains("authorization")
-        || normalized.contains("api_key")
-        || normalized.contains("apikey")
-        || normalized.contains("credential")
-        || normalized.contains("private_key")
-        || normalized.ends_with("_key")
-}
 
 const SAFE_PATH_SEGMENTS: [&str; 19] = [
     "api", "v1", "v2", "services", "hooks", "hook", "webhooks", "webhook", "notify", "send",
@@ -134,13 +111,21 @@ pub fn redact_url(raw: &str) -> String {
 }
 
 /// 递归脱敏配置 JSON：敏感键值替换为 `omni_core::REDACTED`，URL 查询串值脱敏。
+///
+/// 凭据键（如 `private_key`）优先按敏感键脱敏，无论值类型；仅含 `private`
+/// 词段的普通键按值区分：布尔值与 `null` 保留（如 `private: true` 标志），
+/// 字符串/对象/数组等非布尔载荷脱敏为 `omni_core::REDACTED`。
 #[must_use]
 pub fn redact_config(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut output = Map::with_capacity(map.len());
             for (key, item) in map {
-                let redacted = if is_sensitive_key(key) {
+                let sensitive = is_sensitive_key(key);
+                let private_flag = omni_core::has_private_segment(key);
+                let redacted = if !sensitive && private_flag && item.is_boolean() {
+                    item.clone()
+                } else if sensitive || private_flag {
                     if item.is_null() {
                         Value::Null
                     } else {
@@ -172,11 +157,20 @@ pub fn redact_config(value: &Value) -> Value {
 }
 
 /// 配置中是否存在非空敏感字段（用于 `has_secret` 摘要）。
+///
+/// 凭据键（如 `private_key`）优先按敏感键判定，无论值类型；仅含 `private`
+/// 词段的普通键中布尔标志与 `null` 不视为凭据，避免 `private: true`
+/// 这类普通配置标志误报；非布尔载荷仍按敏感值报告。
 #[must_use]
 pub fn config_has_secret(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, item)| {
-            if is_sensitive_key(key) {
+            let sensitive = is_sensitive_key(key);
+            let private_flag = omni_core::has_private_segment(key);
+            if !sensitive && private_flag && (item.is_boolean() || item.is_null()) {
+                return false;
+            }
+            if sensitive || private_flag {
                 !item.is_null() && item.as_str().is_none_or(|text| !text.is_empty())
             } else if let Some(text) = item.as_str() {
                 Url::parse(text).is_ok_and(|parsed| url_has_secret(&parsed))

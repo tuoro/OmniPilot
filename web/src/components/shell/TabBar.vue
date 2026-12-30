@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, t
 import { RouterLink, useRoute } from 'vue-router'
 import Icon from '../Icon.vue'
 import { Glass } from '../../lib/glass'
-import { SHELL_PAGES, SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/demoAssets'
+import { SHELL_PAGES, SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/shellPages'
 
 const route = useRoute()
 const tabsRef = ref<HTMLElement | null>(null)

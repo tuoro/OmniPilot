@@ -11,6 +11,7 @@ import './styles/search.css'
 import './styles/track.css'
 import './styles/transfer.css'
 import './styles/control.css'
+import './styles/admin.css'
 import './styles/music.css'
 
 import { createApp } from 'vue'

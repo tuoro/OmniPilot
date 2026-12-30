@@ -5,7 +5,8 @@
 
 import { ref } from 'vue'
 import { amb, clearAmbient } from '../lib/ambient'
-import { AMBIENT_IMAGES, SHELL_PAGE_BY_ID, type ShellPageId } from '../lib/demoAssets'
+import { AMBIENT_IMAGES } from '../lib/ambientArt'
+import { SHELL_PAGE_BY_ID, type ShellPageId } from '../lib/shellPages'
 import { ambientImageUrl } from '../lib/images'
 
 /** 首页当前大图对应的海报小图 URL；没有影片时为 null。 */

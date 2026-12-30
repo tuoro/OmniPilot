@@ -1,48 +1,42 @@
 import { createRouter, createWebHistory, type RouteLocationNormalized, type RouteRecordRaw } from 'vue-router'
 import AppShell from './components/shell/AppShell.vue'
-import HomePage from './pages/HomePage.vue'
-import SearchPage from './pages/SearchPage.vue'
-import TrackPage from './pages/TrackPage.vue'
-import TransferPage from './pages/TransferPage.vue'
-import ControlPage from './pages/ControlPage.vue'
-import MusicPage from './pages/MusicPage.vue'
 import { ensureAuthReady, setAuthNavigator, useAuth } from './stores/auth'
 
 const shellChildren: RouteRecordRaw[] = [
   {
     path: '',
     name: 'home',
-    component: HomePage,
+    component: () => import('./pages/HomePage.vue'),
     meta: { page: 'home' },
   },
   {
     path: 'search',
     name: 'search',
-    component: SearchPage,
+    component: () => import('./pages/SearchPage.vue'),
     meta: { page: 'search' },
   },
   {
     path: 'track',
     name: 'track',
-    component: TrackPage,
+    component: () => import('./pages/TrackPage.vue'),
     meta: { page: 'track' },
   },
   {
     path: 'transfer',
     name: 'transfer',
-    component: TransferPage,
+    component: () => import('./pages/TransferPage.vue'),
     meta: { page: 'transfer' },
   },
   {
     path: 'music',
     name: 'music',
-    component: MusicPage,
+    component: () => import('./pages/MusicPage.vue'),
     meta: { page: 'music' },
   },
   {
     path: 'control',
     name: 'control',
-    component: ControlPage,
+    component: () => import('./pages/ControlPage.vue'),
     meta: { page: 'control' },
   },
 ]

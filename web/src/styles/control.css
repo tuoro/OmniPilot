@@ -673,31 +673,6 @@
   font-size: var(--fs13);
 }
 
-/* ---------- 后台管理占位 ---------- */
-
-.control-page .control-admin-card {
-  background: var(--fill);
-  border-radius: 24px;
-  padding: 20px 22px;
-}
-
-.control-page .control-admin-card h2 {
-  font-size: var(--fs18);
-  font-weight: var(--w3);
-  margin-bottom: 6px;
-}
-
-.control-page .control-admin-card p {
-  font-size: var(--fs14);
-  line-height: 1.6;
-  color: var(--t2);
-}
-
-.control-page .control-admin-card .t3 {
-  font-size: var(--fs13);
-  margin-top: 2px;
-}
-
 /* ---------- 弹层：共用的多选按钮 ---------- */
 
 .sheet .scope-grid {
@@ -1165,10 +1140,6 @@
 
   .control-page .webhook-contract {
     padding: 20px;
-  }
-
-  .control-page .control-admin-card {
-    padding: 18px;
   }
 
   .sheet .scope-grid {

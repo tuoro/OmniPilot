@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { AMBIENT_IMAGES } from './demoAssets'
+import { AMBIENT_IMAGES } from './ambientArt'
 import { Glass } from './glass'
 
 export interface AmbientLayerState {

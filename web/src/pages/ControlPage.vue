@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import AutomationSection from '../components/control/AutomationSection.vue'
+import DownloadersSection from '../components/control/DownloadersSection.vue'
 import McpAccessSection from '../components/control/McpAccessSection.vue'
+import MediaServersSection from '../components/control/MediaServersSection.vue'
 import PriorityProfilesSection from '../components/control/PriorityProfilesSection.vue'
+import SitesSection from '../components/control/SitesSection.vue'
+import SystemSettingsSection from '../components/control/SystemSettingsSection.vue'
+import UsersSection from '../components/control/UsersSection.vue'
+import WatchersSection from '../components/control/WatchersSection.vue'
 import WebhooksSection from '../components/control/WebhooksSection.vue'
 import { useAuth } from '../stores/auth'
 
@@ -21,16 +27,12 @@ const { isSuperuser } = useAuth()
       <template v-if="isSuperuser">
         <AutomationSection />
         <WebhooksSection />
-
-        <section id="control-admin-slot" class="sct control-admin-slot">
-          <slot name="admin-sections">
-            <div class="control-admin-card">
-              <h2>后台管理</h2>
-              <p>站点、下载器、媒体服务器、目录监控、成员管理与系统设置</p>
-              <p class="t3">这些分区将在后续步骤接入这里</p>
-            </div>
-          </slot>
-        </section>
+        <SitesSection />
+        <DownloadersSection />
+        <MediaServersSection />
+        <WatchersSection />
+        <UsersSection />
+        <SystemSettingsSection />
       </template>
     </div>
   </div>

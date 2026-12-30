@@ -11,7 +11,7 @@ import type {
 import Icon, { type IconName } from '../Icon.vue'
 import { useModalOverlay } from '../../lib/overlay'
 import { prefersReducedMotion } from '../../lib/motion'
-import { SHELL_PAGES } from '../../lib/demoAssets'
+import { SHELL_PAGES } from '../../lib/shellPages'
 import { posterThumbUrl } from '../../lib/images'
 import { getSeasonDetail } from '../../lib/episodes'
 import { useShell } from '../../stores/shell'

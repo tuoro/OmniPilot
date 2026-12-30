@@ -16,6 +16,7 @@ import Fold from '../Fold.vue'
 import Icon from '../Icon.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
 import type { IconName } from '../Icon.vue'
+import AdminDeleteConfirm from './AdminDeleteConfirm.vue'
 import WebhookEditSheet from './WebhookEditSheet.vue'
 
 type ListState = 'loading' | 'error' | 'empty' | 'ready'
@@ -37,6 +38,8 @@ const sigOpenId = ref<number | null>(null)
 
 const editOpen = ref(false)
 const editing = ref<WebhookView | null>(null)
+const deletingId = ref<number | null>(null)
+const deleteErrors = reactive<Record<number, string>>({})
 
 const contractState = ref<'idle' | 'copied' | 'failed'>('idle')
 let contractTimer: number | undefined
@@ -145,14 +148,35 @@ function toggleSig(id: number): void {
 
 /* ---------- 编辑 ---------- */
 
+function openCreate(): void {
+  editing.value = null
+  editOpen.value = true
+}
+
 function openEdit(hook: WebhookView): void {
   editing.value = hook
   editOpen.value = true
 }
 
 function onSaved(updated: WebhookView): void {
-  replaceWebhook(updated)
+  const index = webhooks.value.findIndex((entry) => entry.id === updated.id)
+  if (index >= 0) webhooks.value.splice(index, 1, updated)
+  else webhooks.value.push(updated)
   delete cardErrors[updated.id]
+}
+
+async function removeWebhook(hook: WebhookView): Promise<void> {
+  if (deletingId.value !== null) return
+  deletingId.value = hook.id
+  delete deleteErrors[hook.id]
+  try {
+    await webhooksApi.remove(hook.id)
+    webhooks.value = webhooks.value.filter((entry) => entry.id !== hook.id)
+  } catch (error) {
+    deleteErrors[hook.id] = errorMessage(error, 'Webhook 没有删除成功')
+  } finally {
+    deletingId.value = null
+  }
 }
 
 /* ---------- 复制契约 ---------- */
@@ -180,9 +204,14 @@ onBeforeUnmount(() => {
   <section class="sct control-webhooks" aria-label="Webhook 与 AI 写插件">
     <div class="webhook-grid">
       <div class="webhook-main">
-        <div class="sh">
-          <h2>Webhook</h2>
-          <span class="s">事件发生时向你的地址发送 POST</span>
+        <div class="section-head">
+          <div class="sh">
+            <h2>Webhook</h2>
+            <span class="s">事件发生时向你的地址发送 POST</span>
+          </div>
+          <div class="admin-head-actions">
+            <AppButton label="添加 Webhook" icon="plus" variant="pri" size="sm" @click="openCreate" />
+          </div>
         </div>
 
         <AsyncState
@@ -236,6 +265,12 @@ onBeforeUnmount(() => {
                 <span class="webhook-secret-state t3">
                   {{ hook.has_secret ? '已设置签名密钥' : '未设置签名密钥' }}
                 </span>
+                <AdminDeleteConfirm
+                  :busy="deletingId === hook.id"
+                  :error="deleteErrors[hook.id] ?? ''"
+                  :note="`删除 Webhook「${hook.name}」后无法恢复，已发送的事件不会重放。`"
+                  @confirm="removeWebhook(hook)"
+                />
               </div>
 
               <p v-if="cardErrors[hook.id]" class="control-inline-error" role="alert">

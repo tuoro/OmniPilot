@@ -32,6 +32,10 @@ import type {
   MediaRecognizeParams,
   MediaRecognizePathParams,
   MediaSearchParams,
+  MediaServerCreateRequest,
+  MediaServerPatchRequest,
+  MediaServerRecord,
+  MediaServerTestResult,
   MediaType,
   MusicOrganizeRequest,
   MusicRelease,
@@ -43,6 +47,7 @@ import type {
   ModulePatchRequest,
   ModuleRunResponse,
   ModuleView,
+  NotificationCreateRequest,
   NotificationPatchRequest,
   NotificationTestResult,
   NotificationView,
@@ -59,10 +64,12 @@ import type {
   SearchMediaParams,
   SearchTitleParams,
   SeasonInfo,
+  SiteCookieRequest,
   SiteCreateRequest,
   SiteOption,
   SitePatchRequest,
   SiteRecord,
+  SiteTestResult,
   SubscriptionCheckResult,
   SubscriptionCreateRequest,
   SubscriptionListQuery,
@@ -78,7 +85,10 @@ import type {
   UserCreateRequest,
   UserPatchRequest,
   WatchDirectoryRecord,
+  WatcherCreateRequest,
+  WatcherPatchRequest,
   WatchScanResult,
+  WebhookCreateRequest,
   WebhookDeliveryResult,
   WebhookPatchRequest,
   WebhookView,
@@ -92,6 +102,25 @@ const API_PREFIX = '/api/v1'
 const DEFAULT_TIMEOUT_MS = 15_000
 
 export type QueryValue = string | number | boolean | null | undefined
+
+/** 系统设置写入值：界面只写字符串、布尔、数字或 null（敏感键留空时绝不调用）。 */
+export type SystemSettingValue = string | boolean | number | null
+
+/** `PUT /sites/priorities` 的单条更新。 */
+export interface SitePriorityUpdate {
+  id: number
+  priority: number
+}
+
+/** `POST /sites/cookiecloud/sync` 的同步结果。 */
+export interface CookieCloudSyncResult {
+  message: string
+  updated_sites: number
+  domain_count: number
+  skipped_expired: number
+  skipped_blacklisted: number
+  skipped_cloudflare: number
+}
 
 export interface ApiRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
@@ -583,7 +612,11 @@ export const systemApi = {
       method: 'GET',
     })
   },
-  putSetting(key: string, value: unknown, options: ApiRequestOptions = {}): Promise<void> {
+  putSetting(
+    key: string,
+    value: SystemSettingValue,
+    options: ApiRequestOptions = {},
+  ): Promise<void> {
     return apiRequest<void>(`/system/settings/${encodeURIComponent(key)}`, {
       ...options,
       method: 'PUT',
@@ -1068,6 +1101,14 @@ export const sitesApi = {
       query: { page: query.page, page_size: query.page_size },
     })
   },
+  /** `GET /sites`（管理员）：完整脱敏记录，仅供控制中心管理分区调用。 */
+  listAdmin(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<SiteRecord>> {
+    return apiRequest<Page<SiteRecord>>('/sites', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
   get(id: number, options: ApiRequestOptions = {}): Promise<SiteRecord> {
     return apiRequest<SiteRecord>(`/sites/${encodeURIComponent(String(id))}`, {
       ...options,
@@ -1090,6 +1131,44 @@ export const sitesApi = {
       method: 'DELETE',
     })
   },
+  /** `PUT /sites/{id}/cookie`：cookie 必填；ua 可省略。 */
+  setCookie(
+    id: number,
+    payload: SiteCookieRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<void> {
+    return apiRequest<void>(`/sites/${encodeURIComponent(String(id))}/cookie`, {
+      ...options,
+      method: 'PUT',
+      body: payload,
+    })
+  },
+  /** `POST /sites/{id}/test`：测试站点连接，返回状态码、耗时与摘要。 */
+  test(id: number, options: ApiRequestOptions = {}): Promise<SiteTestResult> {
+    return apiRequest<SiteTestResult>(
+      `/sites/${encodeURIComponent(String(id))}/test`,
+      { timeoutMs: 30_000, ...options, method: 'POST' },
+    )
+  },
+  /** `PUT /sites/priorities`：批量调整优先级，返回 204。 */
+  updatePriorities(
+    updates: SitePriorityUpdate[],
+    options: ApiRequestOptions = {},
+  ): Promise<void> {
+    return apiRequest<void>('/sites/priorities', {
+      ...options,
+      method: 'PUT',
+      body: updates,
+    })
+  },
+  /** `POST /sites/cookiecloud/sync`：从 CookieCloud 同步 Cookie。 */
+  cookiecloudSync(options: ApiRequestOptions = {}): Promise<CookieCloudSyncResult> {
+    return apiRequest<CookieCloudSyncResult>('/sites/cookiecloud/sync', {
+      timeoutMs: 60_000,
+      ...options,
+      method: 'POST',
+    })
+  },
 }
 
 export const watchersApi = {
@@ -1098,6 +1177,39 @@ export const watchersApi = {
       ...options,
       method: 'GET',
       query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  get(id: number, options: ApiRequestOptions = {}): Promise<WatchDirectoryRecord> {
+    return apiRequest<WatchDirectoryRecord>(`/watchers/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'GET',
+    })
+  },
+  create(
+    payload: WatcherCreateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<WatchDirectoryRecord> {
+    return apiRequest<WatchDirectoryRecord>('/watchers', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  update(
+    id: number,
+    payload: WatcherPatchRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<WatchDirectoryRecord> {
+    return apiRequest<WatchDirectoryRecord>(`/watchers/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/watchers/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
     })
   },
   scan(id: number, options: ApiRequestOptions = {}): Promise<WatchScanResult> {
@@ -1109,8 +1221,20 @@ export const watchersApi = {
 }
 
 export const downloadersApi = {
+  /** 管理员得到完整记录，普通成员只得到已启用选项；两者都满足 DownloaderChoice。 */
   list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<DownloaderChoice>> {
     return apiRequest<Page<DownloaderChoice>>('/downloaders', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  /** `GET /downloaders`（管理员）：完整脱敏记录，仅供控制中心管理分区调用。 */
+  listAdmin(
+    query: PageQuery = {},
+    options: ApiRequestOptions = {},
+  ): Promise<Page<DownloaderRecord>> {
+    return apiRequest<Page<DownloaderRecord>>('/downloaders', {
       ...options,
       method: 'GET',
       query: { page: query.page, page_size: query.page_size },
@@ -1231,6 +1355,16 @@ export const notificationsApi = {
       query: { page: query.page, page_size: query.page_size },
     })
   },
+  create(
+    payload: NotificationCreateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<NotificationView> {
+    return apiRequest<NotificationView>('/notifications', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
   update(
     id: number,
     payload: NotificationPatchRequest,
@@ -1240,6 +1374,12 @@ export const notificationsApi = {
       ...options,
       method: 'PATCH',
       body: payload,
+    })
+  },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/notifications/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
     })
   },
   /** `POST /notifications/{id}/test`：发送失败也返回 200，要看 `ok`。 */
@@ -1260,6 +1400,16 @@ export const webhooksApi = {
       query: { page: query.page, page_size: query.page_size },
     })
   },
+  create(
+    payload: WebhookCreateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<WebhookView> {
+    return apiRequest<WebhookView>('/webhooks', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
   update(
     id: number,
     payload: WebhookPatchRequest,
@@ -1271,11 +1421,64 @@ export const webhooksApi = {
       body: payload,
     })
   },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/webhooks/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
   /** `POST /webhooks/{id}/test`：返回是否送达、尝试次数与最后状态码。 */
   test(id: number, options: ApiRequestOptions = {}): Promise<WebhookDeliveryResult> {
     return apiRequest<WebhookDeliveryResult>(
       `/webhooks/${encodeURIComponent(String(id))}/test`,
       { timeoutMs: 60_000, ...options, method: 'POST' },
+    )
+  },
+}
+
+export const mediaServersApi = {
+  list(
+    query: PageQuery = {},
+    options: ApiRequestOptions = {},
+  ): Promise<Page<MediaServerRecord>> {
+    return apiRequest<Page<MediaServerRecord>>('/media-servers', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  create(
+    payload: MediaServerCreateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<MediaServerRecord> {
+    return apiRequest<MediaServerRecord>('/media-servers', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  update(
+    id: number,
+    payload: MediaServerPatchRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<MediaServerRecord> {
+    return apiRequest<MediaServerRecord>(`/media-servers/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/media-servers/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
+  /** `POST /media-servers/{id}/test`：测试连接，返回名称、版本与耗时。 */
+  test(id: number, options: ApiRequestOptions = {}): Promise<MediaServerTestResult> {
+    return apiRequest<MediaServerTestResult>(
+      `/media-servers/${encodeURIComponent(String(id))}/test`,
+      { timeoutMs: 30_000, ...options, method: 'POST' },
     )
   },
 }

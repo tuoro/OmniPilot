@@ -38,7 +38,7 @@ import { parseEpisodeList } from '../lib/episodes'
 import { posterUrl } from '../lib/images'
 import { getMediaInfo, peekMediaInfo } from '../lib/mediaCache'
 import { createPoller, type Poller } from '../lib/poller'
-import type { ShellPageId } from '../lib/demoAssets'
+import type { ShellPageId } from '../lib/shellPages'
 import { formatRequirement } from '../lib/status'
 import { useAuth } from './auth'
 

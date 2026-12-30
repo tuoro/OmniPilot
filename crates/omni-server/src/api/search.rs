@@ -15,14 +15,17 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use omni_core::{Event, EventBus, Page};
 use omni_engine::{
-    MediaSearchQuery, SearchContext, SearchError, SearchLastContext, SearchQuery, SearchStream,
-    SearchStreamEvent,
+    MediaSearchQuery, PriorityProfileRules, ResourceFilter, SearchContext,
+    SearchDiagnosticRejection, SearchDiagnostics, SearchError, SearchLastContext, SearchQuery,
+    SearchSort, SearchSortBy, SearchStream, SearchStreamEvent, SortOrder, filter_and_sort,
+    parse_hdr_format_list, parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
+    parse_video_source_list,
 };
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::api::validation::{
-    EmptyQuery, MAX_PAGE, PageQuery, field_error, normalize_media_source, parse_boolish_query,
+    EmptyQuery, MAX_PAGE, field_error, normalize_media_source, parse_boolish_query,
     parse_media_type_input, parse_pagination, parse_query_text, parse_site_ids, path_rejection,
     query_rejection,
 };
@@ -59,6 +62,38 @@ pub(crate) struct TitleSearchParams {
     sites: Option<String>,
     #[serde(default)]
     include_candidates: Option<String>,
+    #[serde(default)]
+    profile_id: Option<i64>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    exclude_resolution: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    exclude_source: Option<String>,
+    #[serde(default)]
+    hdr: Option<String>,
+    #[serde(default)]
+    exclude_hdr: Option<String>,
+    #[serde(default)]
+    free_only: Option<String>,
+    #[serde(default)]
+    exclude_hr: Option<String>,
+    #[serde(default)]
+    min_seeders: Option<i64>,
+    #[serde(default)]
+    min_size_gb: Option<f64>,
+    #[serde(default)]
+    max_size_gb: Option<f64>,
+    #[serde(default)]
+    include: Option<String>,
+    #[serde(default)]
+    exclude: Option<String>,
+    #[serde(default)]
+    sort_by: Option<String>,
+    #[serde(default)]
+    sort_order: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +115,38 @@ pub(crate) struct MediaSearchParams {
     sites: Option<String>,
     #[serde(default)]
     include_candidates: Option<String>,
+    #[serde(default)]
+    profile_id: Option<i64>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    exclude_resolution: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    exclude_source: Option<String>,
+    #[serde(default)]
+    hdr: Option<String>,
+    #[serde(default)]
+    exclude_hdr: Option<String>,
+    #[serde(default)]
+    free_only: Option<String>,
+    #[serde(default)]
+    exclude_hr: Option<String>,
+    #[serde(default)]
+    min_seeders: Option<i64>,
+    #[serde(default)]
+    min_size_gb: Option<f64>,
+    #[serde(default)]
+    max_size_gb: Option<f64>,
+    #[serde(default)]
+    include: Option<String>,
+    #[serde(default)]
+    exclude: Option<String>,
+    #[serde(default)]
+    sort_by: Option<String>,
+    #[serde(default)]
+    sort_order: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +162,38 @@ pub(crate) struct TitleStreamParams {
     sites: Option<String>,
     #[serde(default)]
     include_candidates: Option<String>,
+    #[serde(default)]
+    profile_id: Option<i64>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    exclude_resolution: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    exclude_source: Option<String>,
+    #[serde(default)]
+    hdr: Option<String>,
+    #[serde(default)]
+    exclude_hdr: Option<String>,
+    #[serde(default)]
+    free_only: Option<String>,
+    #[serde(default)]
+    exclude_hr: Option<String>,
+    #[serde(default)]
+    min_seeders: Option<i64>,
+    #[serde(default)]
+    min_size_gb: Option<f64>,
+    #[serde(default)]
+    max_size_gb: Option<f64>,
+    #[serde(default)]
+    include: Option<String>,
+    #[serde(default)]
+    exclude: Option<String>,
+    #[serde(default)]
+    sort_by: Option<String>,
+    #[serde(default)]
+    sort_order: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +211,370 @@ pub(crate) struct MediaStreamParams {
     sites: Option<String>,
     #[serde(default)]
     include_candidates: Option<String>,
+    #[serde(default)]
+    profile_id: Option<i64>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    exclude_resolution: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    exclude_source: Option<String>,
+    #[serde(default)]
+    hdr: Option<String>,
+    #[serde(default)]
+    exclude_hdr: Option<String>,
+    #[serde(default)]
+    free_only: Option<String>,
+    #[serde(default)]
+    exclude_hr: Option<String>,
+    #[serde(default)]
+    min_seeders: Option<i64>,
+    #[serde(default)]
+    min_size_gb: Option<f64>,
+    #[serde(default)]
+    max_size_gb: Option<f64>,
+    #[serde(default)]
+    include: Option<String>,
+    #[serde(default)]
+    exclude: Option<String>,
+    #[serde(default)]
+    sort_by: Option<String>,
+    #[serde(default)]
+    sort_order: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LastSearchParams {
+    #[serde(default)]
+    page: Option<u32>,
+    #[serde(default)]
+    page_size: Option<u32>,
+    #[serde(default)]
+    profile_id: Option<i64>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    exclude_resolution: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    exclude_source: Option<String>,
+    #[serde(default)]
+    hdr: Option<String>,
+    #[serde(default)]
+    exclude_hdr: Option<String>,
+    #[serde(default)]
+    free_only: Option<String>,
+    #[serde(default)]
+    exclude_hr: Option<String>,
+    #[serde(default)]
+    min_seeders: Option<i64>,
+    #[serde(default)]
+    min_size_gb: Option<f64>,
+    #[serde(default)]
+    max_size_gb: Option<f64>,
+    #[serde(default)]
+    include: Option<String>,
+    #[serde(default)]
+    exclude: Option<String>,
+    #[serde(default)]
+    sites: Option<String>,
+    #[serde(default)]
+    sort_by: Option<String>,
+    #[serde(default)]
+    sort_order: Option<String>,
+}
+
+/// 所有搜索入口共享的轻量筛选/排序参数视图。
+#[derive(Debug, Default)]
+struct SearchViewParams {
+    profile_id: Option<i64>,
+    resolution: Option<String>,
+    exclude_resolution: Option<String>,
+    source: Option<String>,
+    exclude_source: Option<String>,
+    hdr: Option<String>,
+    exclude_hdr: Option<String>,
+    free_only: Option<String>,
+    exclude_hr: Option<String>,
+    min_seeders: Option<i64>,
+    min_size_gb: Option<f64>,
+    max_size_gb: Option<f64>,
+    include: Option<String>,
+    exclude: Option<String>,
+    sort_by: Option<String>,
+    sort_order: Option<String>,
+}
+
+macro_rules! view_params {
+    ($params:expr) => {
+        SearchViewParams {
+            profile_id: $params.profile_id,
+            resolution: $params.resolution.clone(),
+            exclude_resolution: $params.exclude_resolution.clone(),
+            source: $params.source.clone(),
+            exclude_source: $params.exclude_source.clone(),
+            hdr: $params.hdr.clone(),
+            exclude_hdr: $params.exclude_hdr.clone(),
+            free_only: $params.free_only.clone(),
+            exclude_hr: $params.exclude_hr.clone(),
+            min_seeders: $params.min_seeders,
+            min_size_gb: $params.min_size_gb,
+            max_size_gb: $params.max_size_gb,
+            include: $params.include.clone(),
+            exclude: $params.exclude.clone(),
+            sort_by: $params.sort_by.clone(),
+            sort_order: $params.sort_order.clone(),
+        }
+    };
+}
+
+/// 一次搜索响应的统一视图：方案 + 本次 ad-hoc 过滤 + 排序。
+struct SearchView {
+    profile: Option<PriorityProfileRules>,
+    filter: ResourceFilter,
+    sort: SearchSort,
+}
+
+async fn resolve_profile_rules(
+    state: &AppState,
+    profile_id: Option<i64>,
+) -> Result<Option<PriorityProfileRules>, ApiError> {
+    let record = match profile_id {
+        Some(id) => {
+            if id <= 0 {
+                return Err(field_error(
+                    "query",
+                    "profile_id",
+                    "profile_id 必须为正整数",
+                ));
+            }
+            state
+                .priority_profiles
+                .get_by_id(id)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::not_found("优先级方案不存在"))?
+        }
+        None => match state
+            .priority_profiles
+            .get_default()
+            .await
+            .map_err(ApiError::internal)?
+        {
+            Some(record) => record,
+            None => return Ok(None),
+        },
+    };
+    parse_priority_profile_rules(&record.rules_json)
+        .map(Some)
+        .map_err(|error| ApiError::internal(format!("priority profile rules invalid: {error}")))
+}
+
+fn build_resource_filter(
+    params: &SearchViewParams,
+    sites: Option<&str>,
+) -> Result<ResourceFilter, ApiError> {
+    let mut filter = ResourceFilter::default();
+    if let Some(raw) = params.resolution.as_deref() {
+        filter.resolutions = parse_resolution_list(raw)
+            .map_err(|message| field_error("query", "resolution", message))?;
+    }
+    if let Some(raw) = params.exclude_resolution.as_deref() {
+        filter.exclude_resolutions = parse_resolution_list(raw)
+            .map_err(|message| field_error("query", "exclude_resolution", message))?;
+    }
+    if let Some(raw) = params.source.as_deref() {
+        filter.video_sources = parse_video_source_list(raw)
+            .map_err(|message| field_error("query", "source", message))?;
+    }
+    if let Some(raw) = params.exclude_source.as_deref() {
+        filter.exclude_video_sources = parse_video_source_list(raw)
+            .map_err(|message| field_error("query", "exclude_source", message))?;
+    }
+    if let Some(raw) = params.hdr.as_deref() {
+        filter.hdr_formats =
+            parse_hdr_format_list(raw).map_err(|message| field_error("query", "hdr", message))?;
+    }
+    if let Some(raw) = params.exclude_hdr.as_deref() {
+        filter.exclude_hdr_formats = parse_hdr_format_list(raw)
+            .map_err(|message| field_error("query", "exclude_hdr", message))?;
+    }
+    filter.free_only =
+        parse_boolish_query(params.free_only.as_deref(), "free_only")?.unwrap_or(false);
+    filter.exclude_hr =
+        parse_boolish_query(params.exclude_hr.as_deref(), "exclude_hr")?.unwrap_or(false);
+    if let Some(min_seeders) = params.min_seeders {
+        let min_seeders = u32::try_from(min_seeders).map_err(|_| {
+            field_error(
+                "query",
+                "min_seeders",
+                "min_seeders 必须在 0 到 4294967295 之间",
+            )
+        })?;
+        filter.min_seeders = Some(min_seeders);
+    }
+    filter.min_size_gb = params.min_size_gb;
+    filter.max_size_gb = params.max_size_gb;
+    if let Some(raw) = params.include.as_deref() {
+        filter.include_keywords =
+            parse_keyword_list(raw).map_err(|message| field_error("query", "include", message))?;
+    }
+    if let Some(raw) = params.exclude.as_deref() {
+        filter.exclude_keywords =
+            parse_keyword_list(raw).map_err(|message| field_error("query", "exclude", message))?;
+    }
+    if let Some(raw) = sites {
+        filter.site_ids = parse_site_ids(Some(raw))?;
+    }
+    filter.normalized().map_err(|error| {
+        let field = match error.field.as_str() {
+            "resolutions" => "resolution",
+            "exclude_resolutions" => "exclude_resolution",
+            "video_sources" => "source",
+            "exclude_video_sources" => "exclude_source",
+            "hdr_formats" => "hdr",
+            "exclude_hdr_formats" => "exclude_hdr",
+            "include_keywords" => "include",
+            "exclude_keywords" => "exclude",
+            "site_ids" => "sites",
+            other => other,
+        };
+        field_error("query", field, error.message)
+    })
+}
+
+fn build_sort(params: &SearchViewParams) -> Result<SearchSort, ApiError> {
+    let sort_by = match params.sort_by.as_deref() {
+        Some(raw) => SearchSortBy::parse(raw).ok_or_else(|| {
+            field_error(
+                "query",
+                "sort_by",
+                "sort_by 仅支持 score、seeders、size、pubdate",
+            )
+        })?,
+        None => SearchSortBy::Score,
+    };
+    let sort_order = match params.sort_order.as_deref() {
+        Some(raw) => SortOrder::parse(raw)
+            .ok_or_else(|| field_error("query", "sort_order", "sort_order 仅支持 desc、asc"))?,
+        None => SortOrder::Desc,
+    };
+    Ok(SearchSort {
+        sort_by,
+        sort_order,
+    })
+}
+
+impl SearchView {
+    async fn resolve(
+        state: &AppState,
+        params: &SearchViewParams,
+        sites: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let profile = resolve_profile_rules(state, params.profile_id).await?;
+        let filter = build_resource_filter(params, sites)?;
+        let sort = build_sort(params)?;
+        Ok(Self {
+            profile,
+            filter,
+            sort,
+        })
+    }
+
+    /// 对完整结果集做过滤/重评分/重排（克隆视图，绝不修改缓存原始对象）。
+    fn apply(&self, results: &[SearchContext]) -> Vec<SearchContext> {
+        filter_and_sort(results, self.profile.as_ref(), &self.filter, self.sort)
+    }
+}
+
+/// 流式搜索中跨站点累计的视图诊断状态。
+#[derive(Debug, Default)]
+struct ViewDiagnosticsState {
+    /// 截至当前站点已保留的过滤后结果总数。
+    cumulative_retained: usize,
+    /// 截至当前站点被视图（方案/临时过滤）淘汰的结果总数。
+    cumulative_view_rejected: usize,
+}
+
+/// 将 `priority_filter` 拒绝计数写为给定累计值（替换已有条目，保持按 code 排序）。
+fn set_priority_filter_rejection(diagnostics: &mut SearchDiagnostics, count: usize) {
+    if count == 0 {
+        return;
+    }
+    if let Some(existing) = diagnostics
+        .rejection_reasons
+        .iter_mut()
+        .find(|entry| entry.code == "priority_filter")
+    {
+        existing.count = count;
+    } else {
+        diagnostics
+            .rejection_reasons
+            .push(SearchDiagnosticRejection {
+                code: "priority_filter".to_owned(),
+                count,
+            });
+        diagnostics
+            .rejection_reasons
+            .sort_by(|left, right| left.code.cmp(&right.code));
+    }
+}
+
+/// 应用视图过滤并同步诊断计数。
+///
+/// - `result` 事件：`retained` 与 `priority_filter` 使用跨站点累计值，使多站点
+///   场景下每个中间事件都与引擎的累计 `candidates` 口径一致；
+/// - `done` 事件：`retained` 为全局过滤后结果数，`priority_filter` 取累计淘汰数
+///   与全局淘汰数的较大值，保证与前面 `result` 事件及全局结果自洽。
+fn apply_view_to_event(
+    event: SearchStreamEvent,
+    view: &SearchView,
+    state: &mut ViewDiagnosticsState,
+) -> SearchStreamEvent {
+    match event {
+        SearchStreamEvent::SiteResults {
+            site,
+            results,
+            mut diagnostics,
+        } => {
+            let before = results.len();
+            let results = view.apply(&results);
+            let after = results.len();
+            let dropped = before.saturating_sub(after);
+            state.cumulative_retained = state.cumulative_retained.saturating_add(after);
+            state.cumulative_view_rejected = state.cumulative_view_rejected.saturating_add(dropped);
+            diagnostics.stage_counts.retained = state.cumulative_retained;
+            set_priority_filter_rejection(&mut diagnostics, state.cumulative_view_rejected);
+            SearchStreamEvent::SiteResults {
+                site,
+                results,
+                diagnostics,
+            }
+        }
+        SearchStreamEvent::Done {
+            search_id,
+            results,
+            mut diagnostics,
+        } => {
+            let before = results.len();
+            let results = view.apply(&results);
+            let after = results.len();
+            let dropped = before.saturating_sub(after);
+            diagnostics.stage_counts.retained = after;
+            let total_rejected = state.cumulative_view_rejected.max(dropped);
+            set_priority_filter_rejection(&mut diagnostics, total_rejected);
+            SearchStreamEvent::Done {
+                search_id,
+                results,
+                diagnostics,
+            }
+        }
+        other => other,
+    }
 }
 
 fn parse_source_page(raw: Option<u32>) -> Result<u32, ApiError> {
@@ -293,16 +756,19 @@ pub(crate) async fn search_title(
 ) -> Result<Json<Page<SearchContext>>, ApiError> {
     let Query(params) = query.map_err(|_| query_rejection())?;
     let (search_query, page, page_size) = build_title_query(&params, auth.user.id)?;
+    let view = SearchView::resolve(&state, &view_params!(params), None).await?;
     let outcome = state
         .search
         .search_title(search_query)
         .await
         .map_err(map_search_error)?;
+    // 缓存由引擎写入完整候选集；这里只过滤/重排本次响应视图。
+    let results = view.apply(&outcome.results);
     state
         .events
-        .publish(Event::search_completed("title", outcome.results.len()));
-    let total = u64::try_from(outcome.total_results).unwrap_or(u64::MAX);
-    let mut result = crate::api::validation::paginate(&outcome.results, page, page_size);
+        .publish(Event::search_completed("title", results.len()));
+    let total = u64::try_from(results.len()).unwrap_or(u64::MAX);
+    let mut result = crate::api::validation::paginate(&results, page, page_size);
     result.total = total;
     Ok(Json(result))
 }
@@ -317,16 +783,18 @@ pub(crate) async fn search_media(
     let Path((source, id)) = path.map_err(|_| path_rejection())?;
     let Query(params) = query.map_err(|_| query_rejection())?;
     let (search_query, page, page_size) = build_media_query(&source, &id, &params, auth.user.id)?;
+    let view = SearchView::resolve(&state, &view_params!(params), None).await?;
     let outcome = state
         .search
         .search_media(search_query)
         .await
         .map_err(map_search_error)?;
+    let results = view.apply(&outcome.results);
     state
         .events
-        .publish(Event::search_completed("media", outcome.results.len()));
-    let total = u64::try_from(outcome.total_results).unwrap_or(u64::MAX);
-    let mut result = crate::api::validation::paginate(&outcome.results, page, page_size);
+        .publish(Event::search_completed("media", results.len()));
+    let total = u64::try_from(results.len()).unwrap_or(u64::MAX);
+    let mut result = crate::api::validation::paginate(&results, page, page_size);
     result.total = total;
     Ok(Json(result))
 }
@@ -335,19 +803,20 @@ pub(crate) async fn search_media(
 pub(crate) async fn search_last(
     State(state): State<AppState>,
     auth: AuthUser,
-    query: Result<Query<PageQuery>, QueryRejection>,
+    query: Result<Query<LastSearchParams>, QueryRejection>,
 ) -> Result<Json<Page<SearchContext>>, ApiError> {
-    let Query(query) = query.map_err(|_| query_rejection())?;
-    let (page, page_size) = parse_pagination(query.page, query.page_size)?;
+    let Query(params) = query.map_err(|_| query_rejection())?;
+    let (page, page_size) = parse_pagination(params.page, params.page_size)?;
+    let view = SearchView::resolve(&state, &view_params!(params), params.sites.as_deref()).await?;
     let context = state
         .search
         .result_cache()
         .get(auth.user.id)
         .unwrap_or_else(|| Arc::new(SearchLastContext::empty()));
+    // 0 次上游请求：在内存缓存完整结果上按方案 + 本次参数重算并 1-based 分页。
+    let results = view.apply(&context.results);
     Ok(Json(crate::api::validation::paginate(
-        &context.results,
-        page,
-        page_size,
+        &results, page, page_size,
     )))
 }
 
@@ -373,6 +842,7 @@ pub(crate) async fn stream_title(
 ) -> Result<Response, ApiError> {
     let Query(params) = query.map_err(|_| query_rejection())?;
     let search_query = build_title_stream_query(&params, auth.user.id)?;
+    let view = SearchView::resolve(&state, &view_params!(params), None).await?;
     let started = tokio::time::Instant::now();
     let permit = acquire_sse_permit(&state)?;
     let user_slot = SseUserSlotGuard::acquire(&state, auth.user.id)?;
@@ -392,6 +862,7 @@ pub(crate) async fn stream_title(
         user_slot,
         deadline,
         state.events.clone(),
+        view,
     ))
 }
 
@@ -405,6 +876,7 @@ pub(crate) async fn stream_media(
     let Path((source, id)) = path.map_err(|_| path_rejection())?;
     let Query(params) = query.map_err(|_| query_rejection())?;
     let search_query = build_media_stream_query(&source, &id, &params, auth.user.id)?;
+    let view = SearchView::resolve(&state, &view_params!(params), None).await?;
     let started = tokio::time::Instant::now();
     let permit = acquire_sse_permit(&state)?;
     let user_slot = SseUserSlotGuard::acquire(&state, auth.user.id)?;
@@ -424,6 +896,7 @@ pub(crate) async fn stream_media(
         user_slot,
         deadline,
         state.events.clone(),
+        view,
     ))
 }
 
@@ -525,7 +998,9 @@ fn sse_response_with_timeout(
     user_slot: SseUserSlotGuard,
     deadline: tokio::time::Instant,
     events: EventBus,
+    view: SearchView,
 ) -> Response {
+    let mut view_state = ViewDiagnosticsState::default();
     let (tx, rx) = mpsc::channel::<SseChannelItem>(SSE_CHANNEL_CAPACITY);
     let event_slots = Arc::new(Semaphore::new(SSE_NON_TERMINAL_SLOTS));
     tokio::spawn(async move {
@@ -562,6 +1037,7 @@ fn sse_response_with_timeout(
                 .await;
                 break;
             };
+            let event = apply_view_to_event(event, &view, &mut view_state);
             let terminal = matches!(
                 event,
                 SearchStreamEvent::Done { .. } | SearchStreamEvent::Error { .. }

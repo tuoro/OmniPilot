@@ -123,6 +123,18 @@ pub fn build_app(state: AppState) -> Router {
             &path("/search/last/context"),
             get(api::search::search_last_context),
         )
+        // 资源优先级方案
+        .route(
+            &path("/priority-profiles"),
+            get(api::priority_profile::list_priority_profiles)
+                .post(api::priority_profile::create_priority_profile),
+        )
+        .route(
+            &path("/priority-profiles/{id}"),
+            get(api::priority_profile::get_priority_profile)
+                .patch(api::priority_profile::patch_priority_profile)
+                .delete(api::priority_profile::delete_priority_profile),
+        )
         // 下载器管理
         .route(
             &path("/downloaders"),

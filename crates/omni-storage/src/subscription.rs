@@ -18,7 +18,7 @@ use crate::error::StorageError;
 const SUBSCRIPTION_COLUMNS: &str = "id, user_id, title, media_type, media_source, media_id, year, \
     season, total_episodes, downloaded_episodes_json, quality_filter, resolution_filter, \
     site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
-    next_check_at, last_error, created_at, updated_at";
+    next_check_at, last_error, created_at, updated_at, priority_profile_id";
 
 /// 已下载集数 JSON 数组的硬上限。
 pub const MAX_DOWNLOADED_EPISODES: usize = 1_000;
@@ -121,6 +121,8 @@ pub struct SubscriptionRecord {
     pub downloader_id: Option<i64>,
     /// 保存路径。
     pub save_path: Option<String>,
+    /// 绑定的资源优先级方案（`None` 使用全局默认方案）。
+    pub priority_profile_id: Option<i64>,
     /// 当前状态。
     pub status: SubscriptionStatus,
     /// 检查间隔（秒，300..=604800）。
@@ -168,6 +170,8 @@ pub struct NewSubscription {
     pub downloader_id: Option<i64>,
     /// 保存路径。
     pub save_path: Option<String>,
+    /// 绑定的资源优先级方案（`None` 使用全局默认方案）。
+    pub priority_profile_id: Option<i64>,
     /// 初始状态。
     pub status: SubscriptionStatus,
     /// 检查间隔（秒）。
@@ -207,6 +211,8 @@ pub struct SubscriptionPatch {
     pub downloader_id: Option<Option<i64>>,
     /// 新保存路径。
     pub save_path: Option<Option<String>>,
+    /// 新绑定的优先级方案（`None` 保留、`Some(None)` 清空、`Some(Some(id))` 设置）。
+    pub priority_profile_id: Option<Option<i64>>,
     /// 新状态。
     pub status: Option<SubscriptionStatus>,
     /// 新检查间隔（秒）。
@@ -396,6 +402,36 @@ fn validate_save_path(raw: Option<&str>) -> Result<Option<String>, StorageError>
     Ok(Some(trimmed.to_owned()))
 }
 
+fn validate_priority_profile_id(value: Option<i64>) -> Result<Option<i64>, StorageError> {
+    match value {
+        None => Ok(None),
+        Some(id) if id > 0 => Ok(Some(id)),
+        Some(_) => Err(StorageError::InvalidData(
+            "subscription priority_profile_id must be a positive integer".to_owned(),
+        )),
+    }
+}
+
+async fn ensure_priority_profile_exists(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    priority_profile_id: Option<i64>,
+) -> Result<(), StorageError> {
+    let Some(id) = priority_profile_id else {
+        return Ok(());
+    };
+    let exists: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM priority_profiles WHERE id = ?)")
+            .bind(id)
+            .fetch_one(&mut **transaction)
+            .await?;
+    if exists == 0 {
+        return Err(StorageError::InvalidData(
+            "priority_profile_id does not exist".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_interval(value: i64) -> Result<i64, StorageError> {
     if !(MIN_CHECK_INTERVAL_SECS..=MAX_CHECK_INTERVAL_SECS).contains(&value) {
         return Err(StorageError::InvalidData(format!(
@@ -480,12 +516,14 @@ impl SubscriptionRepo {
         )?;
         let site_ids = validate_site_ids(&subscription.site_ids)?;
         let save_path = validate_save_path(subscription.save_path.as_deref())?;
+        let priority_profile_id = validate_priority_profile_id(subscription.priority_profile_id)?;
         let check_interval_secs = validate_interval(subscription.check_interval_secs)?;
         let now = unix_now();
         let next_check_at = subscription.next_check_at.unwrap_or(now);
         let downloaded_json = encode_episodes(&downloaded_episodes)?;
         let site_ids_json = encode_site_ids(&site_ids)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        ensure_priority_profile_exists(&mut transaction, priority_profile_id).await?;
         let duplicate: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM subscriptions \
              WHERE user_id = ? AND media_source = ? AND media_id = ? \
@@ -507,8 +545,8 @@ impl SubscriptionRepo {
             "INSERT INTO subscriptions (user_id, title, media_type, media_source, media_id, year, \
              season, total_episodes, downloaded_episodes_json, quality_filter, resolution_filter, \
              site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
-             next_check_at, last_error, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)",
+             next_check_at, last_error, created_at, updated_at, priority_profile_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)",
         )
         .bind(subscription.user_id)
         .bind(&title)
@@ -529,6 +567,7 @@ impl SubscriptionRepo {
         .bind(next_check_at)
         .bind(now)
         .bind(now)
+        .bind(priority_profile_id)
         .execute(&mut *transaction)
         .await
         .map_err(map_conflict_error)?;
@@ -582,6 +621,7 @@ impl SubscriptionRepo {
         let existing = subscription_from_row(&row)?;
         let existing_updated_at = existing.updated_at;
         let merged = merge_patch(existing, patch)?;
+        ensure_priority_profile_exists(&mut transaction, merged.priority_profile_id).await?;
         if merged.status != SubscriptionStatus::Completed {
             let duplicate: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM subscriptions \
@@ -611,7 +651,7 @@ impl SubscriptionRepo {
                 total_episodes = ?, downloaded_episodes_json = ?, quality_filter = ?, \
                 resolution_filter = ?, site_ids_json = ?, downloader_id = ?, save_path = ?, \
                 status = ?, check_interval_secs = ?, last_checked_at = ?, next_check_at = ?, \
-                last_error = ?, updated_at = ? \
+                last_error = ?, updated_at = ?, priority_profile_id = ? \
              WHERE id = ?",
         )
         .bind(&merged.title)
@@ -633,6 +673,7 @@ impl SubscriptionRepo {
         .bind(merged.next_check_at)
         .bind(merged.last_error.as_deref())
         .bind(next_updated)
+        .bind(merged.priority_profile_id)
         .bind(id)
         .execute(&mut *transaction)
         .await
@@ -970,6 +1011,10 @@ fn merge_patch(
         Some(value) => validate_save_path(value.as_deref())?,
         None => existing.save_path,
     };
+    let priority_profile_id = match patch.priority_profile_id {
+        Some(value) => validate_priority_profile_id(value)?,
+        None => existing.priority_profile_id,
+    };
     let status = patch.status.unwrap_or(existing.status);
     if existing.status == SubscriptionStatus::Completed && status != SubscriptionStatus::Completed {
         return Err(StorageError::Conflict(
@@ -1005,6 +1050,7 @@ fn merge_patch(
         site_ids,
         downloader_id,
         save_path,
+        priority_profile_id,
         status,
         check_interval_secs,
         last_checked_at,
@@ -1052,6 +1098,7 @@ fn subscription_from_row(row: &SqliteRow) -> Result<SubscriptionRecord, StorageE
         site_ids: decode_site_ids(&site_ids_json)?,
         downloader_id: row.try_get("downloader_id")?,
         save_path: row.try_get("save_path")?,
+        priority_profile_id: row.try_get("priority_profile_id")?,
         status,
         check_interval_secs: row.try_get("check_interval_secs")?,
         last_checked_at: row.try_get("last_checked_at")?,

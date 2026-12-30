@@ -17,6 +17,7 @@ mod media_server;
 mod metadata_cache;
 mod notification;
 mod password;
+mod priority_profile;
 mod site;
 mod site_statistic;
 mod subscription;
@@ -62,6 +63,11 @@ pub use notification::{
     NotificationChannelRepo, NotificationKind, SUPPORTED_EVENT_NAMES, validate_event_names,
 };
 pub use password::{hash_password, verify_password};
+pub use priority_profile::{
+    MAX_PRIORITY_DESCRIPTION_CHARS, MAX_PRIORITY_NAME_CHARS, MAX_PRIORITY_PROFILES,
+    MAX_PRIORITY_RULES_BYTES, NewPriorityProfile, PriorityProfilePatch, PriorityProfileRecord,
+    PriorityProfileRepo,
+};
 pub use site::{NewSite, SitePatch, SiteRecord, SiteRepo, normalize_domain};
 pub use site_statistic::{MAX_STAT_SAMPLES, SiteStatisticRecord, SiteStatisticRepo};
 pub use subscription::{

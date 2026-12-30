@@ -64,6 +64,8 @@ pub(crate) struct SubscriptionCreateRequest {
     #[serde(default)]
     save_path: Option<String>,
     #[serde(default)]
+    priority_profile_id: Option<i64>,
+    #[serde(default)]
     status: Option<SubscriptionStatus>,
     #[serde(default)]
     check_interval_secs: Option<i64>,
@@ -98,6 +100,8 @@ pub(crate) struct SubscriptionPatchRequest {
     downloader_id: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     save_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    priority_profile_id: Option<Option<i64>>,
     #[serde(default)]
     status: Option<SubscriptionStatus>,
     #[serde(default)]
@@ -291,7 +295,15 @@ fn map_subscribe_error(error: SubscribeError) -> ApiError {
         SubscribeError::Conflict(message) => ApiError::conflict("conflict", message),
         SubscribeError::InvalidInput { field, message } => field_error("body", field, message),
         SubscribeError::Storage(StorageError::InvalidData(message)) => {
-            field_error("body", "request", message)
+            if message.starts_with("priority_profile_id") {
+                field_error(
+                    "body",
+                    "priority_profile_id",
+                    "priority_profile_id 不存在或无效",
+                )
+            } else {
+                field_error("body", "request", message)
+            }
         }
         SubscribeError::Storage(StorageError::Conflict(message)) => {
             ApiError::conflict("conflict", message)
@@ -366,6 +378,13 @@ pub(crate) async fn create_subscription(
         validate_filter(request.resolution_filter.as_deref(), "resolution_filter")?;
     let site_ids = validate_site_ids(request.site_ids)?;
     let save_path = validate_save_path(request.save_path.as_deref())?;
+    if request.priority_profile_id.is_some_and(|id| id <= 0) {
+        return Err(field_error(
+            "body",
+            "priority_profile_id",
+            "priority_profile_id 必须为正整数",
+        ));
+    }
     let status = request.status.unwrap_or(SubscriptionStatus::Active);
     if status == SubscriptionStatus::Completed {
         return Err(field_error(
@@ -403,6 +422,7 @@ pub(crate) async fn create_subscription(
                 site_ids,
                 downloader_id: request.downloader_id,
                 save_path,
+                priority_profile_id: request.priority_profile_id,
                 status,
                 check_interval_secs,
                 next_check_at: Some(unix_now()),
@@ -498,6 +518,17 @@ pub(crate) async fn patch_subscription(
         save_path: match request.save_path {
             None => None,
             Some(value) => Some(validate_save_path(value.as_deref())?),
+        },
+        priority_profile_id: match request.priority_profile_id {
+            None => None,
+            Some(Some(value)) if value <= 0 => {
+                return Err(field_error(
+                    "body",
+                    "priority_profile_id",
+                    "priority_profile_id 必须为正整数",
+                ));
+            }
+            Some(value) => Some(value),
         },
         status: request.status,
         check_interval_secs: request

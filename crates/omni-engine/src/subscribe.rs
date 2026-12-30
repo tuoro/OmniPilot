@@ -18,8 +18,9 @@ use omni_clients::{HttpClient, MediaLibraryQuery, MediaServerClient};
 use omni_core::{Event, EventBus, MediaType};
 use omni_storage::{
     CheckStateUpdate, DownloaderRepo, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
-    MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription, StorageError, SubscriptionPatch,
-    SubscriptionRecord, SubscriptionRepo, SubscriptionStatus, User, UserRepo, unix_now,
+    MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription, PriorityProfileRecord,
+    PriorityProfileRepo, StorageError, SubscriptionPatch, SubscriptionRecord, SubscriptionRepo,
+    SubscriptionStatus, User, UserRepo, unix_now,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -27,7 +28,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::download::{DownloadService, SubmitDownloadInput};
-use crate::search::{MediaSearchQuery, SearchContext, SearchEngine, SearchQuery};
+use crate::search::{
+    MediaSearchQuery, PriorityProfileRules, SearchContext, SearchEngine, SearchQuery,
+    matches_filter, parse_priority_profile_rules, score_context, score_context_with_rules,
+};
 
 /// 默认调度节拍（60 秒）。
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(60);
@@ -117,6 +121,7 @@ pub struct SubscriptionService {
     downloads: DownloadService,
     http: HttpClient,
     events: EventBus,
+    priority_profiles: PriorityProfileRepo,
     in_flight: Arc<Mutex<HashSet<i64>>>,
 }
 
@@ -149,6 +154,7 @@ impl SubscriptionService {
         downloads: DownloadService,
         http: HttpClient,
         events: EventBus,
+        priority_profiles: PriorityProfileRepo,
     ) -> Self {
         Self {
             subscriptions,
@@ -159,6 +165,7 @@ impl SubscriptionService {
             downloads,
             http,
             events,
+            priority_profiles,
             in_flight: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -311,6 +318,42 @@ impl SubscriptionService {
             return Err(invalid("downloader_id", "downloader is not active"));
         }
         Ok(())
+    }
+
+    /// 加载订阅绑定的优先级方案；未绑定时回退全局默认方案；两者均不存在时
+    /// 回退内置默认权重（`Ok(None)`）。
+    ///
+    /// 数据库读取失败或规则 JSON 损坏返回 `Err`，调用方必须 fail-closed 跳过
+    /// 本轮提交，绝不静默跳过方案中的 `free_only` / `exclude_hr` / `max_size_gb`
+    /// 等硬过滤。
+    async fn load_profile_rules(
+        &self,
+        profile_id: Option<i64>,
+    ) -> Result<Option<PriorityProfileRules>, String> {
+        let record: Option<PriorityProfileRecord> = match profile_id {
+            Some(id) => match self.priority_profiles.get_by_id(id).await {
+                Ok(Some(record)) => Some(record),
+                Ok(None) => self
+                    .priority_profiles
+                    .get_default()
+                    .await
+                    .map_err(|error| format!("default priority profile lookup failed: {error}"))?,
+                Err(error) => {
+                    return Err(format!("priority profile {id} lookup failed: {error}"));
+                }
+            },
+            None => self
+                .priority_profiles
+                .get_default()
+                .await
+                .map_err(|error| format!("default priority profile lookup failed: {error}"))?,
+        };
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        parse_priority_profile_rules(&record.rules_json)
+            .map(Some)
+            .map_err(|error| format!("priority profile {} rules invalid: {error}", record.id))
     }
 
     /// 立即执行一次订阅检查（权限：仅所有者或超级管理员）。
@@ -475,10 +518,39 @@ impl SubscriptionService {
             ));
         };
 
-        // 3. 过滤 + 评分优选。
+        // 3. 过滤 + 评分优选：绑定方案 > 全局默认方案 > 内置默认权重，
+        //    与订阅自身的 quality_filter / resolution_filter 叠加生效。
+        let profile_rules = match self.load_profile_rules(record.priority_profile_id).await {
+            Ok(rules) => rules,
+            Err(error) => {
+                // fail-closed：方案读取/解析异常时跳过本轮提交，避免绕过方案硬过滤。
+                tracing::warn!(
+                    subscription_id = record.id,
+                    priority_profile_id = record.priority_profile_id,
+                    "priority profile unavailable; skipping submission this round: {error}"
+                );
+                let message = "priority_profile_unavailable";
+                return self
+                    .finish(
+                        record.clone(),
+                        record.downloaded_episodes.clone(),
+                        CheckOutcome {
+                            library_hit: false,
+                            submitted: false,
+                            torrent_title: None,
+                            info_hash: None,
+                            new_episodes: Vec::new(),
+                            message: message.to_owned(),
+                            status: SubscriptionStatus::Active,
+                            last_error: Some(message.to_owned()),
+                        },
+                    )
+                    .await;
+            }
+        };
         let mut best: Option<CandidatePlan> = None;
         for context in &outcome.results {
-            let Some(plan) = plan_candidate(context, &record) else {
+            let Some(plan) = plan_candidate(context, &record, profile_rules.as_ref()) else {
                 continue;
             };
             let better = match &best {
@@ -849,7 +921,11 @@ fn is_completed(media_type: MediaType, episodes: &[u32], total_episodes: Option<
     }
 }
 
-fn plan_candidate(context: &SearchContext, record: &SubscriptionRecord) -> Option<CandidatePlan> {
+fn plan_candidate(
+    context: &SearchContext,
+    record: &SubscriptionRecord,
+    profile: Option<&PriorityProfileRules>,
+) -> Option<CandidatePlan> {
     let torrent = context.torrent_info.as_ref()?;
     let enclosure = torrent
         .enclosure
@@ -893,6 +969,11 @@ fn plan_candidate(context: &SearchContext, record: &SubscriptionRecord) -> Optio
     }
     if !filter_matches(record.resolution_filter.as_deref(), &normalized_text, true) {
         return None;
+    }
+    if let Some(rules) = profile {
+        if !matches_filter(context, &rules.filter) {
+            return None;
+        }
     }
 
     let mut new_episodes: Vec<u32> = Vec::new();
@@ -967,13 +1048,17 @@ fn plan_candidate(context: &SearchContext, record: &SubscriptionRecord) -> Optio
         .filter(|title| !title.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| record.title.clone());
+    let score = match profile {
+        Some(rules) => score_context_with_rules(context, rules).total,
+        None => score_context(context).total,
+    };
     Some(CandidatePlan {
         torrent_title,
         enclosure,
         site_id: torrent.site,
         episodes_text,
         new_episodes,
-        score: context.score(),
+        score,
         seeders: torrent.seeders,
         size: torrent.size,
     })

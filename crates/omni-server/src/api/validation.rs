@@ -184,9 +184,13 @@ pub(crate) fn parse_boolish_query(
     raw: Option<&str>,
     field: &str,
 ) -> Result<Option<bool>, ApiError> {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(raw) = raw else {
         return Ok(None);
     };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(field_error("query", field, format!("{field} 必须为布尔值")));
+    }
     match raw.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(Some(true)),
         "0" | "false" | "no" | "off" => Ok(Some(false)),
@@ -310,7 +314,10 @@ mod tests {
             parse_boolish_query(Some("YES"), "flag").expect("bool"),
             Some(true)
         );
+        assert_eq!(parse_boolish_query(None, "flag").expect("none"), None);
         assert!(parse_boolish_query(Some("maybe"), "flag").is_err());
+        assert!(parse_boolish_query(Some(""), "flag").is_err());
+        assert!(parse_boolish_query(Some("   "), "flag").is_err());
     }
 
     #[test]

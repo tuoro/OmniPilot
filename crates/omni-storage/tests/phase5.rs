@@ -448,6 +448,7 @@ async fn watch_directory_crud_validation_and_transfer_cascade() {
             status: SubscriptionStatus::Active,
             check_interval_secs: 3600,
             next_check_at: None,
+            priority_profile_id: None,
         })
         .await
         .expect("subscription");
@@ -497,6 +498,7 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
         status: SubscriptionStatus::Active,
         check_interval_secs: 3600,
         next_check_at: None,
+        priority_profile_id: None,
     };
 
     let movie = repo
@@ -640,6 +642,7 @@ async fn subscription_due_query_and_check_state_round_trip() {
         status,
         check_interval_secs: 300,
         next_check_at: Some(next),
+        priority_profile_id: None,
     };
     let due_a = repo
         .create(&make("a", SubscriptionStatus::Active, 100))
@@ -774,6 +777,7 @@ async fn subscription_same_second_cas_is_monotonic_and_completed_is_terminal() {
         status,
         check_interval_secs: 300,
         next_check_at: Some(100),
+        priority_profile_id: None,
     };
     let created = repo
         .create(&make("same-second", SubscriptionStatus::Active))
@@ -1076,6 +1080,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             status: SubscriptionStatus::Active,
             check_interval_secs: 300,
             next_check_at: Some(1),
+            priority_profile_id: None,
         })
         .await
         .expect("inactive subscription");
@@ -1100,6 +1105,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             status: SubscriptionStatus::Active,
             check_interval_secs: 300,
             next_check_at: Some(100),
+            priority_profile_id: None,
         })
         .await
         .expect("active subscription");
@@ -1128,6 +1134,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             status: SubscriptionStatus::Active,
             check_interval_secs: 300,
             next_check_at: None,
+            priority_profile_id: None,
         })
         .await,
         Err(StorageError::InvalidData(_))
@@ -1151,6 +1158,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             status: SubscriptionStatus::Active,
             check_interval_secs: 300,
             next_check_at: None,
+            priority_profile_id: None,
         })
         .await
         .expect("1000 episodes accepted");

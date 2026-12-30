@@ -13,9 +13,9 @@ use omni_engine::{
 };
 use omni_storage::{
     CredentialVault, Database, DownloadTaskRepo, DownloaderRepo, MediaServerRepo,
-    MetadataCacheRepo, NewUser, NewWatchDirectory, OverwriteMode, SiteRepo, SiteStatisticRepo,
-    SubscriptionRepo, TransferMode, TransferRecordRepo, User, UserRepo, WatchDirectoryRecord,
-    WatchDirectoryRepo,
+    MetadataCacheRepo, NewUser, NewWatchDirectory, OverwriteMode, PriorityProfileRepo, SiteRepo,
+    SiteStatisticRepo, SubscriptionRepo, TransferMode, TransferRecordRepo, User, UserRepo,
+    WatchDirectoryRecord, WatchDirectoryRepo,
 };
 use tokio::net::TcpListener;
 
@@ -52,6 +52,7 @@ pub struct Harness {
     pub records: TransferRecordRepo,
     pub servers: MediaServerRepo,
     pub subscriptions: SubscriptionRepo,
+    pub priority_profiles: PriorityProfileRepo,
     pub downloaders: DownloaderRepo,
     pub tasks: DownloadTaskRepo,
     pub sites: SiteRepo,
@@ -88,6 +89,7 @@ impl Harness {
         let watch = WatchDirectoryRepo::new(pool.clone());
         let records = TransferRecordRepo::new(pool.clone());
         let subscriptions = SubscriptionRepo::new(pool.clone());
+        let priority_profiles = PriorityProfileRepo::new(pool.clone());
         let events = EventBus::default();
         let scraper =
             MediaScraper::new(scraper_config, metadata_cache.clone()).expect("scraper initializes");
@@ -124,6 +126,7 @@ impl Harness {
             downloads.clone(),
             http.clone(),
             events.clone(),
+            priority_profiles.clone(),
         );
         Self {
             dir,
@@ -134,6 +137,7 @@ impl Harness {
             records,
             servers,
             subscriptions,
+            priority_profiles,
             downloaders,
             tasks,
             sites,

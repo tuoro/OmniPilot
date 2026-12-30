@@ -2,6 +2,7 @@ pub(crate) mod blacklist;
 pub(crate) mod download;
 pub(crate) mod downloader;
 pub(crate) mod health;
+pub(crate) mod library;
 pub(crate) mod login;
 pub(crate) mod mcp;
 pub(crate) mod media;

@@ -19,16 +19,17 @@ use omni_music::{MusicClients, MusicService};
 use omni_plugin::{ModuleRuntime, PluginContext};
 use omni_storage::{
     BoundedCache, BuiltinModuleRepo, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo,
-    McpApiKeyRepo, McpAuditRepo, MediaServerRepo, MetadataCacheRepo, NotificationChannelRepo,
-    PriorityProfileRepo, SiteRepo, SiteStatisticRepo, StorageError, SubscriptionRepo,
-    SystemSettingsRepo, TransferRecordRepo, UserRepo, WatchDirectoryRepo, WebhookRepo,
+    EmbySessionRepo, LibraryRepo, McpApiKeyRepo, McpAuditRepo, MediaServerRepo, MetadataCacheRepo,
+    NotificationChannelRepo, PlayStateRepo, PriorityProfileRepo, SiteRepo, SiteStatisticRepo,
+    StorageError, SubscriptionRepo, SystemSettingsRepo, TransferRecordRepo, UserRepo,
+    WatchDirectoryRepo, WebhookRepo,
 };
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::ApiError;
-use crate::throttle::LoginThrottle;
+use omni_emby::LoginThrottle;
 
 /// 全局 SSE 流并发上限；超出的流式请求立即返回 429。
 pub(crate) const MAX_CONCURRENT_SSE_STREAMS: usize = 16;
@@ -164,6 +165,12 @@ pub struct AppState {
     pub downloads: DownloadService,
     /// 媒体服务器配置仓储（API Key AEAD 加密落盘）。
     pub media_servers: MediaServerRepo,
+    /// 媒体库根目录与条目仓储。
+    pub library: LibraryRepo,
+    /// 用户播放状态仓储。
+    pub play_states: PlayStateRepo,
+    /// Emby 会话仓储（仅持久化令牌摘要）。
+    pub emby_sessions: EmbySessionRepo,
     /// 监控目录配置仓储。
     pub watch_directories: WatchDirectoryRepo,
     /// 转移记录仓储。
@@ -562,6 +569,9 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let db = Database::init(&database_url, 2).await?;
     db.migrate_credentials(&vault).await?;
     let pool = db.pool().clone();
+    let library = LibraryRepo::new(pool.clone());
+    let play_states = PlayStateRepo::new(pool.clone());
+    let emby_sessions = EmbySessionRepo::new(pool.clone());
     let users = UserRepo::new(pool.clone(), vault.clone());
     let system_settings = SystemSettingsRepo::new(pool.clone(), vault.clone());
     let sites = SiteRepo::new(pool.clone(), vault.clone());
@@ -757,6 +767,9 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         download_tasks,
         downloads,
         media_servers,
+        library,
+        play_states,
+        emby_sessions,
         watch_directories,
         transfer_records,
         subscriptions,

@@ -150,50 +150,67 @@ pub(crate) async fn login(
     let client_ip = origin
         .client_ip
         .unwrap_or_else(|| connect_info.0.ip().to_canonical());
-    if let Some(retry_after) = state.login_throttle.check(client_ip, &username) {
-        return Err(ApiError::rate_limited(
-            "登录尝试过于频繁，请稍后重试",
-            Some(retry_after),
-        ));
-    }
+    let guard = match state.login_throttle.begin_attempt(client_ip, &username) {
+        Ok(guard) => guard,
+        Err(retry_after) => {
+            return Err(ApiError::rate_limited(
+                "登录尝试过于频繁，请稍后重试",
+                Some(retry_after),
+            ));
+        }
+    };
     if payload.password.chars().count() > MAX_LOGIN_PASSWORD_CHARS {
-        state.login_throttle.record_failure(client_ip, &username);
+        guard.record_failure();
         return Err(ApiError::unauthorized("用户名或密码错误"));
     }
 
-    let candidate = state
-        .users
-        .get_by_name(&username)
-        .await
-        .map_err(ApiError::internal)?;
-    let verified = match candidate.as_ref() {
-        Some(user) if user.is_active => match user.hashed_password.as_deref() {
-            Some(password_hash) => {
-                verify_password_bounded(&state, payload.password.clone(), password_hash.to_owned())
-                    .await?
-            }
-            None => {
+    let candidate = match state.users.get_by_name(&username).await {
+        Ok(candidate) => candidate,
+        // 未结算的 guard 在提前返回时由 Drop 自动释放预留名额。
+        Err(error) => return Err(ApiError::internal(error)),
+    };
+    let verified_result: Result<bool, ApiError> = async {
+        match candidate.as_ref() {
+            Some(user) if user.is_active => match user.hashed_password.as_deref() {
+                Some(password_hash) => {
+                    verify_password_bounded(
+                        &state,
+                        payload.password.clone(),
+                        password_hash.to_owned(),
+                    )
+                    .await
+                }
+                None => {
+                    dummy_verify(&state, &payload.password).await?;
+                    Ok(false)
+                }
+            },
+            _ => {
                 dummy_verify(&state, &payload.password).await?;
-                false
+                Ok(false)
             }
-        },
-        _ => {
-            dummy_verify(&state, &payload.password).await?;
-            false
         }
+    }
+    .await;
+    let verified = match verified_result {
+        Ok(verified) => verified,
+        // 内部错误未结算：guard 被丢弃，自动释放预留名额。
+        Err(error) => return Err(error),
     };
     let Some(user) = candidate.filter(|user| user.is_active && verified) else {
-        state.login_throttle.record_failure(client_ip, &username);
+        guard.record_failure();
         return Err(ApiError::unauthorized("用户名或密码错误"));
     };
     if user.is_otp {
+        // 密码已验证成功：清除失败记录并释放本次预留。
+        guard.clear();
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "mfa_required",
             "账号已启用二次验证，当前版本暂不支持 OTP 登录",
         ));
     }
-    state.login_throttle.clear(client_ip, &username);
+    guard.clear();
 
     let now = current_timestamp()?;
     let access_ttl = state

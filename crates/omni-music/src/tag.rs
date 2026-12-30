@@ -266,26 +266,22 @@ fn allowed_root_alias(path: &Path) -> bool {
     matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
 }
 
-/// 拒绝 UNC/设备路径（跨平台按原始字节前缀检查；Windows 额外检查 `Component::Prefix`）。
+/// 拒绝 UNC/设备路径（组件级：Windows 放行 `Prefix::VerbatimDisk`，仅拒绝
+/// `UNC`、`VerbatimUNC`、`DeviceNS` 及非 VerbatimDisk 的 `\\`/`//` 原始前缀）。
 fn is_unc_or_device_path(path: &Path) -> bool {
-    let raw = path.as_os_str().as_encoded_bytes();
-    let has_unc_prefix = raw.starts_with(b"\\\\") || raw.starts_with(b"//");
     #[cfg(windows)]
     {
         use std::path::Prefix;
-        has_unc_prefix
-            || path.components().any(|component| match component {
-                Component::Prefix(prefix) => matches!(
-                    prefix.kind(),
-                    Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
-                ),
-                _ => false,
-            })
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) => return false,
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..) => return true,
+                _ => {}
+            }
+        }
     }
-    #[cfg(not(windows))]
-    {
-        has_unc_prefix
-    }
+    let raw = path.as_os_str().as_encoded_bytes();
+    raw.starts_with(b"\\\\") || raw.starts_with(b"//")
 }
 
 /// 校验路径的所有父目录组件不得包含用户目录链 symlink。
@@ -1573,6 +1569,29 @@ fn music_tag_from_tagged(tagged: &TaggedFile) -> MusicTag {
     }
 }
 
+/// 校验已打开音频句柄：扩展名白名单、常规文件与 2 GiB 大小上限。
+///
+/// 不重新打开路径、不检查父目录 symlink（这些由调用方的安全打开流程负责）。
+fn validate_opened_audio_file(file: File, path_for_meta: &Path) -> Result<File, MusicError> {
+    if !is_audio_path(path_for_meta) {
+        return Err(MusicError::InvalidExtension);
+    }
+    let metadata = file
+        .metadata()
+        .map_err(|error| MusicError::Io(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(MusicError::InvalidPath(
+            "audio path must be a regular file".to_owned(),
+        ));
+    }
+    if metadata.len() > MAX_AUDIO_FILE_BYTES {
+        return Err(MusicError::InvalidInput(
+            "audio file exceeds 2 GiB read limit".to_owned(),
+        ));
+    }
+    Ok(file)
+}
+
 /// 读取音频标签；仅接受 [`crate::AUDIO_EXTENSIONS`] 白名单内的普通文件，并先按 lofty
 /// `Probe::guess_file_type()` 的最终 [`FileType`] 做容器白名单与有界预检。
 ///
@@ -1581,7 +1600,19 @@ fn music_tag_from_tagged(tagged: &TaggedFile) -> MusicTag {
 /// （不再对 FLAC/Ogg 放宽），大文本 comment 与超大帧因此都受严格约束。所有文本字段
 /// 截断到 [`MAX_TAG_TEXT_CHARS`] 字符，避免恶意大标签放大内存。
 pub(crate) fn read_tags_sync(path: &Path) -> Result<MusicTag, MusicError> {
-    let mut file = open_readable_audio_file(path)?;
+    let file = open_readable_audio_file(path)?;
+    read_tags_from_file(file, path)
+}
+
+/// 从**已打开**的音频文件句柄读取标签（不重新按路径打开）。
+///
+/// 复用与 [`read_tags_sync`] 完全相同的扩展名校验、文件大小上限、容器
+/// `FileType` 白名单、有界预检与 [`BoundedReader`] 预算；`path_for_meta` 仅用于
+/// 扩展名校验，不会再次打开该路径。调用方（如 Emby 扫描器）可先以
+/// `O_NOFOLLOW | O_NONBLOCK` 打开根目录内的句柄，再把同一句柄传入，避免
+/// check-then-open 的 TOCTOU 窗口。
+pub fn read_tags_from_file(file: File, path_for_meta: &Path) -> Result<MusicTag, MusicError> {
+    let mut file = validate_opened_audio_file(file, path_for_meta)?;
     let tag_read_allowance = precheck_container(&mut file, false)?;
     let options_guard =
         GlobalOptionsGuard::apply(GlobalOptions::new().allocation_limit(READ_ALLOCATION_LIMIT));
@@ -1603,7 +1634,18 @@ pub(crate) fn read_tags_sync(path: &Path) -> Result<MusicTag, MusicError> {
 /// 按需读取音频内嵌封面：优先 `CoverFront`，否则取第一张魔数受支持的有效图片；MIME 仅由
 /// 真实文件头魔数决定，绝不信任标签自报值。不缓存图片字节。
 pub(crate) fn read_cover_sync(path: &Path) -> Result<MusicCover, MusicError> {
-    let mut file = open_readable_audio_file(path)?;
+    let file = open_readable_audio_file(path)?;
+    read_cover_from_file(file, path)
+}
+
+/// 从**已打开**的音频文件句柄读取内嵌封面（不重新按路径打开）。
+///
+/// 复用与 [`read_cover_sync`] 完全相同的扩展名校验、文件大小上限、ID3v2 总长度
+/// 预检、容器 `FileType` 白名单与 [`BoundedReader`] 预算；`path_for_ext` 仅用于
+/// 扩展名校验，不会再次打开该路径。调用方应传入以 `O_NOFOLLOW | O_NONBLOCK`
+/// 校验并打开的句柄，确保读取的正是已通过 containment 校验的文件。
+pub fn read_cover_from_file(file: File, path_for_ext: &Path) -> Result<MusicCover, MusicError> {
+    let mut file = validate_opened_audio_file(file, path_for_ext)?;
     // 在 FileType 探测/预检之前先按精确 ID3v2 头（含 v2.3/v2.4 footer 与多标签）累计标签总长度；
     // 声明的 64 MiB 标签即使文件被截断也必须直接 422，而不是落入容器探测。
     if leading_id3v2_total_bytes(&mut file)? > COVER_READ_ALLOCATION_LIMIT as u64 {
@@ -1915,8 +1957,9 @@ mod tests {
 
     use super::{
         BoundedReader, MusicCover, MusicTagPatch, PrecheckError, PrecheckIo, id3v2_total_bytes,
-        parse_id3v2_size, precheck_flac, precheck_mp4, read_cover_sync, read_tags_sync,
-        sniff_cover_mime, validate_parent_chain, write_tags_sync,
+        parse_id3v2_size, precheck_flac, precheck_mp4, read_cover_from_file, read_cover_sync,
+        read_tags_from_file, read_tags_sync, sniff_cover_mime, validate_parent_chain,
+        write_tags_sync,
     };
     use crate::MAX_COVER_BYTES;
     use crate::error::MusicError;
@@ -2101,6 +2144,39 @@ mod tests {
         for bytes in rejected {
             assert_eq!(sniff_cover_mime(bytes), None, "{bytes:?}");
         }
+    }
+
+    #[test]
+    fn from_file_helpers_read_the_already_opened_handle_without_reopening() {
+        let dir = TempDir::new("from-file");
+        let path = dir.path.join("song.wav");
+        let tag = id3v2_tag(&[
+            tit2_frame_v24("Opened Handle"),
+            apic_frame("image/png", 3, PNG),
+        ]);
+        write_wav(&path, Some(&tag));
+
+        let file = std::fs::File::open(&path).expect("open fixture");
+        let metadata = read_tags_from_file(file, &path).expect("tags from opened handle");
+        assert_eq!(metadata.title.as_deref(), Some("Opened Handle"));
+
+        let file = std::fs::File::open(&path).expect("open fixture again");
+        let cover = read_cover_from_file(file, &path).expect("cover from opened handle");
+        assert_eq!(cover.mime, "image/png");
+        assert_eq!(cover.bytes, PNG.to_vec());
+
+        // 非音频扩展名仍按 path_for_meta 校验，不依赖容器嗅探。
+        let file = std::fs::File::open(&path).expect("open fixture third time");
+        assert!(matches!(
+            read_tags_from_file(file, &dir.path.join("song.bin")),
+            Err(MusicError::InvalidExtension)
+        ));
+
+        // 路径从磁盘删除后，已打开句柄仍可读取：helper 绝不重新打开 path_for_meta。
+        let file = std::fs::File::open(&path).expect("open before delete");
+        std::fs::remove_file(&path).expect("remove fixture");
+        let metadata = read_tags_from_file(file, &path).expect("opened handle survives deletion");
+        assert_eq!(metadata.title.as_deref(), Some("Opened Handle"));
     }
 
     #[test]

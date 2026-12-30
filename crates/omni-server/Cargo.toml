@@ -23,6 +23,7 @@ mimalloc.workspace = true
 omni-agent = { path = "../omni-agent" }
 omni-clients = { path = "../omni-clients" }
 omni-core = { path = "../omni-core" }
+omni-emby = { path = "../omni-emby" }
 omni-engine = { path = "../omni-engine" }
 omni-meta = { path = "../omni-meta" }
 omni-music = { path = "../omni-music" }

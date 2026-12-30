@@ -30,6 +30,9 @@ pub enum StorageError {
     /// 按 ID 未找到用户。
     #[error("user not found: {0}")]
     UserNotFound(i64),
+    /// 未找到指定资源（媒体库根目录/条目等）。
+    #[error("not found: {0}")]
+    NotFound(String),
     /// 持久化 JSON 或输入数据不合法。
     #[error("invalid data: {0}")]
     InvalidData(String),

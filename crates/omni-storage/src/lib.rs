@@ -12,6 +12,7 @@ mod database;
 mod download_task;
 mod downloader;
 mod error;
+mod library;
 mod mcp;
 mod media_server;
 mod metadata_cache;
@@ -46,6 +47,13 @@ pub use downloader::{
     validate_downloader_base_url,
 };
 pub use error::StorageError;
+pub use library::{
+    AuthenticatedEmbySession, Chapter, DEFAULT_EMBY_SESSION_TTL_SECS, EmbySession, EmbySessionRepo,
+    EmbyUser, IssuedEmbySession, LibraryCounts, LibraryItem, LibraryItemFilter, LibraryItemType,
+    LibraryRepo, LibraryRoot, LibraryRootKind, LibraryRootPatch, LibrarySort, Markers, MediaStream,
+    MediaStreamType, NewEmbySession, NewLibraryItem, NewLibraryRoot, PlayStateRepo, ResumeEntry,
+    UserPlayState,
+};
 pub use mcp::{
     MCP_AUDIT_ANON_MAX_ROWS, MCP_AUDIT_AUTH_MAX_ROWS, MCP_AUDIT_MAX_ROWS, McpApiKeyRecord,
     McpApiKeyRepo, McpAuditRecord, McpAuditRepo, NewMcpApiKey, NewMcpAuditLog,

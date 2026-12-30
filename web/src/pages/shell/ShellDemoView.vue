@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount } from 'vue'
 import AppButton from '../../components/AppButton.vue'
 import Icon from '../../components/Icon.vue'
 import ProgressBar from '../../components/ProgressBar.vue'
@@ -41,13 +41,29 @@ const config = computed(() => SHELL_PAGE_BY_ID[props.page])
 const posters = computed(() => DEMO_TITLES)
 const hasActiveDownload = computed(() => activeDownloads.value.length > 0)
 
-function hoverAmbient(id: ShellPageId): void {
-  amb(id, props.page === 'home' ? 0.62 : 0.42)
+let hoverTimer: number | undefined
+
+function hoverAmbient(id: ShellPageId, event: PointerEvent): void {
+  if (event.pointerType !== 'mouse') return
+  if (hoverTimer !== undefined) window.clearTimeout(hoverTimer)
+  hoverTimer = window.setTimeout(() => {
+    hoverTimer = undefined
+    amb(id, props.page === 'home' ? 0.62 : 0.42)
+  }, 190)
 }
 
-function leaveAmbient(): void {
+function leaveAmbient(event?: PointerEvent): void {
+  if (event && event.pointerType !== 'mouse') return
+  if (hoverTimer !== undefined) {
+    window.clearTimeout(hoverTimer)
+    hoverTimer = undefined
+  }
   amb(config.value.id, config.value.ambientOpacity)
 }
+
+onBeforeUnmount(() => {
+  if (hoverTimer !== undefined) window.clearTimeout(hoverTimer)
+})
 
 function finishNextDownload(): void {
   const task = activeDownloads.value[0]
@@ -134,8 +150,8 @@ function downloadStateLabel(state: 'downloading' | 'paused' | 'completed'): stri
             v-for="title in posters"
             :key="title.id"
             class="op-poster"
-            @pointerenter="hoverAmbient(title.ambientId)"
-            @pointerleave="leaveAmbient"
+            @pointerenter="hoverAmbient(title.ambientId, $event)"
+            @pointerleave="leaveAmbient($event)"
           >
             <img
               class="op-poster-img"
@@ -280,8 +296,8 @@ function downloadStateLabel(state: 'downloading' | 'paused' | 'completed'): stri
             v-for="(title, index) in posters.slice(0, 3)"
             :key="title.id"
             class="op-album"
-            @pointerenter="hoverAmbient(title.ambientId)"
-            @pointerleave="leaveAmbient"
+            @pointerenter="hoverAmbient(title.ambientId, $event)"
+            @pointerleave="leaveAmbient($event)"
           >
             <img :src="POSTER_IMAGES[title.ambientId]" alt="" crossorigin="anonymous" />
             <div>

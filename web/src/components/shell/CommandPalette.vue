@@ -50,6 +50,8 @@ const debouncedQuery = ref('')
 const pending = ref(false)
 const activeIndex = ref(0)
 let debounceTimer: number | undefined
+const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform)
+const modEnter = isMac ? '⌘↵' : 'Ctrl ↵'
 
 const { rendered, active, onBackdrop } = useModalOverlay({
   open: () => paletteOpen.value,
@@ -219,7 +221,7 @@ const inputItems = computed<PaletteItem[]>(() => {
     label: trackLabel,
     hint: rec.title,
     icon: tracked?.status === 'completed' ? 'check' : tracked ? 'track' : 'plus',
-    kb: '⌘↵',
+    kb: modEnter,
     run: () => runTrack(rec),
   }
   const searchItem: PaletteItem = {
@@ -329,8 +331,9 @@ function onGlobalPaste(event: ClipboardEvent): void {
   ) {
     return
   }
-  const text = event.clipboardData?.getData('text/plain')?.trim()
-  if (!text) return
+  const firstLine = (event.clipboardData?.getData('text/plain') ?? '').split(/\r?\n/)[0]?.trim() ?? ''
+  if (!firstLine || firstLine.length > 400) return
+  const text = firstLine
   event.preventDefault()
   engineOpen.value = false
   paletteOpen.value = true
@@ -518,7 +521,7 @@ onBeforeUnmount(() => {
         <footer class="cmdk-foot">
           <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
           <span><kbd>↵</kbd> 执行</span>
-          <span><kbd>⌘↵</kbd> 加入追更</span>
+          <span><kbd>{{ modEnter }}</kbd> 加入追更</span>
           <span><kbd>Esc</kbd> 关闭</span>
         </footer>
       </section>

@@ -29,7 +29,8 @@ const visible = computed(
 const primary = computed(() => activeDownloads.value[0] ?? null)
 const taskCount = computed(() => activeDownloads.value.length)
 const speedLabel = computed(
-  () => `${totalSpeedMBps.value.toFixed(1)} MB/s · 共 ${taskCount.value} 个任务`,
+  () =>
+    `${totalSpeedMBps.value.toFixed(1)} MB/s${taskCount.value > 1 ? ` · 共 ${taskCount.value} 个任务` : ''}`,
 )
 
 const headerTask = computed(() => completion.value?.task ?? primary.value ?? null)
@@ -148,19 +149,23 @@ onBeforeUnmount(() => {
       />
     </button>
 
-    <div v-if="expanded" class="bdy">
-      <div v-if="activeDownloads.length" class="live-list">
-        <div v-for="task in activeDownloads" :key="task.id" class="lr">
-          <span class="lr-title">{{ task.title }} {{ formatEpisode(task.episode) }}</span>
-          <span class="lr-eta">{{ formatRemaining(task) }}</span>
-          <ProgressBar :value="task.progress" :aria-label="`${task.title} 下载进度`" />
+    <div class="live-fold" :class="{ on: expanded }" :inert="!expanded">
+      <div>
+        <div class="bdy">
+          <div v-if="activeDownloads.length" class="live-list">
+            <div v-for="task in activeDownloads" :key="task.id" class="lr">
+              <span class="lr-title">{{ task.title }} {{ formatEpisode(task.episode) }}</span>
+              <span class="lr-eta">{{ formatRemaining(task) }}</span>
+              <ProgressBar :value="task.progress" :aria-label="`${task.title} 下载进度`" />
+            </div>
+          </div>
+          <p v-else class="live-empty">暂无正在下载的任务</p>
+          <button class="live-all" type="button" @click="goTransfer">
+            查看全部传输
+            <Icon name="right" />
+          </button>
         </div>
       </div>
-      <p v-else class="live-empty">暂无正在下载的任务</p>
-      <button class="live-all" type="button" @click="goTransfer">
-        查看全部传输
-        <Icon name="right" />
-      </button>
     </div>
   </section>
 </template>

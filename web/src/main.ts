@@ -11,4 +11,4 @@ import router from './router'
 import { initTheme } from './stores/theme'
 
 initTheme()
-createApp(App).use(router).mount('#app')
+createApp(App).use(router).mount('#app-root')

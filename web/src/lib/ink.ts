@@ -57,7 +57,7 @@ export function ink(): void {
       things.push({ e: image, image, r: image.getBoundingClientRect() })
     }
 
-    page.querySelectorAll<HTMLImageElement>('img:not(.lg):not(.lt)').forEach(addImage)
+    page.querySelectorAll<HTMLImageElement>('img:not(.lg)').forEach(addImage)
     page.querySelectorAll<HTMLElement>('[data-glass-source]').forEach((element) => {
       if (element instanceof HTMLImageElement) {
         addImage(element)

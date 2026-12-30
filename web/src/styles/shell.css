@@ -131,6 +131,13 @@
   transition: color var(--b);
 }
 
+.onpic .brand {
+  color: #fff;
+  text-shadow:
+    0 0 3px rgba(0, 0, 0, 0.55),
+    0 1px 14px rgba(0, 0, 0, 0.7);
+}
+
 .brand svg {
   width: 26px;
   height: 26px;
@@ -368,6 +375,27 @@
   flex: none;
 }
 
+.live-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--b) var(--spring);
+}
+
+.live-fold > div {
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 180ms;
+}
+
+.live-fold.on {
+  grid-template-rows: 1fr;
+}
+
+.live-fold.on > div {
+  opacity: 1;
+}
+
 .live .bdy {
   padding: 2px 16px 14px;
 }
@@ -430,24 +458,24 @@
 /* ---------- command palette ---------- */
 .cmdk-panel {
   position: absolute;
-  top: 50%;
+  top: 13%;
   left: 50%;
   display: flex;
   flex-direction: column;
-  width: min(680px, calc(100% - 32px));
-  max-height: calc(100% - 80px);
+  width: min(720px, calc(100% - 32px));
+  max-height: 74%;
   overflow: hidden;
   border-radius: 30px;
   outline: none;
   pointer-events: auto;
   opacity: 0;
-  transform: translate(-50%, -46%) scale(0.97);
-  transition: transform var(--b) var(--spring), opacity 180ms;
+  transform: translate(-50%, -14px) scale(0.975);
+  transition: transform var(--b) var(--spring), opacity 160ms;
 }
 
 .cmd-ov.on .cmdk-panel {
   opacity: 1;
-  transform: translate(-50%, -50%) scale(1);
+  transform: translate(-50%, 0) scale(1);
 }
 
 .cmdk-input-row {
@@ -455,8 +483,10 @@
   flex: none;
   align-items: center;
   gap: 12px;
-  padding: 16px 20px;
+  height: 64px;
+  padding: 0 20px;
   border-bottom: 1px solid var(--line);
+  box-sizing: border-box;
 }
 
 .cmdk-input-row > svg {
@@ -467,7 +497,7 @@
 
 .cmdk-input {
   flex: 1;
-  height: 32px;
+  height: 100%;
   min-width: 0;
   border-radius: 10px;
   color: var(--t1);
@@ -627,7 +657,7 @@
 .cmdk-item kbd {
   flex: none;
   color: var(--t3);
-  font: var(--w2) var(--fs12, 12px) var(--sans);
+  font: var(--w2) var(--fs13) var(--sans);
 }
 
 .cmdk-item.is-disabled {
@@ -689,9 +719,8 @@
   margin: 0 1px;
   padding: 2px 4px;
   border-radius: 5px;
-  background: transparent;
+  background: var(--fill2);
   color: var(--t1);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 22%, transparent);
   animation: cmdk-seg-in 320ms var(--spring) both;
   animation-delay: calc(var(--n, 0) * 35ms);
 }
@@ -725,7 +754,7 @@
 
 .cmdk-field dt {
   color: var(--t3);
-  font-size: 11px;
+  font-size: var(--fs11);
   letter-spacing: 0.04em;
 }
 
@@ -744,7 +773,7 @@
   padding: 10px 20px 12px;
   border-top: 1px solid var(--line);
   color: var(--t3);
-  font-size: 12px;
+  font-size: var(--fs13);
 }
 
 .cmdk-foot kbd {
@@ -797,7 +826,7 @@
   padding: 5px 8px;
   border-radius: 9px;
   color: var(--t3);
-  font-size: 12px;
+  font-size: var(--fs13);
   white-space: nowrap;
   transition: background var(--f), color var(--f);
 }
@@ -845,7 +874,7 @@
 
 .eng-metric span {
   color: var(--t3);
-  font-size: 11px;
+  font-size: var(--fs11);
   white-space: nowrap;
 }
 
@@ -993,7 +1022,7 @@
 
 .op-hero h1 {
   color: #fff;
-  font-size: clamp(42px, 6.2cqw, 74px);
+  font-size: var(--fs46);
   font-weight: var(--wd);
   letter-spacing: -0.02em;
   line-height: 1.05;
@@ -1003,7 +1032,7 @@
 .op-lead {
   max-width: 620px;
   color: rgba(255, 255, 255, 0.78);
-  font-size: clamp(16px, 1.7cqw, 20px);
+  font-size: var(--fs18);
 }
 
 .op-hero-actions {
@@ -1096,7 +1125,7 @@
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.12);
   color: #fff;
-  font-size: 12px;
+  font-size: var(--fs13);
 }
 
 .op-media-copy h3 {
@@ -1233,7 +1262,7 @@
 
 .op-field dt {
   color: var(--t3);
-  font-size: 12px;
+  font-size: var(--fs13);
 }
 
 .op-field dd {
@@ -1310,7 +1339,7 @@
   border-radius: 999px;
   background: var(--fill2);
   color: var(--t2);
-  font-size: 12px;
+  font-size: var(--fs13);
   white-space: nowrap;
 }
 
@@ -1732,28 +1761,21 @@
 
   .op-footer {
     margin-top: 38px;
-    font-size: 12px;
+    font-size: var(--fs13);
   }
 
   .cmdk-panel {
-    top: auto;
-    bottom: 12px;
-    width: calc(100% - 24px);
-    max-height: calc(100% - 84px);
+    top: calc(var(--sat) + 8px);
+    max-height: 70%;
     border-radius: 30px;
-    transform: translate(-50%, 14px) scale(0.98);
-  }
-
-  .cmd-ov.on .cmdk-panel {
-    transform: translate(-50%, 0) scale(1);
   }
 
   .cmdk-input-row {
-    padding: 14px 16px;
+    padding: 0 16px;
   }
 
   .cmdk-input {
-    font-size: var(--fs16);
+    font-size: var(--fs18);
   }
 
   .cmdk-body {
@@ -1775,7 +1797,7 @@
   }
 
   .cmdk-raw {
-    font-size: 12px;
+    font-size: var(--fs13);
   }
 
   .cmdk-foot {
@@ -1800,7 +1822,7 @@
   }
 
   .op-hero h1 {
-    font-size: 30px;
+    font-size: var(--fs34);
   }
 
   .op-strip {
@@ -1823,7 +1845,7 @@
   }
 
   .op-media-copy h3 {
-    font-size: 16px;
+    font-size: var(--fs16);
   }
 
   .op-download-row {

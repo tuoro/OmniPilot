@@ -89,6 +89,7 @@ const themeHint = computed(() => (theme.value === 'dark' ? '当前：深色' : '
         <button
           class="eng-check"
           type="button"
+          role="menuitem"
           :disabled="engineOnline === null"
           @click="onCheckEngine"
         >

@@ -38,6 +38,13 @@ let lastScrollTop = 0
 let pageGlassButtons: HTMLElement[] = []
 let lit: HTMLElement | null = null
 
+function syncAppClasses(): void {
+  const app = appRef.value
+  if (!app) return
+  app.classList.toggle('min', tabsCollapsed.value)
+  app.classList.toggle('onpic', onpic.value)
+}
+
 const pageId = computed<ShellPageId>(() => {
   const value = route.meta.page
   return typeof value === 'string' && value in SHELL_PAGE_BY_ID ? (value as ShellPageId) : 'home'
@@ -115,10 +122,6 @@ function handleOffline(): void {
   engineOnline.value = false
 }
 
-function handleOnline(): void {
-  engineOnline.value = true
-}
-
 function syncPageGlass(): void {
   for (const element of pageGlassButtons) Glass.remove(element)
   pageGlassButtons = Array.from(document.querySelectorAll<HTMLElement>('#page .btn.glass'))
@@ -163,8 +166,13 @@ watch(engineOpen, (open) => {
   if (open) paletteOpen.value = false
 })
 
+watch([tabsCollapsed, onpic], syncAppClasses, { flush: 'post' })
+
 watch(signedOut, async (out) => {
-  if (out) return
+  if (out) {
+    appRef.value?.classList.remove('min', 'onpic')
+    return
+  }
   await nextTick()
   const page = SHELL_PAGE_BY_ID[pageId.value]
   amb(page.id, page.ambientOpacity)
@@ -175,12 +183,14 @@ watch(signedOut, async (out) => {
 })
 
 onMounted(() => {
+  appRef.value = document.getElementById('app')
   const app = appRef.value
   const page = SHELL_PAGE_BY_ID[pageId.value]
   amb(page.id, page.ambientOpacity)
   document.title = `${page.title} · OmniPilot`
   syncPageGlass()
   updateScrollState()
+  syncAppClasses()
   stopInk = startInk()
   ticker = window.setInterval(tickDemoDownloads, 1000)
   Glass.poke(1300)
@@ -192,18 +202,17 @@ onMounted(() => {
   app?.addEventListener('pointerup', handleSpotlightUp, { passive: true })
   window.addEventListener('resize', onResize, { passive: true })
   window.addEventListener('offline', handleOffline)
-  window.addEventListener('online', handleOnline)
 })
 
 onBeforeUnmount(() => {
   const app = appRef.value
+  app?.classList.remove('min', 'onpic')
   app?.removeEventListener('pointermove', handleSpotlight)
   app?.removeEventListener('pointerdown', handleSpotlight)
   app?.removeEventListener('pointerleave', handleSpotlight)
   app?.removeEventListener('pointerup', handleSpotlightUp)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('offline', handleOffline)
-  window.removeEventListener('online', handleOnline)
   if (ticker !== undefined) window.clearInterval(ticker)
   stopInk?.()
   stopInk = null
@@ -217,7 +226,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="appRef" class="app" :class="{ min: tabsCollapsed, onpic }">
+  <div class="shell-root">
     <AmbientLight />
 
     <template v-if="!signedOut">

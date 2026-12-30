@@ -10,6 +10,7 @@ import { useShell } from '../../stores/shell'
 const route = useRoute()
 const router = useRouter()
 const { paletteOpen, engineOpen, engineOnline, currentUser } = useShell()
+const modKey = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 
 const navRef = ref<HTMLElement | null>(null)
 const searchRef = ref<HTMLElement | null>(null)
@@ -120,7 +121,7 @@ onBeforeUnmount(() => {
       >
         <Icon name="search" />
         <span>搜索或粘贴</span>
-        <kbd>⌘K</kbd>
+        <kbd>{{ modKey }}</kbd>
       </button>
       <button
         ref="avatarRef"

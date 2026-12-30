@@ -253,6 +253,7 @@ function behind(): GlassSource[] {
   if (!app) return []
   const list: GlassSource[] = []
   const appRect = app.getBoundingClientRect()
+  const phone = app.clientWidth <= 700
   const ambient = app.querySelector<HTMLElement>('.amb i.on')
   if (ambient) {
     const url = backgroundUrl(ambient.style.backgroundImage)
@@ -279,6 +280,7 @@ function behind(): GlassSource[] {
   )
   for (const element of candidates) {
     if (element.classList.contains('hm')) {
+      if (phone) continue
       const image = element.matches('img')
         ? (element as HTMLImageElement)
         : element.querySelector<HTMLImageElement>('img:not(.lg):not(.lt)')
@@ -305,7 +307,7 @@ function behind(): GlassSource[] {
     }
 
     if (element.matches('[data-glass-source]')) {
-      if (element.closest('.hm') && !element.classList.contains('hm')) continue
+      if (element.closest('.hm')) continue
       const image = element.matches('img')
         ? (element as HTMLImageElement)
         : element.querySelector<HTMLImageElement>('img')
@@ -332,7 +334,7 @@ function behind(): GlassSource[] {
     }
 
     if (element.matches('img')) {
-      if (seen.has(element) || element.closest('.hm')) continue
+      if (seen.has(element) || (element.closest('.hm') && !phone)) continue
       const rect = element.getBoundingClientRect()
       if (!rect.width || rect.bottom < appRect.top || rect.top > appRect.bottom) continue
       seen.add(element)
@@ -342,7 +344,7 @@ function behind(): GlassSource[] {
         y: rect.top,
         w: rect.width,
         h: rect.height,
-        r: 14,
+        r: element.closest('.hm') ? 0 : 14,
         o: 1,
         f: 0.5,
         z: 1,

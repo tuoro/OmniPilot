@@ -25,7 +25,7 @@ pub use scrape::{
 pub use service::{
     MusicClients, MusicService, organize, read_cover, read_tags, scan_directory, write_tags,
 };
-pub use tag::{MusicCover, MusicTag, MusicTagPatch};
+pub use tag::{MusicCover, MusicTag, MusicTagPatch, read_cover_from_file, read_tags_from_file};
 
 use std::path::Path;
 

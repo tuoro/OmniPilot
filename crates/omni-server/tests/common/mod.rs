@@ -100,6 +100,8 @@ impl TestApp {
             resource_token_expire_seconds: 90,
             config_cache_max_capacity: 128,
             trusted_proxies,
+            emby_enabled: false,
+            emby_bind: "127.0.0.1:0".to_owned(),
         };
         let state = init_state(config).await.expect("test state initializes");
         let app = build_app(state.clone());

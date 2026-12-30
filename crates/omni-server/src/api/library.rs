@@ -1,0 +1,373 @@
+//! 媒体库管理 API（`/api/v1/library/*`，全程超级管理员权限）。
+//!
+//! 提供根目录 CRUD、存量目录扫描触发与条目片头/片尾标记槽位写入。
+//! Emby 协议端点由 [`crate::build_emby_app`] 单独挂载，不在本模块路由下。
+
+use std::path::Component;
+
+use axum::Json;
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use omni_emby::{EmbyError, normalize_strm_allowed_hosts};
+use omni_storage::{LibraryRoot, LibraryRootKind, LibraryRootPatch, NewLibraryRoot, StorageError};
+use serde::Deserialize;
+
+use crate::api::validation::{
+    body_rejection, deserialize_double_option, field_error, path_rejection,
+};
+use crate::auth::Superuser;
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// 根目录名称最大字符数。
+const MAX_NAME_CHARS: usize = 128;
+/// 根目录路径最大字节数。
+const MAX_PATH_BYTES: usize = 4096;
+/// `.strm` 主机白名单最大条目数。
+const MAX_STRM_HOSTS: usize = 64;
+
+/// `POST /api/v1/library/roots` 请求体。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LibraryRootCreateRequest {
+    name: String,
+    kind: LibraryRootKind,
+    path: String,
+    #[serde(default)]
+    strm_enabled: Option<bool>,
+    #[serde(default)]
+    strm_allowed_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+/// `PATCH /api/v1/library/roots/{id}` 请求体；缺省字段保持原值。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LibraryRootPatchRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    kind: Option<LibraryRootKind>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    strm_enabled: Option<bool>,
+    #[serde(default)]
+    strm_allowed_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+/// `PATCH /api/v1/library/items/{id}/markers` 请求体。
+///
+/// 每个槽位三态：缺省（`None`）保持原值，`null`（`Some(None)`）清空，
+/// 数值（`Some(Some(v))`）写入。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MarkersPatchRequest {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    intro_start_ms: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    intro_end_ms: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    credits_start_ms: Option<Option<u64>>,
+}
+
+fn validate_name(raw: &str) -> Result<String, ApiError> {
+    if raw.chars().any(char::is_control) {
+        return Err(field_error("body", "name", "name 不能包含控制字符"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_NAME_CHARS {
+        return Err(field_error(
+            "body",
+            "name",
+            format!("name 长度须为 1 至 {MAX_NAME_CHARS} 个字符"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// 校验根目录路径：绝对路径、无 `..`、非 UNC/设备路径，必须存在且为目录；
+/// 返回 `std::fs::canonicalize` 归一后的路径字符串。
+fn validate_library_path(raw: &str) -> Result<String, ApiError> {
+    if raw.chars().any(char::is_control) {
+        return Err(field_error("body", "path", "path 不能包含控制字符"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(field_error("body", "path", "path 不能为空"));
+    }
+    if trimmed.len() > MAX_PATH_BYTES {
+        return Err(field_error(
+            "body",
+            "path",
+            format!("path 长度不能超过 {MAX_PATH_BYTES} 字节"),
+        ));
+    }
+    let path = std::path::Path::new(trimmed);
+    if is_unc_or_device_path(path) {
+        return Err(field_error("body", "path", "path 不能是 UNC 或设备路径"));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(field_error("body", "path", "path 不能包含上级目录（..）"));
+    }
+    if !path.is_absolute() {
+        return Err(field_error("body", "path", "path 必须为绝对路径"));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|_| field_error("body", "path", "path 不存在或无法访问"))?;
+    if !canonical.is_dir() {
+        return Err(field_error("body", "path", "path 必须为目录"));
+    }
+    let canonical = canonical
+        .to_str()
+        .ok_or_else(|| field_error("body", "path", "path 不是有效的 UTF-8 路径"))?
+        .to_owned();
+    if canonical.len() > MAX_PATH_BYTES {
+        return Err(field_error(
+            "body",
+            "path",
+            format!("path 长度不能超过 {MAX_PATH_BYTES} 字节"),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// 组件级 UNC/设备路径判断：Windows 上放行 `Prefix::VerbatimDisk`（`\\?\C:\...`），
+/// 仅拒绝 `UNC`、`VerbatimUNC`、`DeviceNS` 及非 VerbatimDisk 的 `\\`/`//` 原始前缀。
+fn is_unc_or_device_path(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) => return false,
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..) => return true,
+                _ => {}
+            }
+        }
+    }
+    let raw = path.as_os_str().as_encoded_bytes();
+    raw.starts_with(b"\\\\") || raw.starts_with(b"//")
+}
+
+/// 校验并归一化 `.strm` 主机白名单：与 `omni-emby` 的校验层共用同一套解析函数。
+fn validate_strm_allowed_hosts(hosts: Vec<String>) -> Result<Vec<String>, ApiError> {
+    // 在归一化之前先限制原始条目数，避免海量重复/畸形输入在解析阶段放大开销。
+    if hosts.len() > MAX_STRM_HOSTS {
+        return Err(field_error(
+            "body",
+            "strm_allowed_hosts",
+            format!("strm_allowed_hosts 最多包含 {MAX_STRM_HOSTS} 项"),
+        ));
+    }
+    normalize_strm_allowed_hosts(&hosts).map_err(|_| {
+        field_error(
+            "body",
+            "strm_allowed_hosts",
+            "主机名格式不合法：支持域名、IPv4、IPv6（如 ::1、[::1]:8080）及可选端口，或 \"*\"",
+        )
+    })
+}
+
+/// `.strm` 启用时白名单不得为空（fail-closed），必须显式配置主机或 `"*"`。
+fn ensure_strm_whitelist_configured(strm_enabled: bool, hosts: &[String]) -> Result<(), ApiError> {
+    if strm_enabled && hosts.is_empty() {
+        return Err(field_error(
+            "body",
+            "strm_allowed_hosts",
+            "启用 .strm 时必须配置允许主机，或显式配置 \"*\" 放行任意主机",
+        ));
+    }
+    Ok(())
+}
+
+fn map_library_error(error: StorageError) -> ApiError {
+    match error {
+        StorageError::Conflict(message) => ApiError::conflict("library_root_conflict", message),
+        StorageError::NotFound(message) => ApiError::not_found(message),
+        other => ApiError::internal(other),
+    }
+}
+
+fn map_emby_error(error: EmbyError) -> ApiError {
+    match error {
+        EmbyError::Busy => ApiError::rate_limited("媒体库扫描正忙，请稍后再试", Some(1)),
+        EmbyError::ScanInProgress => {
+            ApiError::conflict("library_scan_in_progress", "该根目录的扫描已在进行中")
+        }
+        other => ApiError::internal(other),
+    }
+}
+
+/// `GET /api/v1/library/roots`（超管）：列出全部根目录。
+pub(crate) async fn list_roots(
+    State(state): State<AppState>,
+    _admin: Superuser,
+) -> Result<Json<Vec<LibraryRoot>>, ApiError> {
+    let roots = state
+        .library
+        .list_roots()
+        .await
+        .map_err(map_library_error)?;
+    Ok(Json(roots))
+}
+
+/// `POST /api/v1/library/roots`（超管，201）：创建根目录。
+pub(crate) async fn create_root(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    payload: Result<Json<LibraryRootCreateRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = payload.map_err(|_| body_rejection())?;
+    let name = validate_name(&request.name)?;
+    let path = validate_library_path(&request.path)?;
+    let strm_allowed_hosts =
+        validate_strm_allowed_hosts(request.strm_allowed_hosts.unwrap_or_default())?;
+    let strm_enabled = request.strm_enabled.unwrap_or(false);
+    ensure_strm_whitelist_configured(strm_enabled, &strm_allowed_hosts)?;
+    let created = state
+        .library
+        .create_root(&NewLibraryRoot {
+            name,
+            kind: request.kind,
+            path,
+            strm_enabled,
+            strm_allowed_hosts,
+            enabled: request.enabled.unwrap_or(true),
+        })
+        .await
+        .map_err(map_library_error)?;
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+/// `PATCH /api/v1/library/roots/{id}`（超管）：部分更新根目录。
+pub(crate) async fn patch_root(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    path: Result<Path<i64>, PathRejection>,
+    payload: Result<Json<LibraryRootPatchRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| path_rejection())?;
+    let Json(request) = payload.map_err(|_| body_rejection())?;
+    let existing = state
+        .library
+        .get_root(id)
+        .await
+        .map_err(map_library_error)?
+        .ok_or_else(|| ApiError::not_found("媒体库根目录不存在"))?;
+    let patch_hosts = request
+        .strm_allowed_hosts
+        .map(validate_strm_allowed_hosts)
+        .transpose()?;
+    let effective_enabled = request.strm_enabled.unwrap_or(existing.strm_enabled);
+    let effective_hosts = patch_hosts
+        .clone()
+        .unwrap_or_else(|| existing.strm_allowed_hosts.clone());
+    ensure_strm_whitelist_configured(effective_enabled, &effective_hosts)?;
+    let patch = LibraryRootPatch {
+        name: request.name.as_deref().map(validate_name).transpose()?,
+        kind: request.kind,
+        path: request
+            .path
+            .as_deref()
+            .map(validate_library_path)
+            .transpose()?,
+        strm_enabled: request.strm_enabled,
+        strm_allowed_hosts: patch_hosts,
+        enabled: request.enabled,
+    };
+    let updated = state
+        .library
+        .update_root(id, &patch)
+        .await
+        .map_err(map_library_error)?;
+    Ok(Json(updated).into_response())
+}
+
+/// `DELETE /api/v1/library/roots/{id}`（超管，204）。
+pub(crate) async fn delete_root(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    path: Result<Path<i64>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| path_rejection())?;
+    let deleted = state
+        .library
+        .delete_root(id)
+        .await
+        .map_err(map_library_error)?;
+    if !deleted {
+        return Err(ApiError::not_found("媒体库根目录不存在"));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /api/v1/library/roots/{id}/scan`（超管）：扫描根目录并返回统计。
+pub(crate) async fn scan_root(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    path: Result<Path<i64>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| path_rejection())?;
+    let root = state
+        .library
+        .get_root(id)
+        .await
+        .map_err(map_library_error)?
+        .ok_or_else(|| ApiError::not_found("媒体库根目录不存在"))?;
+    let stats = omni_emby::scan_library_root(&state.library, &root)
+        .await
+        .map_err(map_emby_error)?;
+    Ok(Json(stats).into_response())
+}
+
+/// `PATCH /api/v1/library/items/{id}/markers`（超管）：三态写入片头/片尾标记槽位。
+pub(crate) async fn patch_markers(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    path: Result<Path<i64>, PathRejection>,
+    payload: Result<Json<MarkersPatchRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| path_rejection())?;
+    let Json(request) = payload.map_err(|_| body_rejection())?;
+    let item = state
+        .library
+        .get_item(id)
+        .await
+        .map_err(map_library_error)?
+        .ok_or_else(|| ApiError::not_found("媒体库条目不存在"))?;
+    let mut merged = item.markers;
+    if let Some(value) = request.intro_start_ms {
+        merged.intro_start_ms = value;
+    }
+    if let Some(value) = request.intro_end_ms {
+        merged.intro_end_ms = value;
+    }
+    if let Some(value) = request.credits_start_ms {
+        merged.credits_start_ms = value;
+    }
+    if let (Some(start), Some(end)) = (merged.intro_start_ms, merged.intro_end_ms) {
+        if start > end {
+            return Err(field_error(
+                "body",
+                "intro_start_ms",
+                "intro_start_ms 不能大于 intro_end_ms",
+            ));
+        }
+    }
+    let updated = state
+        .library
+        .update_markers(id, &merged)
+        .await
+        .map_err(map_library_error)?
+        .ok_or_else(|| ApiError::not_found("媒体库条目不存在"))?;
+    Ok(Json(serde_json::json!({ "id": updated.id, "markers": updated.markers })).into_response())
+}

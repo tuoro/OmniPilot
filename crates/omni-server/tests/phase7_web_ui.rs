@@ -196,6 +196,7 @@ mod embedded_ui {
             resource_token_expire_seconds: 90,
             config_cache_max_capacity: 128,
             trusted_proxies: TrustedProxies::empty(),
+            ..AppConfig::default()
         };
         let state = omni_server::init_state(config)
             .await

@@ -7,6 +7,7 @@ members = [
     "crates/omni-clients",
     "crates/omni-engine",
     "crates/omni-music",
+    "crates/omni-emby",
     "crates/omni-agent",
     "crates/omni-plugin",
     "crates/omni-server",

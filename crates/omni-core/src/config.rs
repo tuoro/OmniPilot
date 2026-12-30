@@ -12,6 +12,7 @@ use crate::proxy::TrustedProxies;
 
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 3001;
+const DEFAULT_EMBY_BIND: &str = "0.0.0.0:8096";
 const DEFAULT_DATA_DIR: &str = "./data";
 const DEFAULT_API_PREFIX: &str = "/api/v1";
 const DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES: u64 = 11_520;
@@ -62,6 +63,10 @@ pub struct AppConfig {
     pub config_cache_max_capacity: u64,
     /// 可信反向代理集合，`OMNIPILOT_TRUSTED_PROXIES`；默认空集合（不信任任何代理）。
     pub trusted_proxies: TrustedProxies,
+    /// 是否启用内置 Emby Direct Play 独立监听，`OMNIPILOT_EMBY_ENABLED`，默认 `false`。
+    pub emby_enabled: bool,
+    /// 内置 Emby 独立监听地址，`OMNIPILOT_EMBY_BIND`，默认 `0.0.0.0:8096`。
+    pub emby_bind: String,
 }
 
 impl fmt::Debug for AppConfig {
@@ -87,6 +92,8 @@ impl fmt::Debug for AppConfig {
             )
             .field("config_cache_max_capacity", &self.config_cache_max_capacity)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field("emby_enabled", &self.emby_enabled)
+            .field("emby_bind", &self.emby_bind)
             .finish()
     }
 }
@@ -107,6 +114,8 @@ impl Default for AppConfig {
             resource_token_expire_seconds: DEFAULT_RESOURCE_TOKEN_EXPIRE_SECONDS,
             config_cache_max_capacity: DEFAULT_CACHE_MAX_CAPACITY,
             trusted_proxies: TrustedProxies::empty(),
+            emby_enabled: false,
+            emby_bind: DEFAULT_EMBY_BIND.to_owned(),
         }
     }
 }
@@ -157,6 +166,15 @@ impl AppConfig {
             Some(raw) => TrustedProxies::parse(&raw)?,
             None => TrustedProxies::empty(),
         };
+        let emby_enabled = match value("OMNIPILOT_EMBY_ENABLED") {
+            Some(raw) => parse_bool("OMNIPILOT_EMBY_ENABLED", &raw)?,
+            None => false,
+        };
+        let emby_bind =
+            value("OMNIPILOT_EMBY_BIND").unwrap_or_else(|| DEFAULT_EMBY_BIND.to_owned());
+        if emby_enabled {
+            validate_emby_bind(&emby_bind)?;
+        }
         let config = Self {
             host,
             port,
@@ -171,6 +189,8 @@ impl AppConfig {
             resource_token_expire_seconds,
             config_cache_max_capacity,
             trusted_proxies,
+            emby_enabled,
+            emby_bind,
         };
         validate_explicit_credentials(&config)?;
         config.normalized_api_prefix()?;
@@ -228,6 +248,35 @@ impl AppConfig {
         }
         Ok(prefix.to_owned())
     }
+}
+
+fn parse_bool(key: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(Error::Config(format!(
+            "{key} must be a boolean (true/false/1/0)"
+        ))),
+    }
+}
+
+fn validate_emby_bind(raw: &str) -> Result<()> {
+    let Some((host, port)) = raw.rsplit_once(':') else {
+        return Err(Error::Config(
+            "OMNIPILOT_EMBY_BIND must be in host:port form".to_owned(),
+        ));
+    };
+    if host.trim().is_empty() {
+        return Err(Error::Config(
+            "OMNIPILOT_EMBY_BIND host must not be empty".to_owned(),
+        ));
+    }
+    if port.parse::<u16>().is_err() {
+        return Err(Error::Config(
+            "OMNIPILOT_EMBY_BIND must contain a valid port".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_port(raw: Option<String>) -> Result<Option<u16>> {
@@ -480,6 +529,8 @@ mod tests {
         assert_eq!(config.resource_token_expire_seconds, 1_800);
         assert_eq!(config.config_cache_max_capacity, 2_048);
         assert_eq!(config.trusted_proxies, crate::TrustedProxies::empty());
+        assert!(!config.emby_enabled);
+        assert_eq!(config.emby_bind, "0.0.0.0:8096");
         assert_eq!(config.database_url(), "sqlite://./data/omnipilot.db");
     }
 
@@ -507,6 +558,8 @@ mod tests {
             ("OMNIPILOT_ACCESS_TOKEN_EXPIRE_MINUTES", "60"),
             ("OMNIPILOT_RESOURCE_TOKEN_EXPIRE_SECONDS", "90"),
             ("OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY", "16"),
+            ("OMNIPILOT_EMBY_ENABLED", "true"),
+            ("OMNIPILOT_EMBY_BIND", "127.0.0.1:18096"),
         ]);
         let config = AppConfig::from_lookup(|key| values.get(key).map(|value| (*value).to_owned()))
             .expect("explicit config is valid");
@@ -535,6 +588,8 @@ mod tests {
         assert_eq!(config.access_token_expire_minutes, 60);
         assert_eq!(config.resource_token_expire_seconds, 90);
         assert_eq!(config.config_cache_max_capacity, 16);
+        assert!(config.emby_enabled);
+        assert_eq!(config.emby_bind, "127.0.0.1:18096");
         assert_eq!(config.database_url(), "sqlite://custom.db");
     }
 
@@ -561,6 +616,7 @@ mod tests {
             ("OMNIPILOT_RESOURCE_TOKEN_EXPIRE_SECONDS", "0"),
             ("OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY", "0"),
             ("OMNIPILOT_CONFIG_CACHE_MAX_CAPACITY", "many"),
+            ("OMNIPILOT_EMBY_ENABLED", "maybe"),
         ];
         for (key, value) in cases {
             let values = HashMap::from([(key, value)]);
@@ -568,6 +624,38 @@ mod tests {
                 AppConfig::from_lookup(|name| values.get(name).map(|found| (*found).to_owned()));
             assert!(result.is_err(), "{key}={value} must be rejected");
         }
+    }
+
+    #[test]
+    fn emby_bind_is_validated_only_when_emby_is_enabled() {
+        for invalid in ["0.0.0.0", "0.0.0.0:99999", ":8096"] {
+            let disabled = HashMap::from([("OMNIPILOT_EMBY_BIND", invalid)]);
+            let config =
+                AppConfig::from_lookup(|name| disabled.get(name).map(|found| (*found).to_owned()))
+                    .unwrap_or_else(|error| panic!("disabled emby bind {invalid:?}: {error}"));
+            assert!(!config.emby_enabled);
+            assert_eq!(config.emby_bind, invalid);
+
+            let enabled = HashMap::from([
+                ("OMNIPILOT_EMBY_ENABLED", "true"),
+                ("OMNIPILOT_EMBY_BIND", invalid),
+            ]);
+            let result =
+                AppConfig::from_lookup(|name| enabled.get(name).map(|found| (*found).to_owned()));
+            assert!(
+                result.is_err(),
+                "enabled emby bind {invalid:?} must be rejected"
+            );
+        }
+        let valid = HashMap::from([
+            ("OMNIPILOT_EMBY_ENABLED", "true"),
+            ("OMNIPILOT_EMBY_BIND", "127.0.0.1:8096"),
+        ]);
+        let config =
+            AppConfig::from_lookup(|name| valid.get(name).map(|found| (*found).to_owned()))
+                .expect("valid enabled bind");
+        assert!(config.emby_enabled);
+        assert_eq!(config.emby_bind, "127.0.0.1:8096");
     }
 
     #[test]

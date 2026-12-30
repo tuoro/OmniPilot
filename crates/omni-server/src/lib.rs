@@ -10,7 +10,6 @@ mod error;
 mod etag;
 mod scraper_config;
 mod state;
-mod throttle;
 mod web_ui;
 
 pub use auth::{AuthUser, ResourceAuth, ResourceCookieAuth, Superuser};
@@ -19,8 +18,11 @@ pub use state::{
     AppState, SecurityConfig, ServerError, get_setting_cached, init_state, invalidate_setting_cache,
 };
 
+use std::future::Future;
 use std::io::Write as _;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::middleware;
@@ -206,6 +208,23 @@ pub fn build_app(state: AppState) -> Router {
             &path("/media-servers/{id}/refresh"),
             post(api::media_server::refresh_media_server),
         )
+        // 媒体库管理（超管）
+        .route(
+            &path("/library/roots"),
+            get(api::library::list_roots).post(api::library::create_root),
+        )
+        .route(
+            &path("/library/roots/{id}"),
+            patch(api::library::patch_root).delete(api::library::delete_root),
+        )
+        .route(
+            &path("/library/roots/{id}/scan"),
+            post(api::library::scan_root),
+        )
+        .route(
+            &path("/library/items/{id}/markers"),
+            patch(api::library::patch_markers),
+        )
         // 监控目录（超管）
         .route(
             &path("/watchers"),
@@ -315,28 +334,187 @@ pub fn build_app(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// 复用现有 Argon2 有界校验与登录限流的 Emby 认证适配器。
+struct ServerEmbyAuth {
+    state: AppState,
+}
+
+impl omni_emby::EmbyAuth for ServerEmbyAuth {
+    fn verify_password<'a>(
+        &'a self,
+        password: String,
+        encoded_hash: String,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, omni_emby::EmbyError>> + Send + 'a>> {
+        Box::pin(async move {
+            crate::state::verify_password_bounded(&self.state, password, encoded_hash)
+                .await
+                .map_err(|_| {
+                    omni_emby::EmbyError::Internal("password verification failed".to_owned())
+                })
+        })
+    }
+
+    fn dummy_verify<'a>(
+        &'a self,
+        password: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), omni_emby::EmbyError>> + Send + 'a>> {
+        Box::pin(async move {
+            crate::state::verify_password_bounded(
+                &self.state,
+                password,
+                (*self.state.dummy_password_hash).clone(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|_| omni_emby::EmbyError::Internal("password verification failed".to_owned()))
+        })
+    }
+}
+
+/// 使用已初始化的应用状态构造内置 Emby 共享状态。
+pub fn build_emby_state(state: &AppState) -> omni_emby::EmbyState {
+    omni_emby::EmbyState::new(
+        state.users.clone(),
+        state.library.clone(),
+        state.play_states.clone(),
+        state.emby_sessions.clone(),
+        Arc::new(ServerEmbyAuth {
+            state: state.clone(),
+        }),
+    )
+    .with_trusted_proxies(state.security.trusted_proxies.clone())
+    .with_login_throttle(state.login_throttle.clone())
+}
+
+/// 使用已初始化的应用状态构造内置 Emby 协议路由。
+///
+/// 仅在显式启用独立 Emby 监听端口时由 [`serve`] 挂载；不启动任何后台任务。
+/// 生产挂载必须通过 `into_make_service_with_connect_info::<SocketAddr>()` 提供
+/// `ConnectInfo<SocketAddr>`（[`serve`] 已强制如此）；缺失时 Emby 登录限流会回退到
+/// 固定匿名 IP 哨兵 `0.0.0.0`，用户名级限流仍然生效。
+pub fn build_emby_app(state: &AppState) -> Router {
+    omni_emby::build_emby_router(build_emby_state(state))
+}
+
+/// 等待共享的优雅停机信号；发送端被丢弃时同样视为停机。
+async fn wait_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *receiver.borrow() {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 启动共享停机信号任务：收到 `SIGINT`/`SIGTERM` 后通知所有服务优雅停机。
+///
+/// 返回的 `JoinHandle` 必须由调用方在 `serve` 返回前 `abort()`，避免嵌入场景下
+/// 留下孤儿信号任务。
+fn spawn_shutdown_signal_task(
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+}
+
+/// 双服务同时运行时，一方退出后等待兄弟服务优雅收尾的最长宽限期。
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// 初始化数据库并启动 HTTP 服务，支持 `SIGINT`/`SIGTERM` 优雅停机。
+///
+/// 仅当 `config.emby_enabled` 为真时额外绑定 `config.emby_bind` 并挂载 Emby 路由；
+/// 禁用时不绑定端口也不启动任何 Emby 任务（不额外 spawn 共享停机信号任务）。
+/// 两个监听端口都在 `init_state` 之前绑定：任一绑定失败立即返回，不遗留任何后台服务。
 pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
     let host = config.host.clone();
     let port = config.port;
-    let state = init_state(config).await?;
+    let emby_enabled = config.emby_enabled;
+    let emby_bind = config.emby_bind.clone();
+    // 先绑定全部监听端口（失败即返回，尚未初始化数据库/后台任务）。
     let listener = TcpListener::bind((host.as_str(), port)).await?;
     let local_addr = listener.local_addr()?;
+    let emby_listener = if emby_enabled {
+        Some(TcpListener::bind(&emby_bind).await?)
+    } else {
+        None
+    };
+    let state = init_state(config).await?;
     println!("omnipilot listening on http://{local_addr}");
     let _ = std::io::stdout().flush();
+    if let Some(listener) = &emby_listener {
+        let addr = listener.local_addr()?;
+        println!("omnipilot emby listening on http://{addr}");
+        let _ = std::io::stdout().flush();
+    }
 
     let app = build_app(state.clone());
-    let result = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await;
+    let main_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let (main_result, emby_result) = match emby_listener {
+        Some(emby_listener) => {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let signal_tx = shutdown_tx.clone();
+            let signal_task = spawn_shutdown_signal_task(signal_tx);
+            let main_server = std::future::IntoFuture::into_future(
+                axum::serve(listener, main_service)
+                    .with_graceful_shutdown(wait_shutdown(shutdown_rx.clone())),
+            );
+            let emby_server = std::future::IntoFuture::into_future(
+                axum::serve(
+                    emby_listener,
+                    build_emby_app(&state).into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(wait_shutdown(shutdown_rx)),
+            );
+            tokio::pin!(main_server, emby_server);
+            // 任一服务先退出（含绑定后运行期错误）立即通知兄弟服务优雅停机，
+            // 并在有界宽限期内等待其收尾，绝不在 `tokio::join!` 中无限挂起。
+            let outcome = tokio::select! {
+                result = &mut main_server => {
+                    let _ = shutdown_tx.send(true);
+                    let emby_result = tokio::time::timeout(SHUTDOWN_GRACE, emby_server)
+                        .await
+                        .unwrap_or_else(|_| {
+                            tracing::warn!("emby server did not shut down within grace period");
+                            Ok(())
+                        });
+                    (result, emby_result)
+                }
+                result = &mut emby_server => {
+                    let _ = shutdown_tx.send(true);
+                    let main_result = tokio::time::timeout(SHUTDOWN_GRACE, main_server)
+                        .await
+                        .unwrap_or_else(|_| {
+                            tracing::warn!("main server did not shut down within grace period");
+                            Ok(())
+                        });
+                    (main_result, result)
+                }
+            };
+            // 服务结束（正常停机或嵌入方 drop）后中止共享信号任务，避免孤儿任务泄漏。
+            signal_task.abort();
+            let _ = signal_task.await;
+            outcome
+        }
+        None => {
+            // 未启用 Emby：不 spawn 共享停机任务，直接以信号 future 驱动优雅停机。
+            let main_result = axum::serve(listener, main_service)
+                .with_graceful_shutdown(shutdown_signal())
+                .await;
+            (main_result, Ok(()))
+        }
+    };
     state.subscription_scheduler.shutdown().await;
     state.module_runtime.shutdown().await;
     state.watcher.shutdown().await;
     state.db.close().await;
-    result.map_err(ServerError::from)
+    if let Err(error) = main_result {
+        return Err(ServerError::from(error));
+    }
+    emby_result.map_err(ServerError::from)
 }
 
 async fn shutdown_signal() {
@@ -359,5 +537,24 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spawn_shutdown_signal_task;
+
+    #[tokio::test]
+    async fn shutdown_signal_task_can_be_aborted_and_does_not_leak() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = spawn_shutdown_signal_task(shutdown_tx);
+        assert!(!handle.is_finished());
+        handle.abort();
+        let result = handle.await;
+        assert!(matches!(result, Err(error) if error.is_cancelled()));
+        assert!(
+            !*shutdown_rx.borrow(),
+            "aborted signal task must not send a shutdown notification"
+        );
     }
 }

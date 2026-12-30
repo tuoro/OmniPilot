@@ -1,0 +1,2447 @@
+//! Emby / Jellyfin Direct Play HTTP 协议层。
+//!
+//! 所有端点同时挂载在根路径与 `/emby` 前缀下；认证支持
+//! `X-Emby-Authorization`、`Authorization: MediaBrowser ...`、`X-Emby-Token`、
+//! `X-MediaBrowser-Token` 与 `?api_key=`（仅在本独立路由内解析）。
+//! 100% Pure Direct Play：`SupportsDirectPlay: true, SupportsDirectStream: true,
+//! SupportsTranscoding: false`；`.strm` 仅返回 302 且永不暴露原始 URL。
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Component, Path as FsPath};
+
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path as AxumPath, Query, State};
+use axum::http::header;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use omni_core::TrustedProxies;
+use omni_storage::{
+    Chapter, EmbySession, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
+    LibrarySort, Markers, MediaStream, MediaStreamType, NewEmbySession, User, UserPlayState,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::stream::{
+    build_stream_response, open_contained_file, open_contained_handle, permit_bytes_body,
+    read_contained_bounded, resolve_strm_target, sniff_image_mime,
+};
+use crate::{EmbyError, EmbyState, subtitle_content_type, subtitle_format_from_extension};
+
+/// 单个外挂字幕文件读取上限（8 MiB）。
+const MAX_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
+/// 单个本地图片读取上限（16 MiB）。
+const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// 列表默认分页大小。
+const DEFAULT_PAGE_LIMIT: u64 = 100;
+/// 列表最大分页大小。
+const MAX_PAGE_LIMIT: u64 = 5_000;
+/// `/Shows/{id}/Seasons` 与 `/Shows/{id}/Episodes` 的最大分页大小。
+const MAX_SHOW_PAGE_LIMIT: u64 = 500;
+/// 单用户最多保留的活跃 Emby 会话数。
+const MAX_SESSIONS_PER_USER: usize = 32;
+/// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不信任 XFF）。
+const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+type OptString = Option<String>;
+type OptStr<'a> = Option<&'a str>;
+
+/// 已认证的 Emby 请求上下文。
+#[derive(Debug, Clone)]
+struct EmbyAuthContext {
+    user: EmbyUser,
+    session: EmbySession,
+    token: String,
+}
+
+impl FromRequestParts<EmbyState> for EmbyAuthContext {
+    type Rejection = EmbyError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &EmbyState,
+    ) -> Result<Self, Self::Rejection> {
+        let headers = &parts.headers;
+        // fail-closed：一旦出现任何显式认证头（即使为空、非 UTF-8、重复或 scheme 非法），
+        // 直接 401，绝不静默回退到 `?api_key=`。
+        let token = match extract_explicit_token(headers)? {
+            Some(token) => token,
+            None => unique_query_param(parts.uri.query().unwrap_or_default(), "api_key")?
+                .filter(|value| !value.is_empty())
+                .ok_or(EmbyError::Unauthorized)?,
+        };
+        let authenticated = state
+            .sessions
+            .authenticate(&token)
+            .await
+            .map_err(EmbyError::Storage)?
+            .ok_or(EmbyError::Unauthorized)?;
+        Ok(Self {
+            user: authenticated.user,
+            session: authenticated.session,
+            token,
+        })
+    }
+}
+
+/// `X-Emby-Authorization` / `Authorization: MediaBrowser ...` 解析结果。
+#[derive(Debug, Default, Clone)]
+struct AuthHeaderInfo {
+    token: OptString,
+    client: OptString,
+    device: OptString,
+    device_id: OptString,
+}
+
+fn header_string(headers: &HeaderMap, name: &str) -> OptString {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// 显式认证头列表；出现其中任一项即进入 fail-closed 解析路径。
+const AUTH_HEADERS: [&str; 4] = [
+    "x-emby-authorization",
+    "authorization",
+    "x-emby-token",
+    "x-mediabrowser-token",
+];
+
+/// 从显式认证头提取令牌。
+///
+/// 返回 `Ok(None)` 表示四个认证头均未出现（调用方可以回退 `?api_key=`）；
+/// 任一认证头为空值、非 UTF-8、重复出现、scheme 非法或彼此令牌冲突时返回
+/// `Err(Unauthorized)`，绝不静默回退。
+fn extract_explicit_token(headers: &HeaderMap) -> Result<Option<String>, EmbyError> {
+    let mut present = false;
+    let mut tokens: Vec<String> = Vec::new();
+    for name in AUTH_HEADERS {
+        let values: Vec<&HeaderValue> = headers.get_all(name).iter().collect();
+        if values.is_empty() {
+            continue;
+        }
+        present = true;
+        if values.len() != 1 {
+            return Err(EmbyError::Unauthorized);
+        }
+        let raw = values[0].to_str().map_err(|_| EmbyError::Unauthorized)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(EmbyError::Unauthorized);
+        }
+        let token = match name {
+            "x-emby-token" | "x-mediabrowser-token" => trimmed.to_owned(),
+            _ => {
+                let info = parse_auth_header(trimmed).ok_or(EmbyError::Unauthorized)?;
+                info.token
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .ok_or(EmbyError::Unauthorized)?
+            }
+        };
+        tokens.push(token);
+    }
+    if !present {
+        return Ok(None);
+    }
+    let first = tokens.first().cloned().unwrap_or_default();
+    if tokens.iter().any(|token| token != &first) {
+        return Err(EmbyError::Unauthorized);
+    }
+    Ok(Some(first))
+}
+
+/// 解析 `MediaBrowser Client="...", Device="...", DeviceId="...", Token="..."`、
+/// `Emby ...` 或 `Bearer <token>`；其它 scheme 或缺少令牌返回 `None`。
+fn parse_auth_header(raw: &str) -> Option<AuthHeaderInfo> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("bearer ") {
+        let offset = trimmed.len() - rest.len();
+        let token = trimmed[offset..].trim();
+        if token.is_empty() {
+            return None;
+        }
+        return Some(AuthHeaderInfo {
+            token: Some(token.to_owned()),
+            ..AuthHeaderInfo::default()
+        });
+    }
+    let rest = if lower.starts_with("mediabrowser ") {
+        trimmed.get("mediabrowser ".len()..)?
+    } else if lower.starts_with("emby ") {
+        trimmed.get("emby ".len()..)?
+    } else {
+        return None;
+    };
+    let mut info = AuthHeaderInfo::default();
+    let mut token_seen = false;
+    let bytes = rest.as_bytes();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index] == b',' || bytes[index].is_ascii_whitespace()) {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let key_start = index;
+        while index < bytes.len() && bytes[index] != b'=' && bytes[index] != b',' {
+            index += 1;
+        }
+        let key = rest[key_start..index].trim().to_ascii_lowercase();
+        let mut value = String::new();
+        if index < bytes.len() && bytes[index] == b'=' {
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'"' {
+                index += 1;
+                let mut closed = false;
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    if byte == b'\\' && index + 1 < bytes.len() {
+                        value.push(bytes[index + 1] as char);
+                        index += 2;
+                        continue;
+                    }
+                    if byte == b'"' {
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    value.push(byte as char);
+                    index += 1;
+                }
+                if !closed {
+                    // 未闭合引号：整段认证头按非法处理，绝不接受半截令牌。
+                    return None;
+                }
+            } else {
+                let value_start = index;
+                while index < bytes.len() && bytes[index] != b',' {
+                    index += 1;
+                }
+                value = rest[value_start..index].trim().to_owned();
+            }
+        }
+        match key.as_str() {
+            "token" => {
+                if token_seen {
+                    // 同一认证头内重复 `Token` 键：拒绝（防止多值混淆/走私）。
+                    return None;
+                }
+                token_seen = true;
+                info.token = Some(value);
+            }
+            "client" => info.client = Some(value),
+            "device" => info.device = Some(value),
+            "deviceid" => info.device_id = Some(value),
+            _ => {}
+        }
+        while index < bytes.len() && bytes[index] != b',' {
+            index += 1;
+        }
+    }
+    Some(info)
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    output.push((high * 16 + low) as u8);
+                    index += 3;
+                    continue;
+                }
+                output.push(bytes[index]);
+                index += 1;
+            }
+            b'+' => {
+                output.push(b' ');
+                index += 1;
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+/// 读取唯一的 query 参数；同一参数出现多次（重复 `api_key` 等）返回
+/// [`EmbyError::Unauthorized`]，防止多值歧义/参数走私。比较原始查询串中的参数名。
+fn unique_query_param(query: &str, key: &str) -> Result<OptString, EmbyError> {
+    let mut found: OptString = None;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name == key {
+            if found.is_some() {
+                return Err(EmbyError::Unauthorized);
+            }
+            found = Some(percent_decode(value));
+        }
+    }
+    Ok(found)
+}
+
+impl IntoResponse for EmbyError {
+    fn into_response(self) -> Response {
+        let (status, message) = match &self {
+            Self::NotFound => (StatusCode::NOT_FOUND, "Not Found"),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "Forbidden"),
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized"),
+            Self::BadRequest => (StatusCode::BAD_REQUEST, "Bad Request"),
+            Self::RateLimited(_) | Self::Busy => {
+                (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests")
+            }
+            Self::ScanInProgress => (StatusCode::CONFLICT, "Conflict"),
+            Self::Storage(_) | Self::Io(_) | Self::Internal(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+            }
+        };
+        let retry_after = match &self {
+            Self::RateLimited(seconds) => Some(*seconds),
+            _ => None,
+        };
+        let mut response = (
+            status,
+            Json(json!({"Message": message, "StatusCode": status.as_u16()})),
+        )
+            .into_response();
+        if let Some(seconds) = retry_after {
+            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        response
+    }
+}
+
+async fn emby_not_found() -> EmbyError {
+    EmbyError::NotFound
+}
+
+/// 构造同时支持根路径与 `/emby` 前缀的 Emby 路由。
+///
+/// 生产挂载必须使用 `into_make_service_with_connect_info::<SocketAddr>()` 提供
+/// `ConnectInfo<SocketAddr>`；`serve()` 已强制如此。缺失 `ConnectInfo` 时
+/// [`resolve_client_ip`] 会回退到固定匿名哨兵 `0.0.0.0`（绝不信任 XFF），
+/// 登录限流仍按用户名生效，但 IP 级限流将合并为同一桶。
+pub fn build_emby_router(state: EmbyState) -> Router {
+    let inner = Router::new()
+        .route("/System/Info/Public", get(system_info_public))
+        .route("/System/Info", get(system_info))
+        .route("/System/Ping", get(system_ping).post(system_ping))
+        .route("/Users/AuthenticateByName", post(authenticate_by_name))
+        .route("/Users/Me", get(users_me))
+        .route("/Users/{uid}", get(user_by_id))
+        .route("/Users/{uid}/Views", get(user_views))
+        .route("/Users/{uid}/Items", get(user_items))
+        .route("/Users/{uid}/Items/Latest", get(user_latest))
+        .route("/Users/{uid}/Items/Resume", get(user_resume))
+        .route("/Users/{uid}/Items/Counts", get(user_counts))
+        .route("/Users/{uid}/Items/{id}", get(user_item))
+        .route(
+            "/Users/{uid}/PlayedItems/{id}",
+            post(mark_played).delete(unmark_played),
+        )
+        .route("/Shows/{id}/Seasons", get(show_seasons))
+        .route("/Shows/{id}/Episodes", get(show_episodes))
+        .route("/Artists/AlbumArtists", get(album_artists))
+        .route("/Audio/{id}/stream", get(audio_stream).head(audio_stream))
+        .route(
+            "/Audio/{id}/universal",
+            get(audio_stream).head(audio_stream),
+        )
+        .route(
+            "/Items/{id}/PlaybackInfo",
+            get(playback_info_get).post(playback_info_post),
+        )
+        .route("/Items/{id}/Images/{image_type}", get(item_image))
+        .route("/Videos/{id}/stream", get(video_stream).head(video_stream))
+        .route(
+            "/Videos/{id}/{stream_name}",
+            get(video_stream_variant).head(video_stream_variant),
+        )
+        .route(
+            "/Videos/{id}/{source_id}/Subtitles/{index}/{stream_name}",
+            get(subtitle_stream).head(subtitle_stream),
+        )
+        .route("/Sessions/Capabilities/Full", post(session_capabilities))
+        .route("/Sessions/Logout", post(session_logout))
+        .route("/Users/{uid}/Logout", post(user_logout))
+        .route("/Sessions/Playing", post(session_playing))
+        .route("/Sessions/Playing/Progress", post(session_progress))
+        .route("/Sessions/Playing/Stopped", post(session_stopped))
+        .fallback(emby_not_found)
+        .with_state(state);
+    Router::new().nest("/emby", inner.clone()).merge(inner)
+}
+
+fn ensure_self(auth: &EmbyAuthContext, raw_uid: &str) -> Result<i64, EmbyError> {
+    match raw_uid.trim().parse::<i64>() {
+        Ok(uid) if uid == auth.user.id => Ok(uid),
+        _ => Err(EmbyError::Forbidden),
+    }
+}
+
+fn parse_i64_id(raw: &str) -> Option<i64> {
+    raw.trim().parse::<i64>().ok().filter(|value| *value > 0)
+}
+
+fn parse_bool_param(raw: OptStr<'_>, default: bool) -> bool {
+    match raw
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("true" | "1" | "yes") => true,
+        Some("false" | "0" | "no") => false,
+        _ => default,
+    }
+}
+
+fn parse_u64_param(raw: OptStr<'_>, default: u64) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_min_date(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = trimmed.parse::<i64>() {
+        if value > 10_000_000_000 {
+            return Some(value / 10_000_000);
+        }
+        return Some(value);
+    }
+    parse_iso8601_unix(trimmed)
+}
+
+fn parse_iso8601_unix(raw: &str) -> Option<i64> {
+    if raw.len() < 19 {
+        return None;
+    }
+    let year: i64 = raw.get(0..4)?.parse().ok()?;
+    let month: i64 = raw.get(5..7)?.parse().ok()?;
+    let day: i64 = raw.get(8..10)?.parse().ok()?;
+    let hour: i64 = raw.get(11..13)?.parse().ok()?;
+    let minute: i64 = raw.get(14..16)?.parse().ok()?;
+    let second: i64 = raw.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn random_hex(byte_len: usize) -> String {
+    let mut bytes = vec![0_u8; byte_len];
+    let _ = getrandom::fill(&mut bytes);
+    let mut output = String::with_capacity(byte_len * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+// ---------------------------------------------------------------------------
+// System / Users
+// ---------------------------------------------------------------------------
+
+async fn system_info_public(State(state): State<EmbyState>) -> Json<Value> {
+    Json(json!({
+        "ServerName": state.server_name,
+        "Version": state.server_version,
+        "ProductName": "OmniPilot",
+        "Id": state.server_id,
+        "OperatingSystem": std::env::consts::OS,
+        "StartupWizardCompleted": true,
+        "LocalAddress": "",
+        "WanAddress": ""
+    }))
+}
+
+async fn system_info(State(state): State<EmbyState>, _auth: EmbyAuthContext) -> Json<Value> {
+    Json(json!({
+        "ServerName": state.server_name,
+        "Version": state.server_version,
+        "ProductName": "OmniPilot",
+        "Id": state.server_id,
+        "OperatingSystem": std::env::consts::OS,
+        "HasPendingRestart": false,
+        "IsShuttingDown": false,
+        "SupportsLibraryMonitor": false,
+        "StartupWizardCompleted": true,
+        "CompletedInstallations": []
+    }))
+}
+
+async fn system_ping() -> (StatusCode, &'static str) {
+    (StatusCode::OK, "Emby Server")
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuthenticateRequest {
+    #[serde(rename = "Username", alias = "username", default)]
+    username: String,
+    #[serde(
+        rename = "Pw",
+        alias = "pw",
+        alias = "Password",
+        alias = "password",
+        default
+    )]
+    pw: String,
+}
+
+fn resolve_client_ip(
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+    trusted: &TrustedProxies,
+) -> IpAddr {
+    // 缺少 ConnectInfo 时使用固定匿名哨兵，绝不伪造 127.0.0.1，也不读取 XFF。
+    let Some(Extension(ConnectInfo(address))) = peer else {
+        return ANONYMOUS_CLIENT_IP;
+    };
+    let forwarded: Vec<&[u8]> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    trusted.resolve_client_ip_bytes(address.ip(), &forwarded)
+}
+
+fn user_json(state: &EmbyState, user: &EmbyUser) -> Value {
+    json!({
+        "Id": user.id.to_string(),
+        "Name": user.name,
+        "ServerId": state.server_id,
+        "HasPassword": true,
+        "HasConfiguredPassword": true,
+        "IsAdministrator": user.is_superuser,
+        "Policy": {
+            "IsAdministrator": user.is_superuser,
+            "EnableAllFolders": true,
+            "EnableRemoteAccess": true
+        }
+    })
+}
+
+async fn authenticate_by_name(
+    State(state): State<EmbyState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    payload: Result<Json<AuthenticateRequest>, JsonRejection>,
+) -> Result<Response, EmbyError> {
+    let request = payload.map_err(|_| EmbyError::BadRequest)?.0;
+    let username = request.username.trim().to_owned();
+    if username.is_empty() || username.chars().count() > 64 || request.pw.len() > 512 {
+        return Err(EmbyError::BadRequest);
+    }
+    let ip = resolve_client_ip(peer, &headers, &state.trusted_proxies);
+    let guard = match state.login_throttle.begin_attempt(ip, &username) {
+        Ok(guard) => guard,
+        Err(retry_after) => return Err(EmbyError::RateLimited(retry_after)),
+    };
+    // 未结算的 guard 在内部错误/提前返回/客户端断开时由 Drop 自动释放预留名额，
+    // 不会把用户名/ IP 的并发额度永久占满。
+    let verification: Result<Option<User>, EmbyError> = async {
+        let candidate = state
+            .users
+            .get_by_name(&username)
+            .await
+            .map_err(EmbyError::Storage)?;
+        match candidate {
+            Some(user) if user.is_active => match user.hashed_password.clone() {
+                Some(hash) => {
+                    let ok = state.auth.verify_password(request.pw.clone(), hash).await?;
+                    Ok(if ok && !user.is_otp { Some(user) } else { None })
+                }
+                None => {
+                    state.auth.dummy_verify(request.pw.clone()).await?;
+                    Ok(None)
+                }
+            },
+            _ => {
+                state.auth.dummy_verify(request.pw.clone()).await?;
+                Ok(None)
+            }
+        }
+    }
+    .await;
+    let user = match verification {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            guard.record_failure();
+            return Err(EmbyError::Unauthorized);
+        }
+        Err(error) => return Err(error),
+    };
+    guard.clear();
+
+    let header_info = header_string(&headers, "x-emby-authorization")
+        .and_then(|value| parse_auth_header(&value))
+        .unwrap_or_default();
+    let user_agent = header_string(&headers, "user-agent");
+    state
+        .sessions
+        .prune_expired()
+        .await
+        .map_err(EmbyError::Storage)?;
+    let issued = state
+        .sessions
+        .issue(&NewEmbySession {
+            user_id: user.id,
+            token_version: user.token_version,
+            client_name: header_info.client.or(user_agent),
+            device_id: header_info.device_id,
+            device_name: header_info.device,
+            ttl_secs: state.session_ttl_secs,
+        })
+        .await
+        .map_err(EmbyError::Storage)?;
+    state
+        .sessions
+        .trim_user_sessions(user.id, MAX_SESSIONS_PER_USER)
+        .await
+        .map_err(EmbyError::Storage)?;
+    let emby_user = emby_user_from_user(&user);
+    let body = json!({
+        "AccessToken": issued.token,
+        "ServerId": state.server_id,
+        "SessionInfo": {
+            "Id": issued.session.id.to_string(),
+            "UserId": user.id.to_string(),
+            "Client": issued.session.client_name,
+            "DeviceName": issued.session.device_name,
+            "DeviceId": issued.session.device_id,
+            "ApplicationVersion": state.server_version
+        },
+        "User": user_json(&state, &emby_user),
+        "UserId": user.id.to_string()
+    });
+    let mut response = (StatusCode::OK, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+fn emby_user_from_user(user: &User) -> EmbyUser {
+    EmbyUser {
+        id: user.id,
+        name: user.name.clone(),
+        is_active: user.is_active,
+        is_superuser: user.is_superuser,
+        token_version: user.token_version,
+        avatar: user.avatar.clone(),
+    }
+}
+
+async fn users_me(State(state): State<EmbyState>, auth: EmbyAuthContext) -> Json<Value> {
+    Json(user_json(&state, &auth.user))
+}
+
+async fn user_by_id(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(uid): AxumPath<String>,
+) -> Result<Json<Value>, EmbyError> {
+    ensure_self(&auth, &uid)?;
+    Ok(Json(user_json(&state, &auth.user)))
+}
+
+// ---------------------------------------------------------------------------
+// Library browsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ItemsQuery {
+    #[serde(rename = "ParentId", default)]
+    parent_id: OptString,
+    #[serde(rename = "IncludeItemTypes", default)]
+    include_item_types: OptString,
+    #[serde(rename = "Recursive", default)]
+    recursive: OptString,
+    #[serde(rename = "SortBy", default)]
+    sort_by: OptString,
+    #[serde(rename = "SortOrder", default)]
+    sort_order: OptString,
+    #[serde(rename = "StartIndex", default)]
+    start_index: OptString,
+    #[serde(rename = "Limit", default)]
+    limit: OptString,
+    #[serde(rename = "SearchTerm", default)]
+    search_term: OptString,
+    #[serde(rename = "MinDateLastSavedForUser", default)]
+    min_date_last_saved_for_user: OptString,
+    #[serde(rename = "SeasonId", default)]
+    season_id: OptString,
+}
+
+struct ResolvedParent {
+    root_ids: Vec<i64>,
+    parent_id: Option<i64>,
+    recursive: bool,
+    top_level_only: bool,
+}
+
+async fn enabled_root_ids(state: &EmbyState) -> Result<Vec<i64>, EmbyError> {
+    let roots = state.library.list_roots().await?;
+    Ok(roots
+        .into_iter()
+        .filter(|root| root.enabled)
+        .map(|root| root.id)
+        .collect())
+}
+
+async fn resolve_parent(
+    state: &EmbyState,
+    parent_raw: OptStr<'_>,
+    recursive: bool,
+) -> Result<ResolvedParent, EmbyError> {
+    let enabled = enabled_root_ids(state).await?;
+    let Some(raw) = parent_raw.filter(|value| !value.trim().is_empty()) else {
+        return Ok(ResolvedParent {
+            root_ids: enabled,
+            parent_id: None,
+            recursive: false,
+            top_level_only: false,
+        });
+    };
+    let parent_id = parse_i64_id(raw).ok_or(EmbyError::BadRequest)?;
+    if enabled.contains(&parent_id) {
+        return Ok(ResolvedParent {
+            root_ids: vec![parent_id],
+            parent_id: None,
+            recursive: false,
+            top_level_only: !recursive,
+        });
+    }
+    let item = state
+        .library
+        .get_item(parent_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !enabled.contains(&item.root_id) {
+        return Err(EmbyError::NotFound);
+    }
+    Ok(ResolvedParent {
+        root_ids: vec![item.root_id],
+        parent_id: Some(item.id),
+        recursive,
+        top_level_only: false,
+    })
+}
+
+fn parse_item_types(raw: OptStr<'_>) -> Result<Option<Vec<LibraryItemType>>, EmbyError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut types = Vec::new();
+    for part in trimmed.split(',') {
+        match part.trim() {
+            "Movie" => types.push(LibraryItemType::Movie),
+            "Series" => types.push(LibraryItemType::Series),
+            "Season" => types.push(LibraryItemType::Season),
+            "Episode" => types.push(LibraryItemType::Episode),
+            "MusicAlbum" => types.push(LibraryItemType::MusicAlbum),
+            "Audio" | "Song" => types.push(LibraryItemType::Audio),
+            "Video" => {
+                types.push(LibraryItemType::Movie);
+                types.push(LibraryItemType::Episode);
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(types))
+}
+
+fn parse_sort(raw: OptStr<'_>) -> LibrarySort {
+    let first = raw
+        .unwrap_or("SortName")
+        .split(',')
+        .next()
+        .unwrap_or("SortName")
+        .trim();
+    match first {
+        "ProductionYear" => LibrarySort::ProductionYear,
+        "PremiereDate" => LibrarySort::PremiereDate,
+        "DateCreated" => LibrarySort::DateCreated,
+        "DateUpdated" | "DateLastSaved" | "DateLastSavedForUser" => LibrarySort::DateUpdated,
+        "IndexNumber" => LibrarySort::IndexNumber,
+        _ => LibrarySort::SortName,
+    }
+}
+
+async fn user_views(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(uid): AxumPath<String>,
+) -> Result<Json<Value>, EmbyError> {
+    ensure_self(&auth, &uid)?;
+    let roots = state.library.list_roots().await?;
+    let items: Vec<Value> = roots
+        .into_iter()
+        .filter(|root| root.enabled)
+        .map(|root| {
+            json!({
+                "Name": root.name,
+                "Id": root.id.to_string(),
+                "Type": "CollectionFolder",
+                "CollectionType": root.kind.as_str(),
+                "IsFolder": true,
+                "ImageTags": {},
+                "BackdropImageTags": []
+            })
+        })
+        .collect();
+    let total = items.len();
+    Ok(Json(query_result(items, total, 0)))
+}
+
+fn query_result(items: Vec<Value>, total: usize, start_index: u64) -> Value {
+    json!({
+        "Items": items,
+        "TotalRecordCount": total,
+        "StartIndex": start_index
+    })
+}
+
+async fn query_items(
+    state: &EmbyState,
+    query: &ItemsQuery,
+) -> Result<(Vec<LibraryItem>, u64, u64), EmbyError> {
+    let start_index = parse_u64_param(query.start_index.as_deref(), 0);
+    let limit = parse_u64_param(query.limit.as_deref(), DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT);
+    let recursive = parse_bool_param(query.recursive.as_deref(), false);
+    let resolved = resolve_parent(state, query.parent_id.as_deref(), recursive).await?;
+    // SeasonId 先于空结果短路校验：归属禁用根目录或不存在都返回统一 404，
+    // 避免通过 200/404 差异探测禁用根目录内的条目存在性。
+    let requested_season = match query
+        .season_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        Some(season_raw) => {
+            let season_id = parse_i64_id(season_raw).ok_or(EmbyError::BadRequest)?;
+            let season = state
+                .library
+                .get_item(season_id)
+                .await?
+                .ok_or(EmbyError::NotFound)?;
+            if !resolved.root_ids.contains(&season.root_id) {
+                return Err(EmbyError::NotFound);
+            }
+            Some(season)
+        }
+        None => None,
+    };
+    if resolved.root_ids.is_empty() {
+        return Ok((Vec::new(), 0, start_index));
+    }
+    let types = parse_item_types(query.include_item_types.as_deref())?;
+    if let Some(types) = &types {
+        if types.is_empty() {
+            return Ok((Vec::new(), 0, start_index));
+        }
+    }
+    let mut filter = LibraryItemFilter {
+        root_ids: Some(resolved.root_ids),
+        parent_id: resolved.parent_id,
+        recursive: resolved.recursive,
+        top_level_only: resolved.top_level_only,
+        item_types: types.unwrap_or_default(),
+        search: query.search_term.clone(),
+        min_updated_at: query
+            .min_date_last_saved_for_user
+            .as_deref()
+            .and_then(parse_min_date),
+        sort_by: parse_sort(query.sort_by.as_deref()),
+        descending: query
+            .sort_order
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("Descending")),
+        offset: start_index,
+        limit: Some(limit),
+    };
+    if let Some(season) = requested_season {
+        filter.parent_id = Some(season.id);
+        filter.recursive = false;
+        filter.top_level_only = false;
+    }
+    let total = state.library.count_items(&filter).await?;
+    let items = state.library.list_items(&filter).await?;
+    Ok((items, total, start_index))
+}
+
+async fn user_items(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(uid): AxumPath<String>,
+    Query(query): Query<ItemsQuery>,
+) -> Result<Json<Value>, EmbyError> {
+    ensure_self(&auth, &uid)?;
+    let (items, total, start_index) = query_items(&state, &query).await?;
+    let dtos = build_item_dtos(&state, auth.user.id, &items).await?;
+    Ok(Json(query_result(
+        dtos,
+        usize::try_from(total).unwrap_or(usize::MAX),
+        start_index,
+    )))
+}
+
+async fn user_latest(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(uid): AxumPath<String>,
+    Query(query): Query<ItemsQuery>,
+) -> Result<Json<Value>, EmbyError> {
+    ensure_self(&auth, &uid)?;
+    let limit = parse_u64_param(query.limit.as_deref(), 20).clamp(1, 200);
+    let resolved = resolve_parent(&state, query.parent_id.as_deref(), true).await?;
+    if resolved.root_ids.is_empty() {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
+    let types = parse_item_types(query.include_item_types.as_deref())?;
+    if let Some(types) = &types {
+        if types.is_empty() {
+            return Ok(Json(Value::Array(Vec::new())));
+        }
+    }
+    let filter = LibraryItemFilter {
+        root_ids: Some(resolved.root_ids),
+        parent_id: resolved.parent_id,
+        recursive: resolved.recursive,
+        top_level_only: false,
+        item_types: types.unwrap_or_default(),
+        search: query.search_term.clone(),
+        min_updated_at: None,
+        sort_by: LibrarySort::DateCreated,
+        descending: true,
+        offset: 0,
+        limit: Some(limit),
+    };
+    let items = state.library.list_items(&filter).await?;
+    let dtos = build_item_dtos(&state, auth.user.id, &items).await?;
+    Ok(Json(Value::Array(dtos)))
+}
+
+async fn user_resume(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(uid): AxumPath<String>,
+    Query(query): Query<ItemsQuery>,
+) -> Result<Json<Value>, EmbyError> {
+    ensure_self(&auth, &uid)?;
+    let limit = parse_u64_param(query.limit.as_deref(), 20).clamp(1, 200);
+    let entries = state
+        .play_states
+        .list_resume(auth.user.id, limit)
+        .await
+        .map_err(EmbyError::Storage)?;
+    let enabled: HashSet<i64> = enabled_root_ids(&state).await?.into_iter().collect();
+    let mut items = Vec::new();
+    let mut states = HashMap::new();
+    for entry in entries {
+        if enabled.contains(&entry.item.root_id) {
+            states.insert(entry.item.id, entry.state);
+            items.push(entry.item);
+        }
+    }
+    let dtos = build_item_dtos_with_states(&state, &items, &states).await?;
+    let total = dtos.len();
+    Ok(Json(query_result(dtos, total, 0)))
+}
+
+async fn user_counts(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(uid): AxumPath<String>,
+) -> Result<Json<Value>, EmbyError> {
+    ensure_self(&auth, &uid)?;
+    let roots = enabled_root_ids(&state).await?;
+    let counts = state
+        .library
+        .item_counts(Some(&roots))
+        .await
+        .map_err(EmbyError::Storage)?;
+    Ok(Json(json!({
+        "MovieCount": counts.movies,
+        "SeriesCount": counts.series,
+        "EpisodeCount": counts.episodes,
+        "SeasonCount": counts.seasons,
+        "ArtistCount": 0,
+        "SongCount": counts.audio,
+        "AlbumCount": counts.music_albums,
+        "BoxSetCount": 0,
+        "BookCount": 0,
+        "ItemCount": counts.total
+    })))
+}
+
+async fn user_item(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath((uid, id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, EmbyError> {
+    ensure_self(&auth, &uid)?;
+    let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
+    let item = state
+        .library
+        .get_item(item_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    ensure_item_root_enabled(&state, &item).await?;
+    let play = state
+        .play_states
+        .get(auth.user.id, item.id)
+        .await
+        .map_err(EmbyError::Storage)?;
+    let parents = load_parent_items(&state, std::slice::from_ref(&item)).await?;
+    let dto = item_dto(&item, play.as_ref(), &parents);
+    Ok(Json(dto))
+}
+
+fn is_playable_item(item: &LibraryItem) -> bool {
+    matches!(
+        item.item_type,
+        LibraryItemType::Movie | LibraryItemType::Episode | LibraryItemType::Audio
+    )
+}
+
+async fn ensure_item_root_enabled(state: &EmbyState, item: &LibraryItem) -> Result<(), EmbyError> {
+    let root = state
+        .library
+        .get_root(item.root_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !root.enabled {
+        return Err(EmbyError::NotFound);
+    }
+    Ok(())
+}
+
+async fn build_item_dtos(
+    state: &EmbyState,
+    user_id: i64,
+    items: &[LibraryItem],
+) -> Result<Vec<Value>, EmbyError> {
+    let ids: Vec<i64> = items.iter().map(|item| item.id).collect();
+    let states = state
+        .play_states
+        .list_for_items(user_id, &ids)
+        .await
+        .map_err(EmbyError::Storage)?;
+    build_item_dtos_with_states(state, items, &states).await
+}
+
+/// 批量加载一组条目的父级/祖父级（最多两层：Episode -> Season -> Series 等），
+/// 以 1–2 次 `IN (...)` 查询替代逐条 `get_item` 的 N+1。
+///
+/// 只接受「根目录仍启用且 `parent.root_id == child.root_id`」的父级：跨根或来自
+/// 已禁用根的父级不会进入 DTO（避免通过 SeasonId/SeriesName 等字段泄漏其它根
+/// 或已禁用根的元数据）。
+async fn load_parent_items(
+    state: &EmbyState,
+    items: &[LibraryItem],
+) -> Result<HashMap<i64, LibraryItem>, EmbyError> {
+    let mut parents: HashMap<i64, LibraryItem> = HashMap::new();
+    let mut expected_root: HashMap<i64, i64> = HashMap::new();
+    for item in items {
+        if let Some(parent_id) = item.parent_id {
+            expected_root.insert(parent_id, item.root_id);
+        }
+    }
+    if expected_root.is_empty() {
+        return Ok(parents);
+    }
+    let enabled_roots: HashSet<i64> = state
+        .library
+        .list_roots()
+        .await?
+        .into_iter()
+        .filter(|root| root.enabled)
+        .map(|root| root.id)
+        .collect();
+    let mut wanted: HashSet<i64> = expected_root.keys().copied().collect();
+    for _ in 0..2 {
+        wanted.retain(|id| !parents.contains_key(id));
+        if wanted.is_empty() {
+            break;
+        }
+        let ids: Vec<i64> = wanted.iter().copied().collect();
+        let fetched = state.library.get_items_by_ids(&ids).await?;
+        let mut next: HashMap<i64, i64> = HashMap::new();
+        for parent in fetched {
+            let Some(&expected) = expected_root.get(&parent.id) else {
+                continue;
+            };
+            if parent.root_id != expected || !enabled_roots.contains(&parent.root_id) {
+                continue;
+            }
+            if let Some(grandparent) = parent.parent_id {
+                if !parents.contains_key(&grandparent) {
+                    next.entry(grandparent).or_insert(parent.root_id);
+                }
+            }
+            parents.insert(parent.id, parent);
+        }
+        expected_root = next;
+        wanted = expected_root.keys().copied().collect();
+    }
+    Ok(parents)
+}
+
+async fn build_item_dtos_with_states(
+    state: &EmbyState,
+    items: &[LibraryItem],
+    states: &HashMap<i64, UserPlayState>,
+) -> Result<Vec<Value>, EmbyError> {
+    let parents = load_parent_items(state, items).await?;
+    let mut dtos = Vec::with_capacity(items.len());
+    for item in items {
+        dtos.push(item_dto(item, states.get(&item.id), &parents));
+    }
+    Ok(dtos)
+}
+
+fn item_dto(
+    item: &LibraryItem,
+    play: Option<&UserPlayState>,
+    parents: &HashMap<i64, LibraryItem>,
+) -> Value {
+    let mut map = Map::new();
+    map.insert("Name".to_owned(), json!(item.title));
+    map.insert("Id".to_owned(), json!(item.id.to_string()));
+    map.insert("Type".to_owned(), json!(item.item_type.as_str()));
+    let media_type = match item.item_type {
+        LibraryItemType::Movie
+        | LibraryItemType::Episode
+        | LibraryItemType::Series
+        | LibraryItemType::Season => "Video",
+        LibraryItemType::MusicAlbum | LibraryItemType::Audio => "Audio",
+    };
+    map.insert("MediaType".to_owned(), json!(media_type));
+    if let Some(parent_id) = item.parent_id {
+        map.insert("ParentId".to_owned(), json!(parent_id.to_string()));
+    }
+    if let Some(year) = item.year {
+        map.insert("ProductionYear".to_owned(), json!(year));
+    }
+    if let Some(date) = &item.premiere_date {
+        map.insert("PremiereDate".to_owned(), json!(date));
+    }
+    if let Some(overview) = &item.overview {
+        map.insert("Overview".to_owned(), json!(overview));
+    }
+    if let Some(duration) = item.duration_ticks {
+        map.insert("RunTimeTicks".to_owned(), json!(duration));
+    }
+    if let Some(original) = &item.original_title {
+        map.insert("OriginalTitle".to_owned(), json!(original));
+    }
+    map.insert("SortName".to_owned(), json!(item.sort_title));
+    match item.item_type {
+        LibraryItemType::Season => {
+            if let Some(number) = item.season_number {
+                map.insert("IndexNumber".to_owned(), json!(number));
+            }
+        }
+        LibraryItemType::Episode | LibraryItemType::Audio => {
+            if let Some(number) = item.episode_number {
+                map.insert("IndexNumber".to_owned(), json!(number));
+            }
+            if let Some(number) = item.season_number {
+                map.insert("ParentIndexNumber".to_owned(), json!(number));
+            }
+        }
+        _ => {}
+    }
+    let mut providers = Map::new();
+    if let Some(value) = &item.tmdb_id {
+        providers.insert("Tmdb".to_owned(), json!(value));
+    }
+    if let Some(value) = &item.imdb_id {
+        providers.insert("Imdb".to_owned(), json!(value));
+    }
+    if let Some(value) = &item.douban_id {
+        providers.insert("Douban".to_owned(), json!(value));
+    }
+    if !providers.is_empty() {
+        map.insert("ProviderIds".to_owned(), Value::Object(providers));
+    }
+    match item.item_type {
+        LibraryItemType::Episode => {
+            if let Some(season_id) = item.parent_id {
+                if let Some(season) = parents.get(&season_id) {
+                    map.insert("SeasonId".to_owned(), json!(season.id.to_string()));
+                    map.insert("SeasonName".to_owned(), json!(season.title));
+                    if let Some(series_id) = season.parent_id {
+                        if let Some(series) = parents.get(&series_id) {
+                            map.insert("SeriesId".to_owned(), json!(series.id.to_string()));
+                            map.insert("SeriesName".to_owned(), json!(series.title));
+                        }
+                    }
+                }
+            }
+        }
+        LibraryItemType::Season => {
+            if let Some(series_id) = item.parent_id {
+                if let Some(series) = parents.get(&series_id) {
+                    map.insert("SeriesId".to_owned(), json!(series.id.to_string()));
+                    map.insert("SeriesName".to_owned(), json!(series.title));
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut image_tags = Map::new();
+    if item.poster_path.is_some() || item.poster_url.is_some() {
+        image_tags.insert(
+            "Primary".to_owned(),
+            json!(item.etag.clone().unwrap_or_else(|| "0".to_owned())),
+        );
+    }
+    if !image_tags.is_empty() {
+        map.insert("ImageTags".to_owned(), Value::Object(image_tags));
+    }
+    if item.backdrop_path.is_some() || item.backdrop_url.is_some() {
+        map.insert(
+            "BackdropImageTags".to_owned(),
+            json!([item.etag.clone().unwrap_or_else(|| "0".to_owned())]),
+        );
+    }
+    map.insert("LocationType".to_owned(), json!("FileSystem"));
+    map.insert(
+        "IsFolder".to_owned(),
+        json!(matches!(
+            item.item_type,
+            LibraryItemType::Series | LibraryItemType::Season | LibraryItemType::MusicAlbum
+        )),
+    );
+    map.insert(
+        "UserData".to_owned(),
+        user_data_json(play.map(|state| (state.position_ticks, state.played, state.play_count))),
+    );
+    Value::Object(map)
+}
+
+fn user_data_json(state: Option<(i64, bool, i64)>) -> Value {
+    let (position, played, play_count) = state.unwrap_or((0, false, 0));
+    json!({
+        "PlaybackPositionTicks": position,
+        "PlayCount": play_count,
+        "IsFavorite": false,
+        "Played": played
+    })
+}
+
+async fn show_seasons(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ItemsQuery>,
+) -> Result<Json<Value>, EmbyError> {
+    let show_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
+    let show = state
+        .library
+        .get_item(show_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if show.item_type != LibraryItemType::Series {
+        return Err(EmbyError::NotFound);
+    }
+    ensure_item_root_enabled(&state, &show).await?;
+    let start_index = parse_u64_param(query.start_index.as_deref(), 0);
+    let limit =
+        parse_u64_param(query.limit.as_deref(), DEFAULT_PAGE_LIMIT).min(MAX_SHOW_PAGE_LIMIT);
+    let filter = LibraryItemFilter {
+        root_ids: Some(vec![show.root_id]),
+        parent_id: Some(show.id),
+        item_types: vec![LibraryItemType::Season],
+        sort_by: LibrarySort::IndexNumber,
+        offset: start_index,
+        limit: Some(limit),
+        ..LibraryItemFilter::default()
+    };
+    let total = state.library.count_items(&filter).await?;
+    let items = state.library.list_items(&filter).await?;
+    let dtos = build_item_dtos(&state, auth.user.id, &items).await?;
+    Ok(Json(query_result(
+        dtos,
+        usize::try_from(total).unwrap_or(usize::MAX),
+        start_index,
+    )))
+}
+
+async fn show_episodes(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ItemsQuery>,
+) -> Result<Json<Value>, EmbyError> {
+    let show_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
+    let show = state
+        .library
+        .get_item(show_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if show.item_type != LibraryItemType::Series {
+        return Err(EmbyError::NotFound);
+    }
+    ensure_item_root_enabled(&state, &show).await?;
+    let start_index = parse_u64_param(query.start_index.as_deref(), 0);
+    let limit =
+        parse_u64_param(query.limit.as_deref(), DEFAULT_PAGE_LIMIT).min(MAX_SHOW_PAGE_LIMIT);
+    let mut filter = LibraryItemFilter {
+        root_ids: Some(vec![show.root_id]),
+        parent_id: Some(show.id),
+        recursive: true,
+        item_types: vec![LibraryItemType::Episode],
+        sort_by: LibrarySort::IndexNumber,
+        offset: start_index,
+        limit: Some(limit),
+        ..LibraryItemFilter::default()
+    };
+    if let Some(season_raw) = query
+        .season_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let season_id = parse_i64_id(season_raw).ok_or(EmbyError::BadRequest)?;
+        let season = state
+            .library
+            .get_item(season_id)
+            .await?
+            .ok_or(EmbyError::NotFound)?;
+        if season.item_type != LibraryItemType::Season
+            || season.parent_id != Some(show.id)
+            || season.root_id != show.root_id
+        {
+            return Err(EmbyError::NotFound);
+        }
+        filter.parent_id = Some(season.id);
+        filter.recursive = false;
+    }
+    let total = state.library.count_items(&filter).await?;
+    let items = state.library.list_items(&filter).await?;
+    let dtos = build_item_dtos(&state, auth.user.id, &items).await?;
+    Ok(Json(query_result(
+        dtos,
+        usize::try_from(total).unwrap_or(usize::MAX),
+        start_index,
+    )))
+}
+
+async fn album_artists(_auth: EmbyAuthContext) -> Json<Value> {
+    Json(query_result(Vec::new(), 0, 0))
+}
+
+// ---------------------------------------------------------------------------
+// PlaybackInfo
+// ---------------------------------------------------------------------------
+
+fn marker_ticks(value: Option<u64>) -> Option<i64> {
+    value.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX).saturating_mul(10_000))
+}
+
+/// 将根目录内绝对路径映射为虚拟路径 `/library/{root_id}/{relative}`，不暴露宿主机绝对路径。
+fn virtual_library_path(root: &LibraryRoot, path: &str) -> Option<String> {
+    let relative = FsPath::new(path)
+        .strip_prefix(FsPath::new(&root.path))
+        .ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("/library/{}/{}", root.id, parts.join("/")))
+}
+
+fn emby_stream_json(stream: &MediaStream, root: &LibraryRoot) -> Value {
+    let mut map = Map::new();
+    map.insert("Index".to_owned(), json!(stream.index));
+    map.insert("Type".to_owned(), json!(stream.stream_type.as_str()));
+    map.insert("Codec".to_owned(), json!(stream.codec));
+    if let Some(language) = &stream.language {
+        map.insert("Language".to_owned(), json!(language));
+    }
+    if let Some(title) = &stream.title {
+        map.insert("Title".to_owned(), json!(title));
+    }
+    let display_title = stream.title.clone().unwrap_or_else(|| stream.codec.clone());
+    map.insert("DisplayTitle".to_owned(), json!(display_title));
+    if let Some(width) = stream.width {
+        map.insert("Width".to_owned(), json!(width));
+    }
+    if let Some(height) = stream.height {
+        map.insert("Height".to_owned(), json!(height));
+    }
+    if let Some(channels) = stream.channels {
+        map.insert("Channels".to_owned(), json!(channels));
+    }
+    if let Some(sample_rate) = stream.sample_rate {
+        map.insert("SampleRate".to_owned(), json!(sample_rate));
+    }
+    if let Some(bit_depth) = stream.bit_depth {
+        map.insert("BitDepth".to_owned(), json!(bit_depth));
+    }
+    map.insert("IsDefault".to_owned(), json!(stream.is_default));
+    map.insert("IsForced".to_owned(), json!(stream.is_forced));
+    map.insert("IsExternal".to_owned(), json!(stream.is_external));
+    if stream.stream_type == MediaStreamType::Subtitle {
+        map.insert(
+            "DeliveryMethod".to_owned(),
+            json!(if stream.is_external {
+                "External"
+            } else {
+                "Embed"
+            }),
+        );
+        map.insert(
+            "IsTextSubtitleStream".to_owned(),
+            json!(matches!(
+                stream.codec.as_str(),
+                "ass" | "ssa" | "srt" | "webvtt" | "vtt"
+            )),
+        );
+        if stream.is_external {
+            if let Some(path) = &stream.external_path {
+                if let Some(virtual_path) = virtual_library_path(root, path) {
+                    map.insert("Path".to_owned(), json!(virtual_path));
+                }
+            }
+        }
+    }
+    if let Some(range) = &stream.video_range {
+        map.insert("VideoRange".to_owned(), json!(range));
+    }
+    if let Some(range_type) = &stream.video_range_type {
+        map.insert("VideoRangeType".to_owned(), json!(range_type));
+    }
+    if let Some(profile) = stream.dv_profile {
+        map.insert("DvProfile".to_owned(), json!(profile));
+    }
+    Value::Object(map)
+}
+
+fn chapters_json(chapters: &[Chapter]) -> Vec<Value> {
+    chapters
+        .iter()
+        .enumerate()
+        .map(|(index, chapter)| {
+            let mut map = Map::new();
+            map.insert("ChapterIndex".to_owned(), json!(index));
+            map.insert("StartTicks".to_owned(), json!(chapter.start_ticks));
+            if let Some(end_ticks) = chapter.end_ticks {
+                map.insert("EndTicks".to_owned(), json!(end_ticks));
+            }
+            map.insert("Name".to_owned(), json!(chapter.title));
+            Value::Object(map)
+        })
+        .collect()
+}
+
+fn markers_list(markers: &Markers) -> Vec<Value> {
+    let mut entries = Vec::new();
+    if let Some(start) = marker_ticks(markers.intro_start_ms) {
+        entries.push(json!({"Type": "IntroStart", "StartTicks": start}));
+    }
+    if let Some(end) = marker_ticks(markers.intro_end_ms) {
+        entries.push(json!({"Type": "IntroEnd", "StartTicks": end}));
+    }
+    if let Some(start) = marker_ticks(markers.credits_start_ms) {
+        entries.push(json!({"Type": "CreditsStart", "StartTicks": start}));
+    }
+    entries
+}
+
+async fn playback_info_get(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, EmbyError> {
+    let value = build_playback_info(&state, &auth, &id).await?;
+    Ok(playback_info_response(value))
+}
+
+async fn playback_info_post(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, EmbyError> {
+    let value = build_playback_info(&state, &auth, &id).await?;
+    Ok(playback_info_response(value))
+}
+
+fn playback_info_response(value: Value) -> Response {
+    let mut response = Json(value).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn build_playback_info(
+    state: &EmbyState,
+    auth: &EmbyAuthContext,
+    id_raw: &str,
+) -> Result<Value, EmbyError> {
+    let item_id = parse_i64_id(id_raw).ok_or(EmbyError::NotFound)?;
+    let item = state
+        .library
+        .get_item(item_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !matches!(
+        item.item_type,
+        LibraryItemType::Movie | LibraryItemType::Episode | LibraryItemType::Audio
+    ) {
+        return Err(EmbyError::NotFound);
+    }
+    let root = state
+        .library
+        .get_root(item.root_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !root.enabled {
+        return Err(EmbyError::NotFound);
+    }
+    let streams: Vec<Value> = item
+        .media_streams
+        .iter()
+        .map(|stream| emby_stream_json(stream, &root))
+        .collect();
+    let chapters = chapters_json(&item.chapters);
+    let markers = markers_list(&item.markers);
+    let intro_start = marker_ticks(item.markers.intro_start_ms);
+    let intro_end = marker_ticks(item.markers.intro_end_ms);
+    let credits_start = marker_ticks(item.markers.credits_start_ms);
+    let default_audio = item
+        .media_streams
+        .iter()
+        .find(|stream| stream.stream_type == MediaStreamType::Audio)
+        .map(|stream| stream.index);
+    let default_subtitle = item
+        .media_streams
+        .iter()
+        .filter(|stream| stream.stream_type == MediaStreamType::Subtitle)
+        .find(|stream| stream.is_default)
+        .or_else(|| {
+            item.media_streams
+                .iter()
+                .find(|stream| stream.stream_type == MediaStreamType::Subtitle)
+        })
+        .map(|stream| stream.index);
+    let stream_path = match item.item_type {
+        LibraryItemType::Audio => format!("/Audio/{}/stream", item.id),
+        _ => format!("/Videos/{}/stream", item.id),
+    };
+    let direct_stream_url = format!(
+        "{stream_path}?Static=true&MediaSourceId={}&api_key={}",
+        item.id, auth.token
+    );
+    let container = item.container.clone().unwrap_or_default();
+    let mut source = Map::new();
+    source.insert("Id".to_owned(), json!(item.id.to_string()));
+    source.insert("Name".to_owned(), json!(item.title));
+    source.insert(
+        "Path".to_owned(),
+        json!(
+            virtual_library_path(&root, &item.path)
+                .unwrap_or_else(|| format!("/library/{}", root.id))
+        ),
+    );
+    source.insert("Container".to_owned(), json!(container));
+    source.insert("Protocol".to_owned(), json!("File"));
+    if let Some(size) = item.file_size {
+        source.insert("Size".to_owned(), json!(size));
+    }
+    source.insert("SupportsDirectPlay".to_owned(), json!(true));
+    source.insert("SupportsDirectStream".to_owned(), json!(true));
+    source.insert("SupportsTranscoding".to_owned(), json!(false));
+    source.insert("IsRemote".to_owned(), json!(false));
+    source.insert("DirectStreamUrl".to_owned(), json!(direct_stream_url));
+    source.insert("MediaStreams".to_owned(), Value::Array(streams.clone()));
+    source.insert("DefaultAudioStreamIndex".to_owned(), json!(default_audio));
+    source.insert(
+        "DefaultSubtitleStreamIndex".to_owned(),
+        json!(default_subtitle),
+    );
+    source.insert("Chapters".to_owned(), Value::Array(chapters.clone()));
+    source.insert("IntroStart".to_owned(), json!(intro_start));
+    source.insert("IntroEnd".to_owned(), json!(intro_end));
+    source.insert("CreditsStart".to_owned(), json!(credits_start));
+    source.insert("Markers".to_owned(), Value::Array(markers.clone()));
+    if let Some(duration) = item.duration_ticks {
+        source.insert("RunTimeTicks".to_owned(), json!(duration));
+    }
+    if let Some(etag) = &item.etag {
+        source.insert("ETag".to_owned(), json!(etag));
+    }
+    Ok(json!({
+        "MediaSources": [Value::Object(source)],
+        "MediaStreams": streams,
+        "PlaySessionId": format!("{}-{}", auth.session.id, random_hex(8)),
+        "SupportsDirectPlay": true,
+        "SupportsDirectStream": true,
+        "SupportsTranscoding": false,
+        "IntroStart": intro_start,
+        "IntroEnd": intro_end,
+        "CreditsStart": credits_start,
+        "Markers": markers,
+        "Chapters": chapters
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Streams / Subtitles / Images
+// ---------------------------------------------------------------------------
+
+async fn video_stream(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    method: Method,
+) -> Result<Response, EmbyError> {
+    let _ = &auth;
+    stream_item(&state, &id, &headers, method == Method::HEAD).await
+}
+
+async fn audio_stream(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    method: Method,
+) -> Result<Response, EmbyError> {
+    let _ = &auth;
+    stream_item(&state, &id, &headers, method == Method::HEAD).await
+}
+
+async fn video_stream_variant(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath((id, stream_name)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    method: Method,
+) -> Result<Response, EmbyError> {
+    let _ = &auth;
+    let lower = stream_name.to_ascii_lowercase();
+    let extension = lower.strip_prefix("stream.").ok_or(EmbyError::NotFound)?;
+    if !matches!(
+        extension,
+        "mkv"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "webm"
+            | "avi"
+            | "ts"
+            | "m4b"
+            | "mp3"
+            | "flac"
+            | "aac"
+            | "opus"
+            | "ogg"
+            | "wav"
+    ) {
+        return Err(EmbyError::NotFound);
+    }
+    stream_item(&state, &id, &headers, method == Method::HEAD).await
+}
+
+async fn stream_item(
+    state: &EmbyState,
+    id_raw: &str,
+    headers: &HeaderMap,
+    head_only: bool,
+) -> Result<Response, EmbyError> {
+    let item_id = parse_i64_id(id_raw).ok_or(EmbyError::NotFound)?;
+    let item = state
+        .library
+        .get_item(item_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !matches!(
+        item.item_type,
+        LibraryItemType::Movie | LibraryItemType::Episode | LibraryItemType::Audio
+    ) {
+        return Err(EmbyError::NotFound);
+    }
+    let root = state
+        .library
+        .get_root(item.root_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !root.enabled {
+        return Err(EmbyError::NotFound);
+    }
+    if item.is_strm {
+        let root_for_strm = root.clone();
+        let item_path = item.path.clone();
+        let permit = acquire_file_read_permit(state)?;
+        let (target, permit) = run_blocking_with_permit(permit, move || {
+            resolve_strm_target(&root_for_strm, FsPath::new(&item_path))
+        })
+        .await?;
+        drop(permit);
+        let target = target?;
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::FOUND;
+        let location = HeaderValue::from_str(&target.url).map_err(|_| EmbyError::BadRequest)?;
+        let response_headers = response.headers_mut();
+        response_headers.insert(header::LOCATION, location);
+        response_headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        response_headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        return Ok(response);
+    }
+    let permit = acquire_stream_permit(state)?;
+    let root_path = root.path.clone();
+    let item_path = item.path.clone();
+    let (opened, permit) = run_blocking_with_permit(permit, move || {
+        open_contained_file(FsPath::new(&root_path), FsPath::new(&item_path))
+    })
+    .await?;
+    let opened = opened?;
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    Ok(build_stream_response(
+        opened.file,
+        opened.len,
+        opened.content_type,
+        range,
+        head_only,
+        Some(permit),
+    ))
+}
+
+/// 获取本地整文件读取许可；满载时返回 429（`EmbyError::Busy`）。
+fn acquire_file_read_permit(
+    state: &EmbyState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, EmbyError> {
+    state
+        .file_read_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| EmbyError::Busy)
+}
+
+/// 获取并发直连流许可；满载时返回 429（`EmbyError::Busy`）。许可随后移入响应体，
+/// 直到流传输结束或客户端断开才释放。
+fn acquire_stream_permit(
+    state: &EmbyState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, EmbyError> {
+    state
+        .stream_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| EmbyError::Busy)
+}
+
+/// 把 `OwnedSemaphorePermit` **移入** `spawn_blocking` 闭包，并在阻塞工作完成后
+/// 把许可原样返回给调用方（用于移入响应体或随错误释放）。
+///
+/// 即使客户端断开导致 handler future 被取消/丢弃，`JoinHandle` 被丢弃也不会取消
+/// 正在执行的阻塞任务；许可只在闭包真正返回后才随返回值/析构释放，因此并发文件
+/// 句柄与 64 KiB 缓冲区始终受信号量额度约束。
+async fn run_blocking_with_permit<T, F>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: F,
+) -> Result<(Result<T, EmbyError>, tokio::sync::OwnedSemaphorePermit), EmbyError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, EmbyError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let result = work();
+        (result, permit)
+    })
+    .await
+    .map_err(|_| EmbyError::Internal("blocking task join failed".to_owned()))
+}
+
+async fn subtitle_stream(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath((id, source_id, index, stream_name)): AxumPath<(String, String, String, String)>,
+) -> Result<Response, EmbyError> {
+    let _ = &auth;
+    let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
+    if source_id.trim() != item_id.to_string() {
+        return Err(EmbyError::NotFound);
+    }
+    let lower = stream_name.to_ascii_lowercase();
+    let format = lower.strip_prefix("stream.").ok_or(EmbyError::NotFound)?;
+    if subtitle_format_from_extension(format).is_none() {
+        return Err(EmbyError::BadRequest);
+    }
+    let index: i64 = index.trim().parse().map_err(|_| EmbyError::BadRequest)?;
+    let item = state
+        .library
+        .get_item(item_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    let root = state
+        .library
+        .get_root(item.root_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !root.enabled {
+        return Err(EmbyError::NotFound);
+    }
+    let stream = item
+        .media_streams
+        .iter()
+        .find(|stream| {
+            stream.index == index
+                && stream.stream_type == MediaStreamType::Subtitle
+                && stream.is_external
+        })
+        .ok_or(EmbyError::NotFound)?;
+    let external_path = stream.external_path.clone().ok_or(EmbyError::NotFound)?;
+    let permit = acquire_file_read_permit(&state)?;
+    let root_path = root.path.clone();
+    let (bytes, permit) = run_blocking_with_permit(permit, move || {
+        read_contained_bounded(
+            FsPath::new(&root_path),
+            FsPath::new(&external_path),
+            MAX_SUBTITLE_BYTES,
+        )
+    })
+    .await?;
+    let bytes = bytes?;
+    let format = stream
+        .subtitle_format
+        .as_deref()
+        .unwrap_or(stream.codec.as_str());
+    let mut response = Response::new(permit_bytes_body(bytes, permit));
+    *response.status_mut() = StatusCode::OK;
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(subtitle_content_type(format)),
+    );
+    response_headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
+}
+
+fn image_bytes_response(
+    bytes: Vec<u8>,
+    mime: &'static str,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    let mut response = Response::new(permit_bytes_body(bytes, permit));
+    *response.status_mut() = StatusCode::OK;
+    let response_headers = response.headers_mut();
+    response_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    response_headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response_headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    response
+}
+
+fn image_response(
+    bytes: Vec<u8>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Response, EmbyError> {
+    let mime = sniff_image_mime(&bytes).ok_or(EmbyError::NotFound)?;
+    Ok(image_bytes_response(bytes, mime, permit))
+}
+
+fn is_trusted_tmdb_image_url(raw: &str) -> bool {
+    if raw.len() > 2048 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    if !raw.starts_with("https://image.tmdb.org/") {
+        return false;
+    }
+    match url::Url::parse(raw) {
+        Ok(parsed) => {
+            parsed.scheme() == "https"
+                && parsed.host_str() == Some("image.tmdb.org")
+                && parsed.port().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        }
+        Err(_) => false,
+    }
+}
+
+async fn item_image(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath((id, image_type)): AxumPath<(String, String)>,
+) -> Result<Response, EmbyError> {
+    let _ = &auth;
+    let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
+    let item = state
+        .library
+        .get_item(item_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    let root = state
+        .library
+        .get_root(item.root_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !root.enabled {
+        return Err(EmbyError::NotFound);
+    }
+    let kind = image_type.to_ascii_lowercase();
+    let local_path = match kind.as_str() {
+        "primary" => item.poster_path.clone(),
+        "backdrop" | "art" | "banner" | "thumb" => item
+            .backdrop_path
+            .clone()
+            .or_else(|| item.poster_path.clone()),
+        _ => None,
+    };
+    if let Some(path) = local_path {
+        let permit = acquire_file_read_permit(&state)?;
+        let root_path = root.path.clone();
+        let (bytes, permit) = run_blocking_with_permit(permit, move || {
+            read_contained_bounded(FsPath::new(&root_path), FsPath::new(&path), MAX_IMAGE_BYTES)
+        })
+        .await?;
+        let bytes = bytes?;
+        return image_response(bytes, permit);
+    }
+    if kind == "primary" && item.item_type == LibraryItemType::Audio && !item.is_strm {
+        let path = item.path.clone();
+        let root_path = root.path.clone();
+        let permit = acquire_file_read_permit(&state)?;
+        let (cover, permit) = run_blocking_with_permit(permit, move || {
+            let file = open_contained_handle(FsPath::new(&root_path), FsPath::new(&path))?;
+            omni_music::read_cover_from_file(file, FsPath::new(&path))
+                .map_err(|_| EmbyError::NotFound)
+        })
+        .await?;
+        if let Ok(cover) = cover {
+            return image_response(cover.bytes, permit);
+        }
+    }
+    if kind == "primary" && item.item_type == LibraryItemType::MusicAlbum {
+        let filter = LibraryItemFilter {
+            root_ids: Some(vec![item.root_id]),
+            parent_id: Some(item.id),
+            item_types: vec![LibraryItemType::Audio],
+            limit: Some(4),
+            ..LibraryItemFilter::default()
+        };
+        if let Ok(children) = state.library.list_items(&filter).await {
+            for child in children.into_iter().filter(|child| !child.is_strm) {
+                let root_path = root.path.clone();
+                let child_path = child.path.clone();
+                let permit = acquire_file_read_permit(&state)?;
+                let (cover, permit) = run_blocking_with_permit(permit, move || {
+                    let file =
+                        open_contained_handle(FsPath::new(&root_path), FsPath::new(&child_path))?;
+                    omni_music::read_cover_from_file(file, FsPath::new(&child_path))
+                        .map_err(|_| EmbyError::NotFound)
+                })
+                .await?;
+                if let Ok(cover) = cover {
+                    return image_response(cover.bytes, permit);
+                }
+            }
+        }
+    }
+    let remote = match kind.as_str() {
+        "primary" => item.poster_url.as_deref(),
+        "backdrop" | "art" => item.backdrop_url.as_deref(),
+        _ => None,
+    };
+    if let Some(url) = remote {
+        if is_trusted_tmdb_image_url(url) {
+            let location = HeaderValue::from_str(url).map_err(|_| EmbyError::BadRequest)?;
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::FOUND;
+            let response_headers = response.headers_mut();
+            response_headers.insert(header::LOCATION, location);
+            response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response_headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            return Ok(response);
+        }
+    }
+    Err(EmbyError::NotFound)
+}
+
+// ---------------------------------------------------------------------------
+// Playback sessions / played state
+// ---------------------------------------------------------------------------
+
+async fn session_capabilities(_auth: EmbyAuthContext) -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+async fn session_logout(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+) -> Result<StatusCode, EmbyError> {
+    state
+        .sessions
+        .revoke(&auth.token)
+        .await
+        .map_err(EmbyError::Storage)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn user_logout(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath(uid): AxumPath<String>,
+) -> Result<StatusCode, EmbyError> {
+    ensure_self(&auth, &uid)?;
+    state
+        .sessions
+        .revoke(&auth.token)
+        .await
+        .map_err(EmbyError::Storage)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn deserialize_optional_id<'de, D>(deserializer: D) -> Result<OptString, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::String(text)) => Some(text),
+        Some(Value::Number(number)) => Some(number.to_string()),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PlaybackReport {
+    #[serde(
+        rename = "ItemId",
+        default,
+        deserialize_with = "deserialize_optional_id"
+    )]
+    item_id: OptString,
+    #[serde(rename = "PositionTicks", default)]
+    position_ticks: Option<i64>,
+    #[serde(rename = "Played", default)]
+    played: Option<bool>,
+}
+
+async fn session_playing(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    payload: Result<Json<PlaybackReport>, JsonRejection>,
+) -> Result<StatusCode, EmbyError> {
+    report_progress(&state, &auth, payload, false).await
+}
+
+async fn session_progress(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    payload: Result<Json<PlaybackReport>, JsonRejection>,
+) -> Result<StatusCode, EmbyError> {
+    report_progress(&state, &auth, payload, false).await
+}
+
+async fn session_stopped(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    payload: Result<Json<PlaybackReport>, JsonRejection>,
+) -> Result<StatusCode, EmbyError> {
+    report_progress(&state, &auth, payload, true).await
+}
+
+async fn report_progress(
+    state: &EmbyState,
+    auth: &EmbyAuthContext,
+    payload: Result<Json<PlaybackReport>, JsonRejection>,
+    stopped: bool,
+) -> Result<StatusCode, EmbyError> {
+    let report = payload.map_err(|_| EmbyError::BadRequest)?.0;
+    let item_id = report
+        .item_id
+        .as_deref()
+        .and_then(parse_i64_id)
+        .ok_or(EmbyError::BadRequest)?;
+    let item = state
+        .library
+        .get_item(item_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !is_playable_item(&item) {
+        return Err(EmbyError::NotFound);
+    }
+    ensure_item_root_enabled(state, &item).await?;
+    let position = report.position_ticks.unwrap_or(0).max(0);
+    if stopped {
+        let explicit = report.played.unwrap_or(false);
+        let auto_played = item.duration_ticks.is_some_and(|duration| {
+            duration > 0 && position.saturating_mul(10) >= duration.saturating_mul(9)
+        });
+        if explicit || auto_played {
+            let _ = state
+                .play_states
+                .set_played(auth.user.id, item_id, true)
+                .await
+                .map_err(EmbyError::Storage)?;
+        } else {
+            let _ = state
+                .play_states
+                .upsert_progress(auth.user.id, item_id, position)
+                .await
+                .map_err(EmbyError::Storage)?;
+        }
+    } else {
+        let _ = state
+            .play_states
+            .upsert_progress(auth.user.id, item_id, position)
+            .await
+            .map_err(EmbyError::Storage)?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mark_played(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath((uid, id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, EmbyError> {
+    let user_id = ensure_self(&auth, &uid)?;
+    let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
+    let item = state
+        .library
+        .get_item(item_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !is_playable_item(&item) {
+        return Err(EmbyError::NotFound);
+    }
+    ensure_item_root_enabled(&state, &item).await?;
+    let play = state
+        .play_states
+        .set_played(user_id, item_id, true)
+        .await
+        .map_err(EmbyError::Storage)?;
+    Ok(Json(user_data_json(Some((
+        play.position_ticks,
+        play.played,
+        play.play_count,
+    )))))
+}
+
+async fn unmark_played(
+    State(state): State<EmbyState>,
+    auth: EmbyAuthContext,
+    AxumPath((uid, id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, EmbyError> {
+    let user_id = ensure_self(&auth, &uid)?;
+    let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
+    let item = state
+        .library
+        .get_item(item_id)
+        .await?
+        .ok_or(EmbyError::NotFound)?;
+    if !is_playable_item(&item) {
+        return Err(EmbyError::NotFound);
+    }
+    ensure_item_root_enabled(&state, &item).await?;
+    let play = state
+        .play_states
+        .set_played(user_id, item_id, false)
+        .await
+        .map_err(EmbyError::Storage)?;
+    Ok(Json(user_data_json(Some((
+        play.position_ticks,
+        play.played,
+        play.play_count,
+    )))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_handler_future_keeps_permit_until_blocking_work_finishes() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use tokio::sync::Semaphore;
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.expect("permit");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = run_blocking_with_permit(permit, move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok::<(), EmbyError>(())
+            })
+            .await;
+        });
+        started_rx.await.expect("blocking closure started");
+        handle.abort();
+        let _ = handle.await;
+        // 给 abort 后的 future 析构留出时间：阻塞闭包仍在运行，许可必须仍被持有。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            semaphore.available_permits(),
+            0,
+            "permit must stay held while the blocking closure is still running"
+        );
+        release_tx.send(()).expect("release blocking closure");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while semaphore.available_permits() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "permit was never released after the blocking closure finished"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn explicit_auth_headers_fail_closed() {
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_explicit_token(&empty).expect("no explicit header"),
+            None
+        );
+
+        let mut token_header = HeaderMap::new();
+        token_header.insert("x-emby-token", HeaderValue::from_static("tok-1"));
+        assert_eq!(
+            extract_explicit_token(&token_header).expect("token header"),
+            Some("tok-1".to_owned())
+        );
+
+        let mut empty_value = HeaderMap::new();
+        empty_value.insert("x-emby-token", HeaderValue::from_static("   "));
+        assert!(matches!(
+            extract_explicit_token(&empty_value),
+            Err(EmbyError::Unauthorized)
+        ));
+
+        let mut duplicate = HeaderMap::new();
+        duplicate.append("x-emby-token", HeaderValue::from_static("tok-1"));
+        duplicate.append("x-emby-token", HeaderValue::from_static("tok-1"));
+        assert!(matches!(
+            extract_explicit_token(&duplicate),
+            Err(EmbyError::Unauthorized)
+        ));
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            "authorization",
+            HeaderValue::from_bytes(b"Bearer \xff\xfe").expect("header value bytes"),
+        );
+        assert!(matches!(
+            extract_explicit_token(&non_utf8),
+            Err(EmbyError::Unauthorized)
+        ));
+
+        for bad in [
+            "Basic dXNlcjpwYXNz",
+            "MediaBrowser",
+            "MediaBrowser Client=\"x\"",
+            "Bearer",
+            "Bearer   ",
+            "Token=\"tok\"",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                HeaderValue::from_str(bad).expect("header value"),
+            );
+            assert!(
+                matches!(
+                    extract_explicit_token(&headers),
+                    Err(EmbyError::Unauthorized)
+                ),
+                "should reject Authorization: {bad}"
+            );
+        }
+
+        for (name, value, expected) in [
+            ("authorization", "Bearer tok-1", "tok-1"),
+            (
+                "x-emby-authorization",
+                "MediaBrowser Client=\"c\", Token=\"tok-1\"",
+                "tok-1",
+            ),
+            (
+                "x-emby-authorization",
+                "Emby Client=\"c\", DeviceId=\"d\", Token=tok-1",
+                "tok-1",
+            ),
+            ("x-mediabrowser-token", "tok-1", "tok-1"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_str(value).expect("header value"));
+            assert_eq!(
+                extract_explicit_token(&headers).expect("valid explicit header"),
+                Some(expected.to_owned()),
+                "header {name}: {value}"
+            );
+        }
+
+        let mut conflict = HeaderMap::new();
+        conflict.insert("x-emby-token", HeaderValue::from_static("tok-1"));
+        conflict.insert("authorization", HeaderValue::from_static("Bearer tok-2"));
+        assert!(matches!(
+            extract_explicit_token(&conflict),
+            Err(EmbyError::Unauthorized)
+        ));
+
+        let mut same = HeaderMap::new();
+        same.insert("x-emby-token", HeaderValue::from_static("tok-1"));
+        same.insert("authorization", HeaderValue::from_static("Bearer tok-1"));
+        assert_eq!(
+            extract_explicit_token(&same).expect("consistent headers"),
+            Some("tok-1".to_owned())
+        );
+    }
+
+    #[test]
+    fn missing_connect_info_uses_anonymous_sentinel_without_trusting_xff() {
+        let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        assert_eq!(
+            resolve_client_ip(None, &headers, &trusted),
+            ANONYMOUS_CLIENT_IP
+        );
+        let peer = Some(Extension(ConnectInfo(SocketAddr::from((
+            [10, 0, 0, 1],
+            1234,
+        )))));
+        assert_eq!(
+            resolve_client_ip(peer, &headers, &trusted),
+            "203.0.113.7".parse::<IpAddr>().expect("ip")
+        );
+    }
+
+    #[test]
+    fn auth_header_rejects_duplicate_token_keys_and_unterminated_quotes() {
+        for bad in [
+            "MediaBrowser Client=\"c\", Token=\"tok-1\", Token=\"tok-2\"",
+            "MediaBrowser Token=tok-1, Token=tok-2",
+            "MediaBrowser Token=\"\", Token=\"tok-2\"",
+            "MediaBrowser Client=\"c\", Token=\"tok-1",
+            "MediaBrowser Client=\"unterminated",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-emby-authorization",
+                HeaderValue::from_str(bad).expect("header value"),
+            );
+            assert!(
+                matches!(
+                    extract_explicit_token(&headers),
+                    Err(EmbyError::Unauthorized)
+                ),
+                "should reject malformed auth header: {bad}"
+            );
+        }
+        assert!(parse_auth_header("MediaBrowser Token=\"a\", Token=\"b\"").is_none());
+        assert!(parse_auth_header("MediaBrowser Token=\"unterminated").is_none());
+        let parsed =
+            parse_auth_header("MediaBrowser Client=\"c\", Token=\"tok-1\"").expect("valid");
+        assert_eq!(parsed.token.as_deref(), Some("tok-1"));
+        assert_eq!(parsed.client.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn duplicate_api_key_query_parameters_are_rejected() {
+        assert_eq!(
+            unique_query_param("api_key=one", "api_key").expect("single"),
+            Some("one".to_owned())
+        );
+        assert!(matches!(
+            unique_query_param("api_key=one&api_key=two", "api_key"),
+            Err(EmbyError::Unauthorized)
+        ));
+        assert!(matches!(
+            unique_query_param("api_key=one&api_key=", "api_key"),
+            Err(EmbyError::Unauthorized)
+        ));
+        assert_eq!(
+            unique_query_param("foo=1&bar=2", "api_key").expect("absent"),
+            None
+        );
+        assert_eq!(
+            unique_query_param("api_key=a%2Fb", "api_key").expect("encoded"),
+            Some("a/b".to_owned())
+        );
+    }
+}

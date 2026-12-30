@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 
 use crate::douban::{DoubanClient, DoubanConfig, is_tv_type_hint, validate_douban_id};
 use crate::error::ClientError;
-use crate::http::HttpClient;
+use crate::http::{DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient};
 use crate::model::{EpisodeInfo, MediaInfo, RecognizeContext, SearchPage, SeasonInfo};
 use crate::redact::sanitize_for_log;
 use crate::singleflight::{SingleFlight, SingleFlightError};
@@ -25,8 +25,6 @@ pub const DEFAULT_L1_MAX_BYTES: u64 = 1024 * 1024;
 /// L1/L2 单条缓存负载默认字节上限（512 KiB）。
 pub const DEFAULT_L1_MAX_ENTRY_BYTES: usize = 512 * 1024;
 const DEFAULT_L2_MAX_ENTRIES: usize = 256;
-const DEFAULT_GLOBAL_CONCURRENCY: usize = 16;
-const DEFAULT_PER_SOURCE_CONCURRENCY: usize = 8;
 /// 每个 L1 条目的固定开销（键/值之外的近似结构体与指针成本）。
 const L1_ENTRY_OVERHEAD_BYTES: usize = 64;
 const RECOGNIZE_SEARCH_COUNT: u32 = 8;
@@ -106,10 +104,6 @@ pub struct ScraperConfig {
     pub l1_max_entry_bytes: usize,
     /// L2 SQLite 缓存条目软上限（默认 256）。
     pub l2_max_entries: usize,
-    /// 全局网络并发上限（默认 16）。
-    pub global_concurrency: usize,
-    /// 单数据源网络并发上限（默认 8）。
-    pub per_source_concurrency: usize,
 }
 
 impl std::fmt::Debug for ScraperConfig {
@@ -122,8 +116,6 @@ impl std::fmt::Debug for ScraperConfig {
             .field("l1_max_bytes", &self.l1_max_bytes)
             .field("l1_max_entry_bytes", &self.l1_max_entry_bytes)
             .field("l2_max_entries", &self.l2_max_entries)
-            .field("global_concurrency", &self.global_concurrency)
-            .field("per_source_concurrency", &self.per_source_concurrency)
             .finish()
     }
 }
@@ -137,8 +129,6 @@ impl Default for ScraperConfig {
             l1_max_bytes: DEFAULT_L1_MAX_BYTES,
             l1_max_entry_bytes: DEFAULT_L1_MAX_ENTRY_BYTES,
             l2_max_entries: DEFAULT_L2_MAX_ENTRIES,
-            global_concurrency: DEFAULT_GLOBAL_CONCURRENCY,
-            per_source_concurrency: DEFAULT_PER_SOURCE_CONCURRENCY,
         }
     }
 }
@@ -151,14 +141,14 @@ struct ScraperState {
 }
 
 impl ScraperState {
-    fn build(config: ScraperConfig) -> Result<Self, ClientError> {
+    /// 使用注入的共享传输层构建状态；绝不自行构造 [`HttpClient`]。
+    fn build(config: ScraperConfig, http: HttpClient) -> Result<Self, ClientError> {
         if let Some(tmdb_config) = &config.tmdb {
             crate::http::validate_base_url(&tmdb_config.base_url)?;
         }
         if config.douban.enabled {
             crate::http::validate_base_url(&config.douban.base_url)?;
         }
-        let http = HttpClient::new(config.global_concurrency, config.per_source_concurrency)?;
         let tmdb = match &config.tmdb {
             Some(tmdb_config) if tmdb_config.has_credentials() => {
                 Some(TmdbClient::with_http(tmdb_config.clone(), http.clone())?)
@@ -256,22 +246,55 @@ impl ScraperInner {
     }
 }
 
+/// 已预构建并通过校验的候选刮削器状态。
+///
+/// 由 [`MediaScraper::prepare_update`] 产生，交给
+/// [`MediaScraper::install_prepared`] 不可失败地原子安装。
+pub struct PreparedScraperUpdate {
+    state: ScraperState,
+}
+
+impl std::fmt::Debug for PreparedScraperUpdate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedScraperUpdate")
+            .field("config", &self.state.config)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 多源元数据刮削器。
 ///
 /// 读取路径：L1（moka，字节容量 + TTL 有界）→ L2（SQLite，
 /// `MetadataCacheRepo`）→ `SingleFlight` 合并 → 数据源（熔断器 + 信号量限制
 /// 的 HTTP）→ 仅由 leader 回写 L1/L2。L2 读失败只记日志并继续网络路径。
 /// `MediaScraper` 可克隆并在线 [`MediaScraper::update_config`] 热更新配置
-/// （状态与 L1 在同一把锁下原子切换）。
+/// （状态与 L1 在同一把锁下原子切换）；生产路径通过
+/// [`MediaScraper::with_http_client`] 注入全进程唯一的共享 [`HttpClient`]。
 #[derive(Clone)]
 pub struct MediaScraper {
     inner: Arc<ScraperInner>,
 }
 
 impl MediaScraper {
-    /// 创建刮削器。
+    /// 创建刮削器（独立使用/测试便捷构造器）：内部创建独立 [`HttpClient`]。
+    ///
+    /// 服务端生产路径必须使用 [`MediaScraper::with_http_client`] 注入唯一共享实例。
     pub fn new(config: ScraperConfig, repo: MetadataCacheRepo) -> Result<Self, ClientError> {
-        let state = ScraperState::build(config)?;
+        let http = HttpClient::new(DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY)?;
+        Self::with_http_client(config, repo, http)
+    }
+
+    /// 使用调用方注入的共享 [`HttpClient`] 创建刮削器。
+    ///
+    /// 刮削器永不自行构造传输层：配置热更新只重建 `TmdbClient` / `DoubanClient`，
+    /// 共享连接池、并发信号量与站点/下载器/媒体服务器控制状态保持原实例。
+    pub fn with_http_client(
+        config: ScraperConfig,
+        repo: MetadataCacheRepo,
+        http: HttpClient,
+    ) -> Result<Self, ClientError> {
+        let state = ScraperState::build(config, http)?;
         let l1 = Arc::new(build_l1(&state.config));
         Ok(Self {
             inner: Arc::new(ScraperInner {
@@ -286,37 +309,62 @@ impl MediaScraper {
         })
     }
 
-    /// 热更新配置（API key / base_url / 数据源开关 / 并发与缓存参数）。
+    /// 第一阶段：基于当前共享 [`HttpClient`] 预构建并校验候选配置。
     ///
-    /// 新配置无法构建时（例如 base_url 非法）记录日志并保留旧配置。成功时
-    /// 在写锁内原子替换 `(state, l1, generation)`：TMDB 的 key/token/base_url/
-    /// language、豆瓣的 base_url/enabled 或 L1 字节/TTL 上限变化时重建 L1，
-    /// 其它变化保留现有 L1；generation 自增使旧在途 flight 无法写入新 L1。
-    pub fn update_config(&self, config: ScraperConfig) {
-        let new_state = match ScraperState::build(config) {
-            Ok(state) => state,
-            Err(error) => {
-                eprintln!("omni-clients: scraper config update rejected: {error}");
-                return;
-            }
-        };
+    /// 校验/构建失败（例如 base_url 非法）直接返回错误，绝不吞掉；调用方可在
+    /// 写库前调用，成功后用 [`MediaScraper::install_prepared`] 不可失败地安装。
+    pub fn prepare_update(
+        &self,
+        config: ScraperConfig,
+    ) -> Result<PreparedScraperUpdate, ClientError> {
+        let http = self.http_client();
+        Ok(PreparedScraperUpdate {
+            state: ScraperState::build(config, http)?,
+        })
+    }
+
+    /// 第二阶段：不可失败地原子替换为已预构建状态。
+    ///
+    /// 有效配置与当前完全一致时直接 no-op（不递增 generation、不重建 L1）；
+    /// 否则在写锁内一次性替换 `(state, l1, generation)`：TMDB 的 key/token/
+    /// base_url/language、豆瓣的 base_url/enabled 或 L1 字节/TTL 上限变化时重建
+    /// L1，其它变化保留现有 L1；generation 自增使旧在途 flight 无法写入新 L1。
+    /// 新 `TmdbClient`/`DoubanClient` 自然重置各自熔断器，共享 `HttpClient`
+    /// 连接池与站点/下载器/媒体服务器控制状态完全保留。
+    pub fn install_prepared(&self, prepared: PreparedScraperUpdate) {
         let mut runtime = self
             .inner
             .runtime
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let rebuild = l1_should_rebuild(&runtime.state.config, &new_state.config);
+        if configs_effectively_equal(&runtime.state.config, &prepared.state.config) {
+            return;
+        }
+        let rebuild = l1_should_rebuild(&runtime.state.config, &prepared.state.config);
         let generation = runtime.generation.wrapping_add(1);
         let l1 = if rebuild {
-            Arc::new(build_l1(&new_state.config))
+            Arc::new(build_l1(&prepared.state.config))
         } else {
             Arc::clone(&runtime.l1)
         };
         *runtime = ScraperRuntime {
-            state: new_state,
+            state: prepared.state,
             l1,
             generation,
         };
+    }
+
+    /// 热更新配置（API key / base_url / 数据源开关 / 缓存参数）。
+    ///
+    /// 新配置无法构建时（例如 base_url 非法）记录日志并保留旧配置；成功路径
+    /// 等价于 [`MediaScraper::prepare_update`] + [`MediaScraper::install_prepared`]。
+    pub fn update_config(&self, config: ScraperConfig) {
+        match self.prepare_update(config) {
+            Ok(prepared) => self.install_prepared(prepared),
+            Err(error) => {
+                eprintln!("omni-clients: scraper config update rejected: {error}");
+            }
+        }
     }
 
     /// 共享底层 [`HttpClient`]（站点搜索等子系统复用同一连接池与 TLS 配置）。
@@ -907,8 +955,45 @@ fn build_l1(config: &ScraperConfig) -> Cache<String, L1Entry> {
         .build()
 }
 
+/// 比较“有效配置”：只比较实际参与运行时的字段（未配置凭据的 TMDB 与
+/// `None` 等价，未启用的豆瓣与不存在等价）。
+fn configs_effectively_equal(old: &ScraperConfig, new: &ScraperConfig) -> bool {
+    if old.cache_ttl != new.cache_ttl
+        || old.l1_max_bytes != new.l1_max_bytes
+        || old.l1_max_entry_bytes != new.l1_max_entry_bytes
+        || old.l2_max_entries != new.l2_max_entries
+    {
+        return false;
+    }
+    let old_tmdb = old.tmdb.as_ref().filter(|config| config.has_credentials());
+    let new_tmdb = new.tmdb.as_ref().filter(|config| config.has_credentials());
+    let tmdb_equal = match (old_tmdb, new_tmdb) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.base_url == right.base_url
+                && left.api_key == right.api_key
+                && left.bearer_token == right.bearer_token
+                && left.language == right.language
+                && left.timeout == right.timeout
+        }
+        _ => false,
+    };
+    if !tmdb_equal {
+        return false;
+    }
+    let old_douban = old.douban.enabled.then_some(&old.douban);
+    let new_douban = new.douban.enabled.then_some(&new.douban);
+    match (old_douban, new_douban) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.base_url == right.base_url && left.timeout == right.timeout
+        }
+        _ => false,
+    }
+}
+
 /// 仅当数据源配置（TMDB key/token/base_url/language、豆瓣 base_url/enabled）
-/// 或 L1 字节/TTL 上限变化时需要重建 L1；并发数与 L2 条目上限变化不重建。
+/// 或 L1 字节/TTL 上限变化时需要重建 L1；L2 条目上限变化不重建。
 fn l1_should_rebuild(old: &ScraperConfig, new: &ScraperConfig) -> bool {
     if old.cache_ttl != new.cache_ttl
         || old.l1_max_bytes != new.l1_max_bytes
@@ -1067,7 +1152,7 @@ mod tests {
 
     use super::{
         DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, L1Entry, MediaScraper, MediaSources,
-        ScraperConfig, build_l1, l1_should_rebuild,
+        ScraperConfig, build_l1, configs_effectively_equal, l1_should_rebuild,
     };
     use crate::douban::DoubanConfig;
     use crate::tmdb::TmdbConfig;
@@ -1196,12 +1281,6 @@ mod tests {
         assert!(!l1_should_rebuild(&base, &base.clone()));
 
         let mut changed = base.clone();
-        changed.global_concurrency += 1;
-        assert!(!l1_should_rebuild(&base, &changed));
-        changed = base.clone();
-        changed.per_source_concurrency += 1;
-        assert!(!l1_should_rebuild(&base, &changed));
-        changed = base.clone();
         changed.l2_max_entries += 1;
         assert!(!l1_should_rebuild(&base, &changed));
 
@@ -1265,9 +1344,9 @@ mod tests {
         assert!(!scraper.has_tmdb());
         assert!(!scraper.has_douban());
 
-        // 并发数变化不重建 L1，但 generation 自增使旧 flight 不能再写 L1。
+        // L2 条目上限变化不重建 L1，但 generation 自增使旧 flight 不能再写 L1。
         scraper.update_config(ScraperConfig {
-            global_concurrency: 4,
+            l2_max_entries: 32,
             ..ScraperConfig::default()
         });
         let (l1_after, generation_after) = {
@@ -1333,5 +1412,151 @@ mod tests {
         assert!(scraper.has_douban());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn with_http_client_reuses_injected_transport_and_two_phase_update_is_atomic() {
+        let (scraper, dir) = test_scraper(ScraperConfig::default()).await;
+        let shared = scraper.http_client();
+        assert!(scraper.http_client().ptr_eq(&shared));
+
+        // 非法配置在 prepare 阶段就返回错误，且绝不改变当前运行态。
+        let (l1_before, generation_before) = {
+            let runtime = scraper.runtime_read();
+            (Arc::clone(&runtime.l1), runtime.generation)
+        };
+        let error = scraper
+            .prepare_update(ScraperConfig {
+                tmdb: Some(TmdbConfig {
+                    base_url: "https://user:pw@example.com/3".to_owned(),
+                    api_key: Some("bad".to_owned()),
+                    ..TmdbConfig::default()
+                }),
+                ..ScraperConfig::default()
+            })
+            .expect_err("invalid base_url must fail during prepare");
+        assert!(error.to_string().contains("userinfo"));
+        let (l1_unchanged, generation_unchanged) = {
+            let runtime = scraper.runtime_read();
+            (Arc::clone(&runtime.l1), runtime.generation)
+        };
+        assert!(Arc::ptr_eq(&l1_before, &l1_unchanged));
+        assert_eq!(generation_before, generation_unchanged);
+        assert!(!scraper.has_tmdb());
+
+        // 有效配置无实质变化：install 直接 no-op，不递增 generation。
+        let prepared = scraper
+            .prepare_update(ScraperConfig {
+                tmdb: Some(TmdbConfig::default()),
+                ..ScraperConfig::default()
+            })
+            .expect("config without credentials is effectively unchanged");
+        scraper.install_prepared(prepared);
+        {
+            let runtime = scraper.runtime_read();
+            assert!(Arc::ptr_eq(&l1_before, &runtime.l1));
+            assert_eq!(runtime.generation, generation_before);
+        }
+
+        // 实质变化：generation 自增、L1 重建，但注入的 HttpClient 实例保持不变。
+        let prepared = scraper
+            .prepare_update(ScraperConfig {
+                tmdb: Some(TmdbConfig {
+                    api_key: Some("unit-test-key".to_owned()),
+                    ..TmdbConfig::default()
+                }),
+                ..ScraperConfig::default()
+            })
+            .expect("valid candidate builds");
+        scraper.install_prepared(prepared);
+        {
+            let runtime = scraper.runtime_read();
+            assert!(!Arc::ptr_eq(&l1_before, &runtime.l1));
+            assert_ne!(runtime.generation, generation_before);
+        }
+        assert!(scraper.has_tmdb());
+        assert!(scraper.http_client().ptr_eq(&shared));
+
+        // 再次安装完全相同的有效配置：no-op，不再递增 generation。
+        let generation_after_change = scraper.runtime_read().generation;
+        let prepared = scraper
+            .prepare_update(ScraperConfig {
+                tmdb: Some(TmdbConfig {
+                    api_key: Some("unit-test-key".to_owned()),
+                    ..TmdbConfig::default()
+                }),
+                ..ScraperConfig::default()
+            })
+            .expect("same candidate builds");
+        scraper.install_prepared(prepared);
+        assert_eq!(scraper.runtime_read().generation, generation_after_change);
+
+        // 缓存参数变化不重建 L1，但仍递增 generation 并保留共享传输层。
+        let l1_after_change = {
+            let runtime = scraper.runtime_read();
+            Arc::clone(&runtime.l1)
+        };
+        let prepared = scraper
+            .prepare_update(ScraperConfig {
+                tmdb: Some(TmdbConfig {
+                    api_key: Some("unit-test-key".to_owned()),
+                    ..TmdbConfig::default()
+                }),
+                l2_max_entries: 64,
+                ..ScraperConfig::default()
+            })
+            .expect("cache-only change builds");
+        scraper.install_prepared(prepared);
+        {
+            let runtime = scraper.runtime_read();
+            assert!(Arc::ptr_eq(&l1_after_change, &runtime.l1));
+            assert_ne!(runtime.generation, generation_after_change);
+        }
+        assert!(scraper.http_client().ptr_eq(&shared));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn effective_config_equality_ignores_non_runtime_differences() {
+        let base = ScraperConfig::default();
+        let mutates = [
+            (|config: &mut ScraperConfig| config.tmdb = Some(TmdbConfig::default()))
+                as fn(&mut ScraperConfig),
+            |config: &mut ScraperConfig| {
+                config.douban.base_url = "https://other.example/v2".to_owned()
+            },
+        ];
+        for mutate in mutates {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(configs_effectively_equal(&base, &changed));
+        }
+        let tmdb = ScraperConfig {
+            tmdb: Some(TmdbConfig {
+                api_key: Some("key-a".to_owned()),
+                ..TmdbConfig::default()
+            }),
+            douban: DoubanConfig {
+                enabled: true,
+                ..DoubanConfig::default()
+            },
+            ..ScraperConfig::default()
+        };
+        assert!(configs_effectively_equal(&tmdb, &tmdb.clone()));
+        let mut changed = tmdb.clone();
+        if let Some(config) = changed.tmdb.as_mut() {
+            config.timeout = Duration::from_secs(1);
+        }
+        assert!(!configs_effectively_equal(&tmdb, &changed));
+        let mut changed = tmdb.clone();
+        changed.douban.timeout = Duration::from_secs(1);
+        assert!(!configs_effectively_equal(&tmdb, &changed));
+        let mut changed = tmdb.clone();
+        changed.douban.enabled = false;
+        assert!(!configs_effectively_equal(&tmdb, &changed));
+        let mut changed = tmdb.clone();
+        changed.l2_max_entries += 1;
+        assert!(!configs_effectively_equal(&tmdb, &changed));
     }
 }

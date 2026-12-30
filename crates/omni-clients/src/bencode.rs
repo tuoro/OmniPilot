@@ -17,6 +17,9 @@ pub const MAX_BENCODE_BYTES: usize = 4 * 1024 * 1024;
 /// bencode 容器的最大嵌套层数；顶层字典记为第 1 层。
 pub const MAX_BENCODE_DEPTH: usize = 64;
 
+/// `file tree` 中允许的最大文件数。
+pub const MAX_TORRENT_FILES: usize = 100_000;
+
 /// 种子名称允许的最大字节数。
 const MAX_NAME_BYTES: usize = 4096;
 
@@ -211,6 +214,7 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let mut total: u64 = 0;
+        let mut count = 0usize;
         while self.peek() != Some(b'e') {
             if self.peek() != Some(b'd') {
                 return Err("torrent file entry must be a dictionary".to_owned());
@@ -222,11 +226,11 @@ impl<'a> Parser<'a> {
                 let key = self.parse_bytes()?;
                 if key == b"length" {
                     length = Some(self.parse_integer()?);
-                } else if key == b"path" {
+                } else if key == b"path" || key == b"path.utf-8" {
+                    // 两个路径字段只要出现就必须各自通过同一套严格校验；不能因
+                    // 另一个字段安全而放行恶意 fallback。
                     self.parse_path_list()?;
                     has_path = true;
-                } else if key == b"path.utf-8" {
-                    self.parse_path_list()?;
                 } else {
                     // 文件条目字典位于第 4 层，其值位于第 5 层。
                     self.parse_value(5)?;
@@ -242,9 +246,119 @@ impl<'a> Parser<'a> {
             total = total
                 .checked_add(length)
                 .ok_or_else(|| "torrent size overflows u64".to_owned())?;
+            count += 1;
         }
         self.pos += 1;
+        if count == 0 {
+            return Err("torrent files list must not be empty".to_owned());
+        }
         Ok(total)
+    }
+
+    /// 解析 `file tree` 目录字典（`info` 内为第 3 层），返回其下文件总大小。
+    ///
+    /// 非空 key 是路径段，空 key `""` 是叶子文件标记。目录节点必须至少包含一个
+    /// 文件，文件节点不得再包含子目录；文件数受 [`MAX_TORRENT_FILES`] 限制。
+    fn parse_file_tree(&mut self, depth: usize, file_count: &mut usize) -> Result<u64, String> {
+        if self.peek() != Some(b'd') {
+            return Err("torrent file tree node must be a dictionary".to_owned());
+        }
+        self.enter_container(depth)?;
+        let files_before = *file_count;
+        let mut total: u64 = 0;
+        let mut has_file = false;
+        let mut has_children = false;
+        while self.peek() != Some(b'e') {
+            let key = self.parse_bytes()?;
+            if key.is_empty() {
+                if depth == 3 {
+                    return Err("torrent file tree root must not be a file".to_owned());
+                }
+                if has_file || has_children {
+                    return Err(
+                        "torrent file tree node must not contain both a file and directories"
+                            .to_owned(),
+                    );
+                }
+                has_file = true;
+                let length = self.parse_file_tree_attributes(depth + 1)?;
+                total = total
+                    .checked_add(length)
+                    .ok_or_else(|| "torrent size overflows u64".to_owned())?;
+                *file_count = file_count.saturating_add(1);
+                if *file_count > MAX_TORRENT_FILES {
+                    return Err(format!(
+                        "torrent file tree contains too many files (limit {MAX_TORRENT_FILES})"
+                    ));
+                }
+            } else {
+                if has_file {
+                    return Err(
+                        "torrent file tree node must not contain both a file and directories"
+                            .to_owned(),
+                    );
+                }
+                has_children = true;
+                validate_path_segment(key)?;
+                let child = self.parse_file_tree(depth + 1, file_count)?;
+                total = total
+                    .checked_add(child)
+                    .ok_or_else(|| "torrent size overflows u64".to_owned())?;
+            }
+        }
+        self.pos += 1;
+        if *file_count == files_before {
+            return Err(if depth == 3 {
+                "torrent file tree must contain at least one file".to_owned()
+            } else {
+                "torrent file tree contains an empty directory".to_owned()
+            });
+        }
+        Ok(total)
+    }
+
+    /// 解析 `file tree` 叶子节点的属性字典（`""` 对应的值）。
+    fn parse_file_tree_attributes(&mut self, depth: usize) -> Result<u64, String> {
+        if self.peek() != Some(b'd') {
+            return Err("torrent file tree file attributes must be a dictionary".to_owned());
+        }
+        self.enter_container(depth)?;
+        let mut length: Option<i64> = None;
+        let mut has_pieces_root = false;
+        while self.peek() != Some(b'e') {
+            let key = self.parse_bytes()?;
+            match key {
+                b"length" => {
+                    if self.peek() != Some(b'i') {
+                        return Err("torrent file tree file length must be an integer".to_owned());
+                    }
+                    length = Some(self.parse_integer()?);
+                }
+                b"pieces root" => {
+                    if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                        return Err(
+                            "torrent file tree pieces root must be a 32-byte string".to_owned()
+                        );
+                    }
+                    let root = self.parse_bytes()?;
+                    if root.len() != 32 {
+                        return Err(
+                            "torrent file tree pieces root must be exactly 32 bytes".to_owned()
+                        );
+                    }
+                    has_pieces_root = true;
+                }
+                _ => self.parse_value(depth + 1)?,
+            }
+        }
+        self.pos += 1;
+        let length = length.ok_or_else(|| "torrent file tree file is missing length".to_owned())?;
+        let length = u64::try_from(length)
+            .map_err(|_| "torrent file tree file length must not be negative".to_owned())?;
+        if length > 0 && !has_pieces_root {
+            return Err("torrent file tree file is missing pieces root".to_owned());
+        }
+        Ok(length)
     }
 }
 
@@ -308,6 +422,8 @@ struct InfoFields<'a> {
     name_utf8: Option<&'a [u8]>,
     length: Option<i64>,
     files_size: Option<u64>,
+    file_tree_size: Option<u64>,
+    piece_length: Option<i64>,
     meta_version: Option<i64>,
     pieces_len: Option<usize>,
 }
@@ -321,9 +437,12 @@ fn parse_info(info: &[u8]) -> Result<InfoFields<'_>, String> {
         name_utf8: None,
         length: None,
         files_size: None,
+        file_tree_size: None,
+        piece_length: None,
         meta_version: None,
         pieces_len: None,
     };
+    let mut file_count = 0usize;
     while parser.peek() != Some(b'e') {
         let key = parser.parse_bytes()?;
         match key {
@@ -332,6 +451,17 @@ fn parse_info(info: &[u8]) -> Result<InfoFields<'_>, String> {
             b"length" => fields.length = Some(parser.parse_integer()?),
             b"meta version" => fields.meta_version = Some(parser.parse_integer()?),
             b"files" => fields.files_size = Some(parser.parse_files()?),
+            b"file tree" => {
+                fields.file_tree_size = Some(parser.parse_file_tree(3, &mut file_count)?);
+            }
+            b"piece length" => {
+                // v1 兼容：非整数 piece length 仍按通用值校验，只在 v2 矩阵中拒绝。
+                if parser.peek() == Some(b'i') {
+                    fields.piece_length = Some(parser.parse_integer()?);
+                } else {
+                    parser.parse_value(3)?;
+                }
+            }
             b"pieces" => {
                 let pieces = parser.parse_bytes()?;
                 if pieces.is_empty() {
@@ -358,8 +488,13 @@ fn parse_info(info: &[u8]) -> Result<InfoFields<'_>, String> {
 /// 只接受顶层字典，必须完整消费输入，且同一字典内键唯一（不要求按字典序排列，
 /// 以兼容真实种子）；所有嵌套值都会被校验。`info` 哈希直接取自原始输入切片，
 /// 不重新编码。名称取 `info["name.utf-8"]`（存在时必须是合法 UTF-8），否则取
-/// `info["name"]`；`length` 与 `files` 必须恰有其一，`files` 为空列表时大小为 0。
-/// `info["meta version"] == 2` 且没有 `pieces` 时使用 SHA-256，否则使用 SHA-1。
+/// `info["name"]`。
+///
+/// 版本矩阵：`meta version` 缺失或为 1 时是 v1（必须有 `pieces`、不得有
+/// `file tree`，`length` 与 `files` 恰一）；`meta version == 2` 时必须有合法
+/// `piece length` 与 `file tree`，无 `pieces` 为 v2-only（主 hash 为 SHA-256，
+/// 总大小取自 `file tree`，不得带 `length`/`files`），有 `pieces` 为 hybrid
+/// （主 hash 为 SHA-1，`info_hash_v2` 为 SHA-256，名称与大小取 v1 字段）。
 /// 错误信息只说明失败原因，不回显种子内容。
 pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, String> {
     if bytes.is_empty() {
@@ -392,27 +527,80 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, String> {
     let name = name_utf8
         .or(name_fallback)
         .ok_or_else(|| "torrent info is missing name".to_owned())?;
-    let size_bytes = match (fields.length, fields.files_size) {
-        (Some(_), Some(_)) => {
-            return Err("torrent info must not contain both length and files".to_owned());
+    let version = fields.meta_version.unwrap_or(1);
+    let info_hash;
+    let size_bytes;
+    let v2_hash;
+    match version {
+        2 => {
+            let piece_length = fields
+                .piece_length
+                .ok_or_else(|| "torrent v2 info is missing piece length".to_owned())?;
+            if piece_length <= 0 {
+                return Err("torrent piece length must be positive".to_owned());
+            }
+            if piece_length < 16_384 {
+                return Err("torrent piece length must be at least 16384".to_owned());
+            }
+            if !(piece_length as u64).is_power_of_two() {
+                return Err("torrent piece length must be a power of two".to_owned());
+            }
+            let tree_size = fields
+                .file_tree_size
+                .ok_or_else(|| "torrent v2 info is missing file tree".to_owned())?;
+            let v2 = hex_lower(Sha256::digest(info).as_slice());
+            if fields.pieces_len.is_none() {
+                // v2-only：长度/文件列表是 v1 字段，必须缺席；总大小来自 file tree。
+                if fields.length.is_some() || fields.files_size.is_some() {
+                    return Err("torrent v2-only info must not contain length or files".to_owned());
+                }
+                info_hash = v2.clone();
+                size_bytes = tree_size;
+            } else {
+                // hybrid：v1 字段是名称/大小兼容权威，不比较 v1 与 v2 总大小
+                // （BEP 47 padding 文件会让两者合法地不同）。
+                let size = match (fields.length, fields.files_size) {
+                    (Some(_), Some(_)) => {
+                        return Err(
+                            "torrent info must not contain both length and files".to_owned()
+                        );
+                    }
+                    (Some(length), None) => u64::try_from(length)
+                        .map_err(|_| "torrent length must not be negative".to_owned())?,
+                    (None, Some(size)) => size,
+                    (None, None) => {
+                        return Err("torrent info has neither length nor files".to_owned());
+                    }
+                };
+                info_hash = hex_lower(Sha1::digest(info).as_slice());
+                size_bytes = size;
+            }
+            v2_hash = Some(v2);
         }
-        (Some(length), None) => {
-            u64::try_from(length).map_err(|_| "torrent length must not be negative".to_owned())?
+        1 => {
+            if fields.file_tree_size.is_some() {
+                return Err("torrent v1 info must not contain file tree".to_owned());
+            }
+            let size = match (fields.length, fields.files_size) {
+                (Some(_), Some(_)) => {
+                    return Err("torrent info must not contain both length and files".to_owned());
+                }
+                (Some(length), None) => u64::try_from(length)
+                    .map_err(|_| "torrent length must not be negative".to_owned())?,
+                (None, Some(size)) => size,
+                (None, None) => {
+                    return Err("torrent info has neither length nor files".to_owned());
+                }
+            };
+            if fields.pieces_len.is_none() {
+                return Err("torrent v1 info is missing pieces".to_owned());
+            }
+            info_hash = hex_lower(Sha1::digest(info).as_slice());
+            size_bytes = size;
+            v2_hash = None;
         }
-        (None, Some(size)) => size,
-        (None, None) => {
-            return Err("torrent info has neither length nor files".to_owned());
-        }
-    };
-    let v2_hash =
-        (fields.meta_version == Some(2)).then(|| hex_lower(Sha256::digest(info).as_slice()));
-    let v2_only = v2_hash.is_some() && fields.pieces_len.is_none();
-    let info_hash = if let (true, Some(v2)) = (v2_only, v2_hash.as_ref()) {
-        v2.clone()
-    } else {
-        let digest = Sha1::digest(info);
-        hex_lower(digest.as_slice())
-    };
+        _ => return Err("unsupported torrent meta version".to_owned()),
+    }
     Ok(TorrentMeta {
         info_hash,
         info_hash_v2: v2_hash,
@@ -556,9 +744,9 @@ pub fn is_valid_info_hash(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_BENCODE_BYTES, MAX_BENCODE_DEPTH, hex_lower, is_valid_info_hash, normalize_info_hash,
-        parse_magnet_infohash, parse_magnet_infohashes, parse_magnet_infohashes_checked,
-        parse_torrent,
+        MAX_BENCODE_BYTES, MAX_BENCODE_DEPTH, MAX_TORRENT_FILES, hex_lower, is_valid_info_hash,
+        normalize_info_hash, parse_magnet_infohash, parse_magnet_infohashes,
+        parse_magnet_infohashes_checked, parse_torrent,
     };
     use sha1::{Digest, Sha1};
     use sha2::Sha256;
@@ -572,10 +760,11 @@ mod tests {
     const MULTI_SHA1: &str = "d9a6c82000fcdcb0621426ef0e47521462e27101";
     const MULTI_SORTED_SHA1: &str = "7c2a120b6b389e1c26cc321baeaeb956628cd3b4";
 
-    const UTF8_INFO: &[u8] = b"d6:lengthi42e4:name8:fallback10:name.utf-813:preferred.bine";
-    const V2_INFO: &[u8] =
-        b"d6:lengthi2048e12:meta versioni2e4:name7:v2.file12:piece lengthi16384ee";
-    const HYBRID_INFO: &[u8] = b"d6:lengthi2048e12:meta versioni2e4:name7:v2.file12:piece lengthi16384e6:pieces20:0123456789abcdefghije";
+    const UTF8_INFO: &[u8] = b"d6:lengthi42e4:name8:fallback10:name.utf-813:preferred.bin12:piece lengthi16384e6:pieces20:0123456789abcdefghije";
+    // BEP 52 v2-only：单文件 file tree，无 pieces，无 v1 length/files。
+    const V2_INFO: &[u8] = b"d9:file treed7:v2.filed0:d6:lengthi2048e11:pieces root32:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaeee12:meta versioni2e4:name7:v2.file12:piece lengthi16384ee";
+    // BEP 52 hybrid：v1 总大小 2048 含 BEP 47 padding 文件，v2 file tree 只有 1024 字节。
+    const HYBRID_INFO: &[u8] = b"d9:file treed9:movie.bind0:d6:lengthi1024e11:pieces root32:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaeee5:filesld6:lengthi1024e4:pathl9:movie.bineed6:lengthi1024e4:pathl4:.pad4:1024eee12:meta versioni2e4:name7:v2.file12:piece lengthi16384e6:pieces20:0123456789abcdefghije";
 
     const HASH_HEX: &str = "0123456789abcdef0123456789abcdef01234567";
     const OTHER_HEX: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -601,6 +790,90 @@ mod tests {
             error.contains(needle),
             "expected error containing {needle:?}, got {error:?}"
         );
+    }
+
+    const PIECES_20: &[u8] = b"0123456789abcdefghij";
+    const PIECES_ROOT_32: &[u8] = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn bencode_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut out = format!("{}:", bytes.len()).into_bytes();
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn bencode_int(value: i64) -> Vec<u8> {
+        format!("i{value}e").into_bytes()
+    }
+
+    fn bencode_dict(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![b'd'];
+        for (key, value) in entries {
+            out.extend_from_slice(&bencode_bytes(key));
+            out.extend_from_slice(value);
+        }
+        out.push(b'e');
+        out
+    }
+
+    /// 构造 `file tree` 叶子节点：`{"": {"length": ..., "pieces root": ...}}`。
+    fn file_tree_leaf(length: i64, pieces_root: Option<&[u8]>) -> Vec<u8> {
+        let mut attributes = vec![(b"length".as_slice(), bencode_int(length))];
+        if let Some(root) = pieces_root {
+            attributes.push((b"pieces root".as_slice(), bencode_bytes(root)));
+        }
+        file_tree_leaf_with_attributes(&attributes)
+    }
+
+    fn file_tree_leaf_with_attributes(attributes: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+        bencode_dict(&[(b"".as_slice(), bencode_dict(attributes))])
+    }
+
+    /// 构造 v2-only info：名称 `test`、`meta version=2`、`piece length=16384`。
+    fn v2_only_info(tree: Vec<u8>) -> Vec<u8> {
+        bencode_dict(&[
+            (b"file tree".as_slice(), tree),
+            (b"meta version".as_slice(), bencode_int(2)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+        ])
+    }
+
+    fn v2_only_torrent(tree: Vec<u8>) -> Vec<u8> {
+        wrap_info(&v2_only_info(tree))
+    }
+
+    fn path_list(segments: &[&[u8]]) -> Vec<u8> {
+        let mut out = b"l".to_vec();
+        for segment in segments {
+            out.extend_from_slice(&bencode_bytes(segment));
+        }
+        out.push(b'e');
+        out
+    }
+
+    fn v1_file_entry(length: i64, path: Option<&[u8]>, path_utf8: Option<&[u8]>) -> Vec<u8> {
+        let mut entries: Vec<(&[u8], Vec<u8>)> = vec![(b"length".as_slice(), bencode_int(length))];
+        if let Some(path) = path {
+            entries.push((b"path".as_slice(), path.to_vec()));
+        }
+        if let Some(path) = path_utf8 {
+            entries.push((b"path.utf-8".as_slice(), path.to_vec()));
+        }
+        bencode_dict(&entries)
+    }
+
+    fn v1_files_info(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut files = b"l".to_vec();
+        for entry in entries {
+            files.extend_from_slice(entry);
+        }
+        files.push(b'e');
+        bencode_dict(&[
+            (b"files".as_slice(), files),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+            (b"pieces".as_slice(), bencode_bytes(PIECES_20)),
+        ])
     }
 
     #[test]
@@ -637,7 +910,7 @@ mod tests {
         let meta = parse_torrent(&wrap_info(UTF8_INFO)).expect("name.utf-8 torrent parses");
         assert_eq!(meta.name, "preferred.bin");
         assert_eq!(meta.size_bytes, 42);
-        assert_eq!(meta.info_hash, "0a48dd662d440216188a9d62c7bc2695b2e2e5fd");
+        assert_eq!(meta.info_hash, "b03345b8423c9e8e172f3208ec2ccdeb306a70cc");
     }
 
     #[test]
@@ -664,6 +937,7 @@ mod tests {
             let mut info = b"d6:lengthi1e4:name".to_vec();
             info.extend_from_slice(format!("{}:", name.len()).as_bytes());
             info.extend_from_slice(name);
+            info.extend_from_slice(b"12:piece lengthi16384e6:pieces20:0123456789abcdefghij");
             info.push(b'e');
             info
         }
@@ -671,7 +945,9 @@ mod tests {
             let mut info = b"d5:filesld6:lengthi1e4:pathl".to_vec();
             info.extend_from_slice(format!("{}:", segment.len()).as_bytes());
             info.extend_from_slice(segment);
-            info.extend_from_slice(b"eee4:name4:teste");
+            info.extend_from_slice(
+                b"eee4:name4:test12:piece lengthi16384e6:pieces20:0123456789abcdefghije",
+            );
             info
         }
 
@@ -748,7 +1024,7 @@ mod tests {
         assert_eq!(meta.info_hash.len(), 64);
         assert_eq!(
             meta.info_hash,
-            "3868f3797c006f994ab7df09ae9aa31cb3034044a856a3bb0db4bfc62c0fe1f3"
+            "c69a57ac264e88d2f26cf0475ea554d8cfb1decdc24c07b2ab73f1629659e316"
         );
         assert_eq!(meta.info_hash_v2.as_deref(), Some(meta.info_hash.as_str()));
         assert_eq!(
@@ -764,9 +1040,484 @@ mod tests {
         let meta = parse_torrent(&wrap_info(HYBRID_INFO)).expect("hybrid torrent parses");
         assert_eq!(meta.info_hash.len(), 40);
         let expected_v2 = hex_lower(Sha256::digest(HYBRID_INFO).as_slice());
-        assert_eq!(meta.info_hash, "8ac28acce8a729f2489dee95cdd7d1e48c31b3f6");
+        assert_eq!(meta.info_hash, "f637720d245dd3b836f9bb3f8c90c102d3805d10");
         assert_eq!(meta.info_hash_v2.as_deref(), Some(expected_v2.as_str()));
-        assert!(expected_v2.starts_with("484078dedc6810f1977a825b267de3b99fdaf1ad"));
+        assert_eq!(
+            expected_v2,
+            "15d50f3956afe9ac653a1cbd2ce60327a0bfb6fb0c7ddbbde9fdbd5a336dbf57"
+        );
+        assert_eq!(meta.name, "v2.file");
+        assert_eq!(
+            meta.size_bytes, 2048,
+            "hybrid size is authoritative from v1"
+        );
+    }
+
+    #[test]
+    fn v2_only_multi_file_tree_sums_nested_lengths() {
+        // 故意把 sub 放在 a.bin 前面：file tree 的键不要求字典序。
+        let tree = bencode_dict(&[
+            (
+                b"sub".as_slice(),
+                bencode_dict(&[(
+                    b"b.bin".as_slice(),
+                    file_tree_leaf(2048, Some(PIECES_ROOT_32)),
+                )]),
+            ),
+            (
+                b"a.bin".as_slice(),
+                file_tree_leaf(1024, Some(PIECES_ROOT_32)),
+            ),
+        ]);
+        let info = v2_only_info(tree);
+        let meta = parse_torrent(&wrap_info(&info)).expect("multi-file v2-only parses");
+        assert_eq!(meta.info_hash.len(), 64);
+        assert_eq!(meta.info_hash, hex_lower(Sha256::digest(&info).as_slice()));
+        assert_eq!(meta.info_hash_v2.as_deref(), Some(meta.info_hash.as_str()));
+        assert_eq!(meta.name, "test");
+        assert_eq!(meta.size_bytes, 3072);
+    }
+
+    #[test]
+    fn v2_only_zero_length_file_pieces_root_is_optional_but_validated() {
+        let without_root = v2_only_torrent(bencode_dict(&[(
+            b"empty.bin".as_slice(),
+            file_tree_leaf(0, None),
+        )]));
+        let meta = parse_torrent(&without_root).expect("zero-length file without pieces root");
+        assert_eq!(meta.size_bytes, 0);
+        assert_eq!(meta.info_hash.len(), 64);
+
+        let with_root = v2_only_torrent(bencode_dict(&[(
+            b"empty.bin".as_slice(),
+            file_tree_leaf(0, Some(PIECES_ROOT_32)),
+        )]));
+        let meta = parse_torrent(&with_root).expect("zero-length file with pieces root");
+        assert_eq!(meta.size_bytes, 0);
+
+        for bad_root in [&b"short"[..], &b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"[..]] {
+            let bad = v2_only_torrent(bencode_dict(&[(
+                b"empty.bin".as_slice(),
+                file_tree_leaf(0, Some(bad_root)),
+            )]));
+            expect_err(&bad, "pieces root");
+        }
+    }
+
+    #[test]
+    fn v2_only_nonempty_file_requires_32_byte_pieces_root() {
+        let missing = v2_only_torrent(bencode_dict(&[(
+            b"a.bin".as_slice(),
+            file_tree_leaf(1024, None),
+        )]));
+        expect_err(&missing, "pieces root");
+        for bad_root in [&b"short"[..], &b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"[..]] {
+            let bad = v2_only_torrent(bencode_dict(&[(
+                b"a.bin".as_slice(),
+                file_tree_leaf(1024, Some(bad_root)),
+            )]));
+            expect_err(&bad, "pieces root");
+        }
+        let wrong_type = file_tree_leaf_with_attributes(&[
+            (b"length".as_slice(), bencode_int(1024)),
+            (b"pieces root".as_slice(), bencode_int(32)),
+        ]);
+        let bad = v2_only_torrent(bencode_dict(&[(b"a.bin".as_slice(), wrong_type)]));
+        expect_err(&bad, "pieces root");
+    }
+
+    #[test]
+    fn v2_only_rejects_missing_file_tree() {
+        let fake_v2 = bencode_dict(&[
+            (b"length".as_slice(), bencode_int(1)),
+            (b"meta version".as_slice(), bencode_int(2)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+        ]);
+        expect_err(&wrap_info(&fake_v2), "file tree");
+
+        let fake_v2_without_length = bencode_dict(&[
+            (b"meta version".as_slice(), bencode_int(2)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+        ]);
+        expect_err(&wrap_info(&fake_v2_without_length), "file tree");
+    }
+
+    #[test]
+    fn hybrid_rejects_missing_file_tree() {
+        let fake_hybrid = bencode_dict(&[
+            (b"length".as_slice(), bencode_int(1)),
+            (b"meta version".as_slice(), bencode_int(2)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+            (b"pieces".as_slice(), bencode_bytes(PIECES_20)),
+        ]);
+        expect_err(&wrap_info(&fake_hybrid), "file tree");
+    }
+
+    #[test]
+    fn v2_rejects_missing_or_invalid_piece_length() {
+        let tree = || bencode_dict(&[(b"a.bin".as_slice(), file_tree_leaf(0, None))]);
+        for (label, piece_length) in [
+            ("missing", None),
+            ("zero", Some(0_i64)),
+            ("negative", Some(-16_384)),
+            ("too small", Some(8_192)),
+            ("not power of two", Some(24_576)),
+            ("three times a power", Some(49_152)),
+        ] {
+            let mut entries: Vec<(&[u8], Vec<u8>)> = vec![
+                (b"file tree".as_slice(), tree()),
+                (b"meta version".as_slice(), bencode_int(2)),
+                (b"name".as_slice(), bencode_bytes(b"test")),
+            ];
+            if let Some(length) = piece_length {
+                entries.push((b"piece length".as_slice(), bencode_int(length)));
+            }
+            let info = bencode_dict(&entries);
+            let error = parse_torrent(&wrap_info(&info))
+                .expect_err("invalid v2 piece length must be rejected");
+            assert!(
+                error.contains("piece length"),
+                "{label}: unexpected error {error:?}"
+            );
+        }
+        let non_integer = bencode_dict(&[
+            (b"file tree".as_slice(), tree()),
+            (b"meta version".as_slice(), bencode_int(2)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_bytes(b"16384")),
+        ]);
+        expect_err(&wrap_info(&non_integer), "piece length");
+
+        for valid in [16_384_i64, 32_768, 262_144] {
+            let info = bencode_dict(&[
+                (b"file tree".as_slice(), tree()),
+                (b"meta version".as_slice(), bencode_int(2)),
+                (b"name".as_slice(), bencode_bytes(b"test")),
+                (b"piece length".as_slice(), bencode_int(valid)),
+            ]);
+            parse_torrent(&wrap_info(&info)).expect("valid v2 piece length accepted");
+        }
+    }
+
+    #[test]
+    fn v2_only_rejects_v1_length_and_files_fields() {
+        let tree = || bencode_dict(&[(b"a.bin".as_slice(), file_tree_leaf(0, None))]);
+        let with_length = bencode_dict(&[
+            (b"file tree".as_slice(), tree()),
+            (b"length".as_slice(), bencode_int(0)),
+            (b"meta version".as_slice(), bencode_int(2)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+        ]);
+        expect_err(&wrap_info(&with_length), "must not contain length or files");
+        let with_files = bencode_dict(&[
+            (b"file tree".as_slice(), tree()),
+            (b"files".as_slice(), b"ld6:lengthi1e4:pathl1:aeee".to_vec()),
+            (b"meta version".as_slice(), bencode_int(2)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+        ]);
+        expect_err(&wrap_info(&with_files), "must not contain length or files");
+    }
+
+    #[test]
+    fn hybrid_requires_exactly_one_v1_size_field() {
+        let tree = || {
+            bencode_dict(&[(
+                b"a.bin".as_slice(),
+                file_tree_leaf(1024, Some(PIECES_ROOT_32)),
+            )])
+        };
+        let hybrid = |size: &[(&[u8], Vec<u8>)]| {
+            let mut entries: Vec<(&[u8], Vec<u8>)> = vec![
+                (b"file tree".as_slice(), tree()),
+                (b"meta version".as_slice(), bencode_int(2)),
+                (b"name".as_slice(), bencode_bytes(b"test")),
+                (b"piece length".as_slice(), bencode_int(16_384)),
+                (b"pieces".as_slice(), bencode_bytes(PIECES_20)),
+            ];
+            entries.extend_from_slice(size);
+            bencode_dict(&entries)
+        };
+        expect_err(&wrap_info(&hybrid(&[])), "neither length nor files");
+        expect_err(
+            &wrap_info(&hybrid(&[
+                (b"length".as_slice(), bencode_int(1024)),
+                (b"files".as_slice(), b"ld6:lengthi1e4:pathl1:aeee".to_vec()),
+            ])),
+            "both length and files",
+        );
+
+        let valid = hybrid(&[(b"length".as_slice(), bencode_int(1024))]);
+        let meta = parse_torrent(&wrap_info(&valid)).expect("single-file hybrid parses");
+        assert_eq!(meta.info_hash.len(), 40);
+        assert_eq!(meta.info_hash_v2.as_deref().map(str::len), Some(64));
+        assert_eq!(meta.size_bytes, 1024);
+    }
+
+    #[test]
+    fn v1_rejects_file_tree_and_other_meta_versions() {
+        let tree = || bencode_dict(&[(b"a.bin".as_slice(), file_tree_leaf(0, None))]);
+        let v1_with_tree = bencode_dict(&[
+            (b"file tree".as_slice(), tree()),
+            (b"length".as_slice(), bencode_int(0)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+            (b"pieces".as_slice(), bencode_bytes(PIECES_20)),
+        ]);
+        expect_err(&wrap_info(&v1_with_tree), "file tree");
+
+        let explicit_v1_with_tree = bencode_dict(&[
+            (b"file tree".as_slice(), tree()),
+            (b"length".as_slice(), bencode_int(0)),
+            (b"meta version".as_slice(), bencode_int(1)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+            (b"pieces".as_slice(), bencode_bytes(PIECES_20)),
+        ]);
+        expect_err(&wrap_info(&explicit_v1_with_tree), "file tree");
+
+        let missing_pieces = bencode_dict(&[
+            (b"length".as_slice(), bencode_int(0)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+        ]);
+        expect_err(&wrap_info(&missing_pieces), "missing pieces");
+
+        for version in [0_i64, 3, -1] {
+            let info = bencode_dict(&[
+                (b"length".as_slice(), bencode_int(0)),
+                (b"meta version".as_slice(), bencode_int(version)),
+                (b"name".as_slice(), bencode_bytes(b"test")),
+                (b"piece length".as_slice(), bencode_int(16_384)),
+                (b"pieces".as_slice(), bencode_bytes(PIECES_20)),
+            ]);
+            expect_err(&wrap_info(&info), "unsupported torrent meta version");
+        }
+    }
+
+    #[test]
+    fn rejects_file_tree_root_file_and_empty_nodes() {
+        expect_err(&v2_only_torrent(file_tree_leaf(0, None)), "file tree root");
+        expect_err(&v2_only_torrent(b"le".to_vec()), "file tree node");
+        expect_err(&v2_only_torrent(bencode_dict(&[])), "file tree");
+
+        let empty_child = bencode_dict(&[(b"empty".as_slice(), bencode_dict(&[]))]);
+        expect_err(&v2_only_torrent(empty_child), "empty directory");
+
+        let nested_empty = bencode_dict(&[(
+            b"outer".as_slice(),
+            bencode_dict(&[(b"inner".as_slice(), bencode_dict(&[]))]),
+        )]);
+        expect_err(&v2_only_torrent(nested_empty), "empty directory");
+
+        let file_and_child = bencode_dict(&[
+            (
+                b"".as_slice(),
+                bencode_dict(&[(b"length".as_slice(), bencode_int(0))]),
+            ),
+            (b"child".as_slice(), file_tree_leaf(0, None)),
+        ]);
+        expect_err(
+            &v2_only_torrent(bencode_dict(&[(b"mixed".as_slice(), file_and_child)])),
+            "both a file and directories",
+        );
+
+        let child_and_file = bencode_dict(&[
+            (b"child".as_slice(), file_tree_leaf(0, None)),
+            (
+                b"".as_slice(),
+                bencode_dict(&[(b"length".as_slice(), bencode_int(0))]),
+            ),
+        ]);
+        expect_err(
+            &v2_only_torrent(bencode_dict(&[(b"mixed".as_slice(), child_and_file)])),
+            "both a file and directories",
+        );
+
+        let leaf = file_tree_leaf(0, None);
+        let mut duplicate = b"d".to_vec();
+        duplicate.extend_from_slice(&bencode_bytes(b"a"));
+        duplicate.extend_from_slice(&leaf);
+        duplicate.extend_from_slice(&bencode_bytes(b"a"));
+        duplicate.extend_from_slice(&leaf);
+        duplicate.push(b'e');
+        expect_err(
+            &v2_only_torrent(duplicate),
+            "duplicate bencode dictionary key",
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_file_tree_segments() {
+        for bad in [
+            b"..".as_slice(),
+            b"foo/bar",
+            b"foo\\bar",
+            b"foo:bar",
+            b"CON",
+            b"con.txt",
+            b"foo.",
+            b"foo ",
+            b"\xff\xfe",
+            b"a\0b",
+            b"a\nb",
+        ] {
+            let tree = bencode_dict(&[(bad, file_tree_leaf(0, None))]);
+            let error = parse_torrent(&v2_only_torrent(tree)).expect_err("unsafe segment rejected");
+            assert!(
+                error.contains("path segment"),
+                "bad segment {bad:?}: unexpected error {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_file_tree_depth_limit() {
+        fn nested_tree(directories: usize) -> Vec<u8> {
+            let mut node = file_tree_leaf(0, None);
+            for _ in 0..directories {
+                node = bencode_dict(&[(b"d".as_slice(), node)]);
+            }
+            node
+        }
+        // 根字典=3 层，每包一层目录 +1，叶子属性字典再 +1。
+        // 60 层目录时属性字典为第 64 层，61 层目录时为第 65 层。
+        let accepted = v2_only_torrent(nested_tree(MAX_BENCODE_DEPTH - 4));
+        let meta = parse_torrent(&accepted).expect("64 nesting levels accepted");
+        assert_eq!(meta.size_bytes, 0);
+        let rejected = v2_only_torrent(nested_tree(MAX_BENCODE_DEPTH - 3));
+        expect_err(&rejected, "nesting exceeds 64 levels");
+    }
+
+    #[test]
+    fn rejects_file_tree_over_the_file_limit() {
+        let leaf = file_tree_leaf(0, None);
+        let mut tree = Vec::with_capacity(MAX_TORRENT_FILES * 24);
+        tree.push(b'd');
+        for index in 0..=MAX_TORRENT_FILES {
+            let key = format!("{index:x}");
+            tree.extend_from_slice(&bencode_bytes(key.as_bytes()));
+            tree.extend_from_slice(&leaf);
+        }
+        tree.push(b'e');
+        let torrent = v2_only_torrent(tree);
+        assert!(
+            torrent.len() < MAX_BENCODE_BYTES,
+            "fixture must fit the bencode input limit"
+        );
+        expect_err(&torrent, "too many files");
+    }
+
+    #[test]
+    fn rejects_file_tree_length_overflow_negative_and_missing() {
+        // 两个 i64::MAX 仍在 u64 范围内，三个才溢出。
+        let tree = bencode_dict(&[
+            (
+                b"a".as_slice(),
+                file_tree_leaf(i64::MAX, Some(PIECES_ROOT_32)),
+            ),
+            (
+                b"b".as_slice(),
+                file_tree_leaf(i64::MAX, Some(PIECES_ROOT_32)),
+            ),
+            (
+                b"c".as_slice(),
+                file_tree_leaf(i64::MAX, Some(PIECES_ROOT_32)),
+            ),
+        ]);
+        expect_err(&v2_only_torrent(tree), "size overflows u64");
+
+        let negative = v2_only_torrent(bencode_dict(&[(
+            b"a".as_slice(),
+            file_tree_leaf(-1, Some(PIECES_ROOT_32)),
+        )]));
+        expect_err(&negative, "must not be negative");
+
+        let missing = v2_only_torrent(bencode_dict(&[(
+            b"a".as_slice(),
+            file_tree_leaf_with_attributes(&[]),
+        )]));
+        expect_err(&missing, "missing length");
+
+        let non_integer =
+            file_tree_leaf_with_attributes(&[(b"length".as_slice(), bencode_bytes(b"1"))]);
+        let non_integer = v2_only_torrent(bencode_dict(&[(b"a".as_slice(), non_integer)]));
+        expect_err(&non_integer, "length must be an integer");
+    }
+
+    #[test]
+    fn file_tree_unknown_attributes_are_validated_as_bencode() {
+        let valid = file_tree_leaf_with_attributes(&[
+            (b"length".as_slice(), bencode_int(0)),
+            (b"sha1".as_slice(), bencode_bytes(&[0x11; 20])),
+            (
+                b"extra".as_slice(),
+                bencode_dict(&[(b"nested".as_slice(), bencode_int(7))]),
+            ),
+        ]);
+        let meta = parse_torrent(&v2_only_torrent(bencode_dict(&[(
+            b"a.bin".as_slice(),
+            valid,
+        )])))
+        .expect("unknown attributes parse");
+        assert_eq!(meta.size_bytes, 0);
+
+        let invalid = file_tree_leaf_with_attributes(&[
+            (b"length".as_slice(), bencode_int(0)),
+            (b"extra".as_slice(), b"i01e".to_vec()),
+        ]);
+        let error = parse_torrent(&v2_only_torrent(bencode_dict(&[(
+            b"a.bin".as_slice(),
+            invalid,
+        )])))
+        .expect_err("invalid extension bencode rejected");
+        assert!(
+            error.contains("leading zeros"),
+            "unexpected error {error:?}"
+        );
+    }
+
+    #[test]
+    fn v1_files_validate_path_and_path_utf8_symmetrically() {
+        let info = v1_files_info(&[v1_file_entry(
+            10,
+            None,
+            Some(&path_list(&[b"dir", b"safe.bin"])),
+        )]);
+        let meta = parse_torrent(&wrap_info(&info)).expect("path.utf-8-only accepted");
+        assert_eq!(meta.size_bytes, 10);
+
+        let info = v1_files_info(&[v1_file_entry(
+            10,
+            Some(&path_list(&[b"dir", b"safe.bin"])),
+            Some(&path_list(&[b"dir", b"preferred.bin"])),
+        )]);
+        let meta = parse_torrent(&wrap_info(&info)).expect("both safe paths accepted");
+        assert_eq!(meta.size_bytes, 10);
+
+        let info = v1_files_info(&[v1_file_entry(
+            10,
+            Some(&path_list(&[b"..", b"evil"])),
+            Some(&path_list(&[b"safe.bin"])),
+        )]);
+        expect_err(&wrap_info(&info), "path segment");
+
+        let info = v1_files_info(&[v1_file_entry(
+            10,
+            Some(&path_list(&[b"safe.bin"])),
+            Some(&path_list(&[b"..", b"evil"])),
+        )]);
+        expect_err(&wrap_info(&info), "path segment");
+
+        let info = v1_files_info(&[v1_file_entry(10, None, Some(&path_list(&[b"CON"])))]);
+        expect_err(&wrap_info(&info), "reserved Windows device name");
+
+        let info = v1_files_info(&[v1_file_entry(10, None, None)]);
+        expect_err(&wrap_info(&info), "missing path");
     }
 
     #[test]
@@ -863,7 +1614,9 @@ mod tests {
             bytes.extend(std::iter::repeat_n(b'l', lists));
             bytes.extend_from_slice(b"i0e");
             bytes.extend(std::iter::repeat_n(b'e', lists));
-            bytes.extend_from_slice(b"4:infod6:lengthi1e4:name1:xee");
+            bytes.extend_from_slice(
+                b"4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:0123456789abcdefghijee",
+            );
             bytes
         }
         // 顶层字典计第 1 层：1 + 63 = 64 层可接受，1 + 64 = 65 层拒绝。
@@ -921,9 +1674,12 @@ mod tests {
 
     #[test]
     fn validates_files_list_and_length_semantics() {
-        let meta =
-            parse_torrent(&wrap_info(b"d5:filesle4:name1:xe")).expect("empty files list parses");
-        assert_eq!(meta.size_bytes, 0);
+        expect_err(
+            &wrap_info(
+                b"d5:filesle4:name1:x12:piece lengthi16384e6:pieces20:0123456789abcdefghije",
+            ),
+            "torrent files list must not be empty",
+        );
 
         let cases: [(&str, &[u8], &str); 6] = [
             (
@@ -933,7 +1689,7 @@ mod tests {
             ),
             (
                 "both length and files",
-                b"d6:lengthi1e5:filesle4:name1:xe",
+                b"d6:lengthi1e5:filesld6:lengthi1e4:pathl1:aeee4:name1:xe",
                 "both length and files",
             ),
             (
@@ -968,6 +1724,23 @@ mod tests {
 
         let overflow = b"d5:filesld6:lengthi9223372036854775807e4:pathl1:aeed6:lengthi9223372036854775807e4:pathl1:aeed6:lengthi9223372036854775807e4:pathl1:aeee4:name1:xe";
         expect_err(&wrap_info(overflow), "size overflows u64");
+    }
+
+    #[test]
+    fn hybrid_rejects_empty_files_list_instead_of_forging_zero_size() {
+        let tree = bencode_dict(&[(
+            b"movie.bin".as_slice(),
+            file_tree_leaf(1024, Some(PIECES_ROOT_32)),
+        )]);
+        let info = bencode_dict(&[
+            (b"file tree".as_slice(), tree),
+            (b"files".as_slice(), b"le".to_vec()),
+            (b"meta version".as_slice(), bencode_int(2)),
+            (b"name".as_slice(), bencode_bytes(b"test")),
+            (b"piece length".as_slice(), bencode_int(16_384)),
+            (b"pieces".as_slice(), bencode_bytes(PIECES_20)),
+        ]);
+        expect_err(&wrap_info(&info), "torrent files list must not be empty");
     }
 
     #[test]

@@ -34,8 +34,9 @@ mod transmission;
 mod url_safety;
 
 pub use bencode::{
-    MAX_BENCODE_BYTES, MAX_BENCODE_DEPTH, TorrentMeta, is_valid_info_hash, normalize_info_hash,
-    parse_magnet_infohash, parse_magnet_infohashes, parse_magnet_infohashes_checked, parse_torrent,
+    MAX_BENCODE_BYTES, MAX_BENCODE_DEPTH, MAX_TORRENT_FILES, TorrentMeta, is_valid_info_hash,
+    normalize_info_hash, parse_magnet_infohash, parse_magnet_infohashes,
+    parse_magnet_infohashes_checked, parse_torrent,
 };
 pub use circuit::{
     CircuitBreaker, CircuitBreakerConfig, CircuitPermit, CircuitState,
@@ -65,7 +66,8 @@ pub use media_server::{
 };
 pub use model::{EpisodeInfo, MediaInfo, RecognizeContext, SearchPage, SeasonInfo};
 pub use scraper::{
-    DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, MediaScraper, MediaSources, ScraperConfig,
+    DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, MediaScraper, MediaSources,
+    PreparedScraperUpdate, ScraperConfig,
 };
 pub use singleflight::{DEFAULT_SINGLE_FLIGHT_MAX_ENTRIES, SingleFlight, SingleFlightError};
 pub use site_control::{

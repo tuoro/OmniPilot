@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use omni_clients::HttpClient;
 use omni_storage::MetadataCacheRepo;
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::FILE_IO_CONCURRENCY;
@@ -42,16 +43,101 @@ where
     }
 }
 
+/// 同一代际的音乐刮削客户端快照（MusicBrainz + TheAudioDB 成对替换）。
+#[derive(Clone)]
+pub struct MusicClients {
+    musicbrainz: Arc<MusicBrainzClient>,
+    theaudiodb: Arc<TheAudioDbClient>,
+    /// 有效配置（规范化 base URL + 生效 API Key）的 SHA-256 指纹，不含明文凭据。
+    fingerprint: String,
+}
+
+impl std::fmt::Debug for MusicClients {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MusicClients")
+            .finish_non_exhaustive()
+    }
+}
+
+impl MusicClients {
+    /// 当前快照的有效配置指纹（SHA-256 十六进制，不泄露 API Key）。
+    #[must_use]
+    pub fn config_fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+fn effective_config_fingerprint(
+    musicbrainz_base: &str,
+    theaudiodb_base: &str,
+    theaudiodb_api_key: Option<&str>,
+) -> String {
+    let musicbrainz_base = musicbrainz_base.trim().trim_end_matches('/');
+    let theaudiodb_base = theaudiodb_base.trim().trim_end_matches('/');
+    let effective_key = theaudiodb_api_key
+        .filter(|key| !key.trim().is_empty())
+        .unwrap_or("2");
+    let mut hasher = Sha256::new();
+    hasher.update(b"omnipilot:music-clients:v1\0");
+    for part in [musicbrainz_base, theaudiodb_base, effective_key] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
 /// 音乐库服务（克隆共享文件 I/O 信号量、缓存与刮削客户端）。
 #[derive(Clone)]
 pub struct MusicService {
     file_io: Arc<Semaphore>,
-    musicbrainz: Arc<RwLock<Arc<MusicBrainzClient>>>,
-    theaudiodb: Arc<RwLock<Arc<TheAudioDbClient>>>,
+    /// 单把锁持有成对客户端：读写竞争下永远看不到混合代际快照。
+    clients: Arc<RwLock<Arc<MusicClients>>>,
+    http: HttpClient,
+    cache_l2: MetadataCacheRepo,
     allow_private_network: Arc<AtomicBool>,
 }
 
 impl MusicService {
+    fn build_clients(
+        http: HttpClient,
+        cache_l2: MetadataCacheRepo,
+        musicbrainz_base: String,
+        theaudiodb_base: String,
+        theaudiodb_api_key: Option<String>,
+        allow_private_network: &Arc<AtomicBool>,
+    ) -> MusicClients {
+        let fingerprint = effective_config_fingerprint(
+            &musicbrainz_base,
+            &theaudiodb_base,
+            theaudiodb_api_key.as_deref(),
+        );
+        let musicbrainz = MusicBrainzClient::new_with_policy(
+            http.clone(),
+            musicbrainz_base,
+            cache_l2.clone(),
+            Arc::clone(allow_private_network),
+        );
+        let theaudiodb = TheAudioDbClient::new_with_policy(
+            http,
+            theaudiodb_base,
+            theaudiodb_api_key,
+            cache_l2,
+            Arc::clone(allow_private_network),
+        );
+        MusicClients {
+            musicbrainz: Arc::new(musicbrainz),
+            theaudiodb: Arc::new(theaudiodb),
+            fingerprint,
+        }
+    }
+
     /// 创建服务。
     ///
     /// - `musicbrainz_base` 默认 `https://musicbrainz.org/ws/2`
@@ -66,25 +152,58 @@ impl MusicService {
         cache_l2: MetadataCacheRepo,
     ) -> Self {
         let allow_private_network = Arc::new(AtomicBool::new(false));
-        let musicbrainz = MusicBrainzClient::new_with_policy(
+        let clients = Self::build_clients(
             http.clone(),
-            musicbrainz_base,
             cache_l2.clone(),
-            Arc::clone(&allow_private_network),
-        );
-        let theaudiodb = TheAudioDbClient::new_with_policy(
-            http,
+            musicbrainz_base,
             theaudiodb_base,
             theaudiodb_api_key,
-            cache_l2,
-            Arc::clone(&allow_private_network),
+            &allow_private_network,
         );
         Self {
             file_io: global_file_io(),
-            musicbrainz: Arc::new(RwLock::new(Arc::new(musicbrainz))),
-            theaudiodb: Arc::new(RwLock::new(Arc::new(theaudiodb))),
+            clients: Arc::new(RwLock::new(Arc::new(clients))),
+            http,
+            cache_l2,
             allow_private_network,
         }
+    }
+
+    /// 第一阶段：仅做本地 URL 安全策略校验并预构建候选客户端，不触网。
+    ///
+    /// 任一 base URL 非法/指向私网时返回错误，当前运行态保持不变。
+    pub fn prepare_clients(
+        &self,
+        musicbrainz_base: String,
+        theaudiodb_base: String,
+        theaudiodb_api_key: Option<String>,
+    ) -> Result<MusicClients, MusicError> {
+        let allow = self.allow_private_network.load(Ordering::Relaxed);
+        validate_music_base_url(&musicbrainz_base, allow)?;
+        validate_music_base_url(&theaudiodb_base, allow)?;
+        Ok(Self::build_clients(
+            self.http.clone(),
+            self.cache_l2.clone(),
+            musicbrainz_base,
+            theaudiodb_base,
+            theaudiodb_api_key,
+            &self.allow_private_network,
+        ))
+    }
+
+    /// 第二阶段：不可失败地原子替换成对客户端（设置热刷新）。
+    ///
+    /// 候选快照的有效配置与当前运行快照完全一致时直接 no-op，保留现有
+    /// MusicBrainz L1 缓存、SingleFlight 与 1 req/s 节流器状态。
+    pub fn install_clients(&self, clients: MusicClients) {
+        let mut guard = self
+            .clients
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.config_fingerprint() == clients.config_fingerprint() {
+            return;
+        }
+        *guard = Arc::new(clients);
     }
 
     /// 仅测试夹具使用：允许刮削 base URL 指向本地环回 mock（共享克隆立即生效）。
@@ -109,7 +228,8 @@ impl MusicService {
 
     /// 原子替换 MusicBrainz/TheAudioDB 客户端（设置热刷新）。
     ///
-    /// 先校验两个 base URL；任一项非法时保持旧配置不变并返回错误。
+    /// 先校验两个 base URL；任一项非法时保持旧配置不变并返回错误。成功时经
+    /// [`MusicService::install_clients`] 在单把写锁内成对替换客户端。
     pub fn reconfigure(
         &self,
         http: HttpClient,
@@ -121,27 +241,15 @@ impl MusicService {
         let allow = self.allow_private_network.load(Ordering::Relaxed);
         validate_music_base_url(&musicbrainz_base, allow)?;
         validate_music_base_url(&theaudiodb_base, allow)?;
-        let musicbrainz = MusicBrainzClient::new_with_policy(
-            http.clone(),
-            musicbrainz_base,
-            cache_l2.clone(),
-            Arc::clone(&self.allow_private_network),
-        );
-        let theaudiodb = TheAudioDbClient::new_with_policy(
+        let clients = Self::build_clients(
             http,
+            cache_l2,
+            musicbrainz_base,
             theaudiodb_base,
             theaudiodb_api_key,
-            cache_l2,
-            Arc::clone(&self.allow_private_network),
+            &self.allow_private_network,
         );
-        *self
-            .musicbrainz
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(musicbrainz);
-        *self
-            .theaudiodb
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(theaudiodb);
+        self.install_clients(clients);
         Ok(())
     }
 
@@ -183,26 +291,25 @@ impl MusicService {
         Arc::clone(&self.file_io)
     }
 
-    /// MusicBrainz 客户端快照。
-    #[must_use]
-    pub fn musicbrainz(&self) -> Arc<MusicBrainzClient> {
+    fn clients_snapshot(&self) -> Arc<MusicClients> {
         Arc::clone(
             &self
-                .musicbrainz
+                .clients
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
     }
 
+    /// MusicBrainz 客户端快照。
+    #[must_use]
+    pub fn musicbrainz(&self) -> Arc<MusicBrainzClient> {
+        Arc::clone(&self.clients_snapshot().musicbrainz)
+    }
+
     /// TheAudioDB 客户端快照。
     #[must_use]
     pub fn theaudiodb(&self) -> Arc<TheAudioDbClient> {
-        Arc::clone(
-            &self
-                .theaudiodb
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        Arc::clone(&self.clients_snapshot().theaudiodb)
     }
 
     /// 扫描目录（单次最多 2000 个音频文件）。

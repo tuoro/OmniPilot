@@ -68,7 +68,9 @@ pub use priority_profile::{
     MAX_PRIORITY_RULES_BYTES, NewPriorityProfile, PriorityProfilePatch, PriorityProfileRecord,
     PriorityProfileRepo,
 };
-pub use site::{NewSite, SitePatch, SiteRecord, SiteRepo, normalize_domain};
+pub use site::{
+    CookieSyncChange, NewSite, SiteCookieState, SitePatch, SiteRecord, SiteRepo, normalize_domain,
+};
 pub use site_statistic::{MAX_STAT_SAMPLES, SiteStatisticRecord, SiteStatisticRepo};
 pub use subscription::{
     CheckStateUpdate, MAX_CHECK_INTERVAL_SECS, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,

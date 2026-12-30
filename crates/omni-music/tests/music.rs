@@ -788,8 +788,14 @@ async fn music_base_url_validation_key_encoding_and_hot_reconfigure() {
         "key must be a single percent-encoded path segment: {captured}"
     );
 
-    let first = spawn_mock(vec![(200, r#"{"artists":[]}"#.to_owned())]).await;
+    let first = spawn_mock(vec![
+        (200, r#"{"artists":[]}"#.to_owned()),
+        (200, r#"{"artists":[]}"#.to_owned()),
+        (200, r#"{"artists":[]}"#.to_owned()),
+    ])
+    .await;
     let second = spawn_mock(vec![
+        (200, r#"{"artists":[]}"#.to_owned()),
         (200, r#"{"artists":[]}"#.to_owned()),
         (200, r#"{"artists":[]}"#.to_owned()),
     ])
@@ -839,6 +845,38 @@ async fn music_base_url_validation_key_encoding_and_hot_reconfigure() {
         .search_audiodb_artist("three")
         .await
         .expect("old endpoint remains active after rejected reconfigure");
+    assert_eq!(second.requests.lock().expect("requests").len(), 2);
+
+    // 两阶段 API：prepare 只做本地校验/构建（失败不改变运行态），install 原子成对替换。
+    let clients = service
+        .prepare_clients(
+            "https://example.com/ws/2".to_owned(),
+            first.base.clone(),
+            Some("key-one".to_owned()),
+        )
+        .expect("valid candidate prepares without network");
+    assert_eq!(first.requests.lock().expect("requests").len(), 1);
+    service.install_clients(clients);
+    service
+        .search_audiodb_artist("four")
+        .await
+        .expect("installed endpoint works");
+    assert_eq!(first.requests.lock().expect("requests").len(), 2);
+    assert!(first.requests.lock().expect("requests")[1].contains("/key-one/search.php"));
+
+    let rejected = service
+        .prepare_clients(
+            "file:///etc/passwd".to_owned(),
+            second.base.clone(),
+            Some("bad".to_owned()),
+        )
+        .expect_err("invalid candidate must fail during prepare");
+    assert!(matches!(rejected, MusicError::InvalidInput(_)));
+    service
+        .search_audiodb_artist("five")
+        .await
+        .expect("old clients remain active after rejected prepare");
+    assert_eq!(first.requests.lock().expect("requests").len(), 3);
     assert_eq!(second.requests.lock().expect("requests").len(), 2);
 }
 

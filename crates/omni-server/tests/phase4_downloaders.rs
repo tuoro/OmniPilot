@@ -45,11 +45,31 @@ fn torrent_bytes(name: &str) -> Vec<u8> {
 }
 
 fn hybrid_torrent_bytes(name: &str) -> Vec<u8> {
-    let mut info = Vec::new();
-    info.extend_from_slice(b"d6:lengthi1024e12:meta versioni2e4:name");
+    let mut info = b"d9:file treed".to_vec();
+    info.extend_from_slice(format!("{}:", name.len()).as_bytes());
+    info.extend_from_slice(name.as_bytes());
+    info.extend_from_slice(b"d0:d6:lengthi1024e11:pieces root32:");
+    info.extend_from_slice(&[0x22_u8; 32]);
+    info.extend_from_slice(b"eee6:lengthi1024e12:meta versioni2e4:name");
     info.extend_from_slice(format!("{}:", name.len()).as_bytes());
     info.extend_from_slice(name.as_bytes());
     info.extend_from_slice(b"12:piece lengthi16384e6:pieces20:0123456789abcdefghije");
+    let mut out = b"d4:info".to_vec();
+    out.extend_from_slice(&info);
+    out.push(b'e');
+    out
+}
+
+fn v2_only_torrent_bytes(name: &str) -> Vec<u8> {
+    let mut info = b"d9:file treed".to_vec();
+    info.extend_from_slice(format!("{}:", name.len()).as_bytes());
+    info.extend_from_slice(name.as_bytes());
+    info.extend_from_slice(b"d0:d6:lengthi1024e11:pieces root32:");
+    info.extend_from_slice(&[0x33_u8; 32]);
+    info.extend_from_slice(b"eee12:meta versioni2e4:name");
+    info.extend_from_slice(format!("{}:", name.len()).as_bytes());
+    info.extend_from_slice(name.as_bytes());
+    info.extend_from_slice(b"12:piece lengthi16384ee");
     let mut out = b"d4:info".to_vec();
     out.extend_from_slice(&info);
     out.push(b'e');
@@ -753,6 +773,29 @@ fn internal_router() -> (Router, Arc<AtomicUsize>) {
         )
         .with_state(state);
     (router, hits)
+}
+
+#[derive(Clone)]
+struct TorrentBytesMock {
+    bytes: Arc<Vec<u8>>,
+}
+
+fn v2_torrent_router(bytes: Vec<u8>) -> Router {
+    Router::new()
+        .route(
+            "/v2.torrent",
+            get(|State(state): State<TorrentBytesMock>| async move {
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/x-bittorrent")],
+                    (*state.bytes).clone(),
+                )
+                    .into_response()
+            }),
+        )
+        .with_state(TorrentBytesMock {
+            bytes: Arc::new(bytes),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -3066,6 +3109,338 @@ async fn remote_missing_cross_user_v2_submission_conflicts_before_add() {
     assert_eq!(row["category"], "bob");
     assert_eq!(row["tags"], json!(["bob"]));
     assert_eq!(row["status"], "queued");
+}
+
+#[tokio::test]
+async fn qbittorrent_v2_only_torrent_submit_keeps_sha256_hash() {
+    let app = TestApp::new("p4-qb-v2-torrent").await;
+    let (admin, _) = app.bootstrap_admin("p4-qb-v2-torrent").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let bytes = v2_only_torrent_bytes("V2.Only.Submit");
+    let meta = parse_torrent(&bytes).expect("v2-only parse");
+    let v2 = meta.info_hash.clone();
+    assert_eq!(v2.len(), 64);
+    assert_eq!(meta.info_hash_v2.as_deref(), Some(v2.as_str()));
+    let torrent_addr = spawn_router(v2_torrent_router(bytes)).await;
+    let site_id = create_site(&app, &admin.access_token, "V2PT", torrent_addr, None, true).await;
+    let alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let body = json!({
+        "enclosure": format!("http://{torrent_addr}/v2.torrent"),
+        "site_id": site_id,
+        "title": "V2.Only.Submit",
+        "save_path": "/alice",
+        "category": "alice",
+        "tags": ["alice"]
+    });
+    let first = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    let first = first.json();
+    assert_eq!(first["duplicate"], false);
+    assert_eq!(first["info_hash"], v2);
+    assert_eq!(first["user_id"], alice_id);
+    assert_eq!(first["title"], "V2.Only.Submit");
+    assert_eq!(qb.add_requests(), 1);
+    let torrents = qb.torrents();
+    assert_eq!(torrents.len(), 1);
+    assert_eq!(torrents[0]["hash"].as_str(), Some(v2.as_str()));
+    assert_eq!(torrents[0]["name"].as_str(), Some("V2.Only.Submit"));
+    let row = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &v2)
+        .await
+        .expect("task lookup")
+        .expect("task row");
+    assert_eq!(row.info_hash, v2);
+
+    let second = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.text());
+    let second = second.json();
+    assert_eq!(second["duplicate"], true);
+    assert_eq!(second["info_hash"], v2);
+    assert_eq!(qb.add_requests(), 1, "duplicate must not POST add again");
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["info_hash"], v2);
+}
+
+#[tokio::test]
+async fn qbittorrent_v2_only_torrent_submit_migrates_to_truncated_torrent_id() {
+    let app = TestApp::new("p4-qb-v2-migrate").await;
+    let (admin, _) = app.bootstrap_admin("p4-qb-v2-migrate").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let bytes = v2_only_torrent_bytes("V2.Only.Migrate");
+    let meta = parse_torrent(&bytes).expect("v2-only parse");
+    let v2 = meta.info_hash.clone();
+    let truncated = v2[..40].to_owned();
+    let torrent_addr = spawn_router(v2_torrent_router(bytes)).await;
+    let site_id = create_site(&app, &admin.access_token, "V2PT", torrent_addr, None, true).await;
+    let _ = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let body = json!({
+        "enclosure": format!("http://{torrent_addr}/v2.torrent"),
+        "site_id": site_id,
+        "title": "V2.Only.Migrate"
+    });
+    let first = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    assert_eq!(first.json()["info_hash"], v2);
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        assert_eq!(inner.torrents.len(), 1);
+        inner.torrents[0]["hash"] = json!(truncated);
+        inner.torrents[0]["infohash_v2"] = json!(v2);
+    }
+    let second = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.text());
+    let second = second.json();
+    assert_eq!(second["duplicate"], true);
+    assert_eq!(second["info_hash"], truncated);
+    assert_eq!(
+        qb.add_requests(),
+        1,
+        "prefix preflight must not POST add again"
+    );
+    let migrated = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &truncated)
+        .await
+        .expect("migrated lookup")
+        .expect("migrated row");
+    assert_eq!(migrated.info_hash, truncated);
+    assert!(
+        app.state
+            .download_tasks
+            .get_by_key(qb_id, &v2)
+            .await
+            .expect("old lookup")
+            .is_none(),
+        "old 64-bit key must be released"
+    );
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["info_hash"], truncated);
+}
+
+#[tokio::test]
+async fn transmission_v2_only_torrent_submit_keeps_sha256_hash() {
+    let app = TestApp::new("p4-tr-v2-torrent").await;
+    let (admin, _) = app.bootstrap_admin("p4-tr-v2-torrent").await;
+    let tr = TrMock::new();
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let bytes = v2_only_torrent_bytes("V2.Only.Transmission");
+    let meta = parse_torrent(&bytes).expect("v2-only parse");
+    let v2 = meta.info_hash.clone();
+    assert_eq!(v2.len(), 64);
+    assert_eq!(meta.info_hash_v2.as_deref(), Some(v2.as_str()));
+    let torrent_addr = spawn_router(v2_torrent_router(bytes)).await;
+    let site_id = create_site(&app, &admin.access_token, "V2PT", torrent_addr, None, true).await;
+    let alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let body = json!({
+        "enclosure": format!("http://{torrent_addr}/v2.torrent"),
+        "site_id": site_id,
+        "title": "V2.Only.Transmission"
+    });
+    let first = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    let first = first.json();
+    assert_eq!(first["duplicate"], false);
+    assert_eq!(first["info_hash"], v2);
+    assert_eq!(first["user_id"], alice_id);
+    let torrents = tr.torrents();
+    assert_eq!(torrents.len(), 1);
+    assert_eq!(torrents[0]["hashString"].as_str(), Some(v2.as_str()));
+    let second = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.text());
+    let second = second.json();
+    assert_eq!(second["duplicate"], true);
+    assert_eq!(second["info_hash"], v2);
+    assert_eq!(tr.torrents().len(), 1);
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["info_hash"], v2);
+}
+
+#[tokio::test]
+async fn transmission_v2_only_torrent_submit_adopts_truncated_candidate_prefix() {
+    let app = TestApp::new("p4-tr-v2-prefix").await;
+    let (admin, _) = app.bootstrap_admin("p4-tr-v2-prefix").await;
+    let tr = TrMock::new();
+    let bytes = v2_only_torrent_bytes("V2.Only.Prefix");
+    let meta = parse_torrent(&bytes).expect("v2-only parse");
+    let v2 = meta.info_hash.clone();
+    let truncated = v2[..40].to_owned();
+    tr.inner.lock().expect("tr lock").canonical_v2_hash = Some(truncated.clone());
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let torrent_addr = spawn_router(v2_torrent_router(bytes)).await;
+    let site_id = create_site(&app, &admin.access_token, "V2PT", torrent_addr, None, true).await;
+    let alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let body = json!({
+        "enclosure": format!("http://{torrent_addr}/v2.torrent"),
+        "site_id": site_id,
+        "title": "V2.Only.Prefix"
+    });
+    let first = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    let first = first.json();
+    assert_eq!(first["info_hash"], truncated);
+    assert_eq!(first["user_id"], alice_id);
+    let torrents = tr.torrents();
+    assert_eq!(torrents.len(), 1);
+    assert_eq!(torrents[0]["hashString"].as_str(), Some(truncated.as_str()));
+    let second = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.text());
+    let second = second.json();
+    assert_eq!(second["duplicate"], true);
+    assert_eq!(second["info_hash"], truncated);
+    assert_eq!(tr.torrents().len(), 1);
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["items"][0]["info_hash"], truncated);
 }
 
 #[tokio::test]

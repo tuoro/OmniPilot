@@ -78,6 +78,7 @@ import type {
   SystemInfo,
   SystemMetricsResponse,
   SystemSetting,
+  SystemSettingList,
   TokenResponse,
   TransferListQuery,
   TransferRecord,
@@ -652,6 +653,12 @@ export const systemApi = {
       method: 'GET',
       skipAuth: true,
       skipAuthRedirect: true,
+    })
+  },
+  listSettings(options: ApiRequestOptions = {}): Promise<SystemSettingList> {
+    return apiRequest<SystemSettingList>('/system/settings', {
+      ...options,
+      method: 'GET',
     })
   },
   getSetting(key: string, options: ApiRequestOptions = {}): Promise<SystemSetting> {

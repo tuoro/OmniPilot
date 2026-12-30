@@ -148,6 +148,49 @@ pub(crate) async fn get_setting(
     })))
 }
 
+/// `GET /api/v1/system/settings`：一次返回所有已存在的设置项（敏感值脱敏）。
+///
+/// 控制中心用它批量加载，避免对未配置的键逐个 GET 触发 404；单键 GET 的
+/// 404 契约保持不变。
+pub(crate) async fn list_settings(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    _query: EmptyQuery,
+) -> Result<Json<Value>, ApiError> {
+    let keys = state
+        .system_settings
+        .list_keys()
+        .await
+        .map_err(ApiError::internal)?;
+    let mut items = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(value) = get_setting_cached(&state, &key)
+            .await
+            .map_err(ApiError::internal)?
+        else {
+            continue;
+        };
+        let sensitive = is_sensitive_setting_key(&key);
+        let configured = !value.is_null();
+        let rendered = if sensitive {
+            if configured {
+                Value::String(omni_core::REDACTED.to_owned())
+            } else {
+                Value::Null
+            }
+        } else {
+            value
+        };
+        items.push(json!({
+            "key": key,
+            "value": rendered,
+            "sensitive": sensitive,
+            "configured": configured,
+        }));
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
 /// `PUT /api/v1/system/settings/{key}`：写入 JSON 值，敏感键透明加密落盘，返回 204。
 ///
 /// 配置类键（`tmdb.*` / `douban.*` / `music.*`）先在锁内预构建并校验候选运行态，

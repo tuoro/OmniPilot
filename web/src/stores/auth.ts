@@ -155,9 +155,17 @@ function persistSession(): void {
   }
 }
 
-function clearStoredSession(): void {
+function clearStoredSession(expectedToken: string | null = null): void {
   if (typeof localStorage === 'undefined') return
   try {
+    if (expectedToken) {
+      const raw = localStorage.getItem(SESSION_STORAGE_KEY)
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw)
+        // 另一个标签页可能已登录新账号；旧会话的 401/登出不能清掉它写下的新会话。
+        if (isRecord(parsed) && typeof parsed.token === 'string' && parsed.token !== expectedToken) return
+      }
+    }
     localStorage.removeItem(SESSION_STORAGE_KEY)
   } catch {
     // 忽略存储不可用。
@@ -192,13 +200,14 @@ function applySession(session: StoredSession): void {
 }
 
 function clearSessionInternal(): void {
+  const previousToken = token.value
   sessionEpoch += 1
   clearExpiryTimer()
   token.value = null
   expiresAt.value = null
   user.value = null
   systemMetrics.value = null
-  clearStoredSession()
+  clearStoredSession(previousToken)
   resetSessionState()
 }
 

@@ -419,7 +419,7 @@
 .search-page .rh,
 .search-page .rm {
   display: grid;
-  grid-template-columns: 86px minmax(0, 1fr) 66px 78px 64px 78px 92px;
+  grid-template-columns: 86px minmax(0, 1fr) 66px 78px 64px 78px 108px;
   gap: 16px;
   align-items: center;
 }
@@ -516,19 +516,15 @@
   text-overflow: ellipsis;
 }
 
-/* 失败原因内联在按钮里：允许换行，不撑破列宽 */
-.search-page .push-cell .btn .swap-inner {
+/* 仅失败原因允许换行，避免「已在下载」等成功态在窄列中被拆成两行 */
+.search-page .push-cell .btn {
+  white-space: nowrap;
+}
+
+.search-page .push-cell .btn.state-error .swap-inner {
   white-space: normal;
   text-align: center;
   line-height: 1.25;
-}
-
-.search-page .push-cell .btn {
-  white-space: normal;
-}
-
-.search-page .push-cell .btn:has(.spin) {
-  white-space: nowrap;
 }
 
 .search-page .bk-row {
@@ -595,7 +591,7 @@
 @container app (max-width: 1080px) {
   .search-page .rh,
   .search-page .rm {
-    grid-template-columns: 78px minmax(0, 1fr) 52px 70px 48px 66px 84px;
+    grid-template-columns: 78px minmax(0, 1fr) 52px 70px 48px 66px 108px;
     gap: 12px;
   }
 
@@ -823,8 +819,8 @@
   .search-page .push-cell {
     grid-area: 2 / 3 / 4 / 4;
     align-self: end;
-    width: 88px;
-    max-width: 88px;
+    width: 104px;
+    max-width: 104px;
   }
 
   .search-page .push-cell .btn {

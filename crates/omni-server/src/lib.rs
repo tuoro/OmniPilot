@@ -48,6 +48,7 @@ pub fn build_app(state: AppState) -> Router {
         // 系统信息与设置
         .route(&path("/system/info"), get(api::system::info))
         .route(&path("/system/metrics"), get(api::system::metrics))
+        .route(&path("/system/settings"), get(api::system::list_settings))
         .route(
             &path("/system/settings/{key}"),
             get(api::system::get_setting)

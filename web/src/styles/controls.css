@@ -852,6 +852,7 @@
   font-size: var(--fs22);
   font-weight: var(--w3);
   line-height: 1;
+  white-space: nowrap;
 }
 
 .score-best {

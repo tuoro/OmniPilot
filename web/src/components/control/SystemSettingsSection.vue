@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { errorMessage, extractFieldErrors, isApiError, systemApi } from '../../api/client'
+import type { SystemSetting } from '../../api/types'
 import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
 import Badge from '../Badge.vue'
@@ -176,37 +177,39 @@ function settingError(error: unknown): string {
   return errorMessage(error, '系统设置没有保存成功')
 }
 
+function applySetting(def: SettingDef, setting: SystemSetting): void {
+  const state = states[def.key]
+  if (!state) return
+  state.loaded = true
+  state.loadError = false
+  state.configured = setting.configured
+  state.error = ''
+  if (def.kind === 'bool') {
+    state.boolValue = setting.value === true
+  } else if (def.sensitive) {
+    state.input = ''
+  } else if (typeof setting.value === 'string') {
+    state.input = setting.value
+  } else if (Array.isArray(setting.value)) {
+    state.input = setting.value
+      .filter((item): item is string => typeof item === 'string')
+      .join(', ')
+  } else if (setting.value === null || setting.value === undefined) {
+    state.input = ''
+  } else {
+    state.input = String(setting.value)
+  }
+}
+
 async function loadOne(def: SettingDef): Promise<void> {
   const state = states[def.key]
   if (!state) return
   state.loadError = false
   try {
-    const setting = await systemApi.getSetting(def.key)
-    state.loaded = true
-    state.configured = setting.configured
-    state.error = ''
-    if (def.kind === 'bool') {
-      state.boolValue = setting.value === true
-    } else if (def.sensitive) {
-      state.input = ''
-    } else if (typeof setting.value === 'string') {
-      state.input = setting.value
-    } else if (Array.isArray(setting.value)) {
-      state.input = setting.value
-        .filter((item): item is string => typeof item === 'string')
-        .join(', ')
-    } else if (setting.value === null || setting.value === undefined) {
-      state.input = ''
-    } else {
-      state.input = String(setting.value)
-    }
+    applySetting(def, await systemApi.getSetting(def.key))
   } catch (error) {
     if (isApiError(error) && error.status === 404) {
-      state.loaded = true
-      state.configured = false
-      state.input = ''
-      state.boolValue = false
-      state.error = ''
+      applySetting(def, { key: def.key, value: null, sensitive: def.sensitive, configured: false })
       return
     }
     state.loadError = true
@@ -216,8 +219,30 @@ async function loadOne(def: SettingDef): Promise<void> {
 
 async function loadAll(): Promise<void> {
   loading.value = true
-  await Promise.all(ALL_SETTINGS.map((def) => loadOne(def)))
-  loading.value = false
+  try {
+    const { items } = await systemApi.listSettings()
+    const byKey = new Map(items.map((item) => [item.key, item]))
+    for (const def of ALL_SETTINGS) {
+      const state = states[def.key]
+      if (!state) continue
+      const setting = byKey.get(def.key)
+      if (setting) {
+        applySetting(def, setting)
+      } else {
+        // 未配置的键不会出现在批量结果里，保持单键 GET 的 404 契约。
+        applySetting(def, { key: def.key, value: null, sensitive: def.sensitive, configured: false })
+      }
+    }
+  } catch (error) {
+    for (const def of ALL_SETTINGS) {
+      const state = states[def.key]
+      if (!state) continue
+      state.loadError = true
+      state.error = errorMessage(error, '读取失败')
+    }
+  } finally {
+    loading.value = false
+  }
 }
 
 const ready = computed(() => !loading.value)

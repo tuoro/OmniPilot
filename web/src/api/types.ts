@@ -848,6 +848,11 @@ export interface SystemSetting {
   configured: boolean
 }
 
+/** GET /system/settings */
+export interface SystemSettingList {
+  items: SystemSetting[]
+}
+
 // ---- 请求体（可省略的字段带 ?；PATCH 里传 null 是清空，不传是不改） ----
 
 export interface InitializationRequest {

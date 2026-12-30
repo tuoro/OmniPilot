@@ -76,7 +76,11 @@ function onClick(event: MouseEvent): void {
 <template>
   <button
     class="btn"
-    :class="[variant, size === 'default' ? '' : size, { glass: variant === 'glass' }]"
+    :class="[
+      variant,
+      size === 'default' ? '' : size,
+      { glass: variant === 'glass', 'state-error': state === 'error', 'state-success': state === 'success' },
+    ]"
     :type="type"
     :disabled="isDisabled"
     :aria-busy="state === 'loading' ? 'true' : undefined"

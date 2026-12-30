@@ -103,6 +103,14 @@ impl SystemSettingsRepo {
         }
     }
 
+    /// 列出所有已存在的设置键（按字典序，不解密、不解析 JSON）。
+    pub async fn list_keys(&self) -> Result<Vec<String>, StorageError> {
+        let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM system_settings ORDER BY key")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(keys)
+    }
+
     /// 判断设置键是否存在（仅 `SELECT 1`，不解密、不解析 JSON）。
     ///
     /// 用于删除判定与覆盖写自愈：旧值损坏时仍可确认行存在并继续修复。

@@ -63,6 +63,8 @@ import type {
   User,
   UserCreateRequest,
   UserPatchRequest,
+  WatchDirectoryRecord,
+  WatchScanResult,
 } from './types'
 
 const API_PREFIX = '/api/v1'
@@ -1011,6 +1013,22 @@ export const sitesApi = {
       ...options,
       method: 'DELETE',
     })
+  },
+}
+
+export const watchersApi = {
+  list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<WatchDirectoryRecord>> {
+    return apiRequest<Page<WatchDirectoryRecord>>('/watchers', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  scan(id: number, options: ApiRequestOptions = {}): Promise<WatchScanResult> {
+    return apiRequest<WatchScanResult>(
+      `/watchers/${encodeURIComponent(String(id))}/scan`,
+      { ...options, method: 'POST' },
+    )
   },
 }
 

@@ -24,6 +24,7 @@ import {
 import type {
   DownloadStatus,
   DownloaderChoice,
+  DownloaderWarning,
   LiveDownload,
   MediaInfo,
   MediaType,
@@ -39,6 +40,9 @@ import { getMediaInfo, peekMediaInfo } from '../lib/mediaCache'
 import { createPoller, type Poller } from '../lib/poller'
 import type { ShellPageId } from '../lib/demoAssets'
 import { formatRequirement } from '../lib/status'
+import { useAuth } from './auth'
+
+const { isSuperuser } = useAuth()
 
 export interface CompletionState {
   phase: 'waiting' | 'ingested'
@@ -63,6 +67,7 @@ export const downloads = ref<LiveDownload[]>([])
 export const downloadsLoaded = ref(false)
 export const downloadsLoading = ref(false)
 export const downloadsError = ref<string | null>(null)
+export const downloadsWarnings = ref<DownloaderWarning[]>([])
 
 export const transfers = ref<TransferRecord[]>([])
 export const transfersLoaded = ref(false)
@@ -202,6 +207,7 @@ export function useLive() {
     downloads,
     downloadsLoaded,
     downloadsError,
+    downloadsWarnings,
     transfers,
     transfersLoaded,
     subscriptions,
@@ -335,6 +341,7 @@ export async function refreshDownloads(): Promise<void> {
     }
     previousDownloads = items
     downloads.value = items
+    downloadsWarnings.value = result.warnings
     downloadsLoaded.value = true
     downloadsError.value = null
     if (completion.value?.phase === 'waiting') {
@@ -444,14 +451,16 @@ async function refreshReferenceData(): Promise<void> {
       })
       .catch(() => undefined),
   ]
-  tasks.push(
-    usersApi
-      .list({ page: 1, page_size: 200 })
-      .then((result) => {
-        users.value = result.items
-      })
-      .catch(() => undefined),
-  )
+  if (isSuperuser.value) {
+    tasks.push(
+      usersApi
+        .list({ page: 1, page_size: 200 })
+        .then((result) => {
+          users.value = result.items
+        })
+        .catch(() => undefined),
+    )
+  }
   await Promise.all(tasks)
   referenceLoaded.value = true
 }
@@ -474,35 +483,54 @@ export interface ToggleAllResult {
   error: string | null
 }
 
-export function toggleTargetDownloads(): {
+export function toggleTargetDownloads(tasks: readonly LiveDownload[] = downloads.value): {
   action: 'pause' | 'resume'
   tasks: LiveDownload[]
 } {
-  const running = downloads.value.filter(
+  const running = tasks.filter(
     (task) => task.status === 'queued' || task.status === 'downloading' || task.status === 'seeding',
   )
   if (running.length > 0) return { action: 'pause', tasks: running }
-  const paused = downloads.value.filter((task) => task.status === 'paused')
+  const paused = tasks.filter((task) => task.status === 'paused')
   return { action: 'resume', tasks: paused }
 }
 
-export async function toggleAllDownloads(): Promise<ToggleAllResult> {
-  const { action, tasks } = toggleTargetDownloads()
+export interface ToggleAllOptions {
+  tasks?: readonly LiveDownload[]
+  onProgress?: (done: number, total: number) => void
+}
+
+export async function toggleAllDownloads(options: ToggleAllOptions = {}): Promise<ToggleAllResult> {
+  const { action, tasks } = toggleTargetDownloads(options.tasks ?? downloads.value)
   if (tasks.length === 0) return { action: 'none', count: 0, failed: 0, error: null }
   let failed = 0
   let firstError: string | null = null
-  for (const task of tasks) {
-    try {
-      if (action === 'pause') {
-        await downloadsApi.pause(task.downloader_id, task.info_hash)
-      } else {
-        await downloadsApi.resume(task.downloader_id, task.info_hash)
+  let cursor = 0
+  let done = 0
+  const total = tasks.length
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const index = cursor
+      cursor += 1
+      if (index >= tasks.length) return
+      const task = tasks[index]
+      try {
+        if (action === 'pause') {
+          await downloadsApi.pause(task.downloader_id, task.info_hash)
+        } else {
+          await downloadsApi.resume(task.downloader_id, task.info_hash)
+        }
+      } catch (error) {
+        failed += 1
+        if (!firstError) firstError = errorMessage(error, action === 'pause' ? '暂停失败' : '恢复失败')
+      } finally {
+        done += 1
+        options.onProgress?.(done, total)
       }
-    } catch (error) {
-      failed += 1
-      if (!firstError) firstError = errorMessage(error, action === 'pause' ? '暂停失败' : '恢复失败')
     }
   }
+  const workers = Array.from({ length: Math.min(4, tasks.length) }, () => worker())
+  await Promise.all(workers)
   await refreshDownloads()
   return {
     action: action === 'pause' ? 'paused' : 'resumed',
@@ -555,6 +583,7 @@ export function resetLiveState(): void {
   transfersQueued = false
   subscriptionsQueued = false
   downloads.value = []
+  downloadsWarnings.value = []
   transfers.value = []
   subscriptions.value = []
   profiles.value = []

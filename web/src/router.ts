@@ -2,6 +2,8 @@ import { createRouter, createWebHistory, type RouteLocationNormalized, type Rout
 import AppShell from './components/shell/AppShell.vue'
 import HomePage from './pages/HomePage.vue'
 import SearchPage from './pages/SearchPage.vue'
+import TrackPage from './pages/TrackPage.vue'
+import TransferPage from './pages/TransferPage.vue'
 import ShellDemoView from './pages/shell/ShellDemoView.vue'
 import { ensureAuthReady, setAuthNavigator, useAuth } from './stores/auth'
 
@@ -21,15 +23,13 @@ const shellChildren: RouteRecordRaw[] = [
   {
     path: 'track',
     name: 'track',
-    component: ShellDemoView,
-    props: { page: 'track' },
+    component: TrackPage,
     meta: { page: 'track' },
   },
   {
     path: 'transfer',
     name: 'transfer',
-    component: ShellDemoView,
-    props: { page: 'transfer' },
+    component: TransferPage,
     meta: { page: 'transfer' },
   },
   {

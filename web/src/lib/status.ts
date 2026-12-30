@@ -51,15 +51,28 @@ export function formatRequirement(
   return parts.length > 0 ? parts.join('，') : '不限画质'
 }
 
-/** 画质要求与方案白名单冲突：方案限制了分辨率，但要求里没有一个在名单内。 */
+function normalizedResolutionSet(values: readonly string[]): Set<string> {
+  const set = new Set<string>()
+  for (const value of values) {
+    for (const token of resolutionTokens(value)) set.add(token)
+  }
+  return set
+}
+
+/** 画质要求与方案白名单/排除条件冲突：要求里的每个分辨率都被排除。 */
 export function resolutionConflict(
   resolutionFilter: string | null | undefined,
   whitelist: readonly string[],
+  excluded: readonly string[] = [],
 ): { conflict: boolean; wanted: string[] } {
   const wanted = resolutionTokens(resolutionFilter)
-  if (wanted.length === 0 || whitelist.length === 0) return { conflict: false, wanted }
+  if (wanted.length === 0) return { conflict: false, wanted }
+  const allowed = normalizedResolutionSet(whitelist)
+  const denied = normalizedResolutionSet(excluded)
   return {
-    conflict: !wanted.some((token) => whitelist.includes(token)),
+    conflict: wanted.every(
+      (token) => denied.has(token) || (allowed.size > 0 && !allowed.has(token)),
+    ),
     wanted,
   }
 }
@@ -68,12 +81,48 @@ export function resolutionTokenLabel(token: string): string {
   return RESOLUTION_LABELS[token] ?? token
 }
 
-export function subscriptionCheckMessage(result: SubscriptionCheckResult): string {
+export interface SubscriptionCheckContext {
+  profileName?: string | null
+}
+
+function resolutionFromTitle(title: string | null): string {
+  if (!title) return ''
+  const match = /(?:^|[\s._\-[(])(2160p|4k|1080p|720p|480p|576p)(?=$|[\s._\-\])])/i.exec(title)
+  if (!match) return ''
+  const token = match[1].toLowerCase()
+  if (token === '2160p' || token === '4k') return '4K'
+  if (token === '480p' || token === '576p') return '标清'
+  return token
+}
+
+function sourceFromTitle(title: string | null): string {
+  if (!title) return ''
+  const upper = title.toUpperCase()
+  if (/(^|[^A-Z])REMUX([^A-Z]|$)/.test(upper)) return 'REMUX'
+  if (/BLU-?RAY/.test(upper)) return 'BluRay'
+  if (/WEB[ ._-]?DL/.test(upper)) return 'WEB-DL'
+  if (/WEB[ ._-]?RIP/.test(upper)) return 'WEBRip'
+  if (/(^|[^A-Z])HDTV([^A-Z]|$)/.test(upper)) return 'HDTV'
+  return ''
+}
+
+export function subscriptionCheckMessage(
+  result: SubscriptionCheckResult,
+  context: SubscriptionCheckContext = {},
+): string {
+  if (result.message.startsWith('search_failed')) return '搜索失败'
+  if (result.message.startsWith('submit_failed')) return '推送失败'
   switch (result.message) {
-    case 'submitted':
-      return '找到新片源，已推送'
-    case 'no_candidates':
-      return '没有符合条件的片源'
+    case 'submitted': {
+      const detail = [resolutionFromTitle(result.torrent_title), sourceFromTitle(result.torrent_title)]
+        .filter(Boolean)
+        .join(' ')
+      return detail ? `找到新片源，已推送 ${detail}` : '找到新片源，已推送'
+    }
+    case 'no_candidates': {
+      const profileName = context.profileName?.trim()
+      return profileName ? `没有符合「${profileName}」的片源` : '没有符合条件的片源'
+    }
     case 'library_present':
       return '媒体库里已经有了'
     case 'already_completed':

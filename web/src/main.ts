@@ -8,6 +8,8 @@ import './styles/states.css'
 import './styles/auth.css'
 import './styles/home.css'
 import './styles/search.css'
+import './styles/track.css'
+import './styles/transfer.css'
 
 import { createApp } from 'vue'
 import App from './App.vue'

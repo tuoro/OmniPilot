@@ -1,0 +1,416 @@
+/* ---------- 追更页（设计规范 §14.3） ---------- */
+.track-page {
+  position: relative;
+}
+
+.track-page .wrap {
+  padding: 0 var(--px);
+}
+
+.track-page .ph {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding-top: calc(var(--sat) + 118px);
+  margin-bottom: 28px;
+}
+
+.track-page .ph h1 {
+  font-size: var(--fs40);
+  line-height: 1.12;
+  font-weight: var(--wd);
+  letter-spacing: -0.01em;
+}
+
+.track-page .head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.track-page .head-action {
+  flex: none;
+}
+
+.track-page .track-inline-error {
+  margin: -10px 0 18px;
+  color: var(--bad);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.track-page .track-week {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 44px;
+}
+
+.track-page .track-day {
+  min-height: 148px;
+  min-width: 0;
+}
+
+.track-page .track-day-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding-bottom: 9px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--t2);
+  font-size: var(--fs14);
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.track-page .track-day-head b {
+  color: var(--t1);
+  font-weight: var(--w3);
+  flex: none;
+}
+
+.track-page .track-day-head span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-page .track-day.is-today .track-day-head {
+  border-color: var(--t1);
+}
+
+.track-page .track-day-empty {
+  color: var(--t3);
+  font-size: var(--fs14);
+}
+
+.track-page .track-day-items {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.track-page .track-cal-item {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+}
+
+.track-page .track-cal-item.is-paused {
+  opacity: 0.55;
+}
+
+.track-page .track-cal-thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  border-radius: 12px;
+  margin-bottom: 8px;
+  background: var(--fill);
+}
+
+.track-page .track-cal-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.track-page .track-cal-item b {
+  display: block;
+  font-size: var(--fs14);
+  font-weight: var(--w3);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.track-page .track-cal-item > span:last-child {
+  display: block;
+  margin-top: 2px;
+  color: var(--t2);
+  font-size: var(--fs13);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.track-page .track-list {
+  min-width: 0;
+}
+
+.track-page .track-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 52px 0 16px;
+}
+
+.track-page .track-list > .track-section-title:first-child {
+  margin-top: 0;
+}
+
+.track-page .track-section-title h2 {
+  font-size: var(--fs22);
+  font-weight: var(--w3);
+  line-height: 1.3;
+}
+
+.track-page .track-section-title span {
+  color: var(--t3);
+  font-size: var(--fs14);
+}
+
+.track-page .track-row {
+  border-top: 1px solid var(--line);
+}
+
+.track-page .track-row-main {
+  display: grid;
+  grid-template-columns: 212px minmax(0, 1fr) auto;
+  grid-template-areas:
+    "thumb content actions"
+    "thumb episodes actions";
+  gap: 0 24px;
+  align-items: center;
+  padding: 18px 0;
+}
+
+.track-page .track-thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--fill);
+  grid-area: thumb;
+}
+
+.track-page .track-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.track-page .track-thumb .media-fallback,
+.track-page .track-cal-thumb .media-fallback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--t3);
+  font-size: var(--fs26);
+}
+
+.track-page .track-row.is-paused .track-thumb {
+  opacity: 0.65;
+}
+
+.track-page .track-row.is-completed .track-thumb {
+  opacity: 0.8;
+}
+
+.track-page .track-content {
+  min-width: 0;
+  grid-area: content;
+}
+
+.track-page .track-title {
+  margin-bottom: 4px;
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.track-page .track-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-height: 22px;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.track-page .track-status.is-result {
+  color: var(--t1);
+}
+
+.track-page .track-status.is-warn {
+  color: var(--warn);
+}
+
+.track-page .track-status.is-error {
+  color: var(--bad);
+}
+
+.track-page .track-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.track-page .track-owner i {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--fill2);
+  color: var(--t1);
+  font-size: 11px;
+  font-style: normal;
+  line-height: 1;
+  flex: none;
+}
+
+.track-page .track-episodes {
+  margin-top: 12px;
+  min-width: 0;
+  grid-area: episodes;
+}
+
+.track-page .track-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  grid-area: actions;
+}
+
+.track-page .track-actions .btn {
+  min-width: 0;
+}
+
+.track-page .track-empty-phone {
+  display: none;
+}
+
+/* ---------- tablet ---------- */
+@container app (max-width: 1080px) {
+  .track-page .track-row-main {
+    grid-template-columns: 168px minmax(0, 1fr) auto;
+    gap: 0 22px;
+  }
+}
+
+/* ---------- phone ---------- */
+@container app (max-width: 700px) {
+  .track-page .ph {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 14px 12px;
+    padding-top: calc(var(--sat) + 70px);
+    margin-bottom: 20px;
+  }
+
+  .track-page .ph h1 {
+    font-size: var(--fs34);
+  }
+
+  .track-page .head-actions {
+    display: contents;
+  }
+
+  .track-page .head-actions .seg {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+  }
+
+  .track-page .head-action {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    align-self: center;
+  }
+
+  .track-page .track-week {
+    display: flex;
+    gap: 12px;
+    margin: 0 calc(var(--px) * -1) 34px;
+    padding: 0 var(--px) 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-snap-type: x proximity;
+  }
+
+  .track-page .track-week::-webkit-scrollbar {
+    display: none;
+  }
+
+  .track-page .track-day {
+    flex: 0 0 138px;
+    width: 138px;
+    min-height: 148px;
+    scroll-snap-align: start;
+  }
+
+  .track-page .track-row-main {
+    grid-template-columns: 106px minmax(0, 1fr);
+    grid-template-areas:
+      "thumb content"
+      "episodes episodes"
+      "actions actions";
+    gap: 12px 14px;
+    align-items: start;
+    padding: 16px 0;
+  }
+
+  .track-page .track-thumb {
+    grid-area: thumb;
+    border-radius: 12px;
+  }
+
+  .track-page .track-content {
+    grid-area: content;
+    align-self: center;
+  }
+
+  .track-page .track-episodes {
+    grid-area: episodes;
+    margin-top: 0;
+  }
+
+  .track-page .track-episodes .mx .ep {
+    width: 34px;
+    height: 30px;
+    line-height: 30px;
+  }
+
+  .track-page .track-actions {
+    grid-area: actions;
+    justify-content: stretch;
+    flex-wrap: nowrap;
+  }
+
+  .track-page .track-actions .btn {
+    flex: 1 1 0;
+    height: 36px;
+    border-radius: 18px;
+  }
+
+  .track-page .track-section-title {
+    margin-top: 38px;
+  }
+
+  .track-page .track-empty-wide {
+    display: none;
+  }
+
+  .track-page .track-empty-phone {
+    display: inline;
+  }
+}

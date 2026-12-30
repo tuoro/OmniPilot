@@ -3,6 +3,7 @@ import './styles/tokens.css'
 import './styles/base.css'
 import './styles/glass.css'
 import './styles/controls.css'
+import './styles/shell.css'
 
 import { createApp } from 'vue'
 import App from './App.vue'

@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { RouterView } from 'vue-router'
+import { computed } from 'vue'
+import { RouterView, useRoute } from 'vue-router'
+
+const route = useRoute()
+const isDevLayout = computed(() => route.meta.layout === 'dev')
 </script>
 
 <template>
-  <div class="app">
+  <div v-if="isDevLayout" class="app">
     <main id="app-content" class="scroll">
       <RouterView />
     </main>
-    <div id="app-overlays" class="app-overlays"></div>
   </div>
+  <RouterView v-else />
 </template>

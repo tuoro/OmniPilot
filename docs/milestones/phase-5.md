@@ -21,7 +21,7 @@
 
 ### 1.2 仓储与校验
 
-- `MediaServerRecord` 自定义 `Debug`/`Serialize`：非空 `api_key` 输出 `"[REDACTED"`，空值输出 `null`。读取时非 `enc:v1:` 前缀 fail-closed；`PATCH` 缺省或 `"[REDACTED"` 保留旧密文，`null` 清空，新值重新加密。`list_active_options_page` 只返回 `id/name/kind`，**不解密密钥**。
+- `MediaServerRecord` 自定义 `Debug`/`Serialize`：非空 `api_key` 输出统一脱敏占位符（旧说明为 `"[REDACTED"`，已在后续 PR #12 统一为 `omni_core::REDACTED` / `[REDACTED]`），空值输出 `null`。读取时非 `enc:v1:` 前缀 fail-closed；`PATCH` 缺省或统一脱敏占位符 `[REDACTED]` 保留旧密文，`null` 清空，新值重新加密。`list_active_options_page` 只返回 `id/name/kind`，**不解密密钥**。
 - `WatchDirectoryRepo`：`validate_watch_path` 要求绝对路径、无 `..`、无控制字符；`validate_rename_template` 仅允许 `{title}{year}{season}{episode}{ext}`，季/集支持 `:0N` 宽度 1..=6，禁止 `\`、空段、点段与控制字符。
 - `TransferRecordRepo`：分页列表支持 `user_filter` 与状态过滤；状态机只允许 `pending → completed/skipped/failed`、`completed → rolled_back`。
 - `SubscriptionRepo`：`update(id, owner, ..)` / `delete(id, owner)` 在 SQL 中同时绑定 `id + user_id` 实现原子隔离；`list_due(now, batch)` 仅返回 `active` 且 `next_check_at <= now` 的订阅；`downloaded_episodes` 排序去重且有界（1000 集、集号 1..=10000）；`site_ids` 有界 200 且必须为正整数；检查间隔 300..=604800 秒；总集数 1..=1000。

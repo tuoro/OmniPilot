@@ -202,18 +202,42 @@ fn validate_limit(field: &str, raw: Option<u64>) -> Result<Option<u64>, ToolErro
 }
 
 fn normalize_key(key: &str) -> String {
-    key.to_ascii_lowercase().replace('-', "_")
+    // O(n) 归一化 kebab-case / snake_case / camelCase / PascalCase 为 snake_case：
+    // `accessToken`、`xApiKey`、`APIKey` 均按词段拆分，避免敏感键漏脱敏。
+    let mut normalized = String::with_capacity(key.len() + 4);
+    let mut previous: Option<char> = None;
+    let mut chars = key.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '-' {
+            normalized.push('_');
+            previous = Some(character);
+            continue;
+        }
+        if character.is_ascii_uppercase() {
+            let next = chars.peek().copied();
+            let boundary = previous.is_some_and(|previous| {
+                (!previous.is_ascii_uppercase() && !matches!(previous, '_' | '-'))
+                    || (previous.is_ascii_uppercase()
+                        && next.is_some_and(|next| next.is_ascii_lowercase()))
+            });
+            if boundary {
+                normalized.push('_');
+            }
+            normalized.push(character.to_ascii_lowercase());
+            previous = Some(character);
+            continue;
+        }
+        normalized.push(character);
+        previous = Some(character);
+    }
+    normalized
 }
 
 fn is_sensitive_key(key: &str) -> bool {
     let normalized = normalize_key(key);
-    let segments: Vec<&str> = normalized
-        .split('_')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    if segments.is_empty() {
-        return false;
-    }
+    // 简单小写化（仅替换 `-` 为 `_`）与 camelCase 拆分形式同时判定：
+    // `APIkey`/`tokeN`/`secreT` 等非常规大小写形态在任一形式命中时都脱敏。
+    let simple = key.to_ascii_lowercase().replace('-', "_");
     if matches!(
         normalized.as_str(),
         "key"
@@ -243,19 +267,30 @@ fn is_sensitive_key(key: &str) -> bool {
         "authkey",
         "key",
     ];
-    if !segments
-        .iter()
-        .any(|segment| sensitive_segments.contains(segment))
-    {
-        return false;
-    }
-    // token_count / secret_count 等统计字段是普通业务计数，不按凭据处理。
-    if segments.last() == Some(&"count")
-        && (segments.contains(&"token") || segments.contains(&"secret"))
-    {
-        return false;
-    }
-    true
+    let form_is_sensitive = |form: &str| {
+        let segments: Vec<&str> = form
+            .split('_')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if segments.is_empty()
+            || !segments
+                .iter()
+                .any(|segment| sensitive_segments.contains(segment))
+        {
+            return false;
+        }
+        // token_count / secret_count / key_count 等统计字段是普通业务计数，
+        // 不按凭据处理。
+        if segments.last() == Some(&"count")
+            && (segments.contains(&"token")
+                || segments.contains(&"secret")
+                || segments.contains(&"key"))
+        {
+            return false;
+        }
+        true
+    };
+    form_is_sensitive(&normalized) || form_is_sensitive(&simple)
 }
 
 fn is_path_key(key: &str) -> bool {
@@ -294,7 +329,7 @@ fn redact_url_object(url: &mut Url, magnet: bool) {
             .map(|(key, value)| {
                 let lower = key.to_ascii_lowercase();
                 if lower == "tr" || lower == "xs" || value.contains("://") {
-                    (key.into_owned(), "[REDACTED".to_owned())
+                    (key.into_owned(), omni_core::REDACTED.to_owned())
                 } else {
                     (key.into_owned(), value.into_owned())
                 }
@@ -324,8 +359,8 @@ fn redact_url_object(url: &mut Url, magnet: bool) {
     let redacted_path = match segments.first() {
         None => "/".to_owned(),
         Some(_) if safe_first && segments.len() == 1 => format!("/{}", segments[0]),
-        Some(_) if safe_first => format!("/{}/[REDACTED", segments[0]),
-        Some(_) => "/[REDACTED".to_owned(),
+        Some(_) if safe_first => format!("/{}/{}", segments[0], omni_core::REDACTED),
+        Some(_) => format!("/{}", omni_core::REDACTED),
     };
     url.set_path(&redacted_path);
     let pairs: Vec<(String, String)> = url
@@ -336,7 +371,7 @@ fn redact_url_object(url: &mut Url, magnet: bool) {
                 if value.is_empty() {
                     String::new()
                 } else {
-                    "[REDACTED".to_owned()
+                    omni_core::REDACTED.to_owned()
                 },
             )
         })
@@ -351,7 +386,7 @@ fn redact_url_object(url: &mut Url, magnet: bool) {
         url.set_query(None);
     }
     if url.fragment().is_some() {
-        url.set_fragment(Some("[REDACTED"));
+        url.set_fragment(Some(omni_core::REDACTED));
     }
 }
 
@@ -393,11 +428,11 @@ fn redact_url_text(raw: &str) -> String {
     let magnet = starts_with_ignore_ascii_case(bytes, b"magnet:");
     if url_prefix_len(bytes) > 0 {
         if raw.len() > MAX_URL_PARSE_BYTES {
-            return "[REDACTED".to_owned();
+            return omni_core::REDACTED.to_owned();
         }
         let parsed = Url::parse(raw).or_else(|_| Url::parse(&raw.replace(' ', "%20")));
         let Ok(mut url) = parsed else {
-            return "[REDACTED".to_owned();
+            return omni_core::REDACTED.to_owned();
         };
         redact_url_object(&mut url, magnet);
         return url.to_string();
@@ -507,6 +542,46 @@ fn separator_follows(text: &str, next_index: usize) -> bool {
         .is_none_or(char::is_whitespace)
 }
 
+/// 判断 URL 扫描中遇到的 `]`/`)`/`}`/`'` 是否是包裹 URL 的外层闭合符：
+/// 其后为末尾、空白、ASCII 控制字符或常见外层闭合/分隔符时停止；
+/// 否则视为 URL 值内部的延续字符继续扫描。
+fn closes_outer_url_delimiter(bytes: &[u8], end: usize) -> bool {
+    match bytes.get(end + 1) {
+        None => true,
+        Some(&next) => {
+            next.is_ascii_whitespace()
+                || next.is_ascii_control()
+                || matches!(
+                    next,
+                    b',' | b';' | b'"' | b'\'' | b')' | b'}' | b']' | b'<' | b'>' | b'|'
+                )
+        }
+    }
+}
+
+/// 跳过 URL 顶层连续 `]`/`)`/`}` 闭合符：若其后为末尾、空白、ASCII 控制字符或
+/// 常见外层闭合/分隔符，则整段均为包裹 URL 的外层标点，返回 `None`；
+/// 否则返回延续字符位置，由调用方一次性跳过整段闭合符，避免逐字节重复前瞻。
+fn skip_outer_url_closers(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut probe = start;
+    while matches!(bytes.get(probe), Some(b']' | b')' | b'}')) {
+        probe += 1;
+    }
+    match bytes.get(probe) {
+        None => None,
+        Some(&next) => {
+            if next.is_ascii_whitespace()
+                || next.is_ascii_control()
+                || matches!(next, b',' | b';' | b'"' | b'\'' | b'<' | b'>' | b'|')
+            {
+                None
+            } else {
+                Some(probe)
+            }
+        }
+    }
+}
+
 fn single_quote_can_close(text: &str, next_index: usize) -> bool {
     text[next_index..]
         .chars()
@@ -600,7 +675,7 @@ fn redact_host_paths(text: &str) -> String {
                 }
                 if index > start {
                     output.push_str(&text[copied..start]);
-                    output.push_str("[REDACTED");
+                    output.push_str(omni_core::REDACTED);
                     copied = index;
                     previous = text[..index].chars().next_back();
                     continue;
@@ -640,6 +715,7 @@ fn sanitize_string(raw: &str) -> String {
         if prefix_len > 0 {
             let start = cursor;
             let mut end = cursor + prefix_len;
+            let mut bracket_depth = 0_usize;
             while end < bytes.len() {
                 let byte = bytes[end];
                 if byte < 0x80 {
@@ -647,7 +723,36 @@ fn sanitize_string(raw: &str) -> String {
                         break;
                     }
                     match byte {
-                        b'"' | b'\'' | b'<' | b'>' | b')' | b'}' | b'|' => break,
+                        b'"' | b'<' | b'>' | b'|' => break,
+                        b']' | b')' | b'}' => {
+                            // URL 内部 `[...]` 中的 `]`/`)`/`}` 属于值本身；
+                            // 顶层连续闭合符后若仍是 URL 延续字符则整段跳过，
+                            // 否则整段视为包裹 URL 的外层标点并停止。
+                            if byte == b']' && bracket_depth > 0 {
+                                bracket_depth -= 1;
+                                end += 1;
+                                continue;
+                            }
+                            if bracket_depth == 0 {
+                                match skip_outer_url_closers(bytes, end) {
+                                    Some(probe) => {
+                                        end = probe;
+                                        continue;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            end += 1;
+                            continue;
+                        }
+                        b'\'' => {
+                            // 单引号保持逐字节规则，避免把连续 `''` 与括号混在一起。
+                            if bracket_depth == 0 && closes_outer_url_delimiter(bytes, end) {
+                                break;
+                            }
+                            end += 1;
+                            continue;
+                        }
                         b',' | b';' => {
                             if separator_follows(raw, end + 1) {
                                 break;
@@ -655,10 +760,8 @@ fn sanitize_string(raw: &str) -> String {
                             end += 1;
                             continue;
                         }
-                        b']' => {
-                            if !raw[..end].ends_with("[REDACTED") {
-                                break;
-                            }
+                        b'[' => {
+                            bracket_depth = bracket_depth.saturating_add(1);
                             end += 1;
                             continue;
                         }
@@ -744,7 +847,7 @@ pub fn sanitize_tool_output(value: Value) -> Value {
             for (key, item) in map {
                 if is_sensitive_key(&key) || is_path_key(&key) {
                     if !item.is_null() {
-                        output.insert(key, Value::String("[REDACTED".to_owned()));
+                        output.insert(key, Value::String(omni_core::REDACTED.to_owned()));
                     }
                     continue;
                 }

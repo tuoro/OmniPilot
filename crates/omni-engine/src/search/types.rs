@@ -21,7 +21,7 @@ fn default_true() -> bool {
 /// 仅用于 `Debug` 输出，避免调试日志泄露站点 passkey / 签名等查询凭据。
 fn redact_url_query(raw: &str) -> String {
     match raw.split_once('?') {
-        Some((base, _)) => format!("{base}?[REDACTED]"),
+        Some((base, _)) => format!("{base}?{}", omni_core::REDACTED),
         None => raw.to_owned(),
     }
 }

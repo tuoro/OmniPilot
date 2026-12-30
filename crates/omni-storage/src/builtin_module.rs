@@ -63,7 +63,7 @@ impl fmt::Debug for BuiltinModuleRecord {
             .debug_struct("BuiltinModuleRecord")
             .field("id", &self.id)
             .field("enabled", &self.enabled)
-            .field("config", &"[REDACTED]")
+            .field("config", &omni_core::REDACTED)
             .field("interval_secs", &self.interval_secs)
             .field("last_run_at", &self.last_run_at)
             .field("last_status", &self.last_status)

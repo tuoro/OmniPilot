@@ -492,7 +492,7 @@ pub(crate) fn status_error(status: u16, body: &[u8], secrets: &[&str], label: &s
 pub(crate) fn redact_url(raw: &str) -> String {
     let without_fragment = raw.split_once('#').map_or(raw, |(head, _)| head);
     match without_fragment.split_once('?') {
-        Some((base, _)) => format!("{base}?[REDACTED]"),
+        Some((base, _)) => format!("{base}?{}", omni_core::REDACTED),
         None => without_fragment.to_owned(),
     }
 }

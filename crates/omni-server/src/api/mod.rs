@@ -1,3 +1,4 @@
+pub(crate) mod blacklist;
 pub(crate) mod download;
 pub(crate) mod downloader;
 pub(crate) mod health;

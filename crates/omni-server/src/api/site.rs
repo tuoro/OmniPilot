@@ -13,6 +13,7 @@ use omni_storage::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::api::blacklist::parse_blacklist;
 use crate::api::search::map_search_error;
 use crate::api::validation::{
     EmptyQuery, PageQuery, body_rejection, deserialize_double_option, field_error, paginate,
@@ -652,32 +653,6 @@ async fn setting_string(state: &AppState, key: &str, env_key: &str) -> Option<St
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
     }
-}
-
-fn parse_blacklist(value: Option<Value>) -> Vec<String> {
-    let mut entries = Vec::new();
-    let mut push = |raw: &str| {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && trimmed.len() <= MAX_DOMAIN_BYTES && entries.len() < 64 {
-            entries.push(trimmed.to_owned());
-        }
-    };
-    match value {
-        Some(Value::Array(items)) => {
-            for item in items {
-                if let Some(text) = item.as_str() {
-                    push(text);
-                }
-            }
-        }
-        Some(Value::String(text)) => {
-            for token in text.split(',') {
-                push(token);
-            }
-        }
-        _ => {}
-    }
-    entries
 }
 
 fn validate_name(raw: &str) -> Result<String, ApiError> {

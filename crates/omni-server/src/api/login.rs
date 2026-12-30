@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::api::user::validate_name;
 use crate::api::validation::{EmptyQuery, body_rejection, field_error, validate_password};
 use crate::auth::{
-    PURPOSE_AUTHENTICATION, PURPOSE_RESOURCE, authenticate_optional_headers,
-    clear_resource_cookie_header, current_timestamp, issue_token, request_is_secure,
-    resource_cookie_header,
+    PURPOSE_AUTHENTICATION, PURPOSE_RESOURCE, RequestOrigin, authenticate_optional_headers,
+    clear_resource_cookie_header, current_timestamp, issue_token, resource_cookie_header,
+    validate_api_token,
 };
 use crate::error::ApiError;
 use crate::state::{
@@ -79,15 +79,8 @@ pub(crate) async fn post_initialization(
             "两次输入的密码不一致",
         ));
     }
-    let api_key = payload.api_key.trim();
-    let api_key_length = api_key.chars().count();
-    if !(16..=256).contains(&api_key_length) {
-        return Err(field_error(
-            "body",
-            "api_key",
-            "api_key 长度须为 16 至 256 个字符",
-        ));
-    }
+    validate_api_token(&payload.api_key)
+        .map_err(|message| field_error("body", "api_key", message))?;
 
     let _guard = state.initialization_lock.lock().await;
     if state.users.has_users().await.map_err(ApiError::internal)? {
@@ -109,7 +102,7 @@ pub(crate) async fn post_initialization(
     };
     match state
         .users
-        .initialize(&admin, api_key)
+        .initialize(&admin, &payload.api_key)
         .await
         .map_err(ApiError::internal)?
     {
@@ -148,7 +141,15 @@ pub(crate) async fn login(
             "用户名不能为空且不能超过 50 个字符",
         ));
     }
-    let client_ip = connect_info.0.ip();
+    let origin = RequestOrigin::resolve_with_peer(
+        connect_info.0,
+        &uri,
+        &headers,
+        &state.security.trusted_proxies,
+    );
+    let client_ip = origin
+        .client_ip
+        .unwrap_or_else(|| connect_info.0.ip().to_canonical());
     if let Some(retry_after) = state.login_throttle.check(client_ip, &username) {
         return Err(ApiError::rate_limited(
             "登录尝试过于频繁，请稍后重试",
@@ -214,7 +215,7 @@ pub(crate) async fn login(
         resource_ttl,
         now,
     )?;
-    let secure = request_is_secure(&uri, &headers);
+    let secure = origin.is_secure;
     let cookie = resource_cookie_header(&resource_token, secure, resource_ttl)?;
     let response_body = TokenResponse {
         access_token,
@@ -231,8 +232,11 @@ pub(crate) async fn login(
 ///
 /// 无凭据或凭据已失效时保持幂等：仍返回 204 并清除 Cookie；携带有效 Bearer 或
 /// 资源 Cookie 时递增 `token_version`，使该用户此前签发的所有 JWT / Cookie 立即 401。
+/// 若携带重复、非 UTF-8 或无效的显式认证头，则按 fail-closed 处理：仅清除 Cookie，
+/// 不递增 `token_version`。
 pub(crate) async fn logout(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: Uri,
     headers: HeaderMap,
     _query: EmptyQuery,
@@ -244,7 +248,12 @@ pub(crate) async fn logout(
             .await
             .map_err(ApiError::internal)?;
     }
-    let secure = request_is_secure(&uri, &headers);
+    // axum 0.8 的 `ConnectInfo` 未实现 `OptionalFromRequestParts`；用 `Extension`
+    // 包装等价读取扩展，嵌入 `build_app` 未注入 `ConnectInfo` 时返回 `None` 而非 500。
+    let peer: Option<ConnectInfo<SocketAddr>> = peer.map(|Extension(info)| info);
+    let peer = peer.map(|ConnectInfo(address)| address.ip());
+    let secure =
+        RequestOrigin::resolve(peer, &uri, &headers, &state.security.trusted_proxies).is_secure;
     let cookie = clear_resource_cookie_header(secure)?;
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(SET_COOKIE, cookie);

@@ -38,7 +38,7 @@ impl fmt::Debug for CredentialVault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CredentialVault")
-            .field("key", &"[REDACTED]")
+            .field("key", &omni_core::REDACTED)
             .finish()
     }
 }

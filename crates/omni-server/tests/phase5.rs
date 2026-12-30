@@ -161,7 +161,7 @@ async fn media_servers_crud_permissions_redaction_and_connectivity() {
         "key leaked: {serialized_key}"
     );
     assert!(
-        serialized_key.starts_with("[REDACTED"),
+        serialized_key.starts_with("[REDACTED]"),
         "unexpected masked key: {serialized_key}"
     );
     assert!(!created.text().contains(EMBY_KEY));
@@ -283,13 +283,13 @@ async fn media_servers_crud_permissions_redaction_and_connectivity() {
     );
     assert_eq!(emby.refresh_hits.load(Ordering::SeqCst), 1);
 
-    // PATCH：`[REDACTED` 保留原密钥，null 清空，明文替换；Debug 不泄露密钥。
+    // PATCH：`[REDACTED]` 保留原密钥，null 清空，明文替换；Debug 不泄露密钥。
     let retained = app
         .request(
             Method::PATCH,
             &format!("/api/v1/media-servers/{emby_id}"),
             Auth::Bearer(&admin.access_token),
-            Some(&json!({"name": "Home Emby Renamed", "api_key": "[REDACTED"})),
+            Some(&json!({"name": "Home Emby Renamed", "api_key": "[REDACTED]"})),
         )
         .await;
     assert_eq!(retained.status, StatusCode::OK, "{}", retained.text());

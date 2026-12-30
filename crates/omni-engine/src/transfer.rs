@@ -33,8 +33,8 @@ use tokio::sync::Semaphore;
 
 use crate::nfo;
 
-/// 阻塞文件系统操作的最大并发数（绝不超过 `max_blocking_threads(8)` 的一半，避免
-/// 影响 Argon2 登录等其它阻塞任务）。
+/// 阻塞文件系统操作的最大并发数（绝不超过 `max_blocking_threads(16)` 的一半，
+/// 避免占满阻塞池；Argon2 登录已使用专用 OS 线程，不占用该池）。
 pub const MAX_TRANSFER_CONCURRENCY: usize = 2;
 /// 同时进行的回滚操作上限。
 const MAX_ROLLBACK_IN_FLIGHT: usize = 64;

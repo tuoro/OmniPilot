@@ -799,7 +799,7 @@ async fn modules_notifications_webhooks_api_redaction_and_ssrf() {
     let patch_text = patch.text();
     assert!(!patch_text.contains("secret-body"));
     let patch_json: Value = serde_json::from_str(&patch_text).expect("module view");
-    assert_eq!(patch_json["config"]["body"], "[REDACTED");
+    assert_eq!(patch_json["config"]["body"], "[REDACTED]");
     assert_eq!(patch_json["has_secret"], true);
     assert_eq!(patch_json["interval_secs"], 300);
     assert!(
@@ -971,7 +971,7 @@ async fn modules_notifications_webhooks_api_redaction_and_ssrf() {
     let created_text = created_notification.text();
     assert!(!created_text.contains("tg-secret"));
     let created_json: Value = serde_json::from_str(&created_text).expect("notification view");
-    assert_eq!(created_json["config"]["bot_token"], "[REDACTED");
+    assert_eq!(created_json["config"]["bot_token"], "[REDACTED]");
     assert_eq!(created_json["has_secret"], true);
     assert_eq!(created_json["events"][0], "transfer_completed");
     let notification_id = created_json["id"].as_i64().expect("notification id");
@@ -1001,7 +1001,7 @@ async fn modules_notifications_webhooks_api_redaction_and_ssrf() {
     assert_eq!(patched_notification.json()["enabled"], false);
     assert_eq!(
         patched_notification.json()["config"]["bot_token"],
-        "[REDACTED"
+        "[REDACTED]"
     );
 
     let invalid_notification = app

@@ -110,14 +110,14 @@ fn tool_output_sanitizer_redacts_credentials_paths_and_url_queries() {
         "safe_bool": false
     });
     let output = sanitize_tool_output(input);
-    assert_eq!(output["token"], "[REDACTED");
-    assert_eq!(output["nested"]["api_key"], "[REDACTED");
-    assert_eq!(output["nested"]["password"], "[REDACTED");
-    assert_eq!(output["nested"]["cookie"], "[REDACTED");
-    assert_eq!(output["nested"]["authorization"], "[REDACTED");
-    assert_eq!(output["nested"]["private_key"], "[REDACTED");
-    assert_eq!(output["nested"]["path"], "[REDACTED");
-    assert_eq!(output["nested"]["host"], "[REDACTED");
+    assert_eq!(output["token"], "[REDACTED]");
+    assert_eq!(output["nested"]["api_key"], "[REDACTED]");
+    assert_eq!(output["nested"]["password"], "[REDACTED]");
+    assert_eq!(output["nested"]["cookie"], "[REDACTED]");
+    assert_eq!(output["nested"]["authorization"], "[REDACTED]");
+    assert_eq!(output["nested"]["private_key"], "[REDACTED]");
+    assert_eq!(output["nested"]["path"], "[REDACTED]");
+    assert_eq!(output["nested"]["host"], "[REDACTED]");
     assert_eq!(output["nested"]["safe"], "visible");
     let redacted_url = output["nested"]["url"].as_str().expect("url");
     assert!(redacted_url.starts_with("https://example.com/file?"));
@@ -125,18 +125,18 @@ fn tool_output_sanitizer_redacts_credentials_paths_and_url_queries() {
     assert!(redacted_url.contains("name="));
     assert!(!redacted_url.contains("url-secret"));
     assert!(!redacted_url.contains("name=test"));
-    assert_eq!(output["items"][0]["target_dir"], "[REDACTED");
-    assert_eq!(output["items"][0]["cookie"], "[REDACTED");
+    assert_eq!(output["items"][0]["target_dir"], "[REDACTED]");
+    assert_eq!(output["items"][0]["cookie"], "[REDACTED]");
     assert_eq!(output["items"][0]["ok"], 1);
-    assert_eq!(output["items"][1]["source_path"], "[REDACTED");
+    assert_eq!(output["items"][1]["source_path"], "[REDACTED]");
     assert_eq!(output["items"][1]["title"], "movie");
     let magnet = output["magnet"].as_str().expect("magnet");
     assert!(magnet.starts_with("magnet:"));
     assert!(magnet.contains("xt="));
     assert!(magnet.contains("dn=release"));
     assert!(!magnet.contains("tracker.example"));
-    assert_eq!(output["headers"], "[REDACTED");
-    assert_eq!(output["body"], "[REDACTED");
+    assert_eq!(output["headers"], "[REDACTED]");
+    assert_eq!(output["body"], "[REDACTED]");
     assert!(output["null_secret"].is_null());
     assert_eq!(output["safe_number"], 42);
     assert_eq!(output["safe_bool"], false);
@@ -160,6 +160,267 @@ fn tool_output_sanitizer_redacts_credentials_paths_and_url_queries() {
 }
 
 #[test]
+fn tool_output_sanitizer_redacts_bracketed_query_secret_and_following_parameters() {
+    let output = sanitize_tool_output(json!({
+        "message": "https://x/?api_key=[secret]&foo=SECRET"
+    }));
+    let text = output["message"].as_str().expect("sanitized message");
+    assert!(!text.contains("secret"), "bracketed secret leaked: {text}");
+    assert!(
+        !text.contains("SECRET"),
+        "following query parameter leaked: {text}"
+    );
+    assert!(
+        !text.contains("foo=SECRET"),
+        "following parameter leaked: {text}"
+    );
+    assert!(
+        text.contains("api_key="),
+        "api_key parameter missing: {text}"
+    );
+    assert!(text.contains("foo="), "following parameter missing: {text}");
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_nested_bracket_and_ipv6_urls() {
+    let nested = format!("https://x/?p=[{}]&session=TOPSECRET", omni_core::REDACTED);
+    let ipv6 = "https://[2001:4860:4860::8888]?foo=BAR".to_owned();
+    let ipv6_port = "https://[2001:4860:4860::8888]:443/path?session=SECRET".to_owned();
+    let unclosed = format!("https://x/?api_key={}&foo=SECRET", omni_core::REDACTED);
+    let extra = format!("https://x/?a={}]&session=TOPSECRET", omni_core::REDACTED);
+    let outer_marker = "[https://x/?api_key=[secret]] trailing";
+    let output = sanitize_tool_output(json!({
+        "nested": nested,
+        "ipv6": ipv6,
+        "ipv6_port": ipv6_port,
+        "unclosed": unclosed,
+        "extra": extra,
+        "outer_marker": outer_marker,
+        "outer": "[https://x/?a=1] trailing",
+        "closed": "https://x/?api_key=[secret]&foo=SECRET",
+    }));
+    let text = serde_json::to_string(&output).expect("serialize");
+    for secret in ["TOPSECRET", "BAR", "SECRET", "secret"] {
+        assert!(!text.contains(secret), "secret leaked: {secret} in {text}");
+    }
+    let nested_text = output["nested"].as_str().expect("nested");
+    assert!(nested_text.starts_with("https://x/"), "{nested_text}");
+    assert!(nested_text.contains("session="), "{nested_text}");
+    let ipv6_text = output["ipv6"].as_str().expect("ipv6");
+    assert!(ipv6_text.contains("[2001:4860:4860::8888]"), "{ipv6_text}");
+    assert!(ipv6_text.contains("foo="), "{ipv6_text}");
+    let ipv6_port_text = output["ipv6_port"].as_str().expect("ipv6_port");
+    assert!(
+        ipv6_port_text.contains("[2001:4860:4860::8888]"),
+        "{ipv6_port_text}"
+    );
+    assert!(ipv6_port_text.contains("session="), "{ipv6_port_text}");
+    let outer = output["outer"].as_str().expect("outer");
+    assert!(outer.ends_with("] trailing"), "{outer}");
+    let extra_text = output["extra"].as_str().expect("extra");
+    assert!(extra_text.contains("session="), "{extra_text}");
+    let outer_marker_text = output["outer_marker"].as_str().expect("outer_marker");
+    assert!(
+        outer_marker_text.ends_with("] trailing"),
+        "{outer_marker_text}"
+    );
+    let unclosed_text = output["unclosed"].as_str().expect("unclosed");
+    assert!(unclosed_text.contains("foo="), "{unclosed_text}");
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_camel_case_sensitive_keys() {
+    let output = sanitize_tool_output(json!({
+        "accessToken": "camel-access-secret",
+        "refreshToken": "camel-refresh-secret",
+        "privateKey": "camel-private-secret",
+        "xApiKey": "camel-x-api-secret",
+        "APIKey": "camel-api-secret",
+        "clientSecret": "camel-client-secret",
+        "tokenCount": 7,
+        "secretCount": 3,
+        "displayName": "visible",
+        "safeKeyName": "visible-key-name",
+    }));
+    for key in [
+        "accessToken",
+        "refreshToken",
+        "privateKey",
+        "xApiKey",
+        "APIKey",
+        "clientSecret",
+        "safeKeyName",
+    ] {
+        assert_eq!(output[key], omni_core::REDACTED, "{key} must stay redacted");
+    }
+    assert_eq!(output["tokenCount"], 7);
+    assert_eq!(output["secretCount"], 3);
+    assert_eq!(output["displayName"], "visible");
+    let text = serde_json::to_string(&output).expect("serialize");
+    for secret in [
+        "camel-access-secret",
+        "camel-refresh-secret",
+        "camel-private-secret",
+        "camel-x-api-secret",
+        "camel-api-secret",
+        "camel-client-secret",
+        "visible-key-name",
+    ] {
+        assert!(!text.contains(secret), "secret leaked: {secret} in {text}");
+    }
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_urls_with_unmatched_closing_delimiters() {
+    let cases = [
+        "https://x/?p=a]b&session=TOPSECRET",
+        "https://x/?p=[a)]&session=TOPSECRET",
+        "https://x/?p=[a'b]&session=TOPSECRET",
+        "https://x/?p=[a}b]&session=TOPSECRET",
+    ];
+    for case in cases {
+        let output = sanitize_tool_output(json!({"url": case}));
+        let text = output["url"].as_str().expect("url");
+        assert!(
+            !text.contains("TOPSECRET"),
+            "leaked session for {case}: {text}"
+        );
+        assert!(
+            text.contains("session="),
+            "session truncated for {case}: {text}"
+        );
+    }
+    let wrapped = sanitize_tool_output(json!({
+        "bracket": "[https://x/?a=1] trailing",
+        "paren": "(https://x/?a=1), next",
+        "quote": "'https://x/?a=1' done",
+    }));
+    assert!(
+        wrapped["bracket"]
+            .as_str()
+            .expect("bracket")
+            .ends_with("] trailing")
+    );
+    assert!(
+        wrapped["paren"]
+            .as_str()
+            .expect("paren")
+            .ends_with("), next")
+    );
+    assert!(
+        wrapped["quote"]
+            .as_str()
+            .expect("quote")
+            .ends_with("' done")
+    );
+}
+
+#[test]
+fn tool_output_sanitizer_skips_consecutive_url_closers_and_preserves_outer_punctuation() {
+    let cases = [
+        "https://x/?p=a]]&session=TOPSECRET",
+        "https://x/?p=a]]b&session=TOPSECRET",
+        "https://x/?p=a])b&session=TOPSECRET",
+    ];
+    for case in cases {
+        let output = sanitize_tool_output(json!({"url": case}));
+        let text = output["url"].as_str().expect("url");
+        assert!(
+            !text.contains("TOPSECRET"),
+            "leaked session for {case}: {text}"
+        );
+        assert!(
+            text.contains("session="),
+            "session truncated for {case}: {text}"
+        );
+    }
+    let wrapped = sanitize_tool_output(json!({
+        "bracket": "[https://x/?a=1]] trailing",
+        "paren": "([https://x/?a=1]), next",
+        "angle": "https://x/?a=1]]<tag>",
+        "single_angle": "'https://x/?a=1'<tag>",
+    }));
+    let bracket = wrapped["bracket"].as_str().expect("bracket");
+    assert!(bracket.ends_with("]] trailing"), "{bracket}");
+    let paren = wrapped["paren"].as_str().expect("paren");
+    assert!(paren.ends_with("), next"), "{paren}");
+    let angle = wrapped["angle"].as_str().expect("angle");
+    assert!(angle.ends_with("]]<tag>"), "{angle}");
+    let single_angle = wrapped["single_angle"].as_str().expect("single_angle");
+    assert!(single_angle.ends_with("'<tag>"), "{single_angle}");
+}
+
+#[test]
+fn tool_output_sanitizer_handles_100kb_consecutive_url_closers_linearly() {
+    let payload = format!(
+        "https://x/?p=a{}b&session=TOPSECRET",
+        "]".repeat(100 * 1024)
+    );
+    let started = std::time::Instant::now();
+    let output = sanitize_tool_output(json!({"url": payload}));
+    let elapsed = started.elapsed();
+    let budget_ms = if cfg!(debug_assertions) { 100 } else { 20 };
+    assert!(
+        elapsed < std::time::Duration::from_millis(budget_ms),
+        "100 KB consecutive URL closers sanitization took {elapsed:?} (budget {budget_ms} ms)"
+    );
+    let text = output["url"].as_str().expect("url");
+    assert!(!text.contains("TOPSECRET"), "secret leaked: {text}");
+    assert_eq!(
+        text,
+        omni_core::REDACTED,
+        "oversized URL should collapse to sentinel"
+    );
+}
+
+#[test]
+fn tool_output_sanitizer_redacts_irregular_casing_unicode_prefixes_and_key_count() {
+    let input = json!({
+        "APIkey": "irregular-secret-1",
+        "AUTHkey": "irregular-secret-2",
+        "PASSkey": "irregular-secret-3",
+        "tokeN": "irregular-secret-4",
+        "secreT": "irregular-secret-5",
+        "keY": "irregular-secret-6",
+        "apikeY": "irregular-secret-7",
+        "用户Token": "irregular-secret-8",
+        "éToken": "irregular-secret-9",
+        "keyCount": 42,
+        "displayName": "visible"
+    });
+    let output = sanitize_tool_output(input);
+    for key in [
+        "APIkey",
+        "AUTHkey",
+        "PASSkey",
+        "tokeN",
+        "secreT",
+        "keY",
+        "apikeY",
+        "用户Token",
+        "éToken",
+    ] {
+        assert_eq!(output[key], omni_core::REDACTED, "{key} must be redacted");
+    }
+    assert_eq!(output["keyCount"], 42);
+    assert_eq!(output["displayName"], "visible");
+    let text = serde_json::to_string(&output).expect("serialize");
+    for secret in [
+        "irregular-secret-1",
+        "irregular-secret-2",
+        "irregular-secret-3",
+        "irregular-secret-4",
+        "irregular-secret-5",
+        "irregular-secret-6",
+        "irregular-secret-7",
+        "irregular-secret-8",
+        "irregular-secret-9",
+    ] {
+        assert!(!text.contains(secret), "secret leaked: {secret} in {text}");
+    }
+}
+
+#[test]
 fn tool_output_sanitizer_redacts_embedded_urls_paths_and_device_keys() {
     let input = json!({
         "description": "see https://user:pass@cdn.example.com/private-token/archive?token=query-secret&name=ok#frag-secret for details",
@@ -174,10 +435,10 @@ fn tool_output_sanitizer_redacts_embedded_urls_paths_and_device_keys() {
         }
     });
     let output = sanitize_tool_output(input);
-    assert_eq!(output["device_key"], "[REDACTED");
-    assert_eq!(output["passkey"], "[REDACTED");
-    assert_eq!(output["access-key"], "[REDACTED");
-    assert_eq!(output["file_path"], "[REDACTED");
+    assert_eq!(output["device_key"], "[REDACTED]");
+    assert_eq!(output["passkey"], "[REDACTED]");
+    assert_eq!(output["access-key"], "[REDACTED]");
+    assert_eq!(output["file_path"], "[REDACTED]");
     let text = serde_json::to_string(&output).expect("serialize");
     for secret in [
         "user:pass",
@@ -309,8 +570,8 @@ fn tool_output_sanitizer_preserves_trailing_sentences_after_unquoted_paths_and_u
         "https": "https://example.com/Users/alice/My Documents/secret.txt trailing sentence"
     });
     let output = sanitize_tool_output(input);
-    assert_eq!(output["message"], "failed at [REDACTED end");
-    assert_eq!(output["unc"], "[REDACTED trailing sentence");
+    assert_eq!(output["message"], "failed at [REDACTED] end");
+    assert_eq!(output["unc"], "[REDACTED] trailing sentence");
     for (key, expected_suffix) in [
         ("file", " trailing sentence"),
         ("https", " trailing sentence"),
@@ -374,7 +635,7 @@ fn tool_output_sanitizer_matches_sensitive_keys_by_word_segment() {
         "private",
         "private_key",
     ] {
-        assert_eq!(output[key], "[REDACTED", "{key} must stay redacted");
+        assert_eq!(output[key], "[REDACTED]", "{key} must stay redacted");
     }
 }
 

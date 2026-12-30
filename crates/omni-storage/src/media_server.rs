@@ -3,7 +3,7 @@
 //! `api_key` 列由 [`CredentialVault`] 透明加密，AAD 固定为
 //! `omnipilot:v1:media_servers:api_key:{row_id}`。任何未以 `enc:v1:` 开头的
 //! 存量值在读取时一律 fail-closed，绝不当作明文返回。对外 `Debug` 与序列化
-//! 输出统一脱敏为 `[REDACTED`。
+//! 输出统一脱敏为 `[REDACTED]`。
 
 use std::fmt;
 use std::str::FromStr;
@@ -20,7 +20,6 @@ use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
 const MEDIA_SERVER_COLUMNS: &str =
     "id, name, kind, base_url, api_key, is_active, timeout_secs, created_at, updated_at";
-const REDACTED: &str = "[REDACTED";
 const MAX_NAME_CHARS: usize = 128;
 const MAX_URL_BYTES: usize = 2_048;
 const MAX_API_KEY_BYTES: usize = 1_024;
@@ -73,7 +72,7 @@ impl FromStr for MediaServerKind {
 
 /// 媒体服务器配置记录。
 ///
-/// `api_key` 在 `Debug` 与序列化输出中一律脱敏：非空值输出 `"[REDACTED"`，
+/// `api_key` 在 `Debug` 与序列化输出中一律脱敏：非空值输出 `"[REDACTED]"`，
 /// `None` 或空串输出 `null`。
 #[derive(Clone, PartialEq)]
 pub struct MediaServerRecord {
@@ -178,7 +177,7 @@ impl fmt::Debug for NewMediaServer {
 /// 媒体服务器部分更新补丁。
 ///
 /// 普通可空字段遵循 `None` = 保留、`Some(None)` = 清空、`Some(Some(v))` = 设置。
-/// `api_key` 额外支持哨兵值 `"[REDACTED"`：`Some(Some("[REDACTED"))` 表示保留
+/// `api_key` 额外支持哨兵值 `"[REDACTED]"`：`Some(Some("[REDACTED]"))` 表示保留
 /// 原密文；`Some(None)` 才是显式清空。
 #[derive(Clone, Default)]
 pub struct MediaServerPatch {
@@ -188,7 +187,7 @@ pub struct MediaServerPatch {
     pub kind: Option<MediaServerKind>,
     /// 新基地址。
     pub base_url: Option<String>,
-    /// 新 API Key、显式清空，或 `"[REDACTED"` 哨兵表示保留。
+    /// 新 API Key、显式清空，或 `"[REDACTED]"` 哨兵表示保留。
     pub api_key: Option<Option<String>>,
     /// 新启用状态。
     pub is_active: Option<bool>,
@@ -212,7 +211,7 @@ impl fmt::Debug for MediaServerPatch {
 
 fn redact_option(value: &Option<String>) -> Option<&'static str> {
     match value {
-        Some(inner) if !inner.is_empty() => Some(REDACTED),
+        Some(inner) if !inner.is_empty() => Some(omni_core::REDACTED),
         _ => None,
     }
 }
@@ -637,7 +636,7 @@ fn api_key_patch_update(
     match patch {
         None => Ok(ApiKeyUpdate::Keep),
         Some(None) => Ok(ApiKeyUpdate::Clear),
-        Some(Some(value)) if value == REDACTED => Ok(ApiKeyUpdate::Keep),
+        Some(Some(value)) if value == omni_core::REDACTED => Ok(ApiKeyUpdate::Keep),
         Some(Some(value)) => {
             let value = validate_api_key(value)?;
             if value.is_empty() {

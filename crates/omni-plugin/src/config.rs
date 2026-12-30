@@ -82,7 +82,7 @@ pub fn url_secrets(parsed: &Url) -> Vec<String> {
 #[must_use]
 pub fn redact_url(raw: &str) -> String {
     let Ok(mut parsed) = Url::parse(raw) else {
-        return "[REDACTED".to_owned();
+        return omni_core::REDACTED.to_owned();
     };
     let _ = parsed.set_username("");
     let _ = parsed.set_password(None);
@@ -101,8 +101,8 @@ pub fn redact_url(raw: &str) -> String {
     let redacted_path = match segments.first() {
         None => "/".to_owned(),
         Some(_) if safe_first && segments.len() == 1 => format!("/{}", segments[0]),
-        Some(_) if safe_first => format!("/{}/[REDACTED", segments[0]),
-        Some(_) => "/[REDACTED".to_owned(),
+        Some(_) if safe_first => format!("/{}/{}", segments[0], omni_core::REDACTED),
+        Some(_) => format!("/{}", omni_core::REDACTED),
     };
     parsed.set_path(&redacted_path);
     let pairs: Vec<(String, String)> = parsed
@@ -113,7 +113,7 @@ pub fn redact_url(raw: &str) -> String {
                 if value.is_empty() {
                     String::new()
                 } else {
-                    "[REDACTED".to_owned()
+                    omni_core::REDACTED.to_owned()
                 },
             )
         })
@@ -128,12 +128,12 @@ pub fn redact_url(raw: &str) -> String {
         parsed.set_query(None);
     }
     if parsed.fragment().is_some() {
-        parsed.set_fragment(Some("[REDACTED"));
+        parsed.set_fragment(Some(omni_core::REDACTED));
     }
     parsed.to_string()
 }
 
-/// 递归脱敏配置 JSON：敏感键值替换为 `[REDACTED]`，URL 查询串值脱敏。
+/// 递归脱敏配置 JSON：敏感键值替换为 `omni_core::REDACTED`，URL 查询串值脱敏。
 #[must_use]
 pub fn redact_config(value: &Value) -> Value {
     match value {
@@ -144,7 +144,7 @@ pub fn redact_config(value: &Value) -> Value {
                     if item.is_null() {
                         Value::Null
                     } else {
-                        Value::String("[REDACTED".to_owned())
+                        Value::String(omni_core::REDACTED.to_owned())
                     }
                 } else if key.to_ascii_lowercase().contains("url")
                     || item.as_str().is_some_and(|raw| {

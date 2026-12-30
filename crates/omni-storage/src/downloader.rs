@@ -18,7 +18,6 @@ use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
 const DOWNLOADER_COLUMNS: &str = "id, name, kind, base_url, username, password, default_save_path, default_category, default_tags, is_default, is_active, timeout_secs, created_at, updated_at";
-const REDACTED: &str = "[REDACTED]";
 const MAX_TAGS: usize = 64;
 const MAX_TAG_CHARS: usize = 128;
 
@@ -244,7 +243,7 @@ impl fmt::Debug for DownloaderPatch {
 
 fn redact_option(value: &Option<String>) -> Option<&'static str> {
     match value {
-        Some(inner) if !inner.is_empty() => Some(REDACTED),
+        Some(inner) if !inner.is_empty() => Some(omni_core::REDACTED),
         _ => None,
     }
 }
@@ -703,7 +702,7 @@ fn password_patch_update(
     match patch {
         None => Ok(PasswordUpdate::Keep),
         Some(None) => Ok(PasswordUpdate::Clear),
-        Some(Some(value)) if value == REDACTED => Ok(PasswordUpdate::Keep),
+        Some(Some(value)) if value == omni_core::REDACTED => Ok(PasswordUpdate::Keep),
         Some(Some(value)) => vault
             .encrypt_field("downloaders", "password", id, value)
             .map(PasswordUpdate::Set),

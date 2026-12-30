@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use omni_agent::{McpContext, McpService};
 use omni_clients::{HttpClient, MediaScraper, ScraperConfig};
-use omni_core::{AppConfig, Error as CoreError, EventBus};
+use omni_core::{AppConfig, Error as CoreError, EventBus, TrustedProxies};
 use omni_engine::{
     DEFAULT_DEBOUNCE, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY,
     DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, SearchEngine, SubscriptionScheduler,
@@ -73,6 +73,8 @@ pub struct SecurityConfig {
     pub access_token_expire_minutes: u64,
     /// 资源 Cookie 有效秒数。
     pub resource_token_expire_seconds: u64,
+    /// 可信反向代理集合（默认空集合，不信任任何代理）。
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl fmt::Debug for SecurityConfig {
@@ -80,9 +82,9 @@ impl fmt::Debug for SecurityConfig {
         formatter
             .debug_struct("SecurityConfig")
             .field("api_prefix", &self.api_prefix)
-            .field("secret_key", &"[REDACTED]")
-            .field("resource_secret_key", &"[REDACTED]")
-            .field("env_api_token", &"[REDACTED]")
+            .field("secret_key", &omni_core::REDACTED)
+            .field("resource_secret_key", &omni_core::REDACTED)
+            .field("env_api_token", &omni_core::REDACTED)
             .field(
                 "access_token_expire_minutes",
                 &self.access_token_expire_minutes,
@@ -91,6 +93,7 @@ impl fmt::Debug for SecurityConfig {
                 "resource_token_expire_seconds",
                 &self.resource_token_expire_seconds,
             )
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -182,7 +185,7 @@ pub struct AppState {
     pub(crate) sse_per_user: Arc<std::sync::Mutex<HashMap<i64, usize>>>,
     /// 串行化首次初始化。
     pub(crate) initialization_lock: Arc<Mutex<()>>,
-    /// 登录失败限流（64 shard）。
+    /// 登录失败限流（单互斥锁，无分片）。
     pub(crate) login_throttle: Arc<LoginThrottle>,
     /// 用户不存在时用于恒定时间校验的虚拟哈希。
     pub(crate) dummy_password_hash: Arc<String>,
@@ -573,6 +576,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         env_api_token: config.api_token.clone(),
         access_token_expire_minutes: config.access_token_expire_minutes,
         resource_token_expire_seconds: config.resource_token_expire_seconds,
+        trusted_proxies: config.trusted_proxies.clone(),
     });
 
     let argon2_semaphore = Arc::new(Semaphore::new(2));
@@ -654,6 +658,8 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
 
 #[cfg(test)]
 mod tests {
+    use omni_core::TrustedProxies;
+
     use super::SecurityConfig;
 
     #[test]
@@ -665,6 +671,7 @@ mod tests {
             env_api_token: Some("env-token-value".to_owned()),
             access_token_expire_minutes: 60,
             resource_token_expire_seconds: 90,
+            trusted_proxies: TrustedProxies::empty(),
         };
         let rendered = format!("{config:?}");
         assert!(rendered.contains("[REDACTED]"));

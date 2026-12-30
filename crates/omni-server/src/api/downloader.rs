@@ -351,7 +351,7 @@ pub(crate) async fn patch_downloader(
     let password_patch = match request.password {
         None => None,
         Some(None) => Some(None),
-        Some(Some(value)) if value == "[REDACTED]" => None,
+        Some(Some(value)) if value == omni_core::REDACTED => None,
         Some(Some(value)) => Some(validate_password(&value, "body")?),
     };
     let username_patch = match request.username {

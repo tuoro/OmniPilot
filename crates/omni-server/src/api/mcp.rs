@@ -19,7 +19,7 @@ use crate::api::validation::{
     EmptyQuery, PageQuery, body_rejection, field_error, parse_pagination, path_rejection,
     query_rejection,
 };
-use crate::auth::AuthUser;
+use crate::auth::{AuthUser, SingleHeader, single_header};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -52,16 +52,23 @@ pub(crate) async fn mcp_endpoint(
     request: AxumRequest,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let authorization = {
-        let mut values = parts.headers.get_all(AUTHORIZATION).iter();
-        match (values.next(), values.next()) {
-            (Some(value), None) => value.to_str().ok().map(str::to_owned),
-            _ => None,
-        }
+    let authorization = match single_header(&parts.headers, AUTHORIZATION.as_str()) {
+        SingleHeader::Single(value) => Some(value.to_owned()),
+        SingleHeader::Absent | SingleHeader::Invalid => None,
     };
     let query = parts.uri.query().map(str::to_owned);
     let now = u64::try_from(omni_storage::unix_now()).unwrap_or(0);
-    let client_ip = address.ip().to_string();
+    let xff_values: Vec<&[u8]> = parts
+        .headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(axum::http::HeaderValue::as_bytes)
+        .collect();
+    let client_ip = state
+        .security
+        .trusted_proxies
+        .resolve_client_ip_bytes(address.ip(), &xff_values)
+        .to_string();
     if !state.mcp.check_rate_limit(&format!("ip:{client_ip}"), now) {
         let response = state
             .mcp

@@ -8,15 +8,12 @@ use omni_storage::{is_sensitive_setting_key, validate_setting_key};
 use serde_json::{Value, json};
 
 use crate::api::validation::{EmptyQuery, body_rejection, field_error, path_rejection};
-use crate::auth::Superuser;
+use crate::auth::{Superuser, validate_api_token};
 use crate::error::ApiError;
 use crate::state::{AppState, get_setting_cached, invalidate_setting_cache};
 
 const MAX_CONFIG_VALUE_BYTES: usize = 64 * 1024;
 const MAX_SECRET_BYTES: usize = 4096;
-const MAX_API_TOKEN_CHARS: usize = 256;
-const MIN_API_TOKEN_CHARS: usize = 16;
-const REDACTED: &str = "[REDACTED]";
 
 /// `GET /api/v1/system/info`：公开非敏感实例信息。
 pub(crate) async fn info(
@@ -47,7 +44,7 @@ pub(crate) async fn get_setting(
     let configured = !value.is_null();
     let rendered = if sensitive {
         if configured {
-            Value::String(REDACTED.to_owned())
+            Value::String(omni_core::REDACTED.to_owned())
         } else {
             Value::Null
         }
@@ -147,21 +144,15 @@ fn validate_setting_value(state: &AppState, key: &str, value: &Value) -> Result<
         match value {
             Value::Null => return Ok(()),
             Value::String(text) => {
+                if key == "auth.api_token" {
+                    validate_api_token(text)
+                        .map_err(|message| field_error("body", "value", message))?;
+                }
                 if text.len() > MAX_SECRET_BYTES {
                     return Err(field_error("body", "value", "凭据长度不能超过 4096 字节"));
                 }
                 if text.chars().any(char::is_control) {
                     return Err(field_error("body", "value", "凭据不能包含控制字符"));
-                }
-                if key == "auth.api_token" {
-                    let length = text.chars().count();
-                    if !(MIN_API_TOKEN_CHARS..=MAX_API_TOKEN_CHARS).contains(&length) {
-                        return Err(field_error(
-                            "body",
-                            "value",
-                            "auth.api_token 长度须为 16 至 256 个字符",
-                        ));
-                    }
                 }
             }
             _ => {
@@ -219,16 +210,7 @@ fn validate_setting_value(state: &AppState, key: &str, value: &Value) -> Result<
         }
     }
     if key == "cookiecloud.blacklist" {
-        match value {
-            Value::Null | Value::String(_) | Value::Array(_) => {}
-            _ => {
-                return Err(field_error(
-                    "body",
-                    "value",
-                    "cookiecloud.blacklist 必须为字符串、数组或 null",
-                ));
-            }
-        }
+        crate::api::blacklist::validate_cookiecloud_blacklist(value)?;
     }
     Ok(())
 }

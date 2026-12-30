@@ -13,7 +13,7 @@ const ENTRY_TTL: Duration = Duration::from_secs(3_600);
 const MAX_ENTRIES: usize = 4_096;
 /// 单 IP 全局失败记录的容量上限。
 const MAX_IP_ENTRIES: usize = 1_024;
-/// 单 IP 跨用户名的滑动失败统计窗口。
+/// 单 IP 跨用户名的固定统计窗口。
 const IP_WINDOW: Duration = Duration::from_secs(300);
 /// 同一 IP 在窗口内跨大量不同用户名失败达到该阈值后触发 IP 级限流。
 const IP_MAX_FAILURES: u32 = 30;
@@ -50,7 +50,7 @@ struct ThrottleState {
 
 /// 进程内有界登录失败限流器。
 ///
-/// 键为直连客户端 IP 与 `username.trim().to_lowercase()` 的 SHA-256 摘要（固定长度，
+/// 键为经可信代理链解析后的客户端 IP 与 `username.trim().to_lowercase()` 的 SHA-256 摘要（固定长度，
 /// 避免超长用户名放大内存）；连续失败 5 次后锁定 30 秒，此后每次失败锁定时长翻倍，
 /// 封顶 900 秒。锁定期间由调用方优先返回 429 + `Retry-After`；成功登录清除用户名
 /// 失败记录（IP 级洪泛统计独立保留）。条目 1 小时无失败自动过期，最多保留 4096 条，

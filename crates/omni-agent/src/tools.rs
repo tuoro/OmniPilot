@@ -5,12 +5,15 @@ use std::str::FromStr;
 use omni_clients::{MediaScraper, MediaSources};
 use omni_core::MediaType;
 use omni_engine::{
-    DownloadService, LiveDownloadQuery, MediaSearchQuery, SearchEngine, SearchQuery,
-    SubmitDownloadInput, SubscriptionService,
+    DownloadService, LiveDownloadQuery, MediaSearchQuery, PriorityProfileRules, ResourceFilter,
+    SearchEngine, SearchQuery, SearchSort, SearchSortBy, SortOrder, SubmitDownloadInput,
+    SubscriptionService, filter_and_sort, parse_hdr_format_list, parse_keyword_list,
+    parse_priority_profile_rules, parse_resolution_list, parse_video_source_list,
 };
 use omni_music::{MusicSearchKind, MusicService};
 use omni_storage::{
-    DownloadStatus, NewSubscription, SubscriptionStatus, TransferRecordRepo, TransferStatus, User,
+    DownloadStatus, NewSubscription, PriorityProfileRepo, SubscriptionStatus, TransferRecordRepo,
+    TransferStatus, User,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +41,8 @@ pub struct McpContext {
     pub transfers: TransferRecordRepo,
     /// 音乐服务。
     pub music: MusicService,
+    /// 资源优先级方案仓储。
+    pub priority_profiles: PriorityProfileRepo,
 }
 
 fn truncate_text(raw: &str, max_chars: usize) -> String {
@@ -55,6 +60,50 @@ fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, ToolError
             ToolError::InvalidParams("invalid arguments: schema mismatch".to_owned())
         }
     })
+}
+
+async fn load_profile_rules(
+    ctx: &McpContext,
+    profile_id: Option<i64>,
+) -> Result<Option<PriorityProfileRules>, ToolError> {
+    let record = match profile_id {
+        Some(id) => {
+            if id <= 0 {
+                return Err(ToolError::InvalidParams(
+                    "profile_id must be a positive integer".to_owned(),
+                ));
+            }
+            match ctx
+                .priority_profiles
+                .get_by_id(id)
+                .await
+                .map_err(|error| ToolError::Execution(truncate_text(&error.to_string(), 256)))?
+            {
+                Some(record) => Some(record),
+                None => {
+                    return Err(ToolError::InvalidParams(
+                        "profile_id does not exist".to_owned(),
+                    ));
+                }
+            }
+        }
+        None => ctx
+            .priority_profiles
+            .get_default()
+            .await
+            .map_err(|error| ToolError::Execution(truncate_text(&error.to_string(), 256)))?,
+    };
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    parse_priority_profile_rules(&record.rules_json)
+        .map(Some)
+        .map_err(|error| {
+            ToolError::Execution(truncate_text(
+                &format!("priority profile rules are invalid: {error}"),
+                256,
+            ))
+        })
 }
 
 fn parse_media_type(raw: &str) -> Result<MediaType, ToolError> {
@@ -840,6 +889,38 @@ async fn search_torrents(ctx: &McpContext, user: &User, args: &Value) -> Result<
         page: Option<u32>,
         #[serde(default)]
         page_size: Option<u32>,
+        #[serde(default)]
+        profile_id: Option<i64>,
+        #[serde(default)]
+        resolution: Option<String>,
+        #[serde(default)]
+        exclude_resolution: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        exclude_source: Option<String>,
+        #[serde(default)]
+        hdr: Option<String>,
+        #[serde(default)]
+        exclude_hdr: Option<String>,
+        #[serde(default)]
+        free_only: Option<bool>,
+        #[serde(default)]
+        exclude_hr: Option<bool>,
+        #[serde(default)]
+        min_seeders: Option<i64>,
+        #[serde(default)]
+        min_size_gb: Option<f64>,
+        #[serde(default)]
+        max_size_gb: Option<f64>,
+        #[serde(default)]
+        include: Option<String>,
+        #[serde(default)]
+        exclude: Option<String>,
+        #[serde(default)]
+        sort_by: Option<String>,
+        #[serde(default)]
+        sort_order: Option<String>,
     }
     let args: Args = parse_args(args)?;
     let page = args.page.unwrap_or(1).max(1);
@@ -856,6 +937,66 @@ async fn search_torrents(ctx: &McpContext, user: &User, args: &Value) -> Result<
         .as_deref()
         .map(parse_media_type)
         .transpose()?;
+    // 先完成全部过滤/排序参数校验（非法输入不触发上游请求）。
+    let profile = load_profile_rules(ctx, args.profile_id).await?;
+    let mut filter = ResourceFilter::default();
+    if let Some(raw) = args.resolution.as_deref() {
+        filter.resolutions = parse_resolution_list(raw).map_err(ToolError::InvalidParams)?;
+    }
+    if let Some(raw) = args.exclude_resolution.as_deref() {
+        filter.exclude_resolutions =
+            parse_resolution_list(raw).map_err(ToolError::InvalidParams)?;
+    }
+    if let Some(raw) = args.source.as_deref() {
+        filter.video_sources = parse_video_source_list(raw).map_err(ToolError::InvalidParams)?;
+    }
+    if let Some(raw) = args.exclude_source.as_deref() {
+        filter.exclude_video_sources =
+            parse_video_source_list(raw).map_err(ToolError::InvalidParams)?;
+    }
+    if let Some(raw) = args.hdr.as_deref() {
+        filter.hdr_formats = parse_hdr_format_list(raw).map_err(ToolError::InvalidParams)?;
+    }
+    if let Some(raw) = args.exclude_hdr.as_deref() {
+        filter.exclude_hdr_formats =
+            parse_hdr_format_list(raw).map_err(ToolError::InvalidParams)?;
+    }
+    filter.free_only = args.free_only.unwrap_or(false);
+    filter.exclude_hr = args.exclude_hr.unwrap_or(false);
+    if let Some(min_seeders) = args.min_seeders {
+        let min_seeders = u32::try_from(min_seeders).map_err(|_| {
+            ToolError::InvalidParams("min_seeders must be between 0 and 4294967295".to_owned())
+        })?;
+        filter.min_seeders = Some(min_seeders);
+    }
+    filter.min_size_gb = args.min_size_gb;
+    filter.max_size_gb = args.max_size_gb;
+    if let Some(raw) = args.include.as_deref() {
+        filter.include_keywords = parse_keyword_list(raw).map_err(ToolError::InvalidParams)?;
+    }
+    if let Some(raw) = args.exclude.as_deref() {
+        filter.exclude_keywords = parse_keyword_list(raw).map_err(ToolError::InvalidParams)?;
+    }
+    let filter = filter
+        .normalized()
+        .map_err(|error| ToolError::InvalidParams(format!("{}: {}", error.field, error.message)))?;
+    let sort_by = match args.sort_by.as_deref() {
+        Some(raw) => SearchSortBy::parse(raw).ok_or_else(|| {
+            ToolError::InvalidParams(
+                "sort_by must be one of score, seeders, size, pubdate".to_owned(),
+            )
+        })?,
+        None => SearchSortBy::Score,
+    };
+    let sort_order = match args.sort_order.as_deref() {
+        Some(raw) => SortOrder::parse(raw)
+            .ok_or_else(|| ToolError::InvalidParams("sort_order must be desc or asc".to_owned()))?,
+        None => SortOrder::Desc,
+    };
+    let sort = SearchSort {
+        sort_by,
+        sort_order,
+    };
     let outcome = match (args.media_source.as_deref(), args.media_id.as_deref()) {
         (Some(source), Some(id)) => {
             let source = validate_positive_text("media_source", source, 64)?;
@@ -904,12 +1045,14 @@ async fn search_torrents(ctx: &McpContext, user: &User, args: &Value) -> Result<
             ));
         }
     };
+    // 二次筛选/重评分/重排只作用于本次响应视图，不修改搜索引擎缓存中的完整结果。
+    let view = filter_and_sort(&outcome.results, profile.as_ref(), &filter, sort);
+    let total_results = view.len();
     // 站点抓取页已经是 0-based 的 page-1，结果集就是该页内容；不能再按 page 二次偏移。
-    let items: Vec<&omni_engine::SearchContext> =
-        outcome.results.iter().take(page_size as usize).collect();
+    let items: Vec<&omni_engine::SearchContext> = view.iter().take(page_size as usize).collect();
     serialize_sanitized(&json!({
         "search_id": outcome.search_id,
-        "total_results": outcome.total_results,
+        "total_results": total_results,
         "page": page,
         "page_size": page_size,
         "items": items,
@@ -1145,9 +1288,29 @@ async fn create_subscription(
         #[serde(default)]
         save_path: Option<String>,
         #[serde(default)]
+        priority_profile_id: Option<i64>,
+        #[serde(default)]
         check_interval_secs: Option<i64>,
     }
     let args: Args = parse_args(args)?;
+    if let Some(profile_id) = args.priority_profile_id {
+        if profile_id <= 0 {
+            return Err(ToolError::InvalidParams(
+                "priority_profile_id must be a positive integer".to_owned(),
+            ));
+        }
+        let exists = ctx
+            .priority_profiles
+            .get_by_id(profile_id)
+            .await
+            .map_err(|error| ToolError::Execution(truncate_text(&error.to_string(), 256)))?
+            .is_some();
+        if !exists {
+            return Err(ToolError::InvalidParams(
+                "priority_profile_id does not exist".to_owned(),
+            ));
+        }
+    }
     let title = validate_positive_text("title", args.title.as_deref().unwrap_or(""), 512)?;
     let media_source = validate_positive_text(
         "media_source",
@@ -1181,6 +1344,7 @@ async fn create_subscription(
         site_ids: args.site_ids,
         downloader_id: args.downloader_id,
         save_path: args.save_path,
+        priority_profile_id: args.priority_profile_id,
         status: SubscriptionStatus::Active,
         check_interval_secs: args
             .check_interval_secs

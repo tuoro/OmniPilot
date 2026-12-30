@@ -128,7 +128,9 @@ pub struct ScoreBreakdown {
     pub site_priority: i64,
     /// H&R 惩罚（有做种义务时为负）。
     pub hit_and_run: i64,
-    /// 全部分量之和。
+    /// 自定义加减分规则命中后的合计（无自定义规则时为 0）。
+    pub custom: i64,
+    /// 全部分量之和（含自定义加减分）。
     pub total: i64,
     /// 逐分量解释（固定顺序）。
     pub reasons: Vec<String>,

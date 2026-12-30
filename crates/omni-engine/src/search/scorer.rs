@@ -3,110 +3,17 @@
 //! 评分只依赖 [`SearchContext`] 的 `meta_info` 与 `torrent_info` 字段（以及
 //! 种子标题/描述等原始文本回退），不使用随机数或当前时间；同一输入永远得到
 //! 相同结果。各分量独立计分并记录到 [`ScoreBreakdown::reasons`]。
+//!
+//! [`score_context`] 使用内置默认权重（与历史行为完全一致）；需要可调权重
+//! 与自定义加减分时使用 [`score_context_with_rules`]。所有维度计算均使用
+//! 饱和算术，绝不整数溢出；属性识别复用 [`crate::search::classify`] 的
+//! O(n) 线性实现，不使用任何正则。
 
-use std::sync::LazyLock;
-
-use regex::Regex;
-
+use crate::search::classify;
+use crate::search::profile::{CustomScoreRule, PriorityProfileRules, ScoringWeights};
 use crate::search::types::{ScoreBreakdown, SearchContext};
 
-/// 2160p/4K 分辨率得分。
-const RESOLUTION_2160: i64 = 400;
-/// 1080p 分辨率得分。
-const RESOLUTION_1080: i64 = 300;
-/// 720p 分辨率得分。
-const RESOLUTION_720: i64 = 200;
-/// SD（480p/576p/未知）分辨率得分。
-const RESOLUTION_SD: i64 = 100;
-
-/// Remux 片源得分。
-const SOURCE_REMUX: i64 = 500;
-/// BluRay 片源得分。
-const SOURCE_BLURAY: i64 = 400;
-/// WEB-DL 片源得分。
-const SOURCE_WEB_DL: i64 = 300;
-/// WEBRip 片源得分。
-const SOURCE_WEBRIP: i64 = 200;
-/// HDTV 片源得分。
-const SOURCE_HDTV: i64 = 100;
-
-/// Dolby Vision 得分。
-const HDR_DOLBY_VISION: i64 = 150;
-/// HDR10+ 得分。
-const HDR10_PLUS: i64 = 120;
-/// HDR10/HDR 得分。
-const HDR_BASE: i64 = 100;
-
-/// 中文字幕得分。
-const LANGUAGE_CHINESE_SUBS: i64 = 100;
-/// 国语（普通话）音轨得分。
-const LANGUAGE_MANDARIN: i64 = 60;
-/// 粤语音轨得分。
-const LANGUAGE_CANTONESE: i64 = 40;
-
-/// 2xFree 促销得分。
-const PROMOTION_2X_FREE: i64 = 500;
-/// Free 促销得分。
-const PROMOTION_FREE: i64 = 400;
-/// 50% 促销得分。
-const PROMOTION_50: i64 = 300;
-/// 30% 促销得分。
-const PROMOTION_30: i64 = 200;
-
-/// 零做种惩罚。
-const HEALTH_ZERO_SEEDERS: i64 = -300;
-/// 健康度加成上限。
-const HEALTH_CAP: i64 = 400;
-
-/// H&R 惩罚。
-const HIT_AND_RUN_PENALTY: i64 = -200;
-
-/// 站点优先级基准分（`pri == 0` 时取得）。
-const SITE_PRIORITY_BASE: i64 = 100;
-/// 站点优先级每级扣分。
-const SITE_PRIORITY_STEP: i64 = 20;
-/// 站点优先级得分下限。
-const SITE_PRIORITY_FLOOR: i64 = -500;
-
-static RE_RES_2160: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])(?:2160p|2160|4k)(?:$|[^a-z0-9])").expect("static regex")
-});
-static RE_RES_1080: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])(?:1080p|1080i|1080)(?:$|[^a-z0-9])").expect("static regex")
-});
-static RE_RES_720: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])(?:720p|720)(?:$|[^a-z0-9])").expect("static regex")
-});
-static RE_RES_SD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])(?:480p|576p|sd)(?:$|[^a-z0-9])").expect("static regex")
-});
-
-static RE_SOURCE_REMUX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])remux(?:$|[^a-z0-9])").expect("static regex"));
-static RE_SOURCE_BLURAY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])(?:blu[\s._-]?ray|bdrip|brrip)(?:$|[^a-z0-9])")
-        .expect("static regex")
-});
-static RE_SOURCE_WEB_DL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])web[\s._-]?dl(?:$|[^a-z0-9])").expect("static regex")
-});
-static RE_SOURCE_WEBRIP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])web[\s._-]?rip(?:$|[^a-z0-9])").expect("static regex")
-});
-static RE_SOURCE_HDTV: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])hdtv(?:$|[^a-z0-9])").expect("static regex"));
-
-static RE_HDR_DV: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])(?:dolby[\s._-]?vision|dovi|dv)(?:$|[^a-z0-9])")
-        .expect("static regex")
-});
-static RE_HDR10_PLUS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)hdr10\s*(?:\+|plus)").expect("static regex"));
-static RE_HDR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9])hdr(?:10|[\s._-]?vivid)?(?:$|[^a-z0-9])").expect("static regex")
-});
-
-/// 对一条搜索结果做确定性评分。
+/// 对一条搜索结果做确定性评分（内置默认权重，等价 `PriorityProfileRules::default()`）。
 ///
 /// 读取 `meta_info` 的结构化字段（分辨率、片源、HDR、语言、Web 来源），
 /// 并以种子标题/描述与 `meta_info` 的文本字段作为回退；`torrent_info` 的
@@ -114,27 +21,46 @@ static RE_HDR: LazyLock<Regex> = LazyLock::new(|| {
 /// 时返回全零明细。
 #[must_use]
 pub fn score_context(context: &SearchContext) -> ScoreBreakdown {
+    score_context_with_weights(context, &ScoringWeights::default(), &[])
+}
+
+/// 使用一套优先级方案（权重 + 自定义加减分规则）评分。
+#[must_use]
+pub fn score_context_with_rules(
+    context: &SearchContext,
+    rules: &PriorityProfileRules,
+) -> ScoreBreakdown {
+    score_context_with_weights(context, &rules.weights, &rules.custom_rules)
+}
+
+/// 使用显式权重与自定义规则评分（所有加减法饱和处理）。
+#[must_use]
+pub fn score_context_with_weights(
+    context: &SearchContext,
+    weights: &ScoringWeights,
+    custom_rules: &[CustomScoreRule],
+) -> ScoreBreakdown {
     let Some(torrent) = context.torrent_info.as_deref() else {
         return ScoreBreakdown::default();
     };
     let meta = context.meta_info.as_deref();
-    let raw = raw_text(context);
+    let raw = classify::raw_text(context);
 
-    let (resolution, resolution_label) = resolution_score(meta, &raw);
-    let (source, source_label) = source_score(meta, &raw);
-    let (hdr, hdr_label) = hdr_score(meta, &raw);
-    let (language, language_label) = language_score(meta, &raw);
-    let (promotion, promotion_label) = promotion_score(context);
-    let health = health_score(torrent.seeders);
-    let priority = site_priority(torrent.site_priority);
+    let (resolution, resolution_label) = resolution_score(meta, &raw, weights);
+    let (source, source_label) = source_score(meta, &raw, weights);
+    let (hdr, hdr_label) = hdr_score(meta, &raw, weights);
+    let (language, language_label) = language_score(weights, &raw);
+    let (promotion, promotion_label) = promotion_score(context, weights);
+    let health = health_score(torrent.seeders, weights);
+    let priority = site_priority(torrent.site_priority, weights);
     let hit_and_run = if torrent.hit_and_run {
-        HIT_AND_RUN_PENALTY
+        weights.hit_and_run
     } else {
         0
     };
 
-    let total = resolution + source + hdr + language + promotion + health + priority + hit_and_run;
-    let reasons = vec![
+    let mut custom = 0i64;
+    let mut reasons = vec![
         format!("resolution:{resolution_label}={resolution:+}"),
         format!("source:{source_label}={source:+}"),
         format!("hdr:{hdr_label}={hdr:+}"),
@@ -144,6 +70,25 @@ pub fn score_context(context: &SearchContext) -> ScoreBreakdown {
         format!("site_priority:pri={}={priority:+}", torrent.site_priority),
         format!("hit_and_run:{}={hit_and_run:+}", torrent.hit_and_run),
     ];
+    if !custom_rules.is_empty() {
+        let haystack = classify::match_text(context);
+        for rule in custom_rules {
+            if crate::search::profile::keyword_hit(&haystack, &rule.pattern) {
+                custom = custom.saturating_add(rule.delta);
+                reasons.push(format!("custom:{}={:+}", rule.label, rule.delta));
+            }
+        }
+    }
+
+    let total = resolution
+        .saturating_add(source)
+        .saturating_add(hdr)
+        .saturating_add(language)
+        .saturating_add(promotion)
+        .saturating_add(health)
+        .saturating_add(priority)
+        .saturating_add(hit_and_run)
+        .saturating_add(custom);
 
     ScoreBreakdown {
         resolution,
@@ -154,167 +99,74 @@ pub fn score_context(context: &SearchContext) -> ScoreBreakdown {
         health,
         site_priority: priority,
         hit_and_run,
+        custom,
         total,
         reasons,
     }
 }
 
 /// 站点优先级得分：数值越小得分越高，并做上下界截断。
-fn site_priority(pri: i64) -> i64 {
-    SITE_PRIORITY_BASE
-        .saturating_sub(pri.saturating_mul(SITE_PRIORITY_STEP))
-        .clamp(SITE_PRIORITY_FLOOR, SITE_PRIORITY_BASE)
+fn site_priority(pri: i64, weights: &ScoringWeights) -> i64 {
+    let floor = weights.site_priority_floor.min(weights.site_priority_base);
+    weights
+        .site_priority_base
+        .saturating_sub(pri.saturating_mul(weights.site_priority_step))
+        .clamp(floor, weights.site_priority_base)
 }
 
 /// 健康度得分：`log2(seeders + 1)` 平滑加成，0 做种重罚。
-fn health_score(seeders: u32) -> i64 {
+fn health_score(seeders: u32, weights: &ScoringWeights) -> i64 {
     if seeders == 0 {
-        return HEALTH_ZERO_SEEDERS;
+        return weights.health_zero_seeders;
     }
     let bonus = ((f64::from(seeders) + 1.0).log2() * 50.0).round() as i64;
-    bonus.min(HEALTH_CAP)
+    bonus.min(weights.health_cap)
 }
 
-/// 把 `meta_info` 文本字段与种子标题/描述拼接成小写文本，作为回退匹配源。
-fn raw_text(context: &SearchContext) -> String {
-    let mut raw = String::new();
-    if let Some(meta) = context.meta_info.as_ref() {
-        for part in [
-            meta.title.as_str(),
-            meta.subtitle.as_str(),
-            meta.name.as_str(),
-            meta.cn_name.as_str(),
-            meta.en_name.as_str(),
-            meta.resource_type.as_str(),
-            meta.resource_effect.as_str(),
-            meta.resource_pix.as_str(),
-            meta.web_source.as_str(),
-        ] {
-            if !part.is_empty() {
-                raw.push_str(&part.to_lowercase());
-                raw.push(' ');
-            }
-        }
-    }
-    if let Some(torrent) = context.torrent_info.as_ref() {
-        for part in [
-            torrent.title.as_deref().unwrap_or(""),
-            torrent.description.as_deref().unwrap_or(""),
-        ] {
-            if !part.is_empty() {
-                raw.push_str(&part.to_lowercase());
-                raw.push(' ');
-            }
-        }
-        for label in &torrent.labels {
-            raw.push_str(&label.to_lowercase());
-            raw.push(' ');
-        }
-    }
-    raw
-}
-
-fn resolution_score(meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'static str) {
-    let pix = meta
-        .map(|m| m.resource_pix.to_lowercase())
-        .unwrap_or_default();
-    if !pix.is_empty() {
-        if pix.contains("2160") || pix.contains("4k") {
-            return (RESOLUTION_2160, "2160p");
-        }
-        if pix.contains("1080") {
-            return (RESOLUTION_1080, "1080p");
-        }
-        if pix.contains("720") {
-            return (RESOLUTION_720, "720p");
-        }
-        if pix.contains("480") || pix.contains("576") || pix.contains("sd") {
-            return (RESOLUTION_SD, "sd");
-        }
-    }
-    if RE_RES_2160.is_match(raw) {
-        (RESOLUTION_2160, "2160p")
-    } else if RE_RES_1080.is_match(raw) {
-        (RESOLUTION_1080, "1080p")
-    } else if RE_RES_720.is_match(raw) {
-        (RESOLUTION_720, "720p")
-    } else if RE_RES_SD.is_match(raw) {
-        (RESOLUTION_SD, "sd")
-    } else {
-        (RESOLUTION_SD, "unknown")
+fn resolution_score(
+    meta: Option<&omni_meta::MetaInfo>,
+    raw: &str,
+    weights: &ScoringWeights,
+) -> (i64, &'static str) {
+    match classify::detect_resolution(meta, raw) {
+        Some("2160p") => (weights.resolution_2160, "2160p"),
+        Some("1080p") => (weights.resolution_1080, "1080p"),
+        Some("720p") => (weights.resolution_720, "720p"),
+        Some("sd") => (weights.resolution_sd, "sd"),
+        _ => (weights.resolution_sd, "unknown"),
     }
 }
 
-fn source_score(meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'static str) {
-    let declared = meta
-        .map(|m| m.resource_type.to_lowercase())
-        .unwrap_or_default();
-    for (needle, score, label) in [
-        ("remux", SOURCE_REMUX, "remux"),
-        ("bluray", SOURCE_BLURAY, "bluray"),
-        ("blu-ray", SOURCE_BLURAY, "bluray"),
-        ("bdrip", SOURCE_BLURAY, "bluray"),
-        ("brrip", SOURCE_BLURAY, "bluray"),
-        ("web-dl", SOURCE_WEB_DL, "web-dl"),
-        ("webdl", SOURCE_WEB_DL, "web-dl"),
-        ("web dl", SOURCE_WEB_DL, "web-dl"),
-        ("webrip", SOURCE_WEBRIP, "webrip"),
-        ("web-rip", SOURCE_WEBRIP, "webrip"),
-        ("hdtv", SOURCE_HDTV, "hdtv"),
-    ] {
-        if declared.contains(needle) {
-            return (score, label);
-        }
+fn source_score(
+    meta: Option<&omni_meta::MetaInfo>,
+    raw: &str,
+    weights: &ScoringWeights,
+) -> (i64, &'static str) {
+    match classify::detect_source(meta, raw) {
+        Some("remux") => (weights.source_remux, "remux"),
+        Some("bluray") => (weights.source_bluray, "bluray"),
+        Some("web_dl") => (weights.source_web_dl, "web-dl"),
+        Some("webrip") => (weights.source_webrip, "webrip"),
+        Some("hdtv") => (weights.source_hdtv, "hdtv"),
+        _ => (0, "unknown"),
     }
-    if RE_SOURCE_REMUX.is_match(raw) {
-        return (SOURCE_REMUX, "remux");
-    }
-    if RE_SOURCE_BLURAY.is_match(raw) {
-        return (SOURCE_BLURAY, "bluray");
-    }
-    if RE_SOURCE_WEB_DL.is_match(raw) {
-        return (SOURCE_WEB_DL, "web-dl");
-    }
-    if RE_SOURCE_WEBRIP.is_match(raw) {
-        return (SOURCE_WEBRIP, "webrip");
-    }
-    if RE_SOURCE_HDTV.is_match(raw) {
-        return (SOURCE_HDTV, "hdtv");
-    }
-    if meta.is_some_and(|m| !m.web_source.trim().is_empty()) {
-        return (SOURCE_WEB_DL, "web-dl");
-    }
-    (0, "unknown")
 }
 
-fn hdr_score(meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'static str) {
-    let effect = meta
-        .map(|m| m.resource_effect.to_lowercase())
-        .unwrap_or_default();
-    let declared = meta
-        .map(|m| format!("{} {}", m.resource_effect, m.resource_type).to_lowercase())
-        .unwrap_or_default();
-    // Dolby Vision 只认结构化 resource_effect，或完整词边界匹配（RE_HDR_DV）；
-    // 绝不对 resource_type/title 做裸 `contains("dv")`（否则 DVDRip / HDDVD 误判）。
-    if effect.contains("dolby vision")
-        || effect.contains("dolbyvision")
-        || effect.contains("dovi")
-        || RE_HDR_DV.is_match(&effect)
-        || RE_HDR_DV.is_match(raw)
-    {
-        return (HDR_DOLBY_VISION, "dolby_vision");
+fn hdr_score(
+    meta: Option<&omni_meta::MetaInfo>,
+    raw: &str,
+    weights: &ScoringWeights,
+) -> (i64, &'static str) {
+    match classify::detect_hdr(meta, raw) {
+        Some("dv") => (weights.hdr_dolby_vision, "dolby_vision"),
+        Some("hdr10+") => (weights.hdr10_plus, "hdr10+"),
+        Some("hdr") => (weights.hdr_base, "hdr"),
+        _ => (0, "none"),
     }
-    if RE_HDR10_PLUS.is_match(&declared) || RE_HDR10_PLUS.is_match(raw) {
-        return (HDR10_PLUS, "hdr10+");
-    }
-    if RE_HDR.is_match(&declared) || RE_HDR.is_match(raw) {
-        return (HDR_BASE, "hdr");
-    }
-    (0, "none")
 }
 
-fn language_score(_meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'static str) {
-    let mut score = 0;
+fn language_score(weights: &ScoringWeights, raw: &str) -> (i64, &'static str) {
+    let mut score = 0i64;
     let mut labels: Vec<&'static str> = Vec::new();
     if raw.contains("中字")
         || raw.contains("中文字幕")
@@ -322,15 +174,15 @@ fn language_score(_meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'sta
         || raw.contains("繁中")
         || raw.contains("中英")
     {
-        score += LANGUAGE_CHINESE_SUBS;
+        score = score.saturating_add(weights.language_chinese_subs);
         labels.push("中字");
     }
     if raw.contains("国语") || raw.contains("国配") || raw.contains("普通话") {
-        score += LANGUAGE_MANDARIN;
+        score = score.saturating_add(weights.language_mandarin);
         labels.push("国语");
     }
     if raw.contains("粤语") || raw.contains("粤配") || raw.contains("广东话") {
-        score += LANGUAGE_CANTONESE;
+        score = score.saturating_add(weights.language_cantonese);
         labels.push("粤语");
     }
     if labels.is_empty() {
@@ -350,7 +202,7 @@ fn language_score(_meta: Option<&omni_meta::MetaInfo>, raw: &str) -> (i64, &'sta
     }
 }
 
-fn promotion_score(context: &SearchContext) -> (i64, &'static str) {
+fn promotion_score(context: &SearchContext, weights: &ScoringWeights) -> (i64, &'static str) {
     let torrent = context.torrent_info.as_ref();
     let upload = torrent.and_then(|t| t.upload_factor);
     let download = torrent.and_then(|t| t.download_factor);
@@ -360,16 +212,16 @@ fn promotion_score(context: &SearchContext) -> (i64, &'static str) {
     // 促销只读取结构化倍率字段（upload_factor / download_factor），
     // 绝不扫描标题/描述里的裸 `free` / `50%`。
     if is_zero_download && is_two_x_upload {
-        return (PROMOTION_2X_FREE, "2xfree");
+        return (weights.promotion_2x_free, "2xfree");
     }
     if is_zero_download {
-        return (PROMOTION_FREE, "free");
+        return (weights.promotion_free, "free");
     }
     if download.is_some_and(|value| (value - 0.5).abs() < 1e-6) {
-        return (PROMOTION_50, "50%");
+        return (weights.promotion_50, "50%");
     }
     if download.is_some_and(|value| (value - 0.3).abs() < 1e-6) {
-        return (PROMOTION_30, "30%");
+        return (weights.promotion_30, "30%");
     }
     (0, "normal")
 }
@@ -431,6 +283,7 @@ mod tests {
                 + first.health
                 + first.site_priority
                 + first.hit_and_run
+                + first.custom
         );
         assert_eq!(first.reasons.len(), 8);
     }
@@ -453,20 +306,22 @@ mod tests {
 
     #[test]
     fn component_values_are_explicit() {
+        let weights = ScoringWeights::default();
         let context = with_factors(
             context("Show 2024 2160p Remux DV 中字", "", 31, 0),
             Some(2.0),
             Some(0.0),
         );
         let score = score_context(&context);
-        assert_eq!(score.resolution, RESOLUTION_2160);
-        assert_eq!(score.source, SOURCE_REMUX);
-        assert_eq!(score.hdr, HDR_DOLBY_VISION);
-        assert_eq!(score.language, LANGUAGE_CHINESE_SUBS);
-        assert_eq!(score.promotion, PROMOTION_2X_FREE);
+        assert_eq!(score.resolution, weights.resolution_2160);
+        assert_eq!(score.source, weights.source_remux);
+        assert_eq!(score.hdr, weights.hdr_dolby_vision);
+        assert_eq!(score.language, weights.language_chinese_subs);
+        assert_eq!(score.promotion, weights.promotion_2x_free);
         assert_eq!(score.health, 250);
-        assert_eq!(score.site_priority, SITE_PRIORITY_BASE);
+        assert_eq!(score.site_priority, weights.site_priority_base);
         assert_eq!(score.hit_and_run, 0);
+        assert_eq!(score.custom, 0);
     }
 
     #[test]
@@ -480,10 +335,10 @@ mod tests {
         assert_eq!(score_context(&context).promotion, 0);
         context = with_factors(context, None, Some(0.5));
         let score = score_context(&context);
-        assert_eq!(score.resolution, RESOLUTION_1080);
-        assert_eq!(score.source, SOURCE_WEB_DL);
-        assert_eq!(score.language, LANGUAGE_MANDARIN);
-        assert_eq!(score.promotion, PROMOTION_50);
+        assert_eq!(score.resolution, ScoringWeights::default().resolution_1080);
+        assert_eq!(score.source, ScoringWeights::default().source_web_dl);
+        assert_eq!(score.language, ScoringWeights::default().language_mandarin);
+        assert_eq!(score.promotion, ScoringWeights::default().promotion_50);
     }
 
     #[test]
@@ -505,17 +360,24 @@ mod tests {
         if let Some(torrent) = structured.torrent_info.as_mut() {
             torrent.download_factor = Some(0.0);
         }
-        assert_eq!(score_context(&structured).promotion, PROMOTION_FREE);
+        assert_eq!(
+            score_context(&structured).promotion,
+            ScoringWeights::default().promotion_free
+        );
 
         let mut two_x = structured.clone();
         if let Some(torrent) = two_x.torrent_info.as_mut() {
             torrent.upload_factor = Some(2.0);
         }
-        assert_eq!(score_context(&two_x).promotion, PROMOTION_2X_FREE);
+        assert_eq!(
+            score_context(&two_x).promotion,
+            ScoringWeights::default().promotion_2x_free
+        );
     }
 
     #[test]
     fn promotion_levels_are_ordered() {
+        let weights = ScoringWeights::default();
         let base = context("Show 2024 1080p WEB-DL", "", 20, 0);
         let scores: Vec<i64> = [
             (Some(2.0), Some(0.0)),
@@ -532,10 +394,10 @@ mod tests {
         assert_eq!(
             scores,
             vec![
-                PROMOTION_2X_FREE,
-                PROMOTION_FREE,
-                PROMOTION_50,
-                PROMOTION_30,
+                weights.promotion_2x_free,
+                weights.promotion_free,
+                weights.promotion_50,
+                weights.promotion_30,
                 0
             ]
         );
@@ -550,11 +412,15 @@ mod tests {
         assert_eq!(score_context(&hddvd).hdr, 0);
         assert_eq!(score_context(&hdrip).hdr, 0);
         let dolby = context("Show 2024 2160p Dolby Vision 中字", "", 20, 0);
-        assert_eq!(score_context(&dolby).hdr, HDR_DOLBY_VISION);
+        assert_eq!(
+            score_context(&dolby).hdr,
+            ScoringWeights::default().hdr_dolby_vision
+        );
     }
 
     #[test]
     fn hit_and_run_and_zero_seeders_are_penalized() {
+        let weights = ScoringWeights::default();
         let mut plain = context("Show 2024 1080p WEB-DL", "", 20, 0);
         let healthy = score_context(&plain);
         if let Some(torrent) = plain.torrent_info.as_mut() {
@@ -562,14 +428,14 @@ mod tests {
             torrent.seeders = 0;
         }
         let penalized = score_context(&plain);
-        assert_eq!(penalized.hit_and_run, HIT_AND_RUN_PENALTY);
-        assert_eq!(penalized.health, HEALTH_ZERO_SEEDERS);
+        assert_eq!(penalized.hit_and_run, weights.hit_and_run);
+        assert_eq!(penalized.health, weights.health_zero_seeders);
         assert!(penalized.total < healthy.total);
-        let zero = health_score(0);
-        assert_eq!(zero, HEALTH_ZERO_SEEDERS);
-        assert!(health_score(1) > zero);
-        assert!(health_score(3) > health_score(1));
-        assert!(health_score(1024) <= HEALTH_CAP);
+        let zero = health_score(0, &weights);
+        assert_eq!(zero, weights.health_zero_seeders);
+        assert!(health_score(1, &weights) > zero);
+        assert!(health_score(3, &weights) > health_score(1, &weights));
+        assert!(health_score(1024, &weights) <= weights.health_cap);
     }
 
     #[test]
@@ -591,5 +457,27 @@ mod tests {
         let score = score_context(&SearchContext::default());
         assert_eq!(score.total, 0);
         assert!(score.reasons.is_empty());
+    }
+
+    #[test]
+    fn weighted_rules_change_component_values_and_reasons() {
+        let mut rules = PriorityProfileRules::default();
+        rules.weights.promotion_free = 900;
+        rules.weights.promotion_2x_free = 1000;
+        let free = with_factors(
+            context("Show 2024 1080p WEB-DL", "", 20, 0),
+            Some(1.0),
+            Some(0.0),
+        );
+        let score = score_context_with_rules(&free, &rules);
+        assert_eq!(score.promotion, 900);
+        let two_x = with_factors(
+            context("Show 2024 1080p WEB-DL", "", 20, 0),
+            Some(2.0),
+            Some(0.0),
+        );
+        assert_eq!(score_context_with_rules(&two_x, &rules).promotion, 1000);
+        let normal = context("Show 2024 1080p WEB-DL", "", 20, 0);
+        assert_eq!(score_context_with_rules(&normal, &rules).promotion, 0);
     }
 }

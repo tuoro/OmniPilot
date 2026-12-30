@@ -209,7 +209,23 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "season": {"type": "integer", "minimum": 0},
                 "site_ids": {"type": "array", "items": {"type": "integer"}},
                 "page": {"type": "integer", "minimum": 1, "default": 1},
-                "page_size": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+                "profile_id": {"type": "integer", "minimum": 1, "description": "优先级方案 ID"},
+                "resolution": {"type": "string", "description": "逗号分隔分辨率白名单（2160p,1080p,720p,sd）"},
+                "exclude_resolution": {"type": "string"},
+                "source": {"type": "string", "description": "逗号分隔片源白名单（remux,bluray,web_dl,webrip,hdtv）"},
+                "exclude_source": {"type": "string"},
+                "hdr": {"type": "string", "description": "逗号分隔 HDR 白名单（dv,hdr10+,hdr,sdr）"},
+                "exclude_hdr": {"type": "string"},
+                "free_only": {"type": "boolean", "default": false},
+                "exclude_hr": {"type": "boolean", "default": false},
+                "min_seeders": {"type": "integer", "minimum": 0},
+                "min_size_gb": {"type": "number", "minimum": 0, "maximum": 10000},
+                "max_size_gb": {"type": "number", "minimum": 0, "maximum": 10000},
+                "include": {"type": "string", "description": "逗号分隔保留关键词"},
+                "exclude": {"type": "string", "description": "逗号分隔屏蔽关键词"},
+                "sort_by": {"type": "string", "enum": ["score", "seeders", "size", "pubdate"], "default": "score"},
+                "sort_order": {"type": "string", "enum": ["desc", "asc"], "default": "desc"}
             },
             "additionalProperties": false
         }),
@@ -269,6 +285,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "site_ids": {"type": "array", "items": {"type": "integer"}},
                 "downloader_id": {"type": "integer"},
                 "save_path": {"type": "string"},
+                "priority_profile_id": {"type": "integer", "minimum": 1},
                 "check_interval_secs": {"type": "integer", "minimum": 300, "maximum": 604800}
             },
             "additionalProperties": false

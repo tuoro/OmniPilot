@@ -21,8 +21,8 @@ use omni_clients::ScraperConfig;
 use omni_core::{Event, MediaType};
 use omni_engine::{SubscribeError, SubscriptionScheduler};
 use omni_storage::{
-    DownloaderKind, MediaServerKind, NewDownloader, NewMediaServer, NewSite, NewSubscription,
-    SubscriptionPatch, SubscriptionStatus, UserPatch,
+    DownloaderKind, MediaServerKind, NewDownloader, NewMediaServer, NewPriorityProfile, NewSite,
+    NewSubscription, PriorityProfilePatch, SubscriptionPatch, SubscriptionStatus, UserPatch,
 };
 use serde_json::{Value, json};
 
@@ -445,6 +445,7 @@ fn tv_subscription(user_id: i64, downloader_id: i64, site_id: i64) -> NewSubscri
         status: SubscriptionStatus::Active,
         check_interval_secs: 300,
         next_check_at: None,
+        priority_profile_id: None,
     }
 }
 
@@ -619,6 +620,7 @@ async fn library_present_completes_subscription_without_downloading() {
                 status: SubscriptionStatus::Active,
                 check_interval_secs: 300,
                 next_check_at: None,
+                priority_profile_id: None,
             },
         )
         .await
@@ -654,6 +656,7 @@ async fn subscription_permissions_isolate_owners_and_pause_resume() {
         .create(&NewSubscription {
             site_ids: Vec::new(),
             downloader_id: None,
+            priority_profile_id: None,
             ..tv_subscription(alice.id, 0, 0)
         })
         .await
@@ -824,6 +827,7 @@ async fn scheduler_checks_due_subscriptions_and_stops_after_shutdown() {
             &admin,
             NewSubscription {
                 total_episodes: Some(3),
+                priority_profile_id: None,
                 ..tv_subscription(admin.id, downloader_id, site_id)
             },
         )
@@ -1143,6 +1147,7 @@ async fn scheduler_skips_inactive_owner_subscriptions() {
                 status: SubscriptionStatus::Active,
                 check_interval_secs: 300,
                 next_check_at: Some(omni_storage::unix_now() - 100),
+                priority_profile_id: None,
             })
             .await
             .expect("inactive subscription creates");
@@ -1380,4 +1385,293 @@ async fn inactive_downloader_is_rejected_on_create_and_update() {
         ),
         "unexpected error: {error:?}"
     );
+}
+
+#[tokio::test]
+async fn subscription_uses_bound_priority_profile_and_default_fallback() {
+    let feed_addr = spawn_feed(feed_items()).await;
+    let (qb_addr, _qb) = spawn_qb_mock().await;
+    let harness = Harness::new("profile-sub", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "TvSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+
+    // 仅允许 720p 的方案。
+    let profile = harness
+        .priority_profiles
+        .create(&NewPriorityProfile {
+            name: "720 Only".to_owned(),
+            description: "only 720p".to_owned(),
+            is_default: false,
+            rules_json: r#"{"filter":{"resolutions":["720p"]},"weights":{},"custom_rules":[]}"#
+                .to_owned(),
+        })
+        .await
+        .expect("profile creates");
+
+    // 订阅绑定方案：巡检按方案硬过滤 + 评分选优，选中 720p 而不是默认评分更高的 1080p。
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.priority_profile_id = Some(profile.id);
+    input.total_episodes = Some(1);
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+    assert_eq!(record.priority_profile_id, Some(profile.id));
+    let first = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("first check");
+    assert!(first.submitted, "{first:?}");
+    let title = first.torrent_title.clone().unwrap_or_default();
+    assert!(title.contains("720p"), "expected 720p, got {title}");
+    assert_eq!(first.info_hash.as_deref(), Some(HASH_E1_720));
+
+    // 未绑定订阅回退全局默认方案（设为 720 Only）→ 同样选中 720p。
+    harness
+        .priority_profiles
+        .update(
+            profile.id,
+            &PriorityProfilePatch {
+                is_default: Some(true),
+                ..PriorityProfilePatch::default()
+            },
+        )
+        .await
+        .expect("set default");
+    let mut input_default = tv_subscription(admin.id, downloader_id, site_id);
+    input_default.media_id = "998".to_owned();
+    input_default.total_episodes = Some(1);
+    let record_default = harness
+        .subscription_service
+        .create(&admin, input_default)
+        .await
+        .expect("default subscription creates");
+    assert_eq!(record_default.priority_profile_id, None);
+    let second = harness
+        .subscription_service
+        .check_subscription(&admin, record_default.id)
+        .await
+        .expect("default check");
+    assert!(second.submitted, "{second:?}");
+    assert!(
+        second
+            .torrent_title
+            .as_deref()
+            .unwrap_or_default()
+            .contains("720p")
+    );
+
+    // 取消默认方案 → 回退内置默认权重，未绑定订阅选中 1080p。
+    harness
+        .priority_profiles
+        .update(
+            profile.id,
+            &PriorityProfilePatch {
+                is_default: Some(false),
+                ..PriorityProfilePatch::default()
+            },
+        )
+        .await
+        .expect("unset default");
+    let mut input_fallback = tv_subscription(admin.id, downloader_id, site_id);
+    input_fallback.media_id = "997".to_owned();
+    input_fallback.total_episodes = Some(1);
+    let record_fallback = harness
+        .subscription_service
+        .create(&admin, input_fallback)
+        .await
+        .expect("fallback subscription creates");
+    let third = harness
+        .subscription_service
+        .check_subscription(&admin, record_fallback.id)
+        .await
+        .expect("fallback check");
+    assert!(third.submitted, "{third:?}");
+    let title = third.torrent_title.clone().unwrap_or_default();
+    assert!(title.contains("1080p"), "expected 1080p, got {title}");
+    assert_eq!(third.info_hash.as_deref(), Some(HASH_E1_1080));
+
+    // PATCH 双 Option 语义：Some(None) 解绑；省略保留绑定。
+    let cleared = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                priority_profile_id: Some(None),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("clear binding");
+    assert_eq!(cleared.priority_profile_id, None);
+    let rebound = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                priority_profile_id: Some(Some(profile.id)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("bind");
+    assert_eq!(rebound.priority_profile_id, Some(profile.id));
+    let kept = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                title: Some("Show Name Renamed".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("keep binding");
+    assert_eq!(kept.priority_profile_id, Some(profile.id));
+
+    // 绑定不存在方案返回 InvalidData（而非 FK 错误）。
+    let error = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                priority_profile_id: Some(Some(999_999)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("missing profile must be rejected");
+    assert!(
+        matches!(
+            error,
+            SubscribeError::Storage(omni_storage::StorageError::InvalidData(_))
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    // 删除方案后既有订阅绑定自动置 NULL。
+    assert!(
+        harness
+            .priority_profiles
+            .delete(profile.id)
+            .await
+            .expect("delete")
+    );
+    let reloaded = harness
+        .subscriptions
+        .get_by_id(record.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(reloaded.priority_profile_id, None);
+}
+
+#[tokio::test]
+async fn subscription_corrupt_priority_profile_fails_closed() {
+    let feed_addr = spawn_feed(feed_items()).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("profile-corrupt", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "TvSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+
+    let profile = harness
+        .priority_profiles
+        .create(&NewPriorityProfile {
+            name: "Corrupted".to_owned(),
+            description: String::new(),
+            is_default: false,
+            rules_json: r#"{"filter":{"resolutions":["720p"]},"weights":{},"custom_rules":[]}"#
+                .to_owned(),
+        })
+        .await
+        .expect("profile creates");
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.priority_profile_id = Some(profile.id);
+    input.total_episodes = Some(1);
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+
+    // 直接破坏落库规则 JSON（绕过 API 校验），模拟数据损坏。
+    sqlx::query("UPDATE priority_profiles SET rules_json = ? WHERE id = ?")
+        .bind("not valid json")
+        .bind(profile.id)
+        .execute(harness.db.pool())
+        .await
+        .expect("corrupt rules");
+
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("check completes without submitting");
+    assert!(result.checked, "{result:?}");
+    assert!(!result.submitted, "{result:?}");
+    assert!(result.torrent_title.is_none(), "{result:?}");
+    assert_eq!(result.message, "priority_profile_unavailable");
+    assert_eq!(
+        result.subscription.last_error.as_deref(),
+        Some("priority_profile_unavailable")
+    );
+    assert!(result.subscription.downloaded_episodes.is_empty());
+    assert_eq!(
+        qb.add_requests(),
+        0,
+        "fail-closed must not submit downloads"
+    );
+}
+
+#[tokio::test]
+async fn subscription_size_zero_is_rejected_by_size_filter() {
+    let feed_addr = spawn_feed(vec![FeedItem {
+        title: "Show Name S02E01 720p WEB-DL",
+        hash: HASH_E1_720,
+        seeders: 100,
+        size: 0,
+    }])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("profile-size-zero", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "TvSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+
+    let profile = harness
+        .priority_profiles
+        .create(&NewPriorityProfile {
+            name: "Max 20GB".to_owned(),
+            description: String::new(),
+            is_default: false,
+            rules_json: r#"{"filter":{"max_size_gb":20.0},"weights":{},"custom_rules":[]}"#
+                .to_owned(),
+        })
+        .await
+        .expect("profile creates");
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.priority_profile_id = Some(profile.id);
+    input.total_episodes = Some(1);
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("check completes");
+    assert!(result.checked, "{result:?}");
+    assert!(!result.submitted, "size=0 must be rejected by max_size_gb");
+    assert_eq!(result.message, "no_candidates");
+    assert_eq!(qb.add_requests(), 0);
 }

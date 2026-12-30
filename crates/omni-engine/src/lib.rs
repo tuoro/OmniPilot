@@ -17,12 +17,19 @@ pub use download::{
 };
 pub use nfo::{NfoError, artwork_paths, artwork_url, build_nfo_xml, nfo_path_for};
 pub use search::{
-    MediaSearchQuery, ScoreBreakdown, SearchContext, SearchDiagnosticCounts,
-    SearchDiagnosticRejection, SearchDiagnosticSite, SearchDiagnosticTiming,
-    SearchDiagnosticWarning, SearchDiagnostics, SearchEngine, SearchError, SearchLastContext,
-    SearchOutcome, SearchQuery, SearchResultCache, SearchSourcePage, SearchStream,
-    SearchStreamEvent, TorrentCache, TorrentCacheData, TorrentCacheItem, TorrentInfo,
-    TorrentReidentifyData, dedup_key, normalize_title_for_match, score_context,
+    CustomScoreRule, HDR_FORMAT_WHITELIST, MAX_CUSTOM_RULES, MAX_FILTER_KEYWORDS,
+    MAX_FILTER_LIST_ITEMS, MAX_FILTER_SITE_IDS, MAX_FILTER_SIZE_GB, MAX_KEYWORD_CHARS,
+    MAX_RULE_DELTA, MAX_RULE_LABEL_CHARS, MAX_RULE_PATTERN_CHARS, MAX_WEIGHT_ABS, MediaSearchQuery,
+    PriorityProfileRules, ProfileRulesError, RESOLUTION_WHITELIST, ResourceFilter, ScoreBreakdown,
+    ScoringWeights, SearchContext, SearchDiagnosticCounts, SearchDiagnosticRejection,
+    SearchDiagnosticSite, SearchDiagnosticTiming, SearchDiagnosticWarning, SearchDiagnostics,
+    SearchEngine, SearchError, SearchLastContext, SearchOutcome, SearchQuery, SearchResultCache,
+    SearchSort, SearchSortBy, SearchSourcePage, SearchStream, SearchStreamEvent, SortOrder,
+    TorrentCache, TorrentCacheData, TorrentCacheItem, TorrentInfo, TorrentReidentifyData,
+    VIDEO_SOURCE_WHITELIST, compare_contexts, dedup_key, filter_and_sort, matches_filter,
+    normalize_title_for_match, parse_hdr_format_list, parse_keyword_list,
+    parse_priority_profile_rules, parse_resolution_list, parse_video_source_list, score_context,
+    score_context_with_rules, score_context_with_weights, sort_results,
 };
 pub use subscribe::{
     DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY, DEFAULT_SCHEDULER_TICK, SubscribeError,

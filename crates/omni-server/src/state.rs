@@ -17,8 +17,8 @@ use omni_plugin::{ModuleRuntime, PluginContext};
 use omni_storage::{
     BoundedCache, BuiltinModuleRepo, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo,
     McpApiKeyRepo, McpAuditRepo, MediaServerRepo, MetadataCacheRepo, NotificationChannelRepo,
-    SiteRepo, SiteStatisticRepo, StorageError, SubscriptionRepo, SystemSettingsRepo,
-    TransferRecordRepo, UserRepo, WatchDirectoryRepo, WebhookRepo,
+    PriorityProfileRepo, SiteRepo, SiteStatisticRepo, StorageError, SubscriptionRepo,
+    SystemSettingsRepo, TransferRecordRepo, UserRepo, WatchDirectoryRepo, WebhookRepo,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -130,6 +130,8 @@ pub struct AppState {
     pub transfer_records: TransferRecordRepo,
     /// 订阅仓储。
     pub subscriptions: SubscriptionRepo,
+    /// 资源优先级方案仓储。
+    pub priority_profiles: PriorityProfileRepo,
     /// 安全原子文件转移服务。
     pub transfers: TransferService,
     /// 有界去抖目录监控。
@@ -440,6 +442,8 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let watch_directories = WatchDirectoryRepo::new(pool.clone());
     let transfer_records = TransferRecordRepo::new(pool.clone());
     let subscriptions = SubscriptionRepo::new(pool.clone());
+    let priority_profiles = PriorityProfileRepo::new(pool.clone());
+    priority_profiles.ensure_defaults().await?;
     let download_tasks = DownloadTaskRepo::new(pool.clone());
     let site_stats = SiteStatisticRepo::new(pool.clone());
     let mcp_keys = McpApiKeyRepo::new(pool.clone());
@@ -488,6 +492,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         downloads.clone(),
         http.clone(),
         events.clone(),
+        priority_profiles.clone(),
     );
     let subscription_scheduler = SubscriptionScheduler::new(
         subscription_service.clone(),
@@ -546,6 +551,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         subscriptions: subscription_service.clone(),
         transfers: transfer_records.clone(),
         music: music.clone(),
+        priority_profiles: priority_profiles.clone(),
     };
     let mcp = McpService::new(
         users.clone(),
@@ -609,6 +615,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         watch_directories,
         transfer_records,
         subscriptions,
+        priority_profiles,
         transfers,
         watcher,
         subscription_service,

@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory, type RouteLocationNormalized, type RouteRecordRaw } from 'vue-router'
 import AppShell from './components/shell/AppShell.vue'
 import HomePage from './pages/HomePage.vue'
+import SearchPage from './pages/SearchPage.vue'
 import ShellDemoView from './pages/shell/ShellDemoView.vue'
 import { ensureAuthReady, setAuthNavigator, useAuth } from './stores/auth'
 
@@ -14,8 +15,7 @@ const shellChildren: RouteRecordRaw[] = [
   {
     path: 'search',
     name: 'search',
-    component: ShellDemoView,
-    props: { page: 'search' },
+    component: SearchPage,
     meta: { page: 'search' },
   },
   {

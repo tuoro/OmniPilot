@@ -40,6 +40,8 @@ import type {
   PriorityProfileView,
   RecognizeContext,
   SearchContext,
+  SearchLastContext,
+  SearchLastParams,
   SearchMediaParams,
   SearchTitleParams,
   SeasonInfo,
@@ -754,8 +756,39 @@ export const searchApi = {
       { timeoutMs: 130_000, ...options, method: 'GET', query: searchQuery(params) },
     )
   },
-  lastContext(options: ApiRequestOptions = {}): Promise<unknown> {
-    return apiRequest<unknown>('/search/last/context', { ...options, method: 'GET' })
+  /**
+   * `GET /search/last`：不重搜站点，在最近一次结果缓存上按方案、临时筛选与排序重算。
+   * 查询串由 `buildQueryString` 用 `URLSearchParams` 编码（`hdr10+` → `hdr10%2B`），空值自动省略。
+   */
+  last(params: SearchLastParams = {}, options: ApiRequestOptions = {}): Promise<Page<SearchContext>> {
+    return apiRequest<Page<SearchContext>>('/search/last', {
+      ...options,
+      method: 'GET',
+      query: {
+        page: params.page,
+        page_size: params.page_size,
+        profile_id: params.profile_id,
+        resolution: params.resolution,
+        exclude_resolution: params.exclude_resolution,
+        source: params.source,
+        exclude_source: params.exclude_source,
+        hdr: params.hdr,
+        exclude_hdr: params.exclude_hdr,
+        free_only: params.free_only,
+        exclude_hr: params.exclude_hr,
+        min_seeders: params.min_seeders,
+        min_size_gb: params.min_size_gb,
+        max_size_gb: params.max_size_gb,
+        include: params.include,
+        exclude: params.exclude,
+        sites: params.sites,
+        sort_by: params.sort_by,
+        sort_order: params.sort_order,
+      },
+    })
+  },
+  lastContext(options: ApiRequestOptions = {}): Promise<SearchLastContext> {
+    return apiRequest<SearchLastContext>('/search/last/context', { ...options, method: 'GET' })
   },
 }
 

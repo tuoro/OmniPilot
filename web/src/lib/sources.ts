@@ -163,8 +163,8 @@ export function torrentBadges(item: SearchContext): string[] {
 
 export interface PushTarget {
   mediaType: MediaType
-  mediaSource: string
-  mediaId: string
+  mediaSource?: string | null
+  mediaId?: string | null
   season?: number | null
   episode?: number | null
   downloaderId?: number | null
@@ -185,8 +185,8 @@ export function buildDownloadRequest(
     site_id: torrent.site ?? undefined,
     downloader_id: target.downloaderId ?? undefined,
     media_type: target.mediaType,
-    media_source: target.mediaSource,
-    media_id: target.mediaId,
+    media_source: target.mediaSource?.trim() || undefined,
+    media_id: target.mediaId?.trim() || undefined,
     season: isTv ? (target.season ?? undefined) : undefined,
     episodes: isTv && target.episode !== null && target.episode !== undefined
       ? String(target.episode)

@@ -10,7 +10,7 @@
  * 入库记录里出现对应的 completed 条目 → 「已入库」并停 5 秒。
  */
 
-import { computed, ref } from 'vue'
+import { computed, getCurrentInstance, reactive, ref, watch } from 'vue'
 import {
   downloadersApi,
   downloadsApi,
@@ -25,6 +25,7 @@ import type {
   DownloadStatus,
   DownloaderChoice,
   LiveDownload,
+  MediaInfo,
   MediaType,
   PriorityProfileView,
   SiteOption,
@@ -33,8 +34,11 @@ import type {
   User,
 } from '../api/types'
 import { parseEpisodeList } from '../lib/episodes'
+import { posterUrl } from '../lib/images'
+import { getMediaInfo, peekMediaInfo } from '../lib/mediaCache'
 import { createPoller, type Poller } from '../lib/poller'
 import type { ShellPageId } from '../lib/demoAssets'
+import { formatRequirement } from '../lib/status'
 
 export interface CompletionState {
   phase: 'waiting' | 'ingested'
@@ -80,6 +84,143 @@ export const users = ref<User[]>([])
 export const referenceLoaded = ref(false)
 
 export const completion = ref<CompletionState | null>(null)
+
+/* ---------- 等待片源的影片（搜源页海报墙复用） ---------- */
+
+export interface WaitingMovie {
+  key: string
+  subscriptionId: number
+  title: string
+  source: string
+  mediaId: string
+  owner: string | null
+  requirement: string
+  nextCheckAt: number
+  poster: string | null
+  year: string | null
+}
+
+const waitingMediaInfo = reactive(new Map<string, MediaInfo | null>())
+const waitingMediaPending = new Set<string>()
+
+function waitingKey(source: string, id: string): string {
+  return `${source}:${id}`
+}
+
+/** 与首页「等待片源」同一口径：启用中的电影订阅，且没有活跃下载或已入库记录。 */
+export const waitingMovies = computed<WaitingMovie[]>(() => {
+  const cards: WaitingMovie[] = []
+  const seen = new Set<string>()
+  for (const subscription of subscriptions.value) {
+    if (subscription.media_type !== 'movie' || subscription.status !== 'active') continue
+    const source = subscription.media_source
+    const id = subscription.media_id
+    if (!source || !id) continue
+    const hasDownload = downloads.value.some(
+      (download) =>
+        download.media_source === source &&
+        download.media_id === id &&
+        download.status !== 'failed' &&
+        download.status !== 'deleted',
+    )
+    const hasTransfer = transfers.value.some(
+      (transfer) =>
+        transfer.status === 'completed' &&
+        transfer.media_source === source &&
+        transfer.media_id === id,
+    )
+    if (hasDownload || hasTransfer) continue
+    const key = waitingKey(source, id)
+    // 超管可见所有用户的订阅；同一部电影只保留一张卡片，避免重复 key。
+    if (seen.has(key)) continue
+    seen.add(key)
+    const info = waitingMediaInfo.get(key) ?? peekMediaInfo(source, 'movie', id) ?? null
+    const owner = users.value.find((entry) => entry.id === subscription.user_id)?.name ?? null
+    cards.push({
+      key,
+      subscriptionId: subscription.id,
+      title: info?.title ?? subscription.title,
+      source,
+      mediaId: id,
+      owner,
+      requirement: formatRequirement(subscription.resolution_filter, subscription.quality_filter),
+      nextCheckAt: subscription.next_check_at,
+      poster: posterUrl(info?.poster_path ?? null),
+      year: info?.year ?? (subscription.year ? String(subscription.year) : null),
+    })
+  }
+  return cards
+})
+
+/** 为等待片源补齐海报（失败时保留占位图，不影响点击搜源）。 */
+export async function loadWaitingMedia(): Promise<void> {
+  const tasks: Promise<void>[] = []
+  for (const subscription of subscriptions.value) {
+    if (subscription.media_type !== 'movie' || subscription.status !== 'active') continue
+    const source = subscription.media_source
+    const id = subscription.media_id
+    if (!source || !id) continue
+    const key = waitingKey(source, id)
+    if (waitingMediaInfo.has(key) || waitingMediaPending.has(key)) continue
+    const cached = peekMediaInfo(source, 'movie', id)
+    if (cached) {
+      waitingMediaInfo.set(key, cached)
+      continue
+    }
+    waitingMediaPending.add(key)
+    tasks.push(
+      getMediaInfo(source, 'movie', id)
+        .then((info) => {
+          waitingMediaInfo.set(key, info)
+        })
+        .catch(() => {
+          waitingMediaInfo.set(key, null)
+        })
+        .finally(() => {
+          waitingMediaPending.delete(key)
+        }),
+    )
+  }
+  await Promise.all(tasks)
+}
+
+/**
+ * 搜源页使用的实时数据组合式入口：返回 store 状态与 `waitingMovies`。
+ * 在组件内调用时自动在订阅列表变化后补齐海报。
+ */
+export function useLive() {
+  if (getCurrentInstance()) {
+    watch(
+      subscriptions,
+      () => {
+        void loadWaitingMedia()
+      },
+      { immediate: true },
+    )
+  }
+  return {
+    downloads,
+    downloadsLoaded,
+    downloadsError,
+    transfers,
+    transfersLoaded,
+    subscriptions,
+    subscriptionsLoaded,
+    subscriptionsError,
+    profiles,
+    profilesLoaded,
+    sites,
+    downloaders,
+    users,
+    referenceLoaded,
+    waitingMovies,
+    refreshAllLive,
+    refreshDownloads,
+    refreshTransfers,
+    refreshSubscriptions,
+    loadWaitingMedia,
+  }
+}
 
 let completionTimer: number | undefined
 let previousDownloads: LiveDownload[] | null = null
@@ -429,6 +570,8 @@ export function resetLiveState(): void {
   transfersError.value = null
   subscriptionsError.value = null
   profilesError.value = null
+  waitingMediaInfo.clear()
+  waitingMediaPending.clear()
 }
 
 // ---- 派生状态 --------------------------------------------------------------

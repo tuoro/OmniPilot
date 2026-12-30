@@ -1330,6 +1330,29 @@ export interface SearchMediaParams {
   sort_order?: 'asc' | 'desc'
 }
 
+/** GET /search/last 查询参数：在最近一次搜索的缓存结果上按方案 + 临时筛选重算。 */
+export interface SearchLastParams {
+  page?: number
+  page_size?: number
+  profile_id?: number
+  resolution?: string
+  exclude_resolution?: string
+  source?: string
+  exclude_source?: string
+  hdr?: string
+  exclude_hdr?: string
+  free_only?: boolean
+  exclude_hr?: boolean
+  min_seeders?: number
+  min_size_gb?: number
+  max_size_gb?: number
+  include?: string
+  exclude?: string
+  sites?: string
+  sort_by?: 'score' | 'seeders' | 'size' | 'pubdate'
+  sort_order?: 'asc' | 'desc'
+}
+
 /** 管理员看到完整记录，普通成员看到选项；两者都满足这个最小结构。 */
 export interface DownloaderChoice {
   id: number

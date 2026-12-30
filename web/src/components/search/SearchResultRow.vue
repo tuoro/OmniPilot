@@ -1,0 +1,100 @@
+<script setup lang="ts">
+import type { RowPushState, SearchRow } from '../../lib/search'
+import AppButton from '../AppButton.vue'
+import BadgeList from '../BadgeList.vue'
+import Fold from '../Fold.vue'
+import PromoTag from '../PromoTag.vue'
+import ScoreBar from '../ScoreBar.vue'
+import ScoreBreakdown from '../ScoreBreakdown.vue'
+
+const props = withDefaults(
+  defineProps<{
+    row: SearchRow
+    expanded: boolean
+    pushed: boolean
+    pushState?: RowPushState
+  }>(),
+  {
+    pushState: () => ({ phase: 'idle', error: '' }),
+  },
+)
+
+const emit = defineEmits<{
+  toggle: []
+  push: []
+}>()
+</script>
+
+<template>
+  <div class="rr" :class="{ top1: props.row.best }">
+    <div
+      class="rm"
+      role="button"
+      tabindex="0"
+      :aria-expanded="props.expanded ? 'true' : 'false'"
+      :aria-label="`${props.row.title}，${props.row.siteName}，${props.row.sizeText}，${props.row.seeders} 做种，评分 ${props.row.total}`"
+      @click="emit('toggle')"
+      @keydown.enter.prevent="emit('toggle')"
+      @keydown.space.prevent="emit('toggle')"
+    >
+      <ScoreBar :score="props.row.total" :max="props.row.max" :best="props.row.best" />
+
+      <span class="rn">
+        <BadgeList :labels="props.row.badges" />
+        <span class="mm t2 num">
+          <span class="mm-site">{{ props.row.siteName }}</span>
+          <span>{{ props.row.sizeText }}</span>
+          <span :class="{ bad: props.row.seeders === 0 }">{{ props.row.seeders }} 做种</span>
+          <span v-if="props.row.promoLabel">{{ props.row.promoLabel }}</span>
+        </span>
+        <span class="el">{{ props.row.title }}</span>
+      </span>
+
+      <span class="cx">{{ props.row.siteName }}</span>
+      <span class="e num">{{ props.row.sizeText }}</span>
+      <span class="e num" :class="{ bad: props.row.seeders === 0 }">{{ props.row.seeders }}</span>
+      <span class="cx">
+        <PromoTag :download-factor="props.row.downloadFactor" :upload-factor="props.row.uploadFactor" />
+      </span>
+
+      <span class="push-cell" @click.stop @keydown.stop>
+        <AppButton
+          v-if="props.pushed"
+          variant="done"
+          size="sm"
+          :label="props.pushState.phase === 'duplicate' ? '已在下载' : '已推送'"
+          disabled
+        />
+        <AppButton
+          v-else-if="props.pushState.phase === 'loading'"
+          variant="sec"
+          size="sm"
+          label="推送"
+          state="loading"
+          loading-text="推送中"
+        />
+        <AppButton
+          v-else-if="props.pushState.phase === 'error'"
+          variant="sec"
+          size="sm"
+          label="推送"
+          state="error"
+          :error-text="props.pushState.error || '推送失败'"
+          @click="emit('push')"
+        />
+        <AppButton v-else variant="sec" size="sm" label="推送" @click="emit('push')" />
+      </span>
+    </div>
+
+    <Fold :open="props.expanded">
+      <div class="bk-row">
+        <ScoreBreakdown
+          :parts="props.row.score.parts"
+          :total="props.row.score.total"
+          :max="props.row.score.max"
+          :by="props.row.score.by"
+        />
+      </div>
+    </Fold>
+  </div>
+</template>

@@ -21,13 +21,13 @@ use crate::{EmbyError, read_strm_file_contained};
 pub(crate) const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 /// 已通过安全校验并打开的本地媒体文件。
-pub(crate) struct LocalMediaFile {
+pub struct LocalMediaFile {
     /// 已打开的文件句柄。
-    pub(crate) file: std::fs::File,
+    pub file: std::fs::File,
     /// 文件字节数。
-    pub(crate) len: u64,
+    pub len: u64,
     /// 依据扩展名推断的 Content-Type。
-    pub(crate) content_type: &'static str,
+    pub content_type: &'static str,
 }
 
 /// 去掉根路径末尾的路径分隔符与重复分隔符（保留 `/` 或 `C:\` 这类裸根）。
@@ -35,7 +35,7 @@ pub(crate) struct LocalMediaFile {
 /// Unix 上 `openat(..., O_NOFOLLOW)` 遇到末尾带 `/` 的 symlink 路径会跟随链接，
 /// 因此所有根目录打开/校验前必须先归一化，确保 `O_NOFOLLOW | O_DIRECTORY` 检查的是
 /// 根目录本身而不是其目标。
-pub(crate) fn normalize_root_path(root: &Path) -> PathBuf {
+pub fn normalize_root_path(root: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in root.components() {
         normalized.push(component.as_os_str());
@@ -479,7 +479,7 @@ fn open_contained_handle_fallback(root: &Path, path: &Path) -> Result<std::fs::F
 }
 
 /// 打开根目录内的普通文件并返回已验证的句柄（Unix 为 fd-relative 无 TOCTOU）。
-pub(crate) fn open_contained_handle(root: &Path, path: &Path) -> Result<std::fs::File, EmbyError> {
+pub fn open_contained_handle(root: &Path, path: &Path) -> Result<std::fs::File, EmbyError> {
     if is_unc_path(root) || is_unc_path(path) {
         return Err(EmbyError::Forbidden);
     }
@@ -516,7 +516,7 @@ pub(crate) fn ensure_contained(root: &Path, path: &Path) -> Result<std::path::Pa
 }
 
 /// 打开根目录内的本地媒体文件，用于 Range 流式响应。
-pub(crate) fn open_contained_file(root: &Path, path: &Path) -> Result<LocalMediaFile, EmbyError> {
+pub fn open_contained_file(root: &Path, path: &Path) -> Result<LocalMediaFile, EmbyError> {
     let file = open_contained_handle(root, path)?;
     let len = file.metadata()?.len();
     let content_type = media_content_type(
@@ -532,7 +532,7 @@ pub(crate) fn open_contained_file(root: &Path, path: &Path) -> Result<LocalMedia
 }
 
 /// 有界读取根目录内的本地文件（字幕/图片等），拒绝 symlink、非普通文件与超限文件。
-pub(crate) fn read_contained_bounded(
+pub fn read_contained_bounded(
     root: &Path,
     path: &Path,
     max_bytes: u64,
@@ -574,14 +574,14 @@ pub(crate) fn resolve_strm_target(
 }
 
 /// 按扩展名返回媒体 Content-Type。
-pub(crate) fn media_content_type(extension: &str) -> &'static str {
+pub fn media_content_type(extension: &str) -> &'static str {
     match extension.to_ascii_lowercase().as_str() {
         "mkv" => "video/x-matroska",
         "webm" => "video/webm",
         "mp4" | "m4v" | "mov" => "video/mp4",
         "avi" => "video/x-msvideo",
         "ts" => "video/mp2t",
-        "m4b" => "audio/mp4",
+        "m4b" | "m4a" => "audio/mp4",
         "mp3" => "audio/mpeg",
         "flac" => "audio/flac",
         "aac" => "audio/aac",
@@ -597,7 +597,7 @@ pub(crate) fn media_content_type(extension: &str) -> &'static str {
 }
 
 /// 根据文件头魔数识别图片 MIME（绝不信任扩展名或标签自报值）。
-pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         Some("image/jpeg")
     } else if bytes.len() >= 8
@@ -625,7 +625,7 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 
 /// 单区间 Range 解析结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RangeOutcome {
+pub enum RangeOutcome {
     /// 无 Range 头或非 `bytes` 单位：返回完整 200 响应。
     Full,
     /// 合法单区间（闭区间，已按文件长度截断）。
@@ -640,7 +640,7 @@ pub(crate) enum RangeOutcome {
 }
 
 /// 解析 `Range` 请求头（仅支持单个 `bytes` 区间）。
-pub(crate) fn resolve_range(header_value: Option<&str>, len: u64) -> RangeOutcome {
+pub fn resolve_range(header_value: Option<&str>, len: u64) -> RangeOutcome {
     let Some(raw) = header_value else {
         return RangeOutcome::Full;
     };
@@ -701,7 +701,7 @@ fn header_value(raw: &str) -> Option<HeaderValue> {
 ///
 /// `permit`（若提供）会被移入流式响应体：在文件传输完成、客户端断开或响应体被
 /// 丢弃之前一直持有，从而把并发文件句柄/64 KiB 缓冲区严格限制在信号量额度内。
-pub(crate) fn build_stream_response(
+pub fn build_stream_response(
     mut file: std::fs::File,
     len: u64,
     content_type: &'static str,
@@ -773,7 +773,7 @@ pub(crate) fn build_stream_response(
 }
 
 /// 将整段字节响应体与信号量许可绑定：许可在响应体被完整消费或丢弃前一直持有。
-pub(crate) fn permit_bytes_body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Body {
+pub fn permit_bytes_body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Body {
     let chunks: Vec<Bytes> = bytes
         .chunks(STREAM_BUFFER_BYTES)
         .map(Bytes::copy_from_slice)

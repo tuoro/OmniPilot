@@ -1615,6 +1615,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "omni-audiobookshelf"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "omni-core",
+ "omni-emby",
+ "omni-music",
+ "omni-storage",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "omni-clients"
 version = "0.1.0"
 dependencies = [
@@ -1669,7 +1690,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tower",
@@ -1760,9 +1781,12 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-util",
+ "getrandom 0.3.4",
  "hmac",
+ "md-5",
  "mimalloc",
  "omni-agent",
+ "omni-audiobookshelf",
  "omni-clients",
  "omni-core",
  "omni-emby",
@@ -1771,6 +1795,7 @@ dependencies = [
  "omni-music",
  "omni-plugin",
  "omni-storage",
+ "omni-subsonic",
  "percent-encoding",
  "reqwest",
  "rust-embed",
@@ -1805,6 +1830,29 @@ dependencies = [
  "tokio",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "omni-subsonic"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "md-5",
+ "omni-core",
+ "omni-emby",
+ "omni-music",
+ "omni-storage",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
 ]
 
 [[package]]

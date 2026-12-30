@@ -18,9 +18,11 @@ path = "src/main.rs"
 axum = { workspace = true, features = ["form", "http1", "json", "query", "tokio"] }
 base64.workspace = true
 futures-util = "0.3"
+getrandom.workspace = true
 hmac.workspace = true
 mimalloc.workspace = true
 omni-agent = { path = "../omni-agent" }
+omni-audiobookshelf = { path = "../omni-audiobookshelf" }
 omni-clients = { path = "../omni-clients" }
 omni-core = { path = "../omni-core" }
 omni-emby = { path = "../omni-emby" }
@@ -28,6 +30,7 @@ omni-engine = { path = "../omni-engine" }
 omni-meta = { path = "../omni-meta" }
 omni-music = { path = "../omni-music" }
 omni-plugin = { path = "../omni-plugin" }
+omni-subsonic = { path = "../omni-subsonic" }
 omni-storage = { path = "../omni-storage" }
 percent-encoding = "2"
 rust-embed = { version = "8", features = ["debug-embed"] }
@@ -41,6 +44,7 @@ url = "2"
 tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
 
 [dev-dependencies]
+md-5 = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tower = { version = "0.5", features = ["util"] }
 url = "2"

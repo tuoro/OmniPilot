@@ -18,10 +18,11 @@ use omni_engine::{
 use omni_music::{MusicClients, MusicService};
 use omni_plugin::{ModuleRuntime, PluginContext};
 use omni_storage::{
-    BoundedCache, BuiltinModuleRepo, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo,
-    EmbySessionRepo, LibraryRepo, McpApiKeyRepo, McpAuditRepo, MediaServerRepo, MetadataCacheRepo,
-    NotificationChannelRepo, PlayStateRepo, PriorityProfileRepo, SiteRepo, SiteStatisticRepo,
-    StorageError, SubscriptionRepo, SystemSettingsRepo, TransferRecordRepo, UserRepo,
+    AbsSessionRepo, AudiobookProgressRepo, BoundedCache, BuiltinModuleRepo, CredentialVault,
+    Database, DownloadTaskRepo, DownloaderRepo, EmbySessionRepo, LibraryRepo, McpApiKeyRepo,
+    McpAuditRepo, MediaServerRepo, MetadataCacheRepo, NotificationChannelRepo, PlayStateRepo,
+    PriorityProfileRepo, SiteRepo, SiteStatisticRepo, StorageError, SubscriptionRepo,
+    SubsonicCredentialRepo, SubsonicStarRepo, SystemSettingsRepo, TransferRecordRepo, UserRepo,
     WatchDirectoryRepo, WebhookRepo,
 };
 use serde_json::Value;
@@ -171,6 +172,14 @@ pub struct AppState {
     pub play_states: PlayStateRepo,
     /// Emby 会话仓储（仅持久化令牌摘要）。
     pub emby_sessions: EmbySessionRepo,
+    /// Subsonic 隔离凭据仓储（API Key 摘要 + AEAD 加密的隔离 app 密码）。
+    pub subsonic_credentials: SubsonicCredentialRepo,
+    /// Subsonic 用户收藏仓储。
+    pub subsonic_stars: SubsonicStarRepo,
+    /// Audiobookshelf Bearer 会话仓储（仅持久化令牌摘要）。
+    pub abs_sessions: AbsSessionRepo,
+    /// 有声书精确秒级续播进度仓储。
+    pub audiobook_progress: AudiobookProgressRepo,
     /// 监控目录配置仓储。
     pub watch_directories: WatchDirectoryRepo,
     /// 转移记录仓储。
@@ -572,6 +581,10 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let library = LibraryRepo::new(pool.clone());
     let play_states = PlayStateRepo::new(pool.clone());
     let emby_sessions = EmbySessionRepo::new(pool.clone());
+    let subsonic_credentials = SubsonicCredentialRepo::new(pool.clone(), vault.clone());
+    let subsonic_stars = SubsonicStarRepo::new(pool.clone());
+    let abs_sessions = AbsSessionRepo::new(pool.clone());
+    let audiobook_progress = AudiobookProgressRepo::new(pool.clone());
     let users = UserRepo::new(pool.clone(), vault.clone());
     let system_settings = SystemSettingsRepo::new(pool.clone(), vault.clone());
     let sites = SiteRepo::new(pool.clone(), vault.clone());
@@ -770,6 +783,10 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         library,
         play_states,
         emby_sessions,
+        subsonic_credentials,
+        subsonic_stars,
+        abs_sessions,
+        audiobook_progress,
         watch_directories,
         transfer_records,
         subscriptions,

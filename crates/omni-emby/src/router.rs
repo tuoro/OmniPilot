@@ -23,7 +23,8 @@ use axum::routing::{get, post};
 use omni_core::TrustedProxies;
 use omni_storage::{
     Chapter, EmbySession, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
-    LibrarySort, Markers, MediaStream, MediaStreamType, NewEmbySession, User, UserPlayState,
+    LibraryRootKind, LibrarySort, Markers, MediaStream, MediaStreamType, NewEmbySession, User,
+    UserPlayState,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -720,11 +721,38 @@ struct ResolvedParent {
     top_level_only: bool,
 }
 
+/// Emby 协议面默认提供的条目类型（不含有声书：有声书仅由 Audiobookshelf 协议面提供）。
+const EMBY_ITEM_TYPES: [LibraryItemType; 6] = [
+    LibraryItemType::Movie,
+    LibraryItemType::Series,
+    LibraryItemType::Season,
+    LibraryItemType::Episode,
+    LibraryItemType::MusicAlbum,
+    LibraryItemType::Audio,
+];
+
+/// 根目录是否由 Emby 协议面提供：必须已启用，且不是有声书库。
+fn emby_serves_root(root: &LibraryRoot) -> bool {
+    root.enabled && root.kind != LibraryRootKind::Audiobooks
+}
+
+/// 把 `IncludeItemTypes` 解析结果收敛到 Emby 提供的类型集合：未指定时默认全部
+/// Emby 类型（不含有声书）；显式指定时也绝不放行 `Audiobook`。
+fn emby_item_types(types: Option<Vec<LibraryItemType>>) -> Vec<LibraryItemType> {
+    match types {
+        Some(types) => types
+            .into_iter()
+            .filter(|item_type| *item_type != LibraryItemType::Audiobook)
+            .collect(),
+        None => EMBY_ITEM_TYPES.to_vec(),
+    }
+}
+
 async fn enabled_root_ids(state: &EmbyState) -> Result<Vec<i64>, EmbyError> {
     let roots = state.library.list_roots().await?;
     Ok(roots
         .into_iter()
-        .filter(|root| root.enabled)
+        .filter(emby_serves_root)
         .map(|root| root.id)
         .collect())
 }
@@ -751,6 +779,11 @@ async fn resolve_parent(
             recursive: false,
             top_level_only: !recursive,
         });
+    }
+    // 根目录 ID 与条目 ID 分属两张表、数值空间重叠：`ParentId` 命中任何不可见的
+    // 根目录（已禁用或有声书库）一律 404，绝不回退到同号的可见条目。
+    if state.library.get_root(parent_id).await?.is_some() {
+        return Err(EmbyError::NotFound);
     }
     let item = state
         .library
@@ -821,7 +854,7 @@ async fn user_views(
     let roots = state.library.list_roots().await?;
     let items: Vec<Value> = roots
         .into_iter()
-        .filter(|root| root.enabled)
+        .filter(emby_serves_root)
         .map(|root| {
             json!({
                 "Name": root.name,
@@ -889,7 +922,7 @@ async fn query_items(
         parent_id: resolved.parent_id,
         recursive: resolved.recursive,
         top_level_only: resolved.top_level_only,
-        item_types: types.unwrap_or_default(),
+        item_types: emby_item_types(types),
         search: query.search_term.clone(),
         min_updated_at: query
             .min_date_last_saved_for_user
@@ -952,7 +985,7 @@ async fn user_latest(
         parent_id: resolved.parent_id,
         recursive: resolved.recursive,
         top_level_only: false,
-        item_types: types.unwrap_or_default(),
+        item_types: emby_item_types(types),
         search: query.search_term.clone(),
         min_updated_at: None,
         sort_by: LibrarySort::DateCreated,
@@ -1048,16 +1081,28 @@ fn is_playable_item(item: &LibraryItem) -> bool {
     )
 }
 
-async fn ensure_item_root_enabled(state: &EmbyState, item: &LibraryItem) -> Result<(), EmbyError> {
+/// 读取条目所属且由 Emby 提供的根目录：有声书条目、有声书根目录内的任何子条目
+/// （如 `Audio` 音轨）与已禁用根目录一律 404，避免泄漏存在性。
+async fn visible_item_root(
+    state: &EmbyState,
+    item: &LibraryItem,
+) -> Result<LibraryRoot, EmbyError> {
+    if item.item_type == LibraryItemType::Audiobook {
+        return Err(EmbyError::NotFound);
+    }
     let root = state
         .library
         .get_root(item.root_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
-    if !root.enabled {
+    if !emby_serves_root(&root) {
         return Err(EmbyError::NotFound);
     }
-    Ok(())
+    Ok(root)
+}
+
+async fn ensure_item_root_enabled(state: &EmbyState, item: &LibraryItem) -> Result<(), EmbyError> {
+    visible_item_root(state, item).await.map(|_| ())
 }
 
 async fn build_item_dtos(
@@ -1094,14 +1139,7 @@ async fn load_parent_items(
     if expected_root.is_empty() {
         return Ok(parents);
     }
-    let enabled_roots: HashSet<i64> = state
-        .library
-        .list_roots()
-        .await?
-        .into_iter()
-        .filter(|root| root.enabled)
-        .map(|root| root.id)
-        .collect();
+    let enabled_roots: HashSet<i64> = enabled_root_ids(state).await?.into_iter().collect();
     let mut wanted: HashSet<i64> = expected_root.keys().copied().collect();
     for _ in 0..2 {
         wanted.retain(|id| !parents.contains_key(id));
@@ -1158,7 +1196,9 @@ fn item_dto(
         | LibraryItemType::Episode
         | LibraryItemType::Series
         | LibraryItemType::Season => "Video",
-        LibraryItemType::MusicAlbum | LibraryItemType::Audio => "Audio",
+        LibraryItemType::MusicAlbum | LibraryItemType::Audio | LibraryItemType::Audiobook => {
+            "Audio"
+        }
     };
     map.insert("MediaType".to_owned(), json!(media_type));
     if let Some(parent_id) = item.parent_id {
@@ -1544,14 +1584,7 @@ async fn build_playback_info(
     ) {
         return Err(EmbyError::NotFound);
     }
-    let root = state
-        .library
-        .get_root(item.root_id)
-        .await?
-        .ok_or(EmbyError::NotFound)?;
-    if !root.enabled {
-        return Err(EmbyError::NotFound);
-    }
+    let root = visible_item_root(state, &item).await?;
     let streams: Vec<Value> = item
         .media_streams
         .iter()
@@ -1715,14 +1748,7 @@ async fn stream_item(
     ) {
         return Err(EmbyError::NotFound);
     }
-    let root = state
-        .library
-        .get_root(item.root_id)
-        .await?
-        .ok_or(EmbyError::NotFound)?;
-    if !root.enabled {
-        return Err(EmbyError::NotFound);
-    }
+    let root = visible_item_root(state, &item).await?;
     if item.is_strm {
         let root_for_strm = root.clone();
         let item_path = item.path.clone();
@@ -1835,14 +1861,7 @@ async fn subtitle_stream(
         .get_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
-    let root = state
-        .library
-        .get_root(item.root_id)
-        .await?
-        .ok_or(EmbyError::NotFound)?;
-    if !root.enabled {
-        return Err(EmbyError::NotFound);
-    }
+    let root = visible_item_root(&state, &item).await?;
     let stream = item
         .media_streams
         .iter()
@@ -1945,14 +1964,7 @@ async fn item_image(
         .get_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
-    let root = state
-        .library
-        .get_root(item.root_id)
-        .await?
-        .ok_or(EmbyError::NotFound)?;
-    if !root.enabled {
-        return Err(EmbyError::NotFound);
-    }
+    let root = visible_item_root(&state, &item).await?;
     let kind = image_type.to_ascii_lowercase();
     let local_path = match kind.as_str() {
         "primary" => item.poster_path.clone(),

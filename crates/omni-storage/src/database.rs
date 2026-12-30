@@ -99,7 +99,20 @@ impl Database {
         let legacy_tables_before = sqlite_table_exists(&self.pool, "user").await?
             || sqlite_table_exists(&self.pool, "site").await?;
         reconcile_legacy_migration_checksums(&self.pool, &migrator).await?;
-        migrator.run(&self.pool).await?;
+        // 迁移（尤其 0011 的 CHECK 约束表重建）需要临时关闭外键级联；在单独借出的
+        // 迁移连接上关闭，迁移事务结束后立即恢复，其他连接始终保持 foreign_keys=ON。
+        {
+            let mut connection = self.pool.acquire().await?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *connection)
+                .await?;
+            let result = migrator.run(&mut *connection).await;
+            let restore = sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *connection)
+                .await;
+            result?;
+            restore?;
+        }
         let version_4_after = migration_version_applied(&self.pool, 4).await?;
         Ok(version_4_after && (!version_4_before || legacy_tables_before))
     }
@@ -375,7 +388,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
         let user_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('users') ORDER BY cid")
@@ -650,7 +663,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
         let user_row: (String, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name, email, otp_secret FROM users WHERE name = 'legacy-user'")
@@ -1354,5 +1367,254 @@ mod tests {
             "failed strict validation must not write done marker"
         );
         restarted.close().await;
+    }
+    #[tokio::test]
+    async fn phase8b_upgrade_from_0010_preserves_rows_foreign_keys_and_indexes() {
+        let dir = temp_dir("phase8b-upgrade-0010");
+        let db_path = dir.path().join("omnipilot.db");
+        let legacy_migrations = temp_dir("phase8b-upgrade-0010-migrations");
+        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in fs::read_dir(&source_dir).expect("read migrations") {
+            let entry = entry.expect("migration entry");
+            let name = entry.file_name();
+            let name_text = name.to_string_lossy();
+            if name_text.ends_with(".sql") && name_text.as_ref() < "0011" {
+                fs::copy(entry.path(), legacy_migrations.path().join(&name))
+                    .expect("copy legacy migration");
+            }
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("legacy pool connects");
+        sqlx::migrate::Migrator::new(legacy_migrations.path())
+            .await
+            .expect("legacy migrator loads")
+            .run(&pool)
+            .await
+            .expect("legacy migrations apply");
+        sqlx::query(
+            "INSERT INTO users (id, name, is_active, is_superuser) VALUES (1, 'legacy', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy user");
+        sqlx::query(
+            "INSERT INTO library_roots (id, name, kind, path, created_at, updated_at) VALUES (7, 'Legacy Music', 'music', '/library/legacy', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy root");
+        sqlx::query(
+            "INSERT INTO library_items (id, root_id, parent_id, item_type, title, sort_title, path, created_at, updated_at) VALUES (11, 7, NULL, 'MusicAlbum', 'Album', 'album', '/library/legacy/album', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy album");
+        sqlx::query(
+            "INSERT INTO library_items (id, root_id, parent_id, item_type, title, sort_title, path, created_at, updated_at) VALUES (12, 7, 11, 'Audio', 'Track', 'track', '/library/legacy/album/track.flac', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy track");
+        sqlx::query(
+            "INSERT INTO user_play_states (user_id, item_id, position_ticks, played, play_count, last_played_at, updated_at) VALUES (1, 12, 12345, 1, 3, 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy play state");
+        // 删除最高 ID 的行以制造“序列高水位 > 现存最大 ID”的空洞：迁移重建表后
+        // AUTOINCREMENT 绝不能复用被删除的 9/13。
+        sqlx::query(
+            "INSERT INTO library_roots (id, name, kind, path, created_at, updated_at) VALUES (9, 'Deleted Root', 'movies', '/library/deleted-root', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("deleted legacy root");
+        sqlx::query(
+            "INSERT INTO library_items (id, root_id, parent_id, item_type, title, sort_title, path, created_at, updated_at) VALUES (13, 7, NULL, 'Movie', 'Deleted Movie', 'deleted movie', '/library/legacy/deleted.mkv', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("deleted legacy movie");
+        sqlx::query("DELETE FROM library_roots WHERE id = 9")
+            .execute(&pool)
+            .await
+            .expect("delete highest root id");
+        sqlx::query("DELETE FROM library_items WHERE id = 13")
+            .execute(&pool)
+            .await
+            .expect("delete highest item id");
+        pool.close().await;
+
+        let database = Database::init(&format!("sqlite://{}", db_path.display()), 1)
+            .await
+            .expect("upgrade to 0011");
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(database.pool())
+                .await
+                .expect("migration versions");
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+        // 既有行与自增 ID 保留，新元数据列默认 NULL。
+        let root_kind: String = sqlx::query_scalar("SELECT kind FROM library_roots WHERE id = 7")
+            .fetch_one(database.pool())
+            .await
+            .expect("legacy root preserved");
+        assert_eq!(root_kind, "music");
+        let (title, artist): (String, Option<String>) =
+            sqlx::query_as("SELECT title, artist FROM library_items WHERE id = 11")
+                .fetch_one(database.pool())
+                .await
+                .expect("legacy album preserved");
+        assert_eq!(title, "Album");
+        assert_eq!(artist, None);
+        let ticks: i64 = sqlx::query_scalar(
+            "SELECT position_ticks FROM user_play_states WHERE user_id = 1 AND item_id = 12",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("legacy play state preserved");
+        assert_eq!(ticks, 12345);
+
+        // 新 CHECK 约束允许 audiobooks / Audiobook，且 AUTOINCREMENT 高水位延续被删除的
+        // 最大 ID（root 9 -> 下一个 10；item 13 -> 下一个 14），绝不复用。
+        let forbidden = sqlx::query(
+            "INSERT INTO library_roots (name, kind, path, strm_enabled, created_at, updated_at) VALUES ('Bad Books', 'audiobooks', '/library/bad-books', 1, 200, 200)",
+        )
+        .execute(database.pool())
+        .await;
+        assert!(
+            forbidden.is_err(),
+            "audiobooks roots must reject strm_enabled = 1 via CHECK constraint"
+        );
+        sqlx::query(
+            "INSERT INTO library_roots (name, kind, path, created_at, updated_at) VALUES ('Books', 'audiobooks', '/library/books', 200, 200)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("audiobooks root insert");
+        let new_root_id: i64 =
+            sqlx::query_scalar("SELECT id FROM library_roots WHERE name = 'Books'")
+                .fetch_one(database.pool())
+                .await
+                .expect("new root id");
+        assert_eq!(
+            new_root_id, 10,
+            "autoincrement must continue at old_max + 1 and never reuse deleted id 9"
+        );
+        sqlx::query(
+            "INSERT INTO library_items (root_id, item_type, title, sort_title, path, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps) VALUES (?, 'Audiobook', 'Book', 'book', '/library/books/book.m4b', 200, 200, 'Author', 'Author', 'Narrator', 'Fantasy', 128)",
+        )
+        .bind(new_root_id)
+        .execute(database.pool())
+        .await
+        .expect("audiobook item insert");
+        let (book_id, book_artist): (i64, Option<String>) =
+            sqlx::query_as("SELECT id, artist FROM library_items WHERE item_type = 'Audiobook'")
+                .fetch_one(database.pool())
+                .await
+                .expect("audiobook row");
+        assert_eq!(
+            book_id, 14,
+            "item autoincrement must continue at old_max + 1 and never reuse deleted id 13"
+        );
+        assert_eq!(book_artist.as_deref(), Some("Author"));
+
+        // 子表外键在新表上继续生效：删除根目录级联删除条目与播放状态。
+        sqlx::query("DELETE FROM library_roots WHERE id = 7")
+            .execute(database.pool())
+            .await
+            .expect("delete legacy root");
+        let remaining_items: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM library_items WHERE root_id = 7")
+                .fetch_one(database.pool())
+                .await
+                .expect("items count");
+        assert_eq!(remaining_items, 0);
+        let remaining_states: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_play_states")
+            .fetch_one(database.pool())
+            .await
+            .expect("states count");
+        assert_eq!(remaining_states, 0);
+
+        // 重建后的索引全部存在。
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('library_roots', 'library_items')",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("indexes");
+        for expected in [
+            "ix_library_items_root",
+            "ix_library_items_parent",
+            "ix_library_items_type",
+            "ix_library_items_path",
+            "ix_library_items_updated",
+            "ux_library_items_root_path",
+            "ix_library_items_artist",
+            "ix_library_items_album_artist",
+        ] {
+            assert!(
+                indexes.iter().any(|name| name == expected),
+                "missing index {expected}: {indexes:?}"
+            );
+        }
+        let violations = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(database.pool())
+            .await
+            .expect("foreign key check");
+        assert!(
+            violations.is_empty(),
+            "foreign key violations after rebuild"
+        );
+        // Phase 8B 红队 m4 要求的反向索引/最近播放索引必须存在。
+        let extra_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('ix_subsonic_stars_item', 'ix_audiobook_progress_item', 'ix_user_play_states_recent') ORDER BY name",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("extra indexes");
+        assert_eq!(
+            extra_indexes,
+            vec![
+                "ix_audiobook_progress_item",
+                "ix_subsonic_stars_item",
+                "ix_user_play_states_recent"
+            ]
+        );
+        let fk_enabled: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(database.pool())
+            .await
+            .expect("foreign_keys pragma");
+        assert_eq!(
+            fk_enabled, 1,
+            "foreign keys must be re-enabled after migrations"
+        );
+
+        // 新表全部创建。
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('subsonic_credentials', 'subsonic_stars', 'abs_sessions', 'audiobook_progress') ORDER BY name",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("new tables");
+        assert_eq!(
+            tables,
+            vec![
+                "abs_sessions",
+                "audiobook_progress",
+                "subsonic_credentials",
+                "subsonic_stars"
+            ]
+        );
     }
 }

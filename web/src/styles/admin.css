@@ -1,0 +1,467 @@
+/* ---------- 控制中心 · 后台管理分区（第 10 步） ---------- */
+
+.admin-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.admin-head-note {
+  font-size: var(--fs13);
+  line-height: 1.5;
+  color: var(--t2);
+}
+
+.admin-head-note.good {
+  color: var(--good);
+}
+
+.admin-head-note.warn {
+  color: var(--warn);
+}
+
+.admin-list {
+  border-top: 1px solid var(--line);
+}
+
+.admin-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 18px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.admin-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.admin-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.admin-row-name {
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.admin-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-width: 0;
+  font-size: var(--fs13);
+  line-height: 1.5;
+  color: var(--t2);
+}
+
+.admin-row-meta .mono,
+.sheet.admin-sheet .admin-row-meta .mono {
+  overflow-wrap: anywhere;
+}
+
+.admin-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.admin-row-detail {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.admin-test-result,
+.sheet.admin-sheet .admin-test-result {
+  font-size: var(--fs13);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.admin-test-result.good {
+  color: var(--good);
+}
+
+.admin-test-result.warn {
+  color: var(--warn);
+}
+
+.admin-test-result .t3 {
+  color: var(--t3);
+}
+
+.admin-link,
+.sheet.admin-sheet .admin-link {
+  color: var(--t1);
+  font-size: var(--fs13);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--t2);
+}
+
+.admin-link:hover,
+.sheet.admin-sheet .admin-link:hover {
+  text-decoration-color: var(--t1);
+}
+
+.admin-priority {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.admin-priority .ib {
+  width: 32px;
+  height: 32px;
+}
+
+.admin-delete,
+.sheet.admin-sheet .admin-delete {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.admin-delete-panel,
+.sheet.admin-sheet .admin-delete-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--fill);
+  min-width: 220px;
+}
+
+.admin-delete-text,
+.sheet.admin-sheet .admin-delete-text {
+  font-size: var(--fs13);
+  line-height: 1.5;
+  color: var(--t2);
+  text-align: right;
+}
+
+.admin-delete-actions,
+.sheet.admin-sheet .admin-delete-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.admin-delete-disabled {
+  font-size: var(--fs13);
+  line-height: 1.4;
+  color: var(--t3);
+  max-width: 14em;
+  text-align: right;
+}
+
+.admin-hint,
+.sheet.admin-sheet .admin-hint {
+  font-size: var(--fs13);
+  line-height: 1.55;
+  color: var(--t2);
+}
+
+.admin-hint.good {
+  color: var(--good);
+}
+
+.admin-hint.warn {
+  color: var(--warn);
+}
+
+.admin-hint.bad,
+.sheet.admin-sheet .admin-hint.bad {
+  color: var(--bad);
+}
+
+/* ---------- 弹层表单 ---------- */
+
+.sheet.admin-sheet {
+  width: min(560px, calc(100% - 32px));
+}
+
+.sheet.admin-sheet .admin-sheet-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.sheet.admin-sheet .admin-sheet-head h3 {
+  margin-bottom: 4px;
+}
+
+.sheet.admin-sheet .admin-sheet-head .d0 {
+  margin-bottom: 0;
+}
+
+.sheet.admin-sheet .admin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sheet.admin-sheet .admin-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sheet.admin-sheet .admin-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 4px 0;
+}
+
+.sheet.admin-sheet .admin-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--fs14);
+  line-height: 1.4;
+}
+
+.sheet.admin-sheet .admin-toggle-copy small {
+  font-size: var(--fs13);
+  line-height: 1.45;
+  color: var(--t3);
+}
+
+.sheet.admin-sheet .admin-form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sheet.admin-sheet .admin-form-section-title {
+  font-size: var(--fs14);
+  font-weight: var(--w3);
+  color: var(--t1);
+}
+
+.sheet.admin-sheet .admin-seg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sheet.admin-sheet .admin-seg-field .field-label {
+  color: var(--t2);
+  font-size: var(--fs13);
+}
+
+.sheet.admin-sheet .admin-seg-field .seg {
+  width: 100%;
+}
+
+/* ---------- 系统设置 ---------- */
+
+.settings-group {
+  margin-top: 28px;
+}
+
+.settings-group:first-of-type {
+  margin-top: 0;
+}
+
+.settings-group-title {
+  margin: 0 0 4px;
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.4;
+}
+
+.settings-group-note {
+  margin: 0 0 10px;
+  font-size: var(--fs13);
+  line-height: 1.5;
+  color: var(--t3);
+}
+
+.setting-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.setting-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.setting-label {
+  font-size: var(--fs14);
+  font-weight: var(--w3);
+  line-height: 1.4;
+}
+
+.setting-key {
+  font-size: var(--fs13);
+  color: var(--t3);
+  overflow-wrap: anywhere;
+}
+
+.setting-desc {
+  font-size: var(--fs13);
+  line-height: 1.5;
+  color: var(--t2);
+}
+
+.setting-controls {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.setting-controls .field {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.setting-controls .setting-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  font-size: var(--fs14);
+}
+
+.setting-controls > .btn {
+  flex: none;
+}
+
+.setting-clear {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.setting-clear-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--fill);
+}
+
+.setting-clear-text {
+  font-size: var(--fs13);
+  line-height: 1.5;
+  color: var(--t2);
+}
+
+.setting-clear-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@container app (max-width: 700px) {
+  .admin-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .admin-row-actions {
+    justify-content: flex-start;
+  }
+
+  .admin-delete,
+  .sheet.admin-sheet .admin-delete {
+    align-items: flex-start;
+  }
+
+  .admin-delete-panel,
+  .sheet.admin-sheet .admin-delete-panel {
+    align-items: flex-start;
+  }
+
+  .admin-delete-text,
+  .sheet.admin-sheet .admin-delete-text {
+    text-align: left;
+  }
+
+  .admin-delete-actions,
+  .sheet.admin-sheet .admin-delete-actions {
+    justify-content: flex-start;
+  }
+
+  .admin-delete-disabled {
+    text-align: left;
+    max-width: none;
+  }
+
+  .sheet.admin-sheet .ff {
+    flex-wrap: wrap;
+  }
+
+  .sheet.admin-sheet .ff > span {
+    flex: 1 0 100%;
+  }
+
+  .sheet.admin-sheet .ff .btn {
+    flex: 1 1 0;
+  }
+
+  .sheet.admin-sheet .ff .btn.pri,
+  .sheet.webhook-sheet .ff .btn.pri {
+    flex: 1 0 100%;
+    order: 3;
+  }
+
+  .sheet.webhook-sheet .ff {
+    flex-wrap: wrap;
+  }
+
+  .sheet.webhook-sheet .ff > span {
+    flex: 1 0 100%;
+  }
+
+  .setting-controls .field {
+    flex: 1 0 100%;
+  }
+
+  .setting-controls > .btn {
+    flex: 1 1 0;
+  }
+}

@@ -1,0 +1,711 @@
+/* ---------- 传输页（设计规范 §14.4） ---------- */
+.transfer-page {
+  position: relative;
+}
+
+.transfer-page .wrap {
+  padding: 0 var(--px);
+}
+
+.transfer-page .ph {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding-top: calc(var(--sat) + 118px);
+  margin-bottom: 28px;
+}
+
+.transfer-page .ph h1 {
+  font-size: var(--fs40);
+  line-height: 1.12;
+  font-weight: var(--wd);
+  letter-spacing: -0.01em;
+}
+
+.transfer-page .head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.transfer-page .head-action {
+  flex: none;
+}
+
+.transfer-page .transfer-inline-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: -10px 0 18px;
+  color: var(--bad);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+/* ---------- speed ---------- */
+.transfer-page .speed-panel {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  gap: 46px;
+  align-items: end;
+  margin-bottom: 22px;
+  transition: opacity var(--f);
+}
+
+.transfer-page .speed-panel.is-stale {
+  opacity: 0.45;
+}
+
+.transfer-page .speed-stat {
+  min-width: 0;
+}
+
+.transfer-page .speed-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 9px;
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+.transfer-page .speed-number {
+  min-width: 2.85em;
+  font-size: var(--fs46);
+  font-weight: var(--wd);
+  line-height: 1;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.transfer-page .speed-chart {
+  position: relative;
+  height: 78px;
+  min-width: 0;
+  touch-action: pan-y;
+}
+
+.transfer-page .speed-chart svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.transfer-page .speed-tip {
+  position: absolute;
+  top: 0;
+  z-index: 2;
+  padding: 5px 9px;
+  border-radius: 9px;
+  background: var(--solid);
+  color: var(--inv);
+  font-size: var(--fs13);
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, -100%);
+}
+
+.transfer-page .transfer-warnings {
+  margin: 0 0 10px;
+  color: var(--warn);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.transfer-page .transfer-warnings p + p {
+  margin-top: 4px;
+}
+
+.transfer-page .transfer-stale-note {
+  margin: 0 0 12px;
+  color: var(--t2);
+  font-size: var(--fs13);
+  line-height: 1.5;
+}
+
+/* ---------- downloads ---------- */
+.transfer-page .download-list {
+  min-width: 0;
+}
+
+.transfer-page .dl-row {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr) minmax(120px, 190px) auto;
+  gap: 20px;
+  align-items: center;
+  padding: 15px 0;
+  border-top: 1px solid var(--line);
+}
+
+.transfer-page .dl-thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 11px;
+  background: var(--fill);
+}
+
+.transfer-page .dl-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.transfer-page .dl-thumb .media-fallback,
+.transfer-page .tf-poster .media-fallback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--t3);
+  font-size: var(--fs22);
+}
+
+.transfer-page .dl-row.is-paused .dl-thumb {
+  opacity: 0.78;
+}
+
+.transfer-page .dl-row.is-paused .bar i {
+  opacity: 0.4;
+}
+
+.transfer-page .dl-main {
+  min-width: 0;
+}
+
+.transfer-page .dl-title-line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  min-width: 0;
+  margin-bottom: 3px;
+}
+
+.transfer-page .dl-title {
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .dl-meta {
+  color: var(--t3);
+  font-size: var(--fs14);
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.transfer-page .dl-file {
+  margin: 0 0 10px;
+  overflow: hidden;
+  color: var(--t3);
+  font-size: var(--fs13);
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transfer-page .dl-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.transfer-page .dl-progress .bar {
+  flex: 1;
+  min-width: 0;
+}
+
+.transfer-page .dl-percent {
+  flex: none;
+  min-width: 46px;
+  color: var(--t2);
+  font-size: var(--fs14);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.transfer-page .dl-row-error {
+  margin: 7px 0 0;
+  color: var(--bad);
+  font-size: var(--fs13);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .dl-status {
+  min-width: 0;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.55;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .dl-status b {
+  color: var(--t1);
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  font-variant-numeric: tabular-nums;
+}
+
+.transfer-page .dl-status .dl-limit {
+  margin-left: 4px;
+  color: var(--t3);
+  font-size: var(--fs13);
+}
+
+.transfer-page .dl-status .is-failed {
+  color: var(--bad);
+  font-weight: var(--w3);
+}
+
+.transfer-page .dl-status .dl-reason {
+  color: var(--bad);
+  font-size: var(--fs13);
+}
+
+.transfer-page .dl-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.transfer-page .dl-icon-btn {
+  position: relative;
+}
+
+.transfer-page .dl-icon-btn.is-on {
+  background: var(--fill2);
+}
+
+.transfer-page .dl-icon-btn[disabled] {
+  opacity: 0.45;
+}
+
+.transfer-page .transfer-empty-inline {
+  padding: 18px 0;
+  border-top: 1px solid var(--line);
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+/* ---------- watchers ---------- */
+.transfer-page .transfer-section {
+  margin-top: 52px;
+}
+
+.transfer-page .section-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 16px;
+}
+
+.transfer-page .section-head h2 {
+  font-size: var(--fs22);
+  font-weight: var(--w3);
+  line-height: 1.3;
+}
+
+.transfer-page .section-head .section-hint {
+  color: var(--t3);
+  font-size: var(--fs14);
+}
+
+.transfer-page .transfer-loading-note {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+.transfer-page .watcher-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 0 36px;
+}
+
+.transfer-page .watcher-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  padding: 15px 0;
+  border-top: 1px solid var(--line);
+}
+
+.transfer-page .watcher-icon {
+  flex: none;
+  color: var(--t2);
+  font-size: var(--fs22);
+}
+
+.transfer-page .watcher-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.transfer-page .watcher-name {
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .watcher-path {
+  color: var(--t2);
+  font-size: var(--fs13);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .watcher-error {
+  margin-top: 4px;
+  color: var(--bad);
+  font-size: var(--fs13);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .watcher-action {
+  flex: none;
+}
+
+/* ---------- transfer history ---------- */
+.transfer-page .transfer-history {
+  min-width: 0;
+}
+
+.transfer-page .tf-item {
+  border-top: 1px solid var(--line);
+}
+
+.transfer-page .tf-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 190px 104px;
+  gap: 18px;
+  align-items: center;
+  padding: 13px 0;
+}
+
+.transfer-page .tf-poster {
+  position: relative;
+  display: block;
+  width: 44px;
+  height: 66px;
+  overflow: hidden;
+  border-radius: 7px;
+  background: var(--fill);
+}
+
+.transfer-page .tf-poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.transfer-page .tf-main {
+  min-width: 0;
+}
+
+.transfer-page .tf-title {
+  display: block;
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.4;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .tf-title-btn {
+  max-width: 100%;
+}
+
+.transfer-page .tf-path {
+  margin-top: 2px;
+  color: var(--t3);
+  font-size: var(--fs13);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .tf-meta {
+  min-width: 0;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.55;
+}
+
+.transfer-page .tf-status-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+
+.transfer-page .tf-status {
+  font-weight: var(--w3);
+}
+
+.transfer-page .tf-status.is-completed {
+  color: var(--t1);
+}
+
+.transfer-page .tf-status.is-skipped {
+  color: var(--warn);
+}
+
+.transfer-page .tf-status.is-failed {
+  color: var(--bad);
+}
+
+.transfer-page .tf-status.is-rolled {
+  color: var(--t3);
+}
+
+.transfer-page .tf-reason {
+  margin-top: 2px;
+  font-size: var(--fs13);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .tf-reason.is-skipped {
+  color: var(--warn);
+}
+
+.transfer-page .tf-reason.is-failed {
+  color: var(--bad);
+}
+
+.transfer-page .tf-action {
+  justify-self: end;
+}
+
+.transfer-page .tf-item.is-rolled-back .tf-row {
+  opacity: 0.42;
+}
+
+.transfer-page .tf-item.is-rolled-back .tf-path {
+  text-decoration: line-through;
+}
+
+.transfer-page .tf-rollback {
+  padding: 0 0 16px 62px;
+}
+
+.transfer-page .tf-rollback-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding-top: 2px;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.55;
+}
+
+.transfer-page .tf-rollback-text {
+  flex: 1;
+  min-width: 220px;
+}
+
+.transfer-page .tf-rollback-error {
+  margin-top: 8px;
+  color: var(--bad);
+  font-size: var(--fs13);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.transfer-page .transfer-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 18px 0 0;
+}
+
+.transfer-page .transfer-load-more-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 18px 0 0;
+  color: var(--bad);
+  font-size: var(--fs14);
+}
+
+.transfer-page .transfer-history-end {
+  padding: 18px 0 0;
+  color: var(--t3);
+  font-size: var(--fs13);
+  text-align: center;
+}
+
+/* ---------- tablet ---------- */
+@container app (max-width: 1080px) {
+  .transfer-page .dl-row {
+    grid-template-columns: 128px minmax(0, 1fr) 104px auto;
+  }
+
+  .transfer-page .tf-row {
+    grid-template-columns: 44px minmax(0, 1fr) 150px 88px;
+    gap: 14px;
+  }
+}
+
+/* ---------- phone ---------- */
+@container app (max-width: 700px) {
+  .transfer-page .ph {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 14px 12px;
+    padding-top: calc(var(--sat) + 70px);
+    margin-bottom: 20px;
+  }
+
+  .transfer-page .ph h1 {
+    font-size: var(--fs34);
+  }
+
+  .transfer-page .head-actions {
+    display: contents;
+  }
+
+  .transfer-page .head-actions .seg {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+  }
+
+  .transfer-page .head-action {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    align-self: center;
+  }
+
+  .transfer-page .speed-panel {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 18px 24px;
+    margin-bottom: 20px;
+  }
+
+  .transfer-page .speed-chart {
+    grid-column: 1 / -1;
+    height: 78px;
+    margin-top: 4px;
+  }
+
+  .transfer-page .speed-number {
+    font-size: var(--fs40);
+  }
+
+  .transfer-page .dl-row {
+    grid-template-columns: 88px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "thumb main main"
+      "thumb status actions";
+    gap: 8px 14px;
+    align-items: start;
+    padding: 14px 0;
+  }
+
+  .transfer-page .dl-thumb {
+    grid-area: thumb;
+    border-radius: 11px;
+  }
+
+  .transfer-page .dl-main {
+    grid-area: main;
+  }
+
+  .transfer-page .dl-file {
+    margin-bottom: 8px;
+  }
+
+  .transfer-page .dl-status {
+    grid-area: status;
+    align-self: center;
+    text-align: left;
+  }
+
+  .transfer-page .dl-status b {
+    font-size: var(--fs14);
+  }
+
+  .transfer-page .dl-actions {
+    grid-area: actions;
+    align-self: center;
+  }
+
+  .transfer-page .transfer-section {
+    margin-top: 38px;
+  }
+
+  .transfer-page .watcher-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .transfer-page .watcher-row {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 10px 12px;
+  }
+
+  .transfer-page .watcher-info {
+    flex: 1 1 calc(100% - 36px);
+  }
+
+  .transfer-page .watcher-action {
+    margin-left: 36px;
+  }
+
+  .transfer-page .tf-row {
+    grid-template-columns: 36px minmax(0, 1fr);
+    grid-template-areas:
+      "poster main"
+      "meta meta"
+      "action action";
+    gap: 8px 12px;
+    align-items: start;
+    padding: 12px 0;
+  }
+
+  .transfer-page .tf-poster {
+    grid-area: poster;
+    width: 36px;
+    height: 54px;
+  }
+
+  .transfer-page .tf-main {
+    grid-area: main;
+  }
+
+  .transfer-page .tf-meta {
+    grid-area: meta;
+  }
+
+  .transfer-page .tf-action {
+    grid-area: action;
+    justify-self: start;
+  }
+
+  .transfer-page .tf-rollback {
+    padding: 0 0 14px;
+  }
+}

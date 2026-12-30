@@ -1,0 +1,11 @@
+{
+  "name": "OmniPilot",
+  "short_name": "OmniPilot",
+  "description": "OmniPilot 私人媒体库",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#060608",
+  "theme_color": "#060608",
+  "lang": "zh-CN"
+}

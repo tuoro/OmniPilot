@@ -1,0 +1,96 @@
+/* Floating control layer glass. The WebGL rim is a later step; the CSS fallback and panel surfaces are complete. */
+.glass {
+  position: relative;
+  --gl: 0;
+  background: radial-gradient(
+      100px circle at var(--mx, 50%) var(--my, 50%),
+      color-mix(in srgb, var(--glow) calc(var(--gl) * 100%), transparent),
+      transparent
+    ),
+    linear-gradient(180deg, var(--ga), var(--gb));
+  -webkit-backdrop-filter: var(--g-bf);
+  backdrop-filter: var(--g-bf);
+  box-shadow: var(--g-in), var(--g-sh);
+  transition: var(--ink);
+}
+
+@property --v {
+  syntax: "<color>";
+  inherits: false;
+  initial-value: transparent;
+}
+
+@property --gl {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --ga {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --gb {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --g-panel {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
+.glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--rim);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.glass.pan {
+  background: var(--g-panel);
+  -webkit-backdrop-filter: var(--g-pf);
+  backdrop-filter: var(--g-pf);
+}
+
+.ov .pan {
+  --g-panel: var(--g-modal);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+.noblur .glass {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+.noblur,
+.noblur .dk {
+  --ga: rgba(46, 46, 54, 0.96);
+  --gb: rgba(32, 32, 38, 0.96);
+  --g-panel: rgba(30, 30, 36, 0.98);
+  --g-modal: #1c1c21;
+}
+
+.noblur[data-skin="light"] {
+  --ga: rgba(255, 255, 255, 0.97);
+  --gb: rgba(244, 244, 248, 0.97);
+  --g-panel: rgba(252, 252, 254, 0.98);
+  --g-modal: #fbfbfd;
+}

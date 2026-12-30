@@ -1,0 +1,160 @@
+/* 登录 / 首次设置 / 启动连接态：居中单列，最宽 360，背景用 AmbientLight。设计规范 §15。 */
+
+.auth {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow: hidden auto;
+  padding: calc(24px + env(safe-area-inset-top, 0px)) 20px
+    calc(24px + env(safe-area-inset-bottom, 0px));
+  scrollbar-width: none;
+}
+
+.auth::-webkit-scrollbar {
+  display: none;
+}
+
+.auth-card {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  width: min(360px, 100%);
+  margin-block: auto;
+  padding: 30px 28px 28px;
+  border-radius: 30px;
+}
+
+.auth-brand {
+  gap: 10px;
+}
+
+/* 手机端外壳会隐藏品牌文字；登录/首次设置卡片保留完整标志。 */
+.auth .brand span {
+  display: inline;
+}
+
+.auth-title {
+  color: var(--t1);
+  font-size: var(--fs26);
+  font-weight: var(--w3);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.auth-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 22px;
+}
+
+.auth-label-row .field-label {
+  color: var(--t2);
+  font-size: var(--fs13);
+}
+
+.auth-link {
+  padding: 4px 8px;
+  border-radius: 9px;
+  color: var(--t2);
+  font-size: var(--fs13);
+  transition: color var(--f), background var(--f);
+}
+
+.auth-link:hover {
+  color: var(--t1);
+  background: var(--fill);
+}
+
+.auth-link:disabled {
+  opacity: 0.5;
+}
+
+.auth-key-field input {
+  font-family: var(--mono);
+  font-size: var(--fs13);
+  letter-spacing: 0.01em;
+}
+
+.fld.fld-invalid {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--bad) 70%, transparent);
+}
+
+.auth-alert {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--bad) 13%, transparent);
+  color: var(--bad);
+  font-size: var(--fs13);
+  line-height: 1.55;
+}
+
+.auth-submit {
+  width: 100%;
+  margin-top: 2px;
+}
+
+.auth-note {
+  color: var(--t2);
+  font-size: var(--fs13);
+  text-align: center;
+}
+
+.auth-theme {
+  position: absolute;
+  z-index: 2;
+  top: calc(16px + env(safe-area-inset-top, 0px));
+  right: 20px;
+  background: var(--fill);
+  color: var(--t1);
+}
+
+.ib.auth-theme:hover {
+  background: var(--fill2);
+}
+
+.auth-boot {
+  justify-content: center;
+  background: var(--bg);
+}
+
+.auth-boot-inner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+.auth-boot-spin {
+  font-size: var(--fs16);
+}
+
+@media (max-width: 400px) {
+  .auth-card {
+    padding: 26px 22px 24px;
+    border-radius: 26px;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .auth-card.glass {
+    background: var(--bg);
+  }
+}

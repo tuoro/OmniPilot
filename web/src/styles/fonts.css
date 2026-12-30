@@ -1,0 +1,24 @@
+@import "@fontsource-variable/noto-sans-sc";
+
+@font-face {
+  font-family: "Omni Latin";
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/OmniSans-Latin.woff2") format("woff2");
+  unicode-range: U+20-7E, U+A0-FF, U+2013, U+2212;
+}
+
+@font-face {
+  font-family: "Omni Mono";
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/ibm-plex-mono-latin-500-normal.woff2") format("woff2");
+  unicode-range: U+20-7E, U+A0-FF;
+}
+
+:root {
+  --sans: "Omni Latin", "Noto Sans SC Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text",
+    "PingFang SC", "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans CJK SC",
+    "Microsoft YaHei", sans-serif;
+  --mono: "Omni Mono", ui-monospace, "SF Mono", Menlo, Consolas, "PingFang SC", monospace;
+}

@@ -1,0 +1,144 @@
+@import "tailwindcss";
+
+@custom-variant phone { @container app (width <= 700px) { @slot; } }
+@custom-variant tablet { @container app (width <= 1080px) { @slot; } }
+@custom-variant tiny { @container app (width <= 370px) { @slot; } }
+
+@theme inline {
+  --color-t1: var(--t1);
+  --color-t2: var(--t2);
+  --color-t3: var(--t3);
+  --color-line: var(--line);
+  --color-fill: var(--fill);
+  --color-fill2: var(--fill2);
+  --color-solid: var(--solid);
+  --color-inv: var(--inv);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-good: var(--good);
+  --font-sans: var(--sans);
+  --font-mono: var(--mono);
+}
+
+/* Dark cinema tokens. The extra .dk selector keeps local dark islands dark inside the light skin. */
+:root,
+.dk,
+[data-skin="light"] .dk {
+  --t1: rgba(255, 255, 255, 0.96);
+  --t2: rgba(235, 235, 245, 0.66);
+  --t3: rgba(235, 235, 245, 0.46);
+  --line: rgba(255, 255, 255, 0.1);
+  --fill: rgba(255, 255, 255, 0.085);
+  --fill2: rgba(255, 255, 255, 0.15);
+  --inv: #0a0a0c;
+  --solid: #fff;
+  --ga: rgba(36, 36, 44, 0.2);
+  --gb: rgba(20, 20, 28, 0.28);
+  --g-bf: blur(10px) saturate(2.2) contrast(0.62) brightness(0.47);
+  --g-pf: blur(52px) saturate(1.9);
+  --g-modal: rgba(26, 26, 31, 0.62);
+  --pill: rgba(255, 255, 255, 0.075);
+  --ts: 0 0 7px rgba(0, 0, 0, 0.5);
+  --pill-sh: inset 0 1.5px 1px -0.5px rgba(255, 255, 255, 0.5),
+    inset 0 -1.5px 1px -0.5px rgba(255, 255, 255, 0.22), inset 0 0 8px rgba(255, 255, 255, 0.09),
+    0 3px 12px rgba(0, 0, 0, 0.18);
+  --g-panel: rgba(26, 26, 31, 0.62);
+  --g-sh: 0 1px 2px rgba(0, 0, 0, 0.18), 0 12px 34px -8px rgba(0, 0, 0, 0.42);
+  --g-in: inset 0 1.5px 1px -0.5px rgba(255, 255, 255, 0.5),
+    inset 0 -1.5px 1px -0.5px rgba(255, 255, 255, 0.26),
+    inset 0 9px 12px -9px rgba(255, 255, 255, 0.2),
+    inset 0 -10px 14px -10px rgba(255, 255, 255, 0.2), inset 0 0 14px rgba(255, 255, 255, 0.07);
+  --glow: rgba(255, 255, 255, 0.2);
+  --rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.85),
+    rgba(255, 255, 255, 0.22) 24%,
+    rgba(255, 255, 255, 0.1) 60%,
+    rgba(255, 255, 255, 0.62)
+  );
+  --lensfill: rgba(255, 255, 255, 0.17);
+  --warn: #ffb340;
+  --bad: #ff6b61;
+  --good: #4cd471;
+}
+
+:root {
+  --bg: #060608;
+  --spring: linear(
+    0,
+    0.054,
+    0.175,
+    0.318,
+    0.459,
+    0.585,
+    0.69,
+    0.775,
+    0.841,
+    0.89,
+    0.926,
+    0.952,
+    0.97,
+    0.983,
+    0.991,
+    0.996,
+    1
+  );
+  --f: 250ms;
+  --b: 320ms;
+  --s: 420ms;
+  --ink: --gl var(--b), scale var(--b) var(--spring), --ga var(--b), --gb var(--b), --g-panel var(--b),
+    color var(--b);
+  --fs11: 11px;
+  --fs13: 13px;
+  --fs14: 14px;
+  --fs16: 16px;
+  --fs18: 18px;
+  --fs22: 22px;
+  --fs26: 26px;
+  --fs34: 34px;
+  --fs40: 40px;
+  --fs46: 46px;
+  --w1: 430;
+  --w2: 500;
+  --w3: 590;
+  --wd: 560;
+}
+
+[data-skin="light"] {
+  --bg: #f3f3f6;
+  --t1: #1c1c1f;
+  --t2: rgba(40, 40, 48, 0.7);
+  --t3: rgba(40, 40, 48, 0.56);
+  --line: rgba(0, 0, 0, 0.085);
+  --fill: rgba(20, 20, 40, 0.055);
+  --fill2: rgba(20, 20, 40, 0.11);
+  --inv: #fff;
+  --solid: #1c1c1f;
+  --ga: rgba(255, 255, 255, 0.3);
+  --gb: rgba(255, 255, 255, 0.18);
+  --g-bf: blur(12px) saturate(1.9) contrast(0.42) brightness(1.41);
+  --g-pf: blur(52px) saturate(1.5) contrast(0.5) brightness(1.4);
+  --g-panel: rgba(253, 253, 255, 0.78);
+  --g-modal: rgba(251, 251, 253, 0.9);
+  --pill: rgba(20, 20, 45, 0.07);
+  --ts: none;
+  --pill-sh: inset 0 1px 1px rgba(20, 20, 50, 0.07),
+    inset 0 -1.5px 1px -0.5px rgba(255, 255, 255, 0.9);
+  --g-in: inset 0 1.5px 1px -0.5px #fff, inset 0 -1.5px 1px -0.5px rgba(255, 255, 255, 0.9),
+    inset 0 10px 12px -9px rgba(255, 255, 255, 0.7),
+    inset 0 -10px 14px -10px rgba(255, 255, 255, 0.6), inset 0 0 0 0.5px rgba(20, 20, 60, 0.05);
+  --glow: rgba(255, 255, 255, 0.6);
+  --g-sh: 0 0 0 0.5px rgba(20, 20, 60, 0.07), 0 1px 2px rgba(20, 20, 50, 0.06),
+    0 14px 44px -10px rgba(20, 20, 60, 0.24);
+  --rim: linear-gradient(
+    150deg,
+    #fff,
+    rgba(255, 255, 255, 0.5) 30%,
+    rgba(255, 255, 255, 0.24) 66%,
+    rgba(255, 255, 255, 0.95)
+  );
+  --lensfill: rgba(255, 255, 255, 0.86);
+  --warn: #a85f00;
+  --bad: #c9271c;
+  --good: #178a3b;
+}

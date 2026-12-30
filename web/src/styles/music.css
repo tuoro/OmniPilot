@@ -1,0 +1,1097 @@
+/* ---------- 音乐页（设计规范 §14.5） ---------- */
+
+.music-page {
+  position: relative;
+}
+
+.music-page .wrap {
+  padding: 0 var(--px);
+}
+
+.music-page .ph {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding-top: calc(var(--sat) + 118px);
+  margin-bottom: 28px;
+}
+
+.music-page .ph h1 {
+  font-size: var(--fs40);
+  line-height: 1.12;
+  font-weight: var(--wd);
+  letter-spacing: -0.01em;
+}
+
+.music-page .music-lead {
+  margin-top: 8px;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.music-page .music-inline-error {
+  color: var(--bad);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+/* ---------- 本地资料库：路径、摘要、空态 ---------- */
+
+.music-page .music-library {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.music-page .music-section-title {
+  font-size: var(--fs22);
+  font-weight: var(--w3);
+  line-height: 1.3;
+}
+
+.music-page .music-scan {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.music-page .music-scan-field {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.music-page .music-scan-submit {
+  flex: none;
+  margin-top: 25px;
+}
+
+.music-page .music-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: var(--fill);
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.music-page .music-summary-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 18px;
+}
+
+.music-page .music-summary-line b {
+  color: var(--t1);
+  font-weight: var(--w3);
+}
+
+.music-page .music-summary-path {
+  color: var(--t3);
+  font-size: var(--fs13);
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-summary-warn {
+  color: var(--warn);
+  font-size: var(--fs14);
+}
+
+.music-page .music-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 48px 22px;
+  border-radius: 24px;
+  background: var(--fill);
+  text-align: center;
+}
+
+.music-page .music-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 4px;
+  border-radius: 50%;
+  background: var(--fill2);
+  color: var(--t3);
+  font-size: var(--fs26);
+}
+
+.music-page .music-empty-title {
+  font-size: var(--fs18);
+  font-weight: var(--w3);
+  line-height: 1.4;
+}
+
+.music-page .music-empty-desc {
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+/* ---------- 封面墙：容器查询列宽，手机固定两列 ---------- */
+
+.music-page .music-wall-wrap {
+  container-type: inline-size;
+}
+
+.music-page .music-wall {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(clamp(158px, 17cqw, 268px), 1fr));
+  gap: 32px 26px;
+  align-items: start;
+}
+
+.music-page .music-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 14px;
+  text-align: left;
+}
+
+.music-page .music-card-cover {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--fill);
+}
+
+.music-page .music-card-cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform var(--f) var(--spring);
+}
+
+.music-page .music-card:not(:disabled):hover .music-card-cover img {
+  transform: scale(1.03);
+}
+
+.music-page .music-card:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.music-page .music-cover-fallback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--t3);
+  font-size: var(--fs34);
+}
+
+.music-page .music-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding-top: 12px;
+}
+
+.music-page .music-card-title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-card-artist {
+  overflow: hidden;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.music-page .music-card-quality {
+  color: var(--t3);
+  font-size: var(--fs13);
+  font-style: normal;
+  line-height: 1.4;
+}
+
+/* ---------- 专辑详情：左封面规格，右曲目 ---------- */
+
+.music-page .music-detail {
+  padding-top: calc(var(--sat) + 112px);
+  padding-bottom: 40px;
+}
+
+.music-page .music-detail-back {
+  margin-bottom: 18px;
+}
+
+.music-page .music-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(240px, 360px) minmax(0, 1fr);
+  gap: 56px;
+  align-items: start;
+}
+
+.music-page .music-detail-side {
+  position: sticky;
+  top: 112px;
+  min-width: 0;
+}
+
+.music-page .music-detail-cover {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 18px;
+  background: var(--fill);
+  box-shadow: 0 40px 90px -32px rgba(0, 0, 0, 0.55);
+}
+
+.music-page .music-detail-cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.music-page .music-detail-cover .music-cover-fallback {
+  font-size: var(--fs40);
+}
+
+.music-page .music-spec {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 18px;
+  margin-top: 22px;
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.music-page .music-spec dt {
+  color: var(--t3);
+  white-space: nowrap;
+}
+
+.music-page .music-spec dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-detail-main {
+  min-width: 0;
+}
+
+.music-page .music-detail-title {
+  font-size: var(--fs34);
+  font-weight: var(--wd);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-detail-sub {
+  margin-top: 4px;
+  margin-bottom: 12px;
+  color: var(--t2);
+  font-size: var(--fs18);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 22px 0 8px;
+}
+
+/* ---------- 写入进度与结果 ---------- */
+
+.music-page .music-progress {
+  margin: 12px 0;
+  color: var(--t2);
+  font-size: var(--fs14);
+  font-variant-numeric: tabular-nums;
+}
+
+.music-page .music-write-outcome {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0;
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: var(--fill);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.music-page .music-write-success {
+  color: var(--good);
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+}
+
+.music-page .music-write-partial {
+  color: var(--warn);
+  font-weight: var(--w3);
+}
+
+.music-page .music-write-list-label {
+  margin-bottom: 2px;
+  color: var(--t2);
+  font-size: var(--fs13);
+}
+
+.music-page .music-write-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+  list-style: disc;
+}
+
+.music-page .music-write-list b {
+  font-weight: var(--w3);
+}
+
+/* ---------- MusicBrainz 匹配 ---------- */
+
+.music-page .music-match {
+  margin-top: 16px;
+  padding: 14px 18px 18px;
+  border-radius: 18px;
+  background: var(--fill);
+}
+
+.music-page .music-match-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.music-page .music-match-title {
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+}
+
+.music-page .music-status {
+  padding: 12px 0;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.music-page .music-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 0;
+  color: var(--bad);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.music-page .music-muted {
+  padding: 12px 0;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.music-page .music-error .btn {
+  color: var(--t1);
+}
+
+.music-page .music-candidates {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.music-page .music-candidate {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) 24px;
+  gap: 14px;
+  align-items: center;
+  width: 100%;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  text-align: left;
+}
+
+.music-page .music-candidate:first-child {
+  border-top: 0;
+}
+
+.music-page .music-candidate:disabled {
+  opacity: 0.55;
+}
+
+.music-page .music-candidate-score {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.music-page .music-candidate-score small {
+  color: var(--t3);
+  font-size: var(--fs11);
+}
+
+.music-page .music-candidate-score b {
+  font-size: var(--fs18);
+  font-weight: var(--w3);
+  font-variant-numeric: tabular-nums;
+}
+
+.music-page .music-candidate-main {
+  min-width: 0;
+}
+
+.music-page .music-candidate-title {
+  display: block;
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-candidate-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 2px;
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+.music-page .music-candidate-mark {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--t3);
+  color: transparent;
+  font-size: var(--fs14);
+}
+
+.music-page .music-candidate.is-selected .music-candidate-mark {
+  background: var(--t1);
+  color: var(--inv);
+  box-shadow: none;
+}
+
+.music-page .music-release-summary {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.music-page .music-release-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  font-size: var(--fs16);
+}
+
+.music-page .music-release-name b {
+  font-weight: var(--w3);
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-release-name span {
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+.music-page .music-release-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px 18px;
+  margin-top: 10px;
+  font-size: var(--fs14);
+}
+
+.music-page .music-release-meta div {
+  min-width: 0;
+}
+
+.music-page .music-release-meta dt {
+  color: var(--t3);
+  font-size: var(--fs13);
+}
+
+.music-page .music-release-meta dd {
+  margin: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 差异对照 ---------- */
+
+.music-page .music-diff {
+  margin-top: 22px;
+}
+
+.music-page .music-diff-title {
+  margin-bottom: 10px;
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+.music-page .music-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 24px;
+  margin: 0;
+}
+
+.music-page .music-diff-field {
+  min-width: 0;
+}
+
+.music-page .music-diff-label {
+  margin-bottom: 4px;
+  color: var(--t3);
+  font-size: var(--fs13);
+}
+
+.music-page .music-diff-values {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin: 0;
+  font-size: var(--fs16);
+  line-height: 1.45;
+}
+
+.music-page .music-diff-values del,
+.music-page .music-diff-track-values del {
+  color: var(--t3);
+  font-weight: var(--w1);
+  text-decoration: line-through;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-diff-values strong,
+.music-page .music-diff-track-values strong {
+  font-weight: var(--w3);
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-diff-arrow {
+  color: var(--t3);
+  font-size: var(--fs13);
+}
+
+.music-page .music-diff-tracks {
+  margin: 18px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.music-page .music-diff-track {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  min-height: 42px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  font-size: var(--fs16);
+}
+
+.music-page .music-diff-track .music-track-num {
+  text-align: right;
+}
+
+.music-page .music-diff-track-values {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.music-page .music-diff-missing {
+  color: var(--warn);
+  font-size: var(--fs13);
+}
+
+.music-page .music-match-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 22px 0 8px;
+}
+
+.music-page .music-edit-hint {
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+/* ---------- 编辑标签 ---------- */
+
+.music-page .music-edit {
+  margin-top: 22px;
+}
+
+.music-page .music-edit-lead {
+  margin-bottom: 12px;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.music-page .music-edit-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin-bottom: 16px;
+}
+
+.music-page .music-track-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  background: var(--fill);
+  color: var(--t1);
+  font-size: var(--fs16);
+  transition: box-shadow var(--f);
+}
+
+.music-page .music-track-input:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--t1) 60%, transparent);
+}
+
+.music-page .music-edit-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.music-page .music-edit-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* ---------- 曲目列表（专辑详情与发行版详情共用） ---------- */
+
+.music-page .music-tracks {
+  margin-top: 26px;
+}
+
+.music-page .music-tracks-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.music-page .music-tracks-title {
+  font-size: var(--fs18);
+  font-weight: var(--w3);
+  line-height: 1.3;
+}
+
+.music-page .music-tracks-count {
+  color: var(--t3);
+  font-size: var(--fs13);
+}
+
+.music-page .music-track-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.music-page .music-track {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 46px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  font-size: var(--fs16);
+}
+
+.music-page .music-track-index {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  min-width: 0;
+}
+
+.music-page .music-track-num {
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.music-page .music-track-disc {
+  color: var(--t3);
+  font-size: var(--fs11);
+  white-space: nowrap;
+}
+
+.music-page .music-track-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.music-page .music-track-title {
+  min-width: 0;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-track-artist {
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-track-path {
+  overflow: hidden;
+  color: var(--t3);
+  font-size: var(--fs13);
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.music-page .music-track-duration {
+  color: var(--t3);
+  font-size: var(--fs14);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---------- MusicBrainz 搜索（普通成员） ---------- */
+
+.music-page .music-search-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.music-page .music-search-label {
+  color: var(--t2);
+  font-size: var(--fs13);
+}
+
+.music-page .music-search-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+}
+
+.music-page .music-search-box {
+  display: flex;
+  flex: 1 1 280px;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  height: 48px;
+  padding: 0 16px;
+  border-radius: 24px;
+  background: var(--fill);
+  font-size: var(--fs16);
+}
+
+.music-page .music-search-box:focus-within {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--t1) 60%, transparent);
+}
+
+.music-page .music-search-box > svg {
+  flex: none;
+  color: var(--t2);
+  font-size: var(--fs18);
+}
+
+.music-page .music-search-box input {
+  flex: 1;
+  height: 100%;
+  min-width: 0;
+  font-size: inherit;
+}
+
+.music-page .music-search-box input::placeholder {
+  color: var(--t3);
+}
+
+.music-page .music-search-box input:focus-visible {
+  outline: none;
+}
+
+.music-page .music-search-row .seg {
+  flex: none;
+}
+
+.music-page .music-search-submit {
+  flex: none;
+}
+
+.music-page .music-search-hint {
+  margin-top: 16px;
+}
+
+.music-page .music-results {
+  margin-top: 28px;
+}
+
+.music-page .music-results-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.music-page .music-result-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.music-page .music-result {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+
+.music-page .music-result-main {
+  min-width: 0;
+}
+
+.music-page .music-result-title {
+  display: block;
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-result-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 4px;
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.4;
+}
+
+.music-page .music-result-side {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 16px;
+}
+
+.music-page .music-result-score {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+
+.music-page .music-result-score small {
+  color: var(--t3);
+  font-size: var(--fs11);
+}
+
+.music-page .music-result-score b {
+  font-size: var(--fs18);
+  font-weight: var(--w3);
+  font-variant-numeric: tabular-nums;
+}
+
+.music-page .music-release {
+  margin-top: 28px;
+}
+
+.music-page .music-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  margin-bottom: 8px;
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+.music-page .music-back-link:hover {
+  color: var(--t1);
+}
+
+.music-page .music-release-head {
+  margin-bottom: 12px;
+}
+
+.music-page .music-release-title {
+  font-size: var(--fs26);
+  font-weight: var(--wd);
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.music-page .music-release-artist {
+  margin-top: 4px;
+  color: var(--t2);
+  font-size: var(--fs18);
+}
+
+.music-page .music-release > .music-release-meta {
+  margin-top: 14px;
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: var(--fill);
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
+/* ---------- 响应式 ---------- */
+
+@container app (max-width: 1080px) {
+  .music-page .music-detail-grid {
+    grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+    gap: 36px;
+  }
+}
+
+@container app (max-width: 700px) {
+  .music-page .ph {
+    padding-top: calc(var(--sat) + 70px);
+    margin-bottom: 20px;
+  }
+
+  .music-page .ph h1 {
+    font-size: var(--fs34);
+  }
+
+  .music-page .music-scan-field {
+    flex-basis: 100%;
+  }
+
+  .music-page .music-scan-submit {
+    width: 100%;
+    margin-top: 0;
+  }
+
+  .music-page .music-detail {
+    padding-top: calc(var(--sat) + 70px);
+  }
+
+  .music-page .music-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+  }
+
+  .music-page .music-detail-side {
+    position: static;
+    top: auto;
+  }
+
+  .music-page .music-detail-cover {
+    width: min(100%, 320px);
+    margin: 0 auto;
+  }
+
+  .music-page .music-detail-title {
+    font-size: var(--fs26);
+  }
+
+  .music-page .music-detail-sub {
+    font-size: var(--fs16);
+  }
+
+  .music-page .music-edit-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .music-page .music-diff-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .music-page .music-search-box {
+    flex-basis: 100%;
+  }
+
+  .music-page .music-result {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .music-page .music-result-side {
+    justify-content: space-between;
+    width: 100%;
+  }
+
+  .music-page .music-result-score {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 6px;
+  }
+
+  .music-page .music-track {
+    grid-template-columns: 38px minmax(0, 1fr) auto;
+    gap: 10px;
+  }
+}
+
+@media (max-width: 640px) {
+  .music-page .music-wall {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px 16px;
+  }
+}

@@ -26,17 +26,23 @@ export const ambientState = reactive<AmbientState>({
 })
 
 /**
- * Cross-fades the enlarged, blurred page colours. Passing an unknown id or no id
+ * Cross-fades the enlarged, blurred page colours. `source` may be a known page
+ * id or an absolute/relative image URL. Passing an unknown id or no source
  * clears the light completely instead of leaving the previous page's colours on screen.
  */
-export function amb(id: string | null | undefined, opacity = 0.5): void {
-  const url = id ? AMBIENT_IMAGES[id as keyof typeof AMBIENT_IMAGES] : undefined
+export function amb(source: string | null | undefined, opacity = 0.5): void {
+  if (!source) {
+    clearAmbient()
+    return
+  }
+  const url = AMBIENT_IMAGES[source as keyof typeof AMBIENT_IMAGES] ??
+    (/^(https?:|data:|\/)/i.test(source) ? source : undefined)
   if (!url) {
     clearAmbient()
     return
   }
 
-  const key = `${id}:${opacity}`
+  const key = `${url}:${opacity}`
   if (ambientState.key === key) return
   ambientState.key = key
 

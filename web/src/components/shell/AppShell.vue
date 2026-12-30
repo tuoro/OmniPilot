@@ -6,19 +6,22 @@ import CommandPalette from './CommandPalette.vue'
 import LiveCapsule from './LiveCapsule.vue'
 import TabBar from './TabBar.vue'
 import TopBar from './TopBar.vue'
+import MediaDetailDrawer from '../MediaDetailDrawer.vue'
 import { Glass } from '../../lib/glass'
-import { amb } from '../../lib/ambient'
 import { inkSoon, startInk } from '../../lib/ink'
 import { SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/demoAssets'
 import { usePoller } from '../../lib/poller'
 import { useTheme } from '../../stores/theme'
 import { useShell } from '../../stores/shell'
 import { useAuth } from '../../stores/auth'
+import { applyPageAmbient } from '../../stores/ambient'
+import { detailOpen } from '../../stores/detail'
+import { refreshAllLive, resetLiveState, startLivePolling, type LivePollers } from '../../stores/live'
 
 const route = useRoute()
 const { theme } = useTheme()
 const shell = useShell()
-const { tabsCollapsed, paletteOpen, engineOpen, tickDemoDownloads } = shell
+const { tabsCollapsed, paletteOpen, engineOpen } = shell
 const { markEngineOffline, checkEngineHealth } = useAuth()
 
 // 每 15 秒静默探测一次引擎（页面隐藏时暂停），断线与恢复都会自动反映。
@@ -36,7 +39,7 @@ const edgeVisible = ref(false)
 const onpic = ref(false)
 
 let stopInk: (() => void) | null = null
-let ticker: number | undefined
+let livePollers: LivePollers | null = null
 let lastScrollTop = 0
 let pageGlassButtons: HTMLElement[] = []
 let lit: HTMLElement | null = null
@@ -149,13 +152,19 @@ watch(
   async () => {
     resetForRoute()
     const page = SHELL_PAGE_BY_ID[pageId.value]
-    amb(page.id, page.ambientOpacity)
+    if (!detailOpen.value) applyPageAmbient(pageId.value)
     document.title = `${page.title} · OmniPilot`
     await nextTick()
     syncPageGlass()
     updateScrollState()
     inkSoon(0)
     Glass.poke(1300)
+    if (livePollers) {
+      void livePollers.downloads.trigger()
+      if (pageId.value === 'home' || pageId.value === 'transfer') {
+        void livePollers.transfers.trigger()
+      }
+    }
   },
 )
 
@@ -163,6 +172,10 @@ watch(theme, async () => {
   await nextTick()
   Glass.poke(320)
   inkSoon(0)
+})
+
+watch(detailOpen, (open) => {
+  if (!open) applyPageAmbient(pageId.value)
 })
 
 watch(paletteOpen, (open) => {
@@ -182,13 +195,14 @@ onMounted(() => {
   appRef.value = document.getElementById('app')
   const app = appRef.value
   const page = SHELL_PAGE_BY_ID[pageId.value]
-  amb(page.id, page.ambientOpacity)
+  applyPageAmbient(pageId.value)
   document.title = `${page.title} · OmniPilot`
   syncPageGlass()
   updateScrollState()
   syncAppClasses()
   stopInk = startInk()
-  ticker = window.setInterval(tickDemoDownloads, 1000)
+  livePollers = startLivePolling(() => pageId.value)
+  void refreshAllLive()
   Glass.poke(1300)
   inkSoon(30)
 
@@ -211,7 +225,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   window.removeEventListener('offline', handleOffline)
   window.removeEventListener('online', handleOnline)
-  if (ticker !== undefined) window.clearInterval(ticker)
+  livePollers?.stop()
+  livePollers = null
+  resetLiveState()
   stopInk?.()
   stopInk = null
   for (const element of pageGlassButtons) Glass.remove(element)
@@ -241,5 +257,6 @@ onBeforeUnmount(() => {
     <LiveCapsule />
     <TabBar />
     <CommandPalette />
+    <MediaDetailDrawer />
   </div>
 </template>

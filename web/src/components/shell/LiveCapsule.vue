@@ -1,82 +1,124 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from '../Icon.vue'
 import ProgressBar from '../ProgressBar.vue'
 import ProgressRing from '../ProgressRing.vue'
 import { Glass } from '../../lib/glass'
-import { WIDE_IMAGES } from '../../lib/demoAssets'
+import { episodeText } from '../../lib/episodes'
+import { formatEta, formatPercent, formatSpeed } from '../../lib/format'
+import { posterThumbUrl } from '../../lib/images'
+import { getMediaInfo } from '../../lib/mediaCache'
+import { completion, completionLabel, downloadingTasks } from '../../stores/live'
 import { useShell } from '../../stores/shell'
 
 const route = useRoute()
 const router = useRouter()
-const {
-  activeDownloads,
-  completion,
-  totalSpeedMBps,
-  hasCapsuleContent,
-  tabsCollapsed,
-  formatRemaining,
-  formatEpisode,
-} = useShell()
+const { tabsCollapsed } = useShell()
 
 const liveRef = ref<HTMLElement | null>(null)
 const expanded = ref(false)
+const posters = reactive(new Map<string, string | null>())
+
+const activeDownloads = computed(() => downloadingTasks.value)
+const firstTask = computed(() => activeDownloads.value[0] ?? null)
 
 const visible = computed(
-  () => route.meta.page !== 'transfer' && hasCapsuleContent.value,
-)
-const primary = computed(() => activeDownloads.value[0] ?? null)
-const taskCount = computed(() => activeDownloads.value.length)
-const speedLabel = computed(
-  () =>
-    `${totalSpeedMBps.value.toFixed(1)} MB/s${taskCount.value > 1 ? ` · 共 ${taskCount.value} 个任务` : ''}`,
+  () => route.meta.page !== 'transfer' && (activeDownloads.value.length > 0 || completion.value !== null),
 )
 
-const headerTask = computed(() => completion.value?.task ?? primary.value ?? null)
-const headerImage = computed(() =>
-  headerTask.value ? WIDE_IMAGES[headerTask.value.ambientId] : '',
+const totalSpeed = computed(() =>
+  activeDownloads.value
+    .filter((task) => task.status === 'downloading')
+    .reduce((sum, task) => sum + task.download_speed, 0),
 )
+
+const headerImage = computed(() => {
+  const task = firstTask.value
+  if (!task?.media_source || !task.media_id) return ''
+  const type = task.media_type === 'tv' ? 'tv' : 'movie'
+  return posters.get(`${task.media_source}:${type}:${task.media_id}`) ?? ''
+})
+
 const headerTitle = computed(() => {
-  const task = headerTask.value
+  if (completion.value) return completion.value.title
+  const task = firstTask.value
   if (!task) return ''
-  return `${task.title}${task.episode !== undefined ? ` ${formatEpisode(task.episode)}` : ''}`
+  const ep = episodeText(task.episodes)
+  return ep ? `${task.title} · ${ep}` : task.title
 })
+
 const headerSub = computed(() => {
-  if (completion.value) {
-    return completion.value.phase === 'waiting' ? '下载完成，等待入库' : '已入库'
-  }
-  if (!primary.value) return ''
-  if (primary.value.state === 'paused') return '已暂停'
-  return speedLabel.value
+  if (completion.value) return completionLabel.value
+  const count = activeDownloads.value.length
+  return `${formatSpeed(totalSpeed.value)} · 共 ${count} 个任务`
 })
-const ringValue = computed(() => primary.value?.progress ?? 0)
+
+const ringValue = computed(() => {
+  if (completion.value) return 100
+  const task = firstTask.value
+  return task ? Math.min(100, Math.max(0, task.progress * 100)) : 0
+})
+
 const liveAria = computed(() => {
-  if (completion.value) return `${headerTitle.value}，${headerSub.value}，展开下载任务`
-  return `${headerTitle.value}，${headerSub.value}，当前进度 ${Math.round(ringValue.value)}%，展开下载任务`
+  if (completion.value) return `${headerTitle.value}，${completionLabel.value}`
+  if (!firstTask.value) return '下载任务'
+  return `下载任务，${headerTitle.value}，${headerSub.value}`
 })
+
+const completionIcon = computed(() =>
+  completion.value?.phase === 'ingested' ? 'check' : 'clock',
+)
+
+function taskEta(task: (typeof activeDownloads.value)[number]): string {
+  if (task.status === 'paused') return '已暂停'
+  if (task.status === 'seeding') return '等待入库'
+  return formatEta(task.eta) || formatPercent(task.progress, 0)
+}
+
+function resolvePoster(): void {
+  const task = firstTask.value
+  if (!task?.media_source || !task.media_id) return
+  const type = task.media_type === 'tv' ? 'tv' : 'movie'
+  const key = `${task.media_source}:${type}:${task.media_id}`
+  if (posters.has(key)) return
+  posters.set(key, null)
+  void getMediaInfo(task.media_source, type, task.media_id)
+    .then((info) => {
+      posters.set(key, posterThumbUrl(info?.poster_path))
+    })
+    .catch(() => undefined)
+}
 
 function toggle(): void {
   if (!visible.value) return
   expanded.value = !expanded.value
-  if (expanded.value) tabsCollapsed.value = false
 }
 
 function goTransfer(): void {
   expanded.value = false
-  void router.push('/transfer')
+  void router.push({ name: 'transfer' })
 }
 
-function onDocumentPointerDown(event: PointerEvent): void {
+function onDocumentPointerDown(event: Event): void {
   if (!expanded.value) return
+  const root = liveRef.value
   const target = event.target
-  if (target instanceof Node && liveRef.value?.contains(target)) return
-  expanded.value = false
+  if (!root || !(target instanceof Node)) return
+  if (!root.contains(target)) expanded.value = false
 }
 
 function onDocumentKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && expanded.value) expanded.value = false
 }
+
+watch(
+  () => firstTask.value,
+  () => {
+    resolvePoster()
+  },
+  { immediate: true },
+)
 
 watch(visible, async (isVisible) => {
   if (!isVisible) expanded.value = false
@@ -95,6 +137,11 @@ watch(
     expanded.value = false
   },
 )
+
+watch(tabsCollapsed, async () => {
+  await nextTick()
+  Glass.poke(300)
+})
 
 onMounted(() => {
   Glass.add(liveRef.value, 12, 28)
@@ -124,39 +171,36 @@ onBeforeUnmount(() => {
       :disabled="!visible"
       @click="toggle"
     >
-      <img class="th" :src="headerImage" alt="" crossorigin="anonymous" />
+      <img v-if="headerImage" class="th" :src="headerImage" alt="" crossorigin="anonymous" />
+      <span v-else class="th live-th-fallback" aria-hidden="true">
+        <Icon name="film" />
+      </span>
       <span class="tx">
         <b>{{ headerTitle }}</b>
         <span class="live-sub">
-          <Icon
-            v-if="completion"
-            class="live-state-icon"
-            :name="completion.phase === 'ingested' ? 'check' : 'clock'"
-          />
+          <Icon v-if="completion" class="live-state-icon" :name="completionIcon" />
           {{ headerSub }}
         </span>
       </span>
       <Icon
         v-if="completion"
         class="live-state-icon live-state-icon--large"
-        :name="completion.phase === 'ingested' ? 'check' : 'clock'"
+        :name="completionIcon"
       />
-      <ProgressRing
-        v-else
-        class="live-ring"
-        :value="ringValue"
-        label="当前下载进度"
-      />
+      <ProgressRing v-else class="live-ring" :value="ringValue" label="当前下载进度" />
     </button>
 
     <div class="live-fold" :class="{ on: expanded }" :inert="!expanded">
       <div>
         <div class="bdy">
           <div v-if="activeDownloads.length" class="live-list">
-            <div v-for="task in activeDownloads" :key="task.id" class="lr">
-              <span class="lr-title">{{ task.title }} {{ formatEpisode(task.episode) }}</span>
-              <span class="lr-eta">{{ formatRemaining(task) }}</span>
-              <ProgressBar :value="task.progress" :aria-label="`${task.title} 下载进度`" />
+            <div v-for="task in activeDownloads" :key="`${task.downloader_id}:${task.info_hash}`" class="lr">
+              <span class="lr-title">{{ task.title }} {{ episodeText(task.episodes) }}</span>
+              <span class="lr-eta">{{ taskEta(task) }}</span>
+              <ProgressBar
+                :value="task.progress * 100"
+                :aria-label="`${task.title} 下载进度`"
+              />
             </div>
           </div>
           <p v-else class="live-empty">暂无正在下载的任务</p>

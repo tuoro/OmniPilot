@@ -2,10 +2,9 @@
 import { computed } from 'vue'
 import Icon from '../Icon.vue'
 import Popover from '../Popover.vue'
-import { formatNumber } from '../../lib/format'
-import { useShell } from '../../stores/shell'
 import { useAuth } from '../../stores/auth'
 import { useTheme } from '../../stores/theme'
+import { backgroundDownloadCount, trackingCount } from '../../stores/live'
 
 defineProps<{
   open: boolean
@@ -16,13 +15,10 @@ const emit = defineEmits<{
   'update:open': [value: boolean]
 }>()
 
-const { formatUptime } = useShell()
 const {
   engineOnline,
   engineStatusLabel,
   engineVersion,
-  residentMemoryMb,
-  uptimeSeconds,
   user,
   userInitial,
   userRoleLabel,
@@ -30,22 +26,6 @@ const {
   logout,
 } = useAuth()
 const { theme, toggleTheme } = useTheme()
-
-interface MetricRow {
-  label: string
-  value: string
-}
-
-const metricRows = computed<MetricRow[]>(() => {
-  const rows: MetricRow[] = []
-  if (residentMemoryMb.value !== null && Number.isFinite(residentMemoryMb.value)) {
-    rows.push({ label: '常驻内存', value: `${formatNumber(residentMemoryMb.value)} MB` })
-  }
-  if (uptimeSeconds.value !== null && Number.isFinite(uptimeSeconds.value)) {
-    rows.push({ label: '连续运行', value: formatUptime(uptimeSeconds.value) })
-  }
-  return rows
-})
 
 const versionLabel = computed(() =>
   engineVersion.value ? `OmniPilot 引擎 · v${engineVersion.value}` : 'OmniPilot 引擎',
@@ -98,10 +78,10 @@ const themeHint = computed(() => (theme.value === 'dark' ? '当前：深色' : '
         </button>
       </header>
 
-      <div v-if="metricRows.length" class="eng-metrics">
-        <div v-for="row in metricRows" :key="row.label" class="eng-metric">
-          <span>{{ row.label }}</span>
-          <b>{{ row.value }}</b>
+      <div class="eng-tasks">
+        <div class="eng-row">
+          <span>后台任务</span>
+          <b>{{ backgroundDownloadCount }} 个下载，{{ trackingCount }} 个追更</b>
         </div>
       </div>
 

@@ -11,6 +11,18 @@
 
 import type {
   ApiErrorDetail,
+  DownloadCreateRequest,
+  DownloadListQuery,
+  DownloadListResult,
+  DownloadSubmission,
+  DownloadTaskRecord,
+  DownloadUpdateRequest,
+  DownloaderChoice,
+  DownloaderCreateRequest,
+  DownloaderOption,
+  DownloaderPatchRequest,
+  DownloaderRecord,
+  DownloaderTestResult,
   FieldErrors,
   HealthResponse,
   InitializationRequest,
@@ -23,12 +35,29 @@ import type {
   MediaType,
   Page,
   PageQuery,
+  PriorityProfileCreateRequest,
+  PriorityProfilePatchRequest,
+  PriorityProfileView,
   RecognizeContext,
+  SearchContext,
+  SearchMediaParams,
+  SearchTitleParams,
   SeasonInfo,
+  SiteCreateRequest,
+  SiteOption,
+  SitePatchRequest,
+  SiteRecord,
+  SubscriptionCheckResult,
+  SubscriptionCreateRequest,
+  SubscriptionListQuery,
+  SubscriptionPatchRequest,
+  SubscriptionRecord,
   SystemInfo,
   SystemMetricsResponse,
   SystemSetting,
   TokenResponse,
+  TransferListQuery,
+  TransferRecord,
   User,
   UserCreateRequest,
   UserPatchRequest,
@@ -644,6 +673,22 @@ export const mediaApi = {
       { ...options, method: 'GET' },
     )
   },
+  /** 与 `seasons` 同义；第 4 步起统一使用这个命名。 */
+  tmdbSeasons(
+    tmdbId: string | number,
+    query: PageQuery = {},
+    options: ApiRequestOptions = {},
+  ): Promise<Page<SeasonInfo>> {
+    return this.seasons(tmdbId, query, options)
+  },
+  /** 与 `season` 同义；返回该季全部分集。 */
+  tmdbSeasonDetail(
+    tmdbId: string | number,
+    season: number,
+    options: ApiRequestOptions = {},
+  ): Promise<SeasonInfo> {
+    return this.season(tmdbId, season, options)
+  },
 }
 
 export const musicApi = {
@@ -652,3 +697,337 @@ export const musicApi = {
     return `${API_PREFIX}/music/cover?path=${encodeURIComponent(path)}`
   },
 }
+
+function encodeSites(sites: number[] | string | undefined): string | undefined {
+  if (Array.isArray(sites)) return sites.length > 0 ? sites.join(',') : undefined
+  return sites
+}
+
+function searchQuery(params: SearchTitleParams | SearchMediaParams): Record<string, QueryValue> {
+  return {
+    keyword: 'keyword' in params ? params.keyword : undefined,
+    media_type: params.media_type,
+    area: 'area' in params ? params.area : undefined,
+    season: 'season' in params ? params.season : undefined,
+    page: params.page,
+    page_size: params.page_size,
+    source_page: params.source_page,
+    sites: encodeSites(params.sites),
+    include_candidates: params.include_candidates,
+    profile_id: params.profile_id,
+    resolution: params.resolution,
+    exclude_resolution: params.exclude_resolution,
+    source: params.source,
+    exclude_source: params.exclude_source,
+    hdr: params.hdr,
+    exclude_hdr: params.exclude_hdr,
+    free_only: params.free_only,
+    exclude_hr: params.exclude_hr,
+    min_seeders: params.min_seeders,
+    min_size_gb: params.min_size_gb,
+    max_size_gb: params.max_size_gb,
+    include: params.include,
+    exclude: params.exclude,
+    sort_by: params.sort_by,
+    sort_order: params.sort_order,
+  }
+}
+
+/** 资源搜索：`GET /search/title` 与 `GET /search/media/{source}/{id}`，均返回评分后的分页结果。 */
+export const searchApi = {
+  title(params: SearchTitleParams, options: ApiRequestOptions = {}): Promise<Page<SearchContext>> {
+    return apiRequest<Page<SearchContext>>('/search/title', {
+      timeoutMs: 130_000,
+      ...options,
+      method: 'GET',
+      query: searchQuery(params),
+    })
+  },
+  media(
+    source: string,
+    id: string,
+    params: SearchMediaParams = {},
+    options: ApiRequestOptions = {},
+  ): Promise<Page<SearchContext>> {
+    return apiRequest<Page<SearchContext>>(
+      `/search/media/${encodeURIComponent(source)}/${encodeURIComponent(id)}`,
+      { timeoutMs: 130_000, ...options, method: 'GET', query: searchQuery(params) },
+    )
+  },
+  lastContext(options: ApiRequestOptions = {}): Promise<unknown> {
+    return apiRequest<unknown>('/search/last/context', { ...options, method: 'GET' })
+  },
+}
+
+export const subscriptionsApi = {
+  list(
+    query: SubscriptionListQuery = {},
+    options: ApiRequestOptions = {},
+  ): Promise<Page<SubscriptionRecord>> {
+    return apiRequest<Page<SubscriptionRecord>>('/subscriptions', {
+      ...options,
+      method: 'GET',
+      query: {
+        page: query.page,
+        page_size: query.page_size,
+        status: query.status,
+        media_type: query.media_type,
+      },
+    })
+  },
+  get(id: number, options: ApiRequestOptions = {}): Promise<SubscriptionRecord> {
+    return apiRequest<SubscriptionRecord>(`/subscriptions/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'GET',
+    })
+  },
+  create(
+    payload: SubscriptionCreateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<SubscriptionRecord> {
+    return apiRequest<SubscriptionRecord>('/subscriptions', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  update(
+    id: number,
+    payload: SubscriptionPatchRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<SubscriptionRecord> {
+    return apiRequest<SubscriptionRecord>(`/subscriptions/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/subscriptions/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
+  pause(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/subscriptions/${encodeURIComponent(String(id))}/pause`, {
+      ...options,
+      method: 'POST',
+    })
+  },
+  resume(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/subscriptions/${encodeURIComponent(String(id))}/resume`, {
+      ...options,
+      method: 'POST',
+    })
+  },
+  check(id: number, options: ApiRequestOptions = {}): Promise<SubscriptionCheckResult> {
+    return apiRequest<SubscriptionCheckResult>(
+      `/subscriptions/${encodeURIComponent(String(id))}/check`,
+      { timeoutMs: 150_000, ...options, method: 'POST' },
+    )
+  },
+}
+
+export const downloadsApi = {
+  list(query: DownloadListQuery = {}, options: ApiRequestOptions = {}): Promise<DownloadListResult> {
+    return apiRequest<DownloadListResult>('/downloads', {
+      ...options,
+      method: 'GET',
+      query: {
+        downloader_id: query.downloader_id,
+        status: query.status,
+        page: query.page,
+        page_size: query.page_size,
+      },
+    })
+  },
+  create(
+    payload: DownloadCreateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<DownloadSubmission> {
+    return apiRequest<DownloadSubmission>('/downloads', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  update(
+    downloaderId: number,
+    infoHash: string,
+    payload: DownloadUpdateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<DownloadTaskRecord> {
+    return apiRequest<DownloadTaskRecord>(
+      `/downloads/${encodeURIComponent(String(downloaderId))}/${encodeURIComponent(infoHash)}`,
+      { ...options, method: 'PATCH', body: payload },
+    )
+  },
+  remove(
+    downloaderId: number,
+    infoHash: string,
+    deleteFiles = false,
+    options: ApiRequestOptions = {},
+  ): Promise<void> {
+    return apiRequest<void>(
+      `/downloads/${encodeURIComponent(String(downloaderId))}/${encodeURIComponent(infoHash)}`,
+      { ...options, method: 'DELETE', query: { delete_files: deleteFiles || undefined } },
+    )
+  },
+  pause(downloaderId: number, infoHash: string, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(
+      `/downloads/${encodeURIComponent(String(downloaderId))}/${encodeURIComponent(infoHash)}/pause`,
+      { ...options, method: 'POST' },
+    )
+  },
+  resume(downloaderId: number, infoHash: string, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(
+      `/downloads/${encodeURIComponent(String(downloaderId))}/${encodeURIComponent(infoHash)}/resume`,
+      { ...options, method: 'POST' },
+    )
+  },
+}
+
+export const transfersApi = {
+  list(
+    query: TransferListQuery = {},
+    options: ApiRequestOptions = {},
+  ): Promise<Page<TransferRecord>> {
+    return apiRequest<Page<TransferRecord>>('/transfers', {
+      ...options,
+      method: 'GET',
+      query: { status: query.status, page: query.page, page_size: query.page_size },
+    })
+  },
+  rollback(id: number, options: ApiRequestOptions = {}): Promise<TransferRecord> {
+    return apiRequest<TransferRecord>(`/transfers/${encodeURIComponent(String(id))}/rollback`, {
+      ...options,
+      method: 'POST',
+    })
+  },
+}
+
+export const priorityProfilesApi = {
+  list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<PriorityProfileView>> {
+    return apiRequest<Page<PriorityProfileView>>('/priority-profiles', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  get(id: number, options: ApiRequestOptions = {}): Promise<PriorityProfileView> {
+    return apiRequest<PriorityProfileView>(
+      `/priority-profiles/${encodeURIComponent(String(id))}`,
+      { ...options, method: 'GET' },
+    )
+  },
+  create(
+    payload: PriorityProfileCreateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<PriorityProfileView> {
+    return apiRequest<PriorityProfileView>('/priority-profiles', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  update(
+    id: number,
+    payload: PriorityProfilePatchRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<PriorityProfileView> {
+    return apiRequest<PriorityProfileView>(
+      `/priority-profiles/${encodeURIComponent(String(id))}`,
+      { ...options, method: 'PATCH', body: payload },
+    )
+  },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/priority-profiles/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
+}
+
+export const sitesApi = {
+  /** 管理员得到完整脱敏记录，普通成员只得到启用站点选项；两者都满足 SiteOption。 */
+  list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<SiteOption>> {
+    return apiRequest<Page<SiteOption>>('/sites', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  get(id: number, options: ApiRequestOptions = {}): Promise<SiteRecord> {
+    return apiRequest<SiteRecord>(`/sites/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'GET',
+    })
+  },
+  create(payload: SiteCreateRequest, options: ApiRequestOptions = {}): Promise<SiteRecord> {
+    return apiRequest<SiteRecord>('/sites', { ...options, method: 'POST', body: payload })
+  },
+  update(id: number, payload: SitePatchRequest, options: ApiRequestOptions = {}): Promise<SiteRecord> {
+    return apiRequest<SiteRecord>(`/sites/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/sites/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
+}
+
+export const downloadersApi = {
+  list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<DownloaderChoice>> {
+    return apiRequest<Page<DownloaderChoice>>('/downloaders', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  get(id: number, options: ApiRequestOptions = {}): Promise<DownloaderRecord> {
+    return apiRequest<DownloaderRecord>(`/downloaders/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'GET',
+    })
+  },
+  create(
+    payload: DownloaderCreateRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<DownloaderRecord> {
+    return apiRequest<DownloaderRecord>('/downloaders', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  update(
+    id: number,
+    payload: DownloaderPatchRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<DownloaderRecord> {
+    return apiRequest<DownloaderRecord>(`/downloaders/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/downloaders/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
+  test(id: number, options: ApiRequestOptions = {}): Promise<DownloaderTestResult> {
+    return apiRequest<DownloaderTestResult>(
+      `/downloaders/${encodeURIComponent(String(id))}/test`,
+      { ...options, method: 'POST' },
+    )
+  },
+}
+
+export type { DownloaderOption }

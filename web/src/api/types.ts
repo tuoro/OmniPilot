@@ -1257,3 +1257,84 @@ export interface MediaRecognizePathParams {
   custom_words?: string
   sources?: string
 }
+
+/** GET /subscriptions 查询参数。 */
+export interface SubscriptionListQuery extends PageQuery {
+  status?: SubscriptionStatus
+  media_type?: MediaType
+}
+
+/** GET /downloads 查询参数。 */
+export interface DownloadListQuery extends PageQuery {
+  downloader_id?: number
+  status?: DownloadStatus
+}
+
+/** GET /transfers 查询参数。 */
+export interface TransferListQuery extends PageQuery {
+  status?: TransferStatus
+}
+
+/** GET /search/title 查询参数（与后端 TitleSearchParams 对齐，多余字段会被拒绝）。 */
+export interface SearchTitleParams {
+  keyword: string
+  media_type?: MediaType
+  page?: number
+  page_size?: number
+  source_page?: number
+  sites?: number[] | string
+  include_candidates?: boolean
+  profile_id?: number
+  resolution?: string
+  exclude_resolution?: string
+  source?: string
+  exclude_source?: string
+  hdr?: string
+  exclude_hdr?: string
+  free_only?: boolean
+  exclude_hr?: boolean
+  min_seeders?: number
+  min_size_gb?: number
+  max_size_gb?: number
+  include?: string
+  exclude?: string
+  sort_by?: 'score' | 'seeders' | 'size' | 'pubdate'
+  sort_order?: 'asc' | 'desc'
+}
+
+/** GET /search/media/{source}/{id} 查询参数（与后端 MediaSearchParams 对齐）。 */
+export interface SearchMediaParams {
+  media_type?: MediaType
+  area?: 'title' | 'imdbid'
+  season?: number
+  page?: number
+  page_size?: number
+  source_page?: number
+  sites?: number[] | string
+  include_candidates?: boolean
+  profile_id?: number
+  resolution?: string
+  exclude_resolution?: string
+  source?: string
+  exclude_source?: string
+  hdr?: string
+  exclude_hdr?: string
+  free_only?: boolean
+  exclude_hr?: boolean
+  min_seeders?: number
+  min_size_gb?: number
+  max_size_gb?: number
+  include?: string
+  exclude?: string
+  sort_by?: 'score' | 'seeders' | 'size' | 'pubdate'
+  sort_order?: 'asc' | 'desc'
+}
+
+/** 管理员看到完整记录，普通成员看到选项；两者都满足这个最小结构。 */
+export interface DownloaderChoice {
+  id: number
+  name: string
+  kind: DownloaderKind
+  is_default: boolean
+  is_active?: boolean
+}

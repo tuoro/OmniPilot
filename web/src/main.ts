@@ -6,6 +6,7 @@ import './styles/controls.css'
 import './styles/shell.css'
 import './styles/states.css'
 import './styles/auth.css'
+import './styles/home.css'
 
 import { createApp } from 'vue'
 import App from './App.vue'

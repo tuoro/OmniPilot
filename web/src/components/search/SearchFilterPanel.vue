@@ -11,9 +11,16 @@ import ToggleSwitch from '../ToggleSwitch.vue'
 
 const model = defineModel<SearchFilters>({ required: true })
 
-defineProps<{
-  sites: SiteOption[]
-}>()
+withDefaults(
+  defineProps<{
+    sites: SiteOption[]
+    /** 优先级方案编辑器复用本面板时隐藏站点分组。 */
+    hideSites?: boolean
+  }>(),
+  {
+    hideSites: false,
+  },
+)
 
 const sizeError = computed(() => sizeRange(model.value).error)
 
@@ -118,7 +125,7 @@ function toggleSite(id: number): void {
       </label>
     </div>
 
-    <div class="fg wide">
+    <div v-if="!hideSites" class="fg wide">
       <em>站点</em>
       <div v-if="sites.length > 0" class="chs">
         <button

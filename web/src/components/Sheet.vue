@@ -7,9 +7,12 @@ const props = withDefaults(
     open: boolean
     ariaLabel: string
     inertTarget?: InertTarget
+    /** 追加在 `.sheet` 上的类名，用来定制尺寸（如优先级方案编辑器的 760×720）。 */
+    panelClass?: string
   }>(),
   {
     inertTarget: '#app-content',
+    panelClass: '',
   },
 )
 
@@ -41,6 +44,7 @@ const { rendered, active, onBackdrop } = useModalOverlay({
       <section
         ref="dialogRef"
         class="sheet glass pan"
+        :class="panelClass"
         role="dialog"
         aria-modal="true"
         :aria-label="ariaLabel"

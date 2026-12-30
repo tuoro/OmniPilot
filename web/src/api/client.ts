@@ -33,6 +33,20 @@ import type {
   MediaRecognizePathParams,
   MediaSearchParams,
   MediaType,
+  MusicOrganizeRequest,
+  MusicRelease,
+  MusicScanRequest,
+  MusicScanResult,
+  MusicSearchResponse,
+  MusicTag,
+  MusicTagRequest,
+  ModulePatchRequest,
+  ModuleRunResponse,
+  ModuleView,
+  NotificationPatchRequest,
+  NotificationTestResult,
+  NotificationView,
+  OrganizeResult,
   Page,
   PageQuery,
   PriorityProfileCreateRequest,
@@ -65,6 +79,13 @@ import type {
   UserPatchRequest,
   WatchDirectoryRecord,
   WatchScanResult,
+  WebhookDeliveryResult,
+  WebhookPatchRequest,
+  WebhookView,
+  CreateMcpKeyRequest,
+  CreatedMcpKeyResponse,
+  McpApiKeyRecord,
+  McpAuditRecord,
 } from './types'
 
 const API_PREFIX = '/api/v1'
@@ -695,10 +716,65 @@ export const mediaApi = {
   },
 }
 
+export interface MusicSearchParams {
+  q: string
+  kind?: string
+  limit?: number
+}
+
 export const musicApi = {
   /** 音乐封面只认资源 Cookie，使用前先 `await ensureResourceCookie()`。 */
   coverUrl(path: string): string {
     return `${API_PREFIX}/music/cover?path=${encodeURIComponent(path)}`
+  },
+  /** `POST /music/scan`（管理员）：扫描一个目录里的音频文件，单次最多 2000 个。 */
+  scan(payload: MusicScanRequest, options: ApiRequestOptions = {}): Promise<MusicScanResult> {
+    return apiRequest<MusicScanResult>('/music/scan', {
+      timeoutMs: 120_000,
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  /** `GET /music/search`：在 MusicBrainz 搜发行版或录音。 */
+  search(
+    params: MusicSearchParams,
+    options: ApiRequestOptions = {},
+  ): Promise<MusicSearchResponse> {
+    return apiRequest<MusicSearchResponse>('/music/search', {
+      timeoutMs: 30_000,
+      ...options,
+      method: 'GET',
+      query: { q: params.q, kind: params.kind, limit: params.limit },
+    })
+  },
+  /** `GET /music/releases/{mbid}`：发行版详情（曲目、地区、厂牌）。 */
+  release(mbid: string, options: ApiRequestOptions = {}): Promise<MusicRelease> {
+    return apiRequest<MusicRelease>(`/music/releases/${encodeURIComponent(mbid)}`, {
+      timeoutMs: 30_000,
+      ...options,
+      method: 'GET',
+    })
+  },
+  /** `POST /music/tag`（管理员）：写回一个文件的标签；未改字段不要传。 */
+  tag(payload: MusicTagRequest, options: ApiRequestOptions = {}): Promise<MusicTag> {
+    return apiRequest<MusicTag>('/music/tag', {
+      timeoutMs: 30_000,
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  /** `POST /music/organize`（管理员）：整理一个音频文件。 */
+  organize(
+    payload: MusicOrganizeRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<OrganizeResult> {
+    return apiRequest<OrganizeResult>('/music/organize', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
   },
 }
 
@@ -1082,3 +1158,124 @@ export const downloadersApi = {
 }
 
 export type { DownloaderOption }
+
+export const mcpApi = {
+  /** `GET /mcp/keys`：注意该接口直接返回数组，不分页；普通成员只得到自己的密钥。 */
+  listKeys(options: ApiRequestOptions = {}): Promise<McpApiKeyRecord[]> {
+    return apiRequest<McpApiKeyRecord[]>('/mcp/keys', { ...options, method: 'GET' })
+  },
+  /** `POST /mcp/keys`：明文 `raw_key` 只在这里返回一次，绝不落盘。 */
+  createKey(
+    payload: CreateMcpKeyRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<CreatedMcpKeyResponse> {
+    return apiRequest<CreatedMcpKeyResponse>('/mcp/keys', {
+      ...options,
+      method: 'POST',
+      body: payload,
+    })
+  },
+  revokeKey(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/mcp/keys/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
+  /** `GET /mcp/audit`：调用记录分页；普通成员只看到自己的记录。 */
+  audit(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<McpAuditRecord>> {
+    return apiRequest<Page<McpAuditRecord>>('/mcp/audit', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+}
+
+export const modulesApi = {
+  /** `GET /modules`（管理员）：5 个内置自动化模块。 */
+  list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<ModuleView>> {
+    return apiRequest<Page<ModuleView>>('/modules', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  /** `PATCH /modules/{id}`：开关、运行间隔、配置。 */
+  update(
+    id: string,
+    payload: ModulePatchRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<ModuleView> {
+    return apiRequest<ModuleView>(`/modules/${encodeURIComponent(id)}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  /** `POST /modules/{id}/run`：立即运行一次；正在运行时返回 409 `module_busy`。 */
+  run(id: string, options: ApiRequestOptions = {}): Promise<ModuleRunResponse> {
+    return apiRequest<ModuleRunResponse>(`/modules/${encodeURIComponent(id)}/run`, {
+      timeoutMs: 120_000,
+      ...options,
+      method: 'POST',
+    })
+  },
+}
+
+export const notificationsApi = {
+  /** `GET /notifications`（管理员）：通知渠道分页。 */
+  list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<NotificationView>> {
+    return apiRequest<Page<NotificationView>>('/notifications', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  update(
+    id: number,
+    payload: NotificationPatchRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<NotificationView> {
+    return apiRequest<NotificationView>(`/notifications/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  /** `POST /notifications/{id}/test`：发送失败也返回 200，要看 `ok`。 */
+  test(id: number, options: ApiRequestOptions = {}): Promise<NotificationTestResult> {
+    return apiRequest<NotificationTestResult>(
+      `/notifications/${encodeURIComponent(String(id))}/test`,
+      { timeoutMs: 30_000, ...options, method: 'POST' },
+    )
+  },
+}
+
+export const webhooksApi = {
+  /** `GET /webhooks`（管理员）：Webhook 分页；`url` 已脱敏。 */
+  list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<WebhookView>> {
+    return apiRequest<Page<WebhookView>>('/webhooks', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  update(
+    id: number,
+    payload: WebhookPatchRequest,
+    options: ApiRequestOptions = {},
+  ): Promise<WebhookView> {
+    return apiRequest<WebhookView>(`/webhooks/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  /** `POST /webhooks/{id}/test`：返回是否送达、尝试次数与最后状态码。 */
+  test(id: number, options: ApiRequestOptions = {}): Promise<WebhookDeliveryResult> {
+    return apiRequest<WebhookDeliveryResult>(
+      `/webhooks/${encodeURIComponent(String(id))}/test`,
+      { timeoutMs: 60_000, ...options, method: 'POST' },
+    )
+  },
+}

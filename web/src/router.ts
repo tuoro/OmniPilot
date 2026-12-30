@@ -4,7 +4,8 @@ import HomePage from './pages/HomePage.vue'
 import SearchPage from './pages/SearchPage.vue'
 import TrackPage from './pages/TrackPage.vue'
 import TransferPage from './pages/TransferPage.vue'
-import ShellDemoView from './pages/shell/ShellDemoView.vue'
+import ControlPage from './pages/ControlPage.vue'
+import MusicPage from './pages/MusicPage.vue'
 import { ensureAuthReady, setAuthNavigator, useAuth } from './stores/auth'
 
 const shellChildren: RouteRecordRaw[] = [
@@ -35,15 +36,13 @@ const shellChildren: RouteRecordRaw[] = [
   {
     path: 'music',
     name: 'music',
-    component: ShellDemoView,
-    props: { page: 'music' },
+    component: MusicPage,
     meta: { page: 'music' },
   },
   {
     path: 'control',
     name: 'control',
-    component: ShellDemoView,
-    props: { page: 'control' },
+    component: ControlPage,
     meta: { page: 'control' },
   },
 ]

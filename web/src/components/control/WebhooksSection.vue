@@ -3,9 +3,9 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { errorMessage, webhooksApi } from '../../api/client'
 import type { WebhookDeliveryResult, WebhookView } from '../../api/types'
 import {
-  WEBHOOK_CONTRACT,
   WEBHOOK_EVENTS,
   WEBHOOK_SIGNATURE_NOTE,
+  buildWebhookContract,
   copyText,
   webhookDeliveryText,
   webhookEventLabel,
@@ -182,7 +182,7 @@ async function removeWebhook(hook: WebhookView): Promise<void> {
 /* ---------- 复制契约 ---------- */
 
 async function copyContract(): Promise<void> {
-  const ok = await copyText(WEBHOOK_CONTRACT)
+  const ok = await copyText(buildWebhookContract())
   contractState.value = ok ? 'copied' : 'failed'
   if (contractTimer !== undefined) window.clearTimeout(contractTimer)
   contractTimer = window.setTimeout(() => {

@@ -93,7 +93,7 @@ interface StartOptions {
 const route = useRoute()
 const { isSuperuser } = useAuth()
 const live = useLive()
-const { sites, profiles, downloaders, downloads, waitingMovies, referenceLoaded, refreshAllLive } = live
+const { sites, profiles, downloaders, downloads, waitingMovies, referenceLoaded, refreshDownloads } = live
 
 const enabledSites = computed<SiteOption[]>(() => sites.value.filter((site) => site.is_active !== false))
 const enabledDownloaders = computed<DownloaderChoice[]>(() =>
@@ -1176,7 +1176,7 @@ async function pushRow(row: SearchRow): Promise<void> {
       delete pushStates[row.key]
     }
     // 让下载胶囊立即出现。
-    void refreshAllLive()
+    void refreshDownloads()
   } catch (error) {
     pushStates[row.key] = {
       phase: 'error',

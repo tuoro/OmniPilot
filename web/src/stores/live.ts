@@ -15,6 +15,7 @@ import {
   downloadersApi,
   downloadsApi,
   errorMessage,
+  isAbortError,
   priorityProfilesApi,
   sitesApi,
   subscriptionsApi,
@@ -42,7 +43,9 @@ import type { ShellPageId } from '../lib/shellPages'
 import { formatRequirement } from '../lib/status'
 import { useAuth } from './auth'
 
-const { isSuperuser } = useAuth()
+function isCurrentUserSuperuser(): boolean {
+  return useAuth().isSuperuser.value
+}
 
 export interface CompletionState {
   phase: 'waiting' | 'ingested'
@@ -159,6 +162,7 @@ export const waitingMovies = computed<WaitingMovie[]>(() => {
 
 /** 为等待片源补齐海报（失败时保留占位图，不影响点击搜源）。 */
 export async function loadWaitingMedia(): Promise<void> {
+  const gen = generation
   const tasks: Promise<void>[] = []
   for (const subscription of subscriptions.value) {
     if (subscription.media_type !== 'movie' || subscription.status !== 'active') continue
@@ -176,13 +180,13 @@ export async function loadWaitingMedia(): Promise<void> {
     tasks.push(
       getMediaInfo(source, 'movie', id)
         .then((info) => {
-          waitingMediaInfo.set(key, info)
+          if (gen === generation) waitingMediaInfo.set(key, info)
         })
         .catch(() => {
-          waitingMediaInfo.set(key, null)
+          if (gen === generation) waitingMediaInfo.set(key, null)
         })
         .finally(() => {
-          waitingMediaPending.delete(key)
+          if (gen === generation) waitingMediaPending.delete(key)
         }),
     )
   }
@@ -231,8 +235,14 @@ export function useLive() {
 let completionTimer: number | undefined
 let previousDownloads: LiveDownload[] | null = null
 let downloadsQueued = false
+let downloadsQueuedSignal: AbortSignal | undefined
 let transfersQueued = false
+let transfersQueuedSignal: AbortSignal | undefined
 let subscriptionsQueued = false
+let subscriptionsQueuedSignal: AbortSignal | undefined
+let profilesPromise: Promise<void> | null = null
+let referencePromise: Promise<void> | null = null
+let refreshAllPromise: Promise<void> | null = null
 let generation = 0
 
 function taskKey(task: { downloader_id: number; info_hash: string }): string {
@@ -317,15 +327,17 @@ function beginCompletion(task: LiveDownload): void {
 }
 
 /** 下载列表拉取。 */
-export async function refreshDownloads(): Promise<void> {
+export async function refreshDownloads(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return
   if (downloadsLoading.value) {
     downloadsQueued = true
+    if (signal) downloadsQueuedSignal = signal
     return
   }
   downloadsLoading.value = true
   const gen = generation
   try {
-    const result = await downloadsApi.list({ page: 1, page_size: 200 })
+    const result = await downloadsApi.list({ page: 1, page_size: 200 }, { signal })
     if (gen !== generation) return
     const items = result.items
     const offline = new Set(result.warnings.map((warning) => warning.downloader_id))
@@ -357,26 +369,37 @@ export async function refreshDownloads(): Promise<void> {
       }
     }
   } catch (error) {
-    if (gen === generation) downloadsError.value = errorMessage(error, '下载列表没有加载出来')
+    if (gen === generation && !signal?.aborted && !isAbortError(error)) {
+      downloadsError.value = errorMessage(error, '下载列表没有加载出来')
+    }
   } finally {
-    downloadsLoading.value = false
-    if (downloadsQueued) {
-      downloadsQueued = false
-      void refreshDownloads()
+    if (gen === generation) {
+      downloadsLoading.value = false
+      if (downloadsQueued) {
+        downloadsQueued = false
+        const queuedSignal = downloadsQueuedSignal
+        downloadsQueuedSignal = undefined
+        void refreshDownloads(queuedSignal)
+      }
     }
   }
 }
 
 /** 入库记录拉取（默认只看 completed，最近 50 条）。 */
-export async function refreshTransfers(): Promise<void> {
+export async function refreshTransfers(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return
   if (transfersLoading.value) {
     transfersQueued = true
+    if (signal) transfersQueuedSignal = signal
     return
   }
   transfersLoading.value = true
   const gen = generation
   try {
-    const result = await transfersApi.list({ status: 'completed', page: 1, page_size: 50 })
+    const result = await transfersApi.list(
+      { status: 'completed', page: 1, page_size: 50 },
+      { signal },
+    )
     if (gen !== generation) return
     transfers.value = result.items
     transfersLoaded.value = true
@@ -387,91 +410,138 @@ export async function refreshTransfers(): Promise<void> {
       scheduleIngestedClear(ingestedAt)
     }
   } catch (error) {
-    if (gen === generation) transfersError.value = errorMessage(error, '入库记录没有加载出来')
+    if (gen === generation && !signal?.aborted && !isAbortError(error)) {
+      transfersError.value = errorMessage(error, '入库记录没有加载出来')
+    }
   } finally {
-    transfersLoading.value = false
-    if (transfersQueued) {
-      transfersQueued = false
-      void refreshTransfers()
+    if (gen === generation) {
+      transfersLoading.value = false
+      if (transfersQueued) {
+        transfersQueued = false
+        const queuedSignal = transfersQueuedSignal
+        transfersQueuedSignal = undefined
+        void refreshTransfers(queuedSignal)
+      }
     }
   }
 }
 
 /** 追更列表拉取（管理员得到所有人的，普通成员只得到自己的）。 */
-export async function refreshSubscriptions(): Promise<void> {
+export async function refreshSubscriptions(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return
   if (subscriptionsLoading.value) {
     subscriptionsQueued = true
+    if (signal) subscriptionsQueuedSignal = signal
     return
   }
   subscriptionsLoading.value = true
   const gen = generation
   try {
-    const result = await subscriptionsApi.list({ page: 1, page_size: 200 })
+    const result = await subscriptionsApi.list({ page: 1, page_size: 200 }, { signal })
     if (gen !== generation) return
     subscriptions.value = result.items
     subscriptionsLoaded.value = true
     subscriptionsError.value = null
   } catch (error) {
-    if (gen === generation) subscriptionsError.value = errorMessage(error, '追更列表没有加载出来')
+    if (gen === generation && !signal?.aborted && !isAbortError(error)) {
+      subscriptionsError.value = errorMessage(error, '追更列表没有加载出来')
+    }
   } finally {
-    subscriptionsLoading.value = false
-    if (subscriptionsQueued) {
-      subscriptionsQueued = false
-      void refreshSubscriptions()
+    if (gen === generation) {
+      subscriptionsLoading.value = false
+      if (subscriptionsQueued) {
+        subscriptionsQueued = false
+        const queuedSignal = subscriptionsQueuedSignal
+        subscriptionsQueuedSignal = undefined
+        void refreshSubscriptions(queuedSignal)
+      }
     }
   }
 }
 
-export async function refreshProfiles(): Promise<void> {
+export function refreshProfiles(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  if (profilesPromise) return profilesPromise
   const gen = generation
-  try {
-    const result = await priorityProfilesApi.list({ page: 1, page_size: 200 })
-    if (gen !== generation) return
-    profiles.value = result.items
-    profilesLoaded.value = true
-    profilesError.value = null
-  } catch (error) {
-    if (gen === generation) profilesError.value = errorMessage(error, '优先级方案没有加载出来')
-  }
+  const promise = (async (): Promise<void> => {
+    try {
+      const result = await priorityProfilesApi.list({ page: 1, page_size: 200 }, { signal })
+      if (gen !== generation) return
+      profiles.value = result.items
+      profilesLoaded.value = true
+      profilesError.value = null
+    } catch (error) {
+      if (gen === generation && !signal?.aborted && !isAbortError(error)) {
+        profilesError.value = errorMessage(error, '优先级方案没有加载出来')
+      }
+    }
+  })()
+  profilesPromise = promise
+  void promise.finally(() => {
+    if (profilesPromise === promise) profilesPromise = null
+  })
+  return promise
 }
 
-async function refreshReferenceData(): Promise<void> {
-  const tasks: Promise<void>[] = [
-    refreshProfiles(),
-    sitesApi
-      .list({ page: 1, page_size: 200 })
-      .then((result) => {
-        sites.value = result.items
-      })
-      .catch(() => undefined),
-    downloadersApi
-      .list({ page: 1, page_size: 200 })
-      .then((result) => {
-        downloaders.value = result.items
-      })
-      .catch(() => undefined),
-  ]
-  if (isSuperuser.value) {
-    tasks.push(
-      usersApi
-        .list({ page: 1, page_size: 200 })
+function refreshReferenceData(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  if (referencePromise) return referencePromise
+  const gen = generation
+  const promise = (async (): Promise<void> => {
+    const tasks: Promise<void>[] = [
+      refreshProfiles(signal),
+      sitesApi
+        .list({ page: 1, page_size: 200 }, { signal })
         .then((result) => {
-          users.value = result.items
+          if (gen !== generation) return
+          sites.value = result.items
         })
         .catch(() => undefined),
-    )
-  }
-  await Promise.all(tasks)
-  referenceLoaded.value = true
+      downloadersApi
+        .list({ page: 1, page_size: 200 }, { signal })
+        .then((result) => {
+          if (gen !== generation) return
+          downloaders.value = result.items
+        })
+        .catch(() => undefined),
+    ]
+    if (isCurrentUserSuperuser()) {
+      tasks.push(
+        usersApi
+          .list({ page: 1, page_size: 200 }, { signal })
+          .then((result) => {
+            if (gen !== generation) return
+            users.value = result.items
+          })
+          .catch(() => undefined),
+      )
+    }
+    await Promise.all(tasks)
+    if (gen !== generation || signal?.aborted) return
+    referenceLoaded.value = true
+  })().catch(() => undefined)
+  referencePromise = promise
+  void promise.finally(() => {
+    if (referencePromise === promise) referencePromise = null
+  })
+  return promise
 }
 
-export async function refreshAllLive(): Promise<void> {
-  await Promise.all([
-    refreshDownloads(),
-    refreshTransfers(),
-    refreshSubscriptions(),
-    refreshReferenceData(),
-  ])
+export function refreshAllLive(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  if (refreshAllPromise) return refreshAllPromise
+  const promise = Promise.all([
+    refreshDownloads(signal),
+    refreshTransfers(signal),
+    refreshSubscriptions(signal),
+    refreshReferenceData(signal),
+  ]).then(() => undefined)
+  refreshAllPromise = promise
+  const clear = (): void => {
+    if (refreshAllPromise === promise) refreshAllPromise = null
+  }
+  promise.then(clear, clear)
+  return promise
 }
 
 // ---- 动作 ------------------------------------------------------------------
@@ -580,8 +650,17 @@ export function resetLiveState(): void {
   clearCompletion()
   previousDownloads = null
   downloadsQueued = false
+  downloadsQueuedSignal = undefined
   transfersQueued = false
+  transfersQueuedSignal = undefined
   subscriptionsQueued = false
+  subscriptionsQueuedSignal = undefined
+  profilesPromise = null
+  referencePromise = null
+  refreshAllPromise = null
+  downloadsLoading.value = false
+  transfersLoading.value = false
+  subscriptionsLoading.value = false
   downloads.value = []
   downloadsWarnings.value = []
   transfers.value = []
@@ -637,25 +716,28 @@ export interface LivePollers {
 
 export function startLivePolling(page: () => ShellPageId): LivePollers {
   const downloadPoller = createPoller({
-    task: () => refreshDownloads(),
+    task: (signal) => refreshDownloads(signal),
     interval: () => {
       if (page() === 'transfer') return 2000
       return hasAnyDownload.value ? 5000 : 30000
     },
+    immediate: false,
     onError: () => undefined,
   })
   const transferPoller = createPoller({
-    task: () => refreshTransfers(),
+    task: (signal) => refreshTransfers(signal),
     interval: () => {
       if (awaitingIngest.value) return 5000
       if (page() === 'home' || page() === 'transfer') return 15000
       return 30000
     },
+    immediate: false,
     onError: () => undefined,
   })
   const subscriptionPoller = createPoller({
-    task: () => refreshSubscriptions(),
+    task: (signal) => refreshSubscriptions(signal),
     interval: 60000,
+    immediate: false,
     onError: () => undefined,
   })
   downloadPoller.start()

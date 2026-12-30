@@ -12,14 +12,53 @@ use axum::response::{IntoResponse, Response};
 use crate::error;
 use crate::state::AppState;
 
+/// 归一化请求路径：最多解码两次百分号编码、折叠重复斜杠并解析 `.`/`..` 段。
+fn normalize_path(path: &str) -> String {
+    let mut current = path.to_owned();
+    for _ in 0..2 {
+        match percent_encoding::percent_decode_str(&current).decode_utf8() {
+            Ok(decoded) => {
+                if decoded.as_ref() == current {
+                    break;
+                }
+                current = decoded.into_owned();
+            }
+            Err(_) => break,
+        }
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in current.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+fn matches_reserved_prefix(path: &str, prefix: &str) -> bool {
+    if path.len() == prefix.len() {
+        return path.eq_ignore_ascii_case(prefix);
+    }
+    path.len() > prefix.len()
+        && path.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        && path.as_bytes()[prefix.len()] == b'/'
+}
+
 /// 判断路径是否属于必须保持 JSON 404 契约的 API 或健康检查命名空间。
-fn is_reserved_path(path: &str, api_prefix: &str, api_prefix_slash: &str) -> bool {
-    path == api_prefix
-        || path.starts_with(api_prefix_slash)
-        || path == "/api"
-        || path.starts_with("/api/")
-        || path == "/health"
-        || path.starts_with("/health/")
+fn is_reserved_path(path: &str, api_prefix: &str) -> bool {
+    let normalized = normalize_path(path);
+    let prefix = normalize_path(api_prefix);
+    [prefix.as_str(), "/api", "/health"]
+        .into_iter()
+        .any(|reserved| matches_reserved_prefix(&normalized, reserved))
 }
 
 /// 未命中路由时的统一 fallback 处理器。
@@ -31,15 +70,8 @@ pub(crate) async fn fallback_handler(
 ) -> Response {
     let path = uri.path();
     let api_prefix = state.security.api_prefix.trim_end_matches('/');
-    let api_prefix_slash = format!("{api_prefix}/");
-    if is_reserved_path(path, api_prefix, &api_prefix_slash) {
+    if is_reserved_path(path, api_prefix) {
         return error::route_not_found().await.into_response();
-    }
-    // 百分号编码的等价路径（如 `/api%2fv1/...`、`/%61pi/...`）同样视为保留命名空间。
-    if let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() {
-        if is_reserved_path(decoded.as_ref(), api_prefix, &api_prefix_slash) {
-            return error::route_not_found().await.into_response();
-        }
     }
     if method != Method::GET && method != Method::HEAD {
         return error::route_not_found().await.into_response();
@@ -50,13 +82,13 @@ pub(crate) async fn fallback_handler(
         // 未嵌入构建中仍引用依赖，避免 Cargo `unused_dependencies` 警告。
         use rust_embed as _;
 
-        let _ = (&method, &headers);
+        let _ = (&method, &headers, api_prefix);
         error::route_not_found().await.into_response()
     }
 
     #[cfg(omni_embed_ui)]
     {
-        embedded::serve(path, &method, &headers).await
+        embedded::serve(path, &method, &headers, api_prefix).await
     }
 }
 
@@ -66,14 +98,16 @@ mod embedded {
 
     use axum::body::Body;
     use axum::http::header::{
-        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG,
         REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
     };
     use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
     use axum::response::{IntoResponse, Response};
     use rust_embed::RustEmbed;
+    use sha2::{Digest, Sha256};
 
     use crate::error;
+    use crate::etag::if_none_match_matches;
 
     /// 编译进二进制的 `web/dist/` 静态资源集合。
     #[derive(RustEmbed)]
@@ -86,7 +120,12 @@ mod embedded {
     const INDEX_CACHE_CONTROL: &str = "no-cache";
 
     /// 处理已通过 API/health 与方法检查的 UI 请求。
-    pub(super) async fn serve(path: &str, method: &Method, headers: &HeaderMap) -> Response {
+    pub(super) async fn serve(
+        path: &str,
+        method: &Method,
+        headers: &HeaderMap,
+        api_prefix: &str,
+    ) -> Response {
         let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
             return not_found().await;
         };
@@ -97,8 +136,8 @@ mod embedded {
         {
             return not_found().await;
         }
-        // 归一化空段与 `.` 段，保证嵌入表（release）与运行时文件系统（debug）
-        // 使用同一个规范键，Cache-Control 始终按实际命中的资源路径判定。
+        // 归一化空段与 `.` 段，保证嵌入表与运行时文件系统使用同一个规范键，
+        // Cache-Control 始终按实际命中的资源路径判定。
         let mut rel_path = String::with_capacity(decoded.len());
         for segment in decoded.split('/') {
             if segment.is_empty() || segment == "." {
@@ -115,7 +154,7 @@ mod embedded {
         let is_head = method == Method::HEAD;
 
         if let Some(file) = EmbeddedWebUi::get(&rel_path) {
-            return asset_response(&rel_path, file, is_head, headers);
+            return asset_response(&rel_path, file, is_head, headers, api_prefix);
         }
 
         let final_segment = rel_path.rsplit('/').next().unwrap_or(&rel_path);
@@ -125,7 +164,7 @@ mod embedded {
         let Some(index) = EmbeddedWebUi::get("index.html") else {
             return not_found().await;
         };
-        asset_response("index.html", index, is_head, headers)
+        asset_response("index.html", index, is_head, headers, api_prefix)
     }
 
     async fn not_found() -> Response {
@@ -137,8 +176,15 @@ mod embedded {
         file: rust_embed::EmbeddedFile,
         is_head: bool,
         request_headers: &HeaderMap,
+        api_prefix: &str,
     ) -> Response {
-        let etag = strong_etag(&file.metadata.sha256_hash());
+        let data = if rel_path == "index.html" {
+            render_index_html(file.data.as_ref(), api_prefix)
+        } else {
+            file.data.into_owned()
+        };
+        let digest = Sha256::digest(&data);
+        let etag = strong_etag(digest.as_slice());
         let cache_control = cache_control_for(rel_path);
 
         if if_none_match_matches(request_headers, &etag) {
@@ -151,12 +197,12 @@ mod embedded {
             return response;
         }
 
-        let content_length = file.data.len();
+        let content_length = data.len();
         let content_type = content_type_for(rel_path);
         let body = if is_head {
             Body::empty()
         } else {
-            Body::from(file.data)
+            Body::from(data)
         };
         let mut response = Response::new(body);
         *response.status_mut() = StatusCode::OK;
@@ -167,6 +213,44 @@ mod embedded {
         insert_str_header(headers, ETAG, &etag);
         insert_str_header(headers, CONTENT_LENGTH, &content_length.to_string());
         response
+    }
+
+    /// 在 index.html 的 `</head>` 前注入 API 前缀 meta，避免任何内联脚本。
+    fn render_index_html(index: &[u8], api_prefix: &str) -> Vec<u8> {
+        let meta = format!(
+            "<meta name=\"omni-api-prefix\" content=\"{}\">",
+            escape_html_attribute(api_prefix)
+        );
+        let meta = meta.as_bytes();
+        let mut rendered = Vec::with_capacity(index.len() + meta.len());
+        let head_end = b"</head>";
+        if let Some(position) = index
+            .windows(head_end.len())
+            .position(|window| window == head_end)
+        {
+            rendered.extend_from_slice(&index[..position]);
+            rendered.extend_from_slice(meta);
+            rendered.extend_from_slice(&index[position..]);
+        } else {
+            rendered.extend_from_slice(meta);
+            rendered.extend_from_slice(index);
+        }
+        rendered
+    }
+
+    fn escape_html_attribute(value: &str) -> String {
+        let mut escaped = String::with_capacity(value.len());
+        for ch in value.chars() {
+            match ch {
+                '&' => escaped.push_str("&amp;"),
+                '"' => escaped.push_str("&quot;"),
+                '<' => escaped.push_str("&lt;"),
+                '>' => escaped.push_str("&gt;"),
+                '\'' => escaped.push_str("&#39;"),
+                _ => escaped.push(ch),
+            }
+        }
+        escaped
     }
 
     fn apply_security_headers(headers: &mut HeaderMap) {
@@ -185,8 +269,8 @@ mod embedded {
         }
     }
 
-    /// 强 ETag：由文件 SHA-256 十六进制摘要构造的带引号字符串。
-    fn strong_etag(hash: &[u8; 32]) -> String {
+    /// 强 ETag：由内容 SHA-256 十六进制摘要构造的带引号字符串。
+    fn strong_etag(hash: &[u8]) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut etag = String::with_capacity(66);
         etag.push('"');
@@ -230,44 +314,5 @@ mod embedded {
             "txt" => "text/plain; charset=utf-8",
             _ => "application/octet-stream",
         }
-    }
-
-    /// RFC 9110 `If-None-Match` 的 quote-aware 弱比较。
-    fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
-        for value in headers.get_all(IF_NONE_MATCH).iter() {
-            let Ok(value) = value.to_str() else {
-                continue;
-            };
-            for candidate in split_etag_list(value) {
-                let candidate = candidate.trim();
-                if candidate == "*" {
-                    return true;
-                }
-                let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
-                if candidate == current_etag {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// 按未处于引号内的逗号切分实体标签列表。
-    fn split_etag_list(value: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut start = 0;
-        let mut in_quotes = false;
-        for (index, ch) in value.char_indices() {
-            match ch {
-                '"' => in_quotes = !in_quotes,
-                ',' if !in_quotes => {
-                    parts.push(&value[start..index]);
-                    start = index + 1;
-                }
-                _ => {}
-            }
-        }
-        parts.push(&value[start..]);
-        parts
     }
 }

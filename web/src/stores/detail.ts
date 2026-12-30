@@ -30,6 +30,13 @@ export function closeDetail(): void {
   detailOpen.value = false
 }
 
+/** 登出 / 401 / 外壳卸载时彻底清空详情抽屉状态。 */
+export function resetDetailState(): void {
+  detailOpen.value = false
+  detailTarget.value = null
+  detailRevision.value += 1
+}
+
 export function isSameDetailTarget(
   a: DetailTarget | null,
   b: DetailTarget | null,

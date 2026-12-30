@@ -8,6 +8,7 @@
  */
 
 import type { LocationQuery } from 'vue-router'
+import { getApiPrefix } from '../api/client'
 import type {
   MediaType,
   MetaInfo,
@@ -294,7 +295,7 @@ export function titleStreamUrl(keyword: string, options: StreamTargetOptions = {
   const params = new URLSearchParams()
   params.set('keyword', keyword)
   appendStreamOptions(params, options)
-  return `/api/v1/search/title/stream?${params.toString()}`
+  return `${getApiPrefix()}/search/title/stream?${params.toString()}`
 }
 
 export function mediaStreamUrl(
@@ -305,7 +306,7 @@ export function mediaStreamUrl(
   const params = new URLSearchParams()
   appendStreamOptions(params, options)
   const query = params.toString()
-  const base = `/api/v1/search/media/${encodeURIComponent(source)}/${encodeURIComponent(id)}/stream`
+  const base = `${getApiPrefix()}/search/media/${encodeURIComponent(source)}/${encodeURIComponent(id)}/stream`
   return query ? `${base}?${query}` : base
 }
 

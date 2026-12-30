@@ -4,6 +4,7 @@
  */
 
 import type { IconName } from '../components/Icon.vue'
+import { getApiPrefix } from '../api/client'
 import type {
   PriorityProfileRules,
   PriorityProfileView,
@@ -57,7 +58,7 @@ export const MCP_IDES: McpIdeOption[] = [
  */
 export function buildMcpConfig(ide: string, rawKey: string | null, origin: string): string {
   const key = rawKey && rawKey.length > 0 ? rawKey : MCP_KEY_PLACEHOLDER
-  const url = `${origin}/api/v1/mcp`
+  const url = `${origin}${getApiPrefix()}/mcp`
   const authorization = `Bearer ${key}`
   const server =
     ide === 'claude'
@@ -737,7 +738,9 @@ export function webhookDeliveryText(result: WebhookDeliveryResult): string {
 export const WEBHOOK_SIGNATURE_NOTE =
   '请求头带 X-OmniPilot-Event、X-OmniPilot-Timestamp 与 X-OmniPilot-Signature: sha256=<hex>；签名是对原始请求体字节做 HMAC-SHA256（设置了密钥才有）。'
 
-export const WEBHOOK_CONTRACT = `# OmniPilot 外部插件契约
+export function buildWebhookContract(): string {
+  const apiPrefix = getApiPrefix()
+  return `# OmniPilot 外部插件契约
 
 你要写一个独立运行的 HTTP 服务。它接收 OmniPilot 的 Webhook，需要时再调用 OmniPilot 的 REST API 或 MCP。
 OmniPilot 不加载任何第三方代码，插件崩溃不会影响它。
@@ -775,7 +778,8 @@ OmniPilot 不加载任何第三方代码，插件崩溃不会影响它。
 - 同一事件可能收到多次，用 record_id 或 info_hash 去重。
 
 ## 5. 回调 OmniPilot
-- REST：/api/v1/*，请求头 Authorization: Bearer <token>
-- MCP：POST /api/v1/mcp，JSON-RPC 2.0，请求头 Authorization: Bearer omcp_...
+- REST：${apiPrefix}/*，请求头 Authorization: Bearer <token>
+- MCP：POST ${apiPrefix}/mcp，JSON-RPC 2.0，请求头 Authorization: Bearer omcp_...
 - 错误体统一为 {"code", "message", "details"?}；收到 429 时按 Retry-After 等待。
 `
+}

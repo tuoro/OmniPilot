@@ -39,6 +39,7 @@ const memory = new Map<string, MemoryEntry>()
 const inFlight = new Map<string, Promise<MediaInfo | null>>()
 const waiters: (() => void)[] = []
 let activeRequests = 0
+let cacheEpoch = 0
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -183,7 +184,9 @@ export async function getMediaInfo(
   source: string | null | undefined,
   mediaType: MediaType | string | null | undefined,
   id: string | number | null | undefined,
+  options: { signal?: AbortSignal } = {},
 ): Promise<MediaInfo | null> {
+  if (options.signal?.aborted) return null
   const normalized = normalizeMediaKey(source, mediaType, id)
   if (!normalized) return null
   const { key, source: sourceText, mediaType: type, id: idText } = normalized
@@ -191,22 +194,28 @@ export async function getMediaInfo(
   const cached = readEntry(key)
   if (cached) return cached.data
 
-  const existing = inFlight.get(key)
+  const existing = options.signal ? undefined : inFlight.get(key)
   if (existing) return existing
 
+  const epoch = cacheEpoch
   const task = (async (): Promise<MediaInfo | null> => {
     await acquireSlot()
     try {
+      if (epoch !== cacheEpoch || options.signal?.aborted) return null
       // 排队期间同键请求可能已经写入缓存。
       const queuedHit = readEntry(key)
       if (queuedHit) return queuedHit.data
-      const data = await mediaApi.detail(sourceText, idText, type === 'unknown' ? null : type)
+      const data = await mediaApi.detail(sourceText, idText, type === 'unknown' ? null : type, {
+        signal: options.signal,
+      })
+      if (epoch !== cacheEpoch || options.signal?.aborted) return null
       if (!isMediaInfo(data)) return null
       const savedAt = Date.now()
       memory.set(key, { data, expiresAt: savedAt + MEDIA_CACHE_TTL_MS })
       writeStoredEntry(key, savedAt, data)
       return data
     } catch (error) {
+      if (epoch !== cacheEpoch || options.signal?.aborted) return null
       if (isNotFound(error) || isValidationError(error)) {
         memory.set(key, { data: null, expiresAt: Date.now() + NEGATIVE_TTL_MS })
       }
@@ -216,6 +225,7 @@ export async function getMediaInfo(
     }
   })()
 
+  if (options.signal) return task
   inFlight.set(key, task)
   try {
     return await task
@@ -226,7 +236,9 @@ export async function getMediaInfo(
 
 /** 清空内存与 localStorage 中的影片资料缓存。 */
 export function clearMediaCache(): void {
+  cacheEpoch += 1
   memory.clear()
+  inFlight.clear()
   if (typeof localStorage === 'undefined') return
   try {
     const keys: string[] = []

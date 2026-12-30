@@ -98,6 +98,10 @@ const actionMessage = ref<string | null>(null)
 
 const timers = new Set<number>()
 let loadToken = 0
+let unmounted = false
+let loadController: AbortController | null = null
+let seasonController: AbortController | null = null
+let searchController: AbortController | null = null
 
 function later(callback: () => void, delay: number): void {
   const id = window.setTimeout(() => {
@@ -389,7 +393,10 @@ function checkCachedSearch(): void {
   }
 }
 
-async function loadSeason(token?: number): Promise<void> {
+async function loadSeason(token = loadToken): Promise<void> {
+  seasonController?.abort()
+  seasonController = null
+  seasonLoading.value = false
   const current = target.value
   const media = info.value
   if (!current || current.mediaType !== 'tv') {
@@ -403,19 +410,26 @@ async function loadSeason(token?: number): Promise<void> {
     seasonError.value = null
     return
   }
+  const controller = new AbortController()
+  seasonController = controller
   seasonLoading.value = true
   seasonError.value = null
   try {
-    const detail = await getSeasonDetail(rawId, selectedSeason.value)
-    if (token !== undefined && token !== loadToken) return
+    const detail = await getSeasonDetail(rawId, selectedSeason.value, {
+      signal: controller.signal,
+    })
+    if (token !== loadToken || controller.signal.aborted || unmounted) return
     seasonInfo.value = detail
     if (!detail) seasonError.value = '分集信息没有加载出来'
   } finally {
-    if (token === undefined || token === loadToken) seasonLoading.value = false
+    if (token === loadToken && seasonController === controller) seasonLoading.value = false
   }
 }
 
 async function loadTarget(current: DetailTarget): Promise<void> {
+  loadController?.abort()
+  const controller = new AbortController()
+  loadController = controller
   const token = ++loadToken
   loading.value = true
   loadError.value = null
@@ -426,8 +440,10 @@ async function loadTarget(current: DetailTarget): Promise<void> {
   resetSearchState()
   resetActionState()
   try {
-    const result = await getMediaInfo(current.source, current.mediaType, current.id)
-    if (token !== loadToken) return
+    const result = await getMediaInfo(current.source, current.mediaType, current.id, {
+      signal: controller.signal,
+    })
+    if (token !== loadToken || controller.signal.aborted || unmounted) return
     if (!result) {
       loadError.value = '这部影片的资料没有加载出来，可以稍后重试'
       loading.value = false
@@ -453,10 +469,10 @@ async function loadTarget(current: DetailTarget): Promise<void> {
     if (current.mediaType === 'tv') {
       await loadSeason(token)
     }
-    if (token !== loadToken) return
+    if (token !== loadToken || controller.signal.aborted || unmounted) return
     checkCachedSearch()
   } catch (error) {
-    if (token !== loadToken) return
+    if (token !== loadToken || controller.signal.aborted || unmounted) return
     loadError.value = errorMessage(error, '影片资料没有加载出来')
     loading.value = false
   }
@@ -472,6 +488,10 @@ function reload(): void {
 async function runSearch(force = false): Promise<void> {
   const current = target.value
   if (!current || searchState.value === 'loading') return
+  const token = loadToken
+  searchController?.abort()
+  const controller = new AbortController()
+  searchController = controller
   searchState.value = 'loading'
   searchError.value = null
   showWhy.value = false
@@ -483,11 +503,27 @@ async function runSearch(force = false): Promise<void> {
       season: current.mediaType === 'tv' ? selectedSeason.value : null,
       profileId: searchProfileId.value,
       force,
+      signal: controller.signal,
     })
-    if (target.value !== current) return
+    if (
+      token !== loadToken ||
+      controller.signal.aborted ||
+      unmounted ||
+      target.value !== current
+    ) {
+      return
+    }
     searchResult.value = result
     searchState.value = 'ready'
   } catch (error) {
+    if (
+      token !== loadToken ||
+      controller.signal.aborted ||
+      unmounted ||
+      target.value !== current
+    ) {
+      return
+    }
     searchState.value = 'error'
     searchError.value = errorMessage(error, '查找片源失败')
     later(() => {
@@ -521,9 +557,11 @@ async function pushBest(): Promise<void> {
   pushState.value = 'loading'
   try {
     await downloadsApi.create(payload)
+    if (unmounted) return
     pushState.value = 'success'
     void refreshDownloads()
   } catch (error) {
+    if (unmounted) return
     pushState.value = 'error'
     pushError.value = errorMessage(error, '推送失败')
     later(() => {
@@ -562,12 +600,15 @@ async function joinSubscription(): Promise<void> {
       if (total && total > 0) payload.total_episodes = total
     }
     await subscriptionsApi.create(payload)
+    if (unmounted) return
     joinState.value = 'success'
     await refreshSubscriptions()
+    if (unmounted) return
     later(() => {
       if (joinState.value === 'success') joinState.value = 'idle'
     }, 1500)
   } catch (error) {
+    if (unmounted) return
     joinState.value = 'error'
     actionError.value = errorMessage(error, '加入追更失败')
     later(() => {
@@ -584,12 +625,15 @@ async function pauseSub(): Promise<void> {
   holdState.value = 'loading'
   try {
     await subscriptionsApi.pause(entry.id)
+    if (unmounted) return
     holdState.value = 'success'
     await refreshSubscriptions()
+    if (unmounted) return
     later(() => {
       if (holdState.value === 'success') holdState.value = 'idle'
     }, 1500)
   } catch (error) {
+    if (unmounted) return
     holdState.value = 'error'
     actionError.value = errorMessage(error, '暂停追更失败')
     later(() => {
@@ -606,12 +650,15 @@ async function resumeSub(): Promise<void> {
   holdState.value = 'loading'
   try {
     await subscriptionsApi.resume(entry.id)
+    if (unmounted) return
     holdState.value = 'success'
     await refreshSubscriptions()
+    if (unmounted) return
     later(() => {
       if (holdState.value === 'success') holdState.value = 'idle'
     }, 1500)
   } catch (error) {
+    if (unmounted) return
     holdState.value = 'error'
     actionError.value = errorMessage(error, '恢复追更失败')
     later(() => {
@@ -628,13 +675,16 @@ async function checkSub(): Promise<void> {
   checkState.value = 'loading'
   try {
     const result = await subscriptionsApi.check(entry.id)
+    if (unmounted) return
     checkState.value = 'success'
     actionMessage.value = subscriptionCheckMessage(result)
     await Promise.all([refreshSubscriptions(), refreshTransfers(), refreshDownloads()])
+    if (unmounted) return
     later(() => {
       if (checkState.value === 'success') checkState.value = 'idle'
     }, 1500)
   } catch (error) {
+    if (unmounted) return
     checkState.value = 'error'
     actionError.value = errorMessage(error, '巡检失败')
     later(() => {
@@ -651,13 +701,16 @@ async function removeSub(): Promise<void> {
   deleteState.value = 'loading'
   try {
     await subscriptionsApi.remove(entry.id)
+    if (unmounted) return
     deleteState.value = 'success'
     confirmDelete.value = false
     await refreshSubscriptions()
+    if (unmounted) return
     later(() => {
       if (deleteState.value === 'success') deleteState.value = 'idle'
     }, 1500)
   } catch (error) {
+    if (unmounted) return
     deleteState.value = 'error'
     actionError.value = errorMessage(error, '删除订阅失败')
     later(() => {
@@ -677,13 +730,16 @@ async function onProfileChange(event: Event): Promise<void> {
   profileState.value = 'loading'
   try {
     await subscriptionsApi.update(entry.id, { priority_profile_id: value })
+    if (unmounted) return
     profileState.value = 'success'
     await refreshSubscriptions()
+    if (unmounted) return
     checkCachedSearch()
     later(() => {
       if (profileState.value === 'success') profileState.value = 'idle'
     }, 1500)
   } catch (error) {
+    if (unmounted) return
     profileState.value = 'error'
     select.value = entry.priority_profile_id === null ? '' : String(entry.priority_profile_id)
     actionError.value = errorMessage(error, '切换优先级方案失败')
@@ -742,6 +798,18 @@ watch(
   ([open, current]) => {
     if (open && current) {
       void loadTarget(current)
+      return
+    }
+    if (!open) {
+      loadToken += 1
+      loadController?.abort()
+      loadController = null
+      seasonController?.abort()
+      seasonController = null
+      searchController?.abort()
+      searchController = null
+      loading.value = false
+      seasonLoading.value = false
     }
   },
   { immediate: true },
@@ -749,6 +817,8 @@ watch(
 
 watch(selectedSeason, () => {
   if (!detailOpen.value || loading.value || target.value?.mediaType !== 'tv') return
+  searchController?.abort()
+  searchController = null
   resetSearchState()
   seasonInfo.value = null
   seasonError.value = null
@@ -758,6 +828,9 @@ watch(selectedSeason, () => {
 
 watch(searchProfileId, () => {
   if (!detailOpen.value || loading.value) return
+  searchController?.abort()
+  searchController = null
+  resetSearchState()
   checkCachedSearch()
 })
 
@@ -770,6 +843,14 @@ watch(detailOpen, async (open) => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  loadToken += 1
+  loadController?.abort()
+  loadController = null
+  seasonController?.abort()
+  seasonController = null
+  searchController?.abort()
+  searchController = null
   for (const id of timers) window.clearTimeout(id)
   timers.clear()
 })

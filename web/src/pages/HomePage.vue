@@ -45,7 +45,6 @@ import {
   downloadsLoaded,
   downloadsLoading,
   profiles,
-  refreshAllLive,
   refreshDownloads,
   refreshSubscriptions,
   refreshTransfers,
@@ -1168,7 +1167,6 @@ function heroTick(now: number): void {
 onMounted(() => {
   scrollEl = homeRef.value?.closest('.scroll') as HTMLElement | null
   heroRaf = requestAnimationFrame(heroTick)
-  void refreshAllLive()
 })
 
 onBeforeUnmount(() => {

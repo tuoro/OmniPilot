@@ -303,12 +303,14 @@ const SEASON_TTL_MS = 5 * 60 * 1000
 const NEGATIVE_TTL_MS = 60 * 1000
 const seasonCache = new Map<string, SeasonCacheEntry>()
 const seasonInFlight = new Map<string, Promise<SeasonInfo | null>>()
+let seasonCacheEpoch = 0
 
 export async function getSeasonDetail(
   tmdbId: string | number | null | undefined,
   season: number,
-  options: { force?: boolean } = {},
+  options: { force?: boolean; signal?: AbortSignal } = {},
 ): Promise<SeasonInfo | null> {
+  if (options.signal?.aborted) return null
   if (tmdbId === null || tmdbId === undefined || String(tmdbId).trim() === '') return null
   const key = `${tmdbId}:${season}`
   const cached = seasonCache.get(key)
@@ -316,25 +318,33 @@ export async function getSeasonDetail(
     const ttl = cached.data ? SEASON_TTL_MS : NEGATIVE_TTL_MS
     if (Date.now() - cached.at < ttl) return cached.data
   }
-  const existing = seasonInFlight.get(key)
+  const existing = options.signal ? undefined : seasonInFlight.get(key)
   if (existing) return existing
+  const epoch = seasonCacheEpoch
   const task = (async (): Promise<SeasonInfo | null> => {
     try {
-      const data = await mediaApi.tmdbSeasonDetail(tmdbId, season)
+      const data = await mediaApi.tmdbSeasonDetail(tmdbId, season, { signal: options.signal })
+      if (epoch !== seasonCacheEpoch || options.signal?.aborted) return null
       seasonCache.set(key, { data, at: Date.now() })
       return data
     } catch {
+      if (epoch !== seasonCacheEpoch || options.signal?.aborted) return null
       seasonCache.set(key, { data: null, at: Date.now() })
       return null
-    } finally {
-      seasonInFlight.delete(key)
     }
   })()
+  if (options.signal) return task
   seasonInFlight.set(key, task)
+  void task
+    .finally(() => {
+      if (seasonInFlight.get(key) === task) seasonInFlight.delete(key)
+    })
+    .catch(() => undefined)
   return task
 }
 
 export function clearSeasonCache(): void {
+  seasonCacheEpoch += 1
   seasonCache.clear()
   seasonInFlight.clear()
 }

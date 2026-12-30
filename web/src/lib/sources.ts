@@ -19,6 +19,7 @@ export interface SourceSearchOptions {
   season?: number | null
   profileId?: number | null
   force?: boolean
+  signal?: AbortSignal
 }
 
 export interface SourceSearchResult {
@@ -32,6 +33,7 @@ export interface SourceSearchResult {
 export const SOURCE_SEARCH_TTL_MS = 15 * 60 * 1000
 const cache = new Map<string, SourceSearchResult>()
 const inFlight = new Map<string, Promise<SourceSearchResult>>()
+let cacheEpoch = 0
 
 export function sourceSearchKey(
   source: string,
@@ -76,10 +78,11 @@ export async function searchMediaSources(
   options: SourceSearchOptions,
 ): Promise<SourceSearchResult> {
   const key = sourceSearchKey(source, id, options)
+  if (options.signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
   if (!options.force) {
     const cached = peekSourceSearch(source, id, options)
     if (cached) return cached
-    const pending = inFlight.get(key)
+    const pending = options.signal ? undefined : inFlight.get(key)
     if (pending) return pending
   }
   const params: SearchMediaParams = {
@@ -91,8 +94,12 @@ export async function searchMediaSources(
     sort_by: 'score',
     sort_order: 'desc',
   }
+  const epoch = cacheEpoch
   const task = (async (): Promise<SourceSearchResult> => {
-    const page = await searchApi.media(source, id, params)
+    const page = await searchApi.media(source, id, params, { signal: options.signal })
+    if (epoch !== cacheEpoch || options.signal?.aborted) {
+      throw new DOMException('请求已取消', 'AbortError')
+    }
     const result: SourceSearchResult = {
       items: sortByScore(page.items),
       total: page.total,
@@ -103,6 +110,7 @@ export async function searchMediaSources(
     cache.set(key, result)
     return result
   })()
+  if (options.signal) return task
   inFlight.set(key, task)
   void task
     .finally(() => {
@@ -113,6 +121,7 @@ export async function searchMediaSources(
 }
 
 export function clearSourceSearchCache(): void {
+  cacheEpoch += 1
   cache.clear()
   inFlight.clear()
 }

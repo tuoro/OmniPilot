@@ -7,6 +7,7 @@
 mod api;
 mod auth;
 mod error;
+mod etag;
 mod scraper_config;
 mod state;
 mod throttle;

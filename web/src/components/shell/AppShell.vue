@@ -16,7 +16,8 @@ import { useShell } from '../../stores/shell'
 import { useAuth } from '../../stores/auth'
 import { applyPageAmbient } from '../../stores/ambient'
 import { detailOpen } from '../../stores/detail'
-import { refreshAllLive, resetLiveState, startLivePolling, type LivePollers } from '../../stores/live'
+import { refreshAllLive, startLivePolling, type LivePollers } from '../../stores/live'
+import { resetSessionState } from '../../stores/session'
 
 const route = useRoute()
 const { theme } = useTheme()
@@ -227,7 +228,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('online', handleOnline)
   livePollers?.stop()
   livePollers = null
-  resetLiveState()
+  resetSessionState()
   stopInk?.()
   stopInk = null
   for (const element of pageGlassButtons) Glass.remove(element)

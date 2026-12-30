@@ -21,6 +21,10 @@ async fn api_and_health_routes_remain_strict_json_404() {
         (Method::GET, "/api%2fv1/users/me"),
         (Method::GET, "/health%2Flive"),
         (Method::GET, "/%61pi/v1/users/me"),
+        (Method::GET, "/API/v1/does-not-exist"),
+        (Method::GET, "//api/v1/does-not-exist"),
+        (Method::GET, "/./api/v1/x"),
+        (Method::GET, "/api%252fv1/does-not-exist"),
         (Method::POST, "/search"),
         (Method::DELETE, "/"),
         (Method::PUT, "/assets/index-missing.js"),
@@ -233,6 +237,10 @@ mod embedded_ui {
         assert!(
             body.contains("<div id=\"app\""),
             "GET / must serve the Vue index.html"
+        );
+        assert!(
+            body.contains("<meta name=\"omni-api-prefix\" content=\"/api/v1\">"),
+            "GET / must expose the normalized default API prefix"
         );
         assert_eq!(
             header(&response, "content-length")
@@ -509,7 +517,57 @@ mod embedded_ui {
             );
             assert_eq!(header(&response, "cache-control"), "no-cache", "{path}");
             assert_security_headers(&response, path);
+            let body = response.text();
+            assert!(
+                body.contains("<meta name=\"omni-api-prefix\" content=\"/custom/api\">"),
+                "{path} must expose the configured API prefix"
+            );
         }
+
+        let get = app.request(Method::GET, "/", Auth::None, None).await;
+        assert_eq!(get.status, StatusCode::OK);
+        let head = app.request(Method::HEAD, "/", Auth::None, None).await;
+        assert_eq!(head.status, StatusCode::OK);
+        assert!(head.bytes.is_empty(), "HEAD / must not return a body");
+        assert_eq!(
+            header(&head, "content-length")
+                .parse::<usize>()
+                .expect("content-length is numeric"),
+            get.bytes.len(),
+            "HEAD / content-length must match the rendered index.html"
+        );
+        assert_eq!(header(&head, "etag"), header(&get, "etag"));
+        assert_eq!(
+            header(&get, "etag"),
+            sha256_etag(&get.bytes),
+            "custom prefix ETag must derive from the rendered index.html"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_or_oversized_if_none_match_never_returns_304() {
+        let app = TestApp::new("web-ui-etag-malformed").await;
+        let index = app.request(Method::GET, "/", Auth::None, None).await;
+        assert_eq!(index.status, StatusCode::OK);
+        let etag = header(&index, "etag").to_owned();
+        let malformed = format!("garbage,{etag}");
+        for value in [malformed, format!("{etag} garbage"), format!("{etag},")] {
+            let response = request_with_if_none_match(&app, Method::GET, "/", &value).await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "malformed If-None-Match must not match: {value}"
+            );
+        }
+
+        let oversized = format!("{etag}, {}", " ".repeat(4096));
+        assert!(oversized.len() > 4096);
+        let response = request_with_if_none_match(&app, Method::GET, "/", &oversized).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "oversized If-None-Match must never return 304"
+        );
     }
 
     #[tokio::test]

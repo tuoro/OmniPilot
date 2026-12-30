@@ -98,7 +98,7 @@ import type {
   McpAuditRecord,
 } from './types'
 
-const API_PREFIX = '/api/v1'
+const DEFAULT_API_PREFIX = '/api/v1'
 const DEFAULT_TIMEOUT_MS = 15_000
 
 export type QueryValue = string | number | boolean | null | undefined
@@ -337,6 +337,19 @@ function isAuthPage(): boolean {
   return path.endsWith('/login') || path.endsWith('/setup')
 }
 
+/** 读取服务端注入的 API 前缀 meta；非法值回退到 `/api/v1`（兼容 Vite 开发模式）。 */
+export function getApiPrefix(): string {
+  if (typeof document === 'undefined') return DEFAULT_API_PREFIX
+  const raw = document
+    .querySelector('meta[name="omni-api-prefix"]')
+    ?.getAttribute('content')
+  if (!raw) return DEFAULT_API_PREFIX
+  if (!raw.startsWith('/') || raw.startsWith('//')) return DEFAULT_API_PREFIX
+  if (/[\u0000-\u001f\u007f\s]/.test(raw)) return DEFAULT_API_PREFIX
+  const normalized = raw.replace(/\/+$/, '')
+  return normalized.length > 0 ? normalized : DEFAULT_API_PREFIX
+}
+
 /** 把相对路径规范为站内 API 地址；拒绝绝对 URL 与协议相对 URL。 */
 export function resolveApiPath(path: string): string {
   const trimmed = path.trim()
@@ -348,7 +361,7 @@ export function resolveApiPath(path: string): string {
   if (withSlash === '/health' || withSlash.startsWith('/health/')) {
     return withSlash
   }
-  return `${API_PREFIX}${withSlash}`
+  return `${getApiPrefix()}${withSlash}`
 }
 
 /** 拼接查询串；undefined、null、空字符串一律省略（后端 deny_unknown_fields 且空值易 422）。 */
@@ -758,7 +771,7 @@ export interface MusicSearchParams {
 export const musicApi = {
   /** 音乐封面只认资源 Cookie，使用前先 `await ensureResourceCookie()`。 */
   coverUrl(path: string): string {
-    return `${API_PREFIX}/music/cover?path=${encodeURIComponent(path)}`
+    return `${getApiPrefix()}/music/cover?path=${encodeURIComponent(path)}`
   },
   /** `POST /music/scan`（管理员）：扫描一个目录里的音频文件，单次最多 2000 个。 */
   scan(payload: MusicScanRequest, options: ApiRequestOptions = {}): Promise<MusicScanResult> {

@@ -4,7 +4,7 @@
  */
 
 import { ref } from 'vue'
-import { amb, clearAmbient } from '../lib/ambient'
+import { amb, ambientState, clearAmbient } from '../lib/ambient'
 import { AMBIENT_IMAGES } from '../lib/ambientArt'
 import { SHELL_PAGE_BY_ID, type ShellPageId } from '../lib/shellPages'
 import { ambientImageUrl } from '../lib/images'
@@ -32,4 +32,18 @@ export function applyPageAmbient(page: ShellPageId): void {
 export function applyDetailAmbient(url: string | null | undefined): void {
   if (url) amb(url, 0.7)
   else clearAmbient()
+}
+
+/** 会话结束时清掉首页背景图缓存与全部环境光图层。 */
+export function resetAmbientState(): void {
+  homeAmbientUrl.value = null
+  clearAmbient()
+  ambientState.key = ''
+  ambientState.visible = false
+  ambientState.index = 0
+  for (const layer of ambientState.layers) {
+    layer.image = ''
+    layer.opacity = 0
+    layer.active = false
+  }
 }

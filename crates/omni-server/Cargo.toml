@@ -29,7 +29,7 @@ omni-music = { path = "../omni-music" }
 omni-plugin = { path = "../omni-plugin" }
 omni-storage = { path = "../omni-storage" }
 percent-encoding = "2"
-rust-embed = "8"
+rust-embed = { version = "8", features = ["debug-embed"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

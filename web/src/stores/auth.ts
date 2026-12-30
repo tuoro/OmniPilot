@@ -24,6 +24,7 @@ import type {
   User,
 } from '../api/types'
 import { currentLocationPath, isAuthPath, sanitizeRedirect } from '../lib/redirect'
+import { resetSessionState } from './session'
 
 const SESSION_STORAGE_KEY = 'omnipilot.auth.session'
 
@@ -198,6 +199,7 @@ function clearSessionInternal(): void {
   user.value = null
   systemMetrics.value = null
   clearStoredSession()
+  resetSessionState()
 }
 
 export function setAuthNavigator(navigator: AuthNavigator | null): void {

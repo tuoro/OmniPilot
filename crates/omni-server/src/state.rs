@@ -5,14 +5,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use omni_agent::{McpContext, McpService};
-use omni_clients::{HttpClient, MediaScraper, ScraperConfig};
+use omni_clients::{
+    DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient, MediaScraper,
+    ScraperConfig,
+};
 use omni_core::{AppConfig, Error as CoreError, EventBus, TrustedProxies};
 use omni_engine::{
     DEFAULT_DEBOUNCE, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY,
     DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, SearchEngine, SubscriptionScheduler,
     SubscriptionService, TransferService,
 };
-use omni_music::MusicService;
+use omni_music::{MusicClients, MusicService};
 use omni_plugin::{ModuleRuntime, PluginContext};
 use omni_storage::{
     BoundedCache, BuiltinModuleRepo, CredentialVault, Database, DownloadTaskRepo, DownloaderRepo,
@@ -56,6 +59,38 @@ pub enum ServerError {
     /// 外部媒体客户端初始化失败。
     #[error("media client error: {0}")]
     Client(String),
+}
+
+/// 设置写入的覆盖语义：`Set` 写入新值（`null` 视为移除），`Remove` 删除该键。
+///
+/// 配置解析阶段把“本次写入/删除”应用到内存配置后再合并 env fallback，
+/// 用于在落库前预构建并校验候选运行态。
+#[derive(Debug, Clone)]
+pub(crate) enum SettingOverride {
+    /// 写入该值；`Value::Null` 等价于移除该键。
+    Set(Value),
+    /// 删除该键（DELETE 请求）。
+    Remove,
+}
+
+impl SettingOverride {
+    /// 由 PUT 请求体构造：`null` 视为移除。
+    pub(crate) fn from_put(value: Value) -> Self {
+        if value.is_null() {
+            Self::Remove
+        } else {
+            Self::Set(value)
+        }
+    }
+
+    /// 把本次覆盖应用到当前存储值。
+    pub(crate) fn apply(&self, _stored: Option<Value>) -> Option<Value> {
+        match self {
+            Self::Set(value) if value.is_null() => None,
+            Self::Set(value) => Some(value.clone()),
+            Self::Remove => None,
+        }
+    }
 }
 
 /// 运行期安全与路由配置。
@@ -165,8 +200,10 @@ pub struct AppState {
     pub sse_semaphore: Arc<Semaphore>,
     /// SSE 固定墙钟超时（毫秒，默认 120000）；测试可注入较短值验证资源释放。
     pub sse_absolute_timeout_ms: Arc<AtomicU64>,
-    /// 串行化 scraper 配置“写库 + 失效缓存 + 原子重载”。
+    /// 串行化 scraper 配置“预构建校验 + 写库 + 失效缓存 + 不可失败安装”。
     pub(crate) scraper_config_lock: Arc<Mutex<()>>,
+    /// 串行化 music 配置“预构建校验 + 写库 + 失效缓存 + 不可失败安装”。
+    pub(crate) music_config_lock: Arc<Mutex<()>>,
     /// 有界异步事件总线。
     pub events: EventBus,
     /// 安全与路由配置。
@@ -192,46 +229,140 @@ pub struct AppState {
 }
 
 impl AppState {
-    async fn read_music_base(&self, key: &str, env_key: &str) -> Option<String> {
-        read_setting_string(&self.system_settings, key)
-            .await
-            .or_else(|| std::env::var(env_key).ok())
-            .filter(|value| !value.trim().is_empty())
-    }
-
     /// 从设置读取音乐刮削配置并原子热替换客户端。
     ///
     /// base URL 非法/指向私网时返回错误并保留旧客户端；凭据不写入日志。
     pub async fn refresh_music_service(&self) -> Result<(), ServerError> {
-        let musicbrainz_base = self
-            .read_music_base(
-                "music.musicbrainz_base_url",
-                "OMNIPILOT_MUSICBRAINZ_BASE_URL",
-            )
-            .await
-            .unwrap_or_else(|| "https://musicbrainz.org/ws/2".to_owned());
-        let theaudiodb_base = self
-            .read_music_base("music.theaudiodb_base_url", "OMNIPILOT_THEAUDIODB_BASE_URL")
-            .await
-            .unwrap_or_else(|| "https://www.theaudiodb.com/api/v1/json".to_owned());
-        let theaudiodb_key = self
-            .read_music_base("music.theaudiodb_api_key", "OMNIPILOT_THEAUDIODB_API_KEY")
-            .await;
-        let allow = self.music.allow_private_network();
-        omni_music::validate_music_base_url(&musicbrainz_base, allow)
+        let musicbrainz_base = read_music_base_value(
+            &self.system_settings,
+            "music.musicbrainz_base_url",
+            "OMNIPILOT_MUSICBRAINZ_BASE_URL",
+        )
+        .await?
+        .unwrap_or_else(|| "https://musicbrainz.org/ws/2".to_owned());
+        let theaudiodb_base = read_music_base_value(
+            &self.system_settings,
+            "music.theaudiodb_base_url",
+            "OMNIPILOT_THEAUDIODB_BASE_URL",
+        )
+        .await?
+        .unwrap_or_else(|| "https://www.theaudiodb.com/api/v1/json".to_owned());
+        let theaudiodb_key = read_music_base_value(
+            &self.system_settings,
+            "music.theaudiodb_api_key",
+            "OMNIPILOT_THEAUDIODB_API_KEY",
+        )
+        .await?;
+        let clients = self
+            .music
+            .prepare_clients(musicbrainz_base, theaudiodb_base, theaudiodb_key)
             .map_err(|error| ServerError::Client(error.to_string()))?;
-        omni_music::validate_music_base_url(&theaudiodb_base, allow)
-            .map_err(|error| ServerError::Client(error.to_string()))?;
-        self.music
-            .reconfigure(
-                self.http.clone(),
-                musicbrainz_base,
-                theaudiodb_base,
-                theaudiodb_key,
-                self.metadata_cache.clone(),
-            )
-            .map_err(|error| ServerError::Client(error.to_string()))
+        self.music.install_clients(clients);
+        Ok(())
     }
+}
+
+/// 读取音乐设置：存储值非空优先，否则回退环境变量；存储读取错误向上传播。
+async fn read_music_base_value(
+    repo: &SystemSettingsRepo,
+    key: &str,
+    env_key: &str,
+) -> Result<Option<String>, StorageError> {
+    let stored = repo
+        .get(key)
+        .await?
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|value| !value.trim().is_empty());
+    Ok(stored
+        .or_else(|| std::env::var(env_key).ok())
+        .filter(|value| !value.trim().is_empty()))
+}
+
+/// 该设置键变更后是否应触发音乐服务刷新（仅已知 3 个有效配置键）。
+pub(crate) fn is_music_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "music.musicbrainz_base_url" | "music.theaudiodb_base_url" | "music.theaudiodb_api_key"
+    )
+}
+
+async fn read_music_setting_value(
+    state: &AppState,
+    target_key: &str,
+    override_key: &str,
+    setting_override: &SettingOverride,
+) -> Result<Option<Value>, ApiError> {
+    if target_key == override_key {
+        // 目标键正被本次 PUT/DELETE 覆盖或移除：跳过旧行读取，损坏密文也可自愈。
+        return Ok(setting_override.apply(None));
+    }
+    state
+        .system_settings
+        .get(target_key)
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// 第一阶段：在锁内读取当前全部 `music.*` 设置、应用本次覆盖并合并 env fallback，
+/// 仅做本地 URL 安全校验与客户端预构建（绝不触网，也不写库）。
+///
+/// 预构建失败（例如 DELETE/null 后回退到非法/私网 env URL）直接返回 422，
+/// 由调用方保证 DB 与运行态均未改变。
+pub(crate) async fn prepare_music_update(
+    state: &AppState,
+    key: &str,
+    setting_override: SettingOverride,
+) -> Result<MusicClients, ApiError> {
+    let env_lookup = |key: &str| std::env::var(key).ok();
+    prepare_music_update_with_env(state, key, setting_override, &env_lookup).await
+}
+
+/// 可注入环境变量读取的音乐配置预构建入口（生产传 `std::env::var`，测试传假表）。
+pub(crate) async fn prepare_music_update_with_env(
+    state: &AppState,
+    key: &str,
+    setting_override: SettingOverride,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<MusicClients, ApiError> {
+    let musicbrainz_raw =
+        read_music_setting_value(state, "music.musicbrainz_base_url", key, &setting_override)
+            .await?;
+    let theaudiodb_raw =
+        read_music_setting_value(state, "music.theaudiodb_base_url", key, &setting_override)
+            .await?;
+    let api_key_raw =
+        read_music_setting_value(state, "music.theaudiodb_api_key", key, &setting_override).await?;
+    let musicbrainz_base = music_string_setting(
+        musicbrainz_raw,
+        "OMNIPILOT_MUSICBRAINZ_BASE_URL",
+        env_lookup,
+    )
+    .unwrap_or_else(|| "https://musicbrainz.org/ws/2".to_owned());
+    let theaudiodb_base =
+        music_string_setting(theaudiodb_raw, "OMNIPILOT_THEAUDIODB_BASE_URL", env_lookup)
+            .unwrap_or_else(|| "https://www.theaudiodb.com/api/v1/json".to_owned());
+    let theaudiodb_key =
+        music_string_setting(api_key_raw, "OMNIPILOT_THEAUDIODB_API_KEY", env_lookup);
+    state
+        .music
+        .prepare_clients(musicbrainz_base, theaudiodb_base, theaudiodb_key)
+        .map_err(|error| crate::api::validation::field_error("body", "value", error.to_string()))
+}
+
+fn music_string_setting(
+    stored: Option<Value>,
+    env_key: &str,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    stored
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| env_lookup(env_key))
+        .filter(|value| !value.trim().is_empty())
 }
 
 /// 读取设置并写入统一有界缓存（只缓存最终值，锁内不做异步 I/O）。
@@ -410,15 +541,6 @@ impl Drop for SseUserSlotGuard {
     }
 }
 
-async fn read_setting_string(repo: &SystemSettingsRepo, key: &str) -> Option<String> {
-    repo.get(key)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .filter(|value| !value.trim().is_empty())
-}
-
 /// 创建数据目录、解析持久密钥、初始化数据库并装配应用状态。
 pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> {
     std::fs::create_dir_all(&config.data_dir)?;
@@ -455,9 +577,15 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let notification_channels = NotificationChannelRepo::new(pool.clone(), vault.clone());
     let webhooks = WebhookRepo::new(pool.clone(), vault.clone());
     let metadata_cache = MetadataCacheRepo::new(pool.clone());
-    let scraper = MediaScraper::new(ScraperConfig::default(), metadata_cache.clone())
+    // 组合根显式构造全进程唯一的共享 HttpClient；所有子系统注入同一实例。
+    let http = HttpClient::new(DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY)
         .map_err(|error| ServerError::Client(error.to_string()))?;
-    let http = scraper.http_client();
+    let scraper = MediaScraper::with_http_client(
+        ScraperConfig::default(),
+        metadata_cache.clone(),
+        http.clone(),
+    )
+    .map_err(|error| ServerError::Client(error.to_string()))?;
     let search = SearchEngine::new(
         http.clone(),
         sites.clone(),
@@ -503,17 +631,26 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         DEFAULT_SCHEDULER_BATCH,
         DEFAULT_SCHEDULER_CONCURRENCY,
     );
-    let musicbrainz_base = read_setting_string(&system_settings, "music.musicbrainz_base_url")
-        .await
-        .or_else(|| std::env::var("OMNIPILOT_MUSICBRAINZ_BASE_URL").ok())
-        .unwrap_or_else(|| "https://musicbrainz.org/ws/2".to_owned());
-    let theaudiodb_base = read_setting_string(&system_settings, "music.theaudiodb_base_url")
-        .await
-        .or_else(|| std::env::var("OMNIPILOT_THEAUDIODB_BASE_URL").ok())
-        .unwrap_or_else(|| "https://www.theaudiodb.com/api/v1/json".to_owned());
-    let theaudiodb_key = read_setting_string(&system_settings, "music.theaudiodb_api_key")
-        .await
-        .or_else(|| std::env::var("OMNIPILOT_THEAUDIODB_API_KEY").ok());
+    let musicbrainz_base = read_music_base_value(
+        &system_settings,
+        "music.musicbrainz_base_url",
+        "OMNIPILOT_MUSICBRAINZ_BASE_URL",
+    )
+    .await?
+    .unwrap_or_else(|| "https://musicbrainz.org/ws/2".to_owned());
+    let theaudiodb_base = read_music_base_value(
+        &system_settings,
+        "music.theaudiodb_base_url",
+        "OMNIPILOT_THEAUDIODB_BASE_URL",
+    )
+    .await?
+    .unwrap_or_else(|| "https://www.theaudiodb.com/api/v1/json".to_owned());
+    let theaudiodb_key = read_music_base_value(
+        &system_settings,
+        "music.theaudiodb_api_key",
+        "OMNIPILOT_THEAUDIODB_API_KEY",
+    )
+    .await?;
     let allow_private_music = [
         "OMNIPILOT_ALLOW_PRIVATE_MUSIC_NETWORK",
         "OMNIPILOT_MUSIC_ALLOW_PRIVATE_NETWORK",
@@ -636,6 +773,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
         sse_absolute_timeout_ms: Arc::new(AtomicU64::new(120_000)),
         scraper_config_lock: Arc::new(Mutex::new(())),
+        music_config_lock: Arc::new(Mutex::new(())),
         events,
         security,
         cache,
@@ -789,5 +927,126 @@ mod tests {
         .expect("new request acquires a released permit");
         drop(permit);
         assert_eq!(waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn music_invalid_env_fallback_rejects_without_db_runtime_or_event_changes() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use axum::http::StatusCode;
+        use omni_core::AppConfig;
+        use serde_json::{Value, json};
+
+        use super::{
+            SettingOverride, get_setting_cached, init_state, prepare_music_update_with_env,
+        };
+
+        struct TestDir(PathBuf);
+        impl TestDir {
+            fn new(label: &str) -> Self {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("system clock")
+                    .as_nanos();
+                let path = std::env::temp_dir().join(format!(
+                    "omnipilot-state-{label}-{}-{nanos}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&path).expect("temp dir");
+                Self(path)
+            }
+        }
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TestDir::new("music-env-fallback");
+        let config = AppConfig {
+            data_dir: dir.0.clone(),
+            secret_key: Some("state-env-test-secret-key-0123456789".to_owned()),
+            resource_secret_key: Some("state-env-test-resource-key-0123456789".to_owned()),
+            vault_key: Some("state-env-test-vault-key-0123456789".to_owned()),
+            config_cache_max_capacity: 64,
+            ..AppConfig::default()
+        };
+        let state = init_state(config).await.expect("state initializes");
+
+        for (key, baseline, env_key) in [
+            (
+                "music.musicbrainz_base_url",
+                "https://example.com/musicbrainz",
+                "OMNIPILOT_MUSICBRAINZ_BASE_URL",
+            ),
+            (
+                "music.theaudiodb_base_url",
+                "https://example.com/audiodb",
+                "OMNIPILOT_THEAUDIODB_BASE_URL",
+            ),
+        ] {
+            state
+                .system_settings
+                .set(key, &json!(baseline))
+                .await
+                .expect("seed baseline");
+            state
+                .refresh_music_service()
+                .await
+                .expect("refresh baseline");
+            let cached_before = get_setting_cached(&state, key)
+                .await
+                .expect("cached setting")
+                .expect("value");
+            assert_eq!(
+                state.cache.get(&key.to_owned()).await,
+                Some(Some(cached_before.clone())),
+                "baseline music setting must be cached"
+            );
+            let mb_before = state.music.musicbrainz();
+            let ad_before = state.music.theaudiodb();
+            let mut events = state.events.subscribe();
+            let env_lookup =
+                |lookup_key: &str| (lookup_key == env_key).then(|| "file:///etc/passwd".to_owned());
+            let error =
+                prepare_music_update_with_env(&state, key, SettingOverride::Remove, &env_lookup)
+                    .await
+                    .expect_err("invalid env fallback must reject");
+            assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY, "{key}");
+            assert_eq!(
+                state
+                    .system_settings
+                    .get(key)
+                    .await
+                    .expect("db")
+                    .expect("value"),
+                json!(baseline),
+                "rejected music env fallback must not change DB for {key}"
+            );
+            assert_eq!(
+                state.cache.get(&key.to_owned()).await,
+                Some(Some(cached_before)),
+                "rejected music env fallback must not invalidate cache for {key}"
+            );
+            assert!(
+                Arc::ptr_eq(&mb_before, &state.music.musicbrainz()),
+                "rejected music env fallback must keep MusicBrainz snapshot for {key}"
+            );
+            assert!(
+                Arc::ptr_eq(&ad_before, &state.music.theaudiodb()),
+                "rejected music env fallback must keep TheAudioDB snapshot for {key}"
+            );
+            while let Ok(event) = events.try_recv() {
+                if event.event_type == omni_core::OmniEvent::SettingsUpdated {
+                    assert_ne!(
+                        event.data.get("key").and_then(Value::as_str),
+                        Some(key),
+                        "rejected music env fallback must not publish settings_updated for {key}"
+                    );
+                }
+            }
+        }
     }
 }

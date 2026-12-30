@@ -103,6 +103,18 @@ impl SystemSettingsRepo {
         }
     }
 
+    /// 判断设置键是否存在（仅 `SELECT 1`，不解密、不解析 JSON）。
+    ///
+    /// 用于删除判定与覆盖写自愈：旧值损坏时仍可确认行存在并继续修复。
+    pub async fn exists(&self, key: &str) -> Result<bool, StorageError> {
+        ensure_setting_key(key)?;
+        let row: Option<i64> = sqlx::query_scalar("SELECT 1 FROM system_settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
     /// 写入或覆盖指定键的 JSON 值；敏感键透明加密后落盘。
     pub async fn set(&self, key: &str, value: &Value) -> Result<(), StorageError> {
         ensure_setting_key(key)?;
@@ -235,6 +247,23 @@ mod tests {
             repo.get("tmdb.api_key").await,
             Err(StorageError::Encryption(_))
         ));
+        assert!(
+            repo.exists("tmdb.api_key").await.expect("exists works"),
+            "corrupt row must still be detectable without decryption"
+        );
+        assert!(
+            !repo.exists("tmdb.missing").await.expect("exists works"),
+            "absent key must report false"
+        );
+        assert!(
+            repo.delete("tmdb.api_key")
+                .await
+                .expect("delete works on corrupt row")
+        );
+        assert!(
+            !repo.exists("tmdb.api_key").await.expect("exists works"),
+            "deleted key must report false"
+        );
         database.close().await;
     }
 }

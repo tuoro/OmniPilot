@@ -22,7 +22,7 @@ pub use scrape::{
     MusicRelease, MusicReleaseTrack, MusicSearchItem, MusicSearchKind, MusicSearchResponse,
     THEAUDIODB_DEFAULT_KEY, TheAudioDbClient, validate_music_base_url,
 };
-pub use service::{MusicService, organize, read_tags, scan_directory, write_tags};
+pub use service::{MusicClients, MusicService, organize, read_tags, scan_directory, write_tags};
 pub use tag::{MusicTag, MusicTagPatch};
 
 use std::path::Path;

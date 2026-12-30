@@ -428,6 +428,22 @@ pub(crate) async fn set_cookie(
         return Err(field_error("body", "cookie", "cookie 不能包含控制字符"));
     }
     let ua = validate_optional_text(request.ua.as_deref(), "ua", MAX_UA_BYTES, true)?;
+    // 仅读取比较所需的轻量状态；旧 cookie 密文损坏时 cookie 视为 None，从而允许本次
+    // PUT 覆盖自愈，而不是因为解密失败返回 500。
+    let existing = state
+        .sites
+        .get_cookie_state(site_id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("站点不存在"))?;
+    let cookie_changed = existing.cookie.as_deref() != Some(cookie);
+    let ua_changed = ua
+        .as_deref()
+        .is_some_and(|ua| existing.ua.as_deref() != Some(ua));
+    if !cookie_changed && !ua_changed {
+        // 明文与 UA 都未变化：不写库、不刷新 updated_at、不淘汰站点控制状态，也不发布事件。
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let updated = state
         .sites
         .set_cookie(site_id, cookie, ua.as_deref())
@@ -437,16 +453,9 @@ pub(crate) async fn set_cookie(
         return Err(ApiError::not_found("站点不存在"));
     }
     state.http.evict_site(site_id);
-    if let Some(site) = state
-        .sites
-        .get_by_id(site_id)
-        .await
-        .map_err(ApiError::internal)?
-    {
-        state
-            .events
-            .publish(Event::site_updated(site.id, site.domain));
-    }
+    state
+        .events
+        .publish(Event::site_updated(existing.id, existing.domain));
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -533,18 +542,19 @@ pub(crate) async fn cookiecloud_sync(
             }
         })?;
     let domain_count = sync.cookies.len();
-    let updated_ids = state
+    let changes = state
         .sites
         .sync_cookies_by_domain(&sync.cookies)
         .await
         .map_err(ApiError::internal)?;
-    let updated_sites = updated_ids.len();
-    for site_id in updated_ids {
-        if let Ok(Some(site)) = state.sites.get_by_id(site_id).await {
-            state
-                .events
-                .publish(Event::site_updated(site.id, site.domain));
+    let updated_sites = changes.len();
+    for change in changes {
+        if change.is_active {
+            state.http.evict_site(change.site_id);
         }
+        state
+            .events
+            .publish(Event::site_updated(change.site_id, change.domain));
     }
     let message = format!(
         "同步完成：更新 {updated_sites} 个站点（处理 {domain_count} 个域名，跳过过期 {}、黑名单 {}、Cloudflare {}）",

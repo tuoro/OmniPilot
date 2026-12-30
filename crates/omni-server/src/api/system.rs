@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use crate::api::validation::{EmptyQuery, body_rejection, field_error, path_rejection};
 use crate::auth::{Superuser, validate_api_token};
 use crate::error::ApiError;
-use crate::state::{AppState, get_setting_cached, invalidate_setting_cache};
+use crate::state::{
+    AppState, SettingOverride, get_setting_cached, invalidate_setting_cache, is_music_setting,
+    prepare_music_update,
+};
 
 const MAX_CONFIG_VALUE_BYTES: usize = 64 * 1024;
 const MAX_SECRET_BYTES: usize = 4096;
@@ -60,6 +63,10 @@ pub(crate) async fn get_setting(
 }
 
 /// `PUT /api/v1/system/settings/{key}`：写入 JSON 值，敏感键透明加密落盘，返回 204。
+///
+/// 配置类键（`tmdb.*` / `douban.*` / `music.*`）先在锁内预构建并校验候选运行态，
+/// 成功后才写库、清缓存、不可失败地安装并发布事件；预构建失败返回 422，
+/// DB 与运行态保持原值且不发事件。
 pub(crate) async fn put_setting(
     State(state): State<AppState>,
     _admin: Superuser,
@@ -69,34 +76,69 @@ pub(crate) async fn put_setting(
 ) -> Result<Response, ApiError> {
     let Path(key) = path.map_err(|_| path_rejection())?;
     validate_config_key(&key)?;
-    let Json(value) = payload.map_err(|_| body_rejection())?;
+    let Json(raw_value) = payload.map_err(|_| body_rejection())?;
+    let value = normalize_setting_value(&key, raw_value);
     validate_setting_value(&state, &key, &value)?;
 
-    let _guard = if crate::scraper_config::is_scraper_setting(&key) {
+    let is_scraper = crate::scraper_config::is_scraper_setting(&key);
+    let is_music = is_music_setting(&key);
+    let _scraper_guard = if is_scraper {
         Some(state.scraper_config_lock.lock().await)
     } else {
         None
     };
+    let _music_guard = if is_music {
+        Some(state.music_config_lock.lock().await)
+    } else {
+        None
+    };
+
+    if is_scraper {
+        let prepared = crate::scraper_config::prepare_scraper_update_with_override(
+            &state,
+            &key,
+            SettingOverride::from_put(value.clone()),
+        )
+        .await?;
+        state
+            .system_settings
+            .set(&key, &value)
+            .await
+            .map_err(ApiError::internal)?;
+        invalidate_setting_cache(&state, &key).await;
+        state.scraper.install_prepared(prepared);
+        state.events.publish(Event::settings_updated(key));
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    if is_music {
+        let clients =
+            prepare_music_update(&state, &key, SettingOverride::from_put(value.clone())).await?;
+        state
+            .system_settings
+            .set(&key, &value)
+            .await
+            .map_err(ApiError::internal)?;
+        invalidate_setting_cache(&state, &key).await;
+        state.music.install_clients(clients);
+        state.events.publish(Event::settings_updated(key));
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
     state
         .system_settings
         .set(&key, &value)
         .await
         .map_err(ApiError::internal)?;
     invalidate_setting_cache(&state, &key).await;
-    if crate::scraper_config::is_scraper_setting(&key) {
-        crate::scraper_config::reload_scraper_config(&state).await;
-    }
-    if key.starts_with("music.") {
-        state
-            .refresh_music_service()
-            .await
-            .map_err(|error| field_error("body", "value", error.to_string()))?;
-    }
     state.events.publish(Event::settings_updated(key));
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `DELETE /api/v1/system/settings/{key}`：幂等删除并返回 204。
+///
+/// 配置类键在锁内先检查键是否存在（不存在直接 204，不刷新、不发事件），
+/// 存在时按“移除该键”预构建候选；失败返回 422 且 DB/运行态不变。
 pub(crate) async fn delete_setting(
     State(state): State<AppState>,
     _admin: Superuser,
@@ -105,11 +147,60 @@ pub(crate) async fn delete_setting(
 ) -> Result<Response, ApiError> {
     let Path(key) = path.map_err(|_| path_rejection())?;
     validate_config_key(&key)?;
-    let _guard = if crate::scraper_config::is_scraper_setting(&key) {
+
+    let is_scraper = crate::scraper_config::is_scraper_setting(&key);
+    let is_music = is_music_setting(&key);
+    let _scraper_guard = if is_scraper {
         Some(state.scraper_config_lock.lock().await)
     } else {
         None
     };
+    let _music_guard = if is_music {
+        Some(state.music_config_lock.lock().await)
+    } else {
+        None
+    };
+
+    if !state
+        .system_settings
+        .exists(&key)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    if is_scraper {
+        let prepared = crate::scraper_config::prepare_scraper_update_with_override(
+            &state,
+            &key,
+            SettingOverride::Remove,
+        )
+        .await?;
+        state
+            .system_settings
+            .delete(&key)
+            .await
+            .map_err(ApiError::internal)?;
+        invalidate_setting_cache(&state, &key).await;
+        state.scraper.install_prepared(prepared);
+        state.events.publish(Event::settings_updated(key));
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    if is_music {
+        let clients = prepare_music_update(&state, &key, SettingOverride::Remove).await?;
+        state
+            .system_settings
+            .delete(&key)
+            .await
+            .map_err(ApiError::internal)?;
+        invalidate_setting_cache(&state, &key).await;
+        state.music.install_clients(clients);
+        state.events.publish(Event::settings_updated(key));
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
     let removed = state
         .system_settings
         .delete(&key)
@@ -117,18 +208,21 @@ pub(crate) async fn delete_setting(
         .map_err(ApiError::internal)?;
     if removed {
         invalidate_setting_cache(&state, &key).await;
-        if crate::scraper_config::is_scraper_setting(&key) {
-            crate::scraper_config::reload_scraper_config(&state).await;
-        }
-        if key.starts_with("music.") {
-            state
-                .refresh_music_service()
-                .await
-                .map_err(|error| field_error("body", "value", error.to_string()))?;
-        }
         state.events.publish(Event::settings_updated(key));
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// 敏感凭据空串/纯空白与 `null` 语义对齐：写入空串等价于清除（落库为 NULL，
+/// 运行时回退 env/默认值），避免 GET 显示已配置而运行态实际未使用。
+fn normalize_setting_value(key: &str, value: Value) -> Value {
+    match (key, value) {
+        (
+            "tmdb.api_key" | "tmdb.bearer_token" | "music.theaudiodb_api_key",
+            Value::String(text),
+        ) if text.trim().is_empty() => Value::Null,
+        (_, value) => value,
+    }
 }
 
 fn validate_config_key(key: &str) -> Result<(), ApiError> {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::ser::SerializeStruct;
@@ -400,6 +400,61 @@ fn redact_note_value(value: &Value) -> Value {
     }
 }
 
+/// CookieCloud 同步中实际发生 Cookie 明文变更的站点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieSyncChange {
+    /// 站点主键。
+    pub site_id: i64,
+    /// 数据库行中保存的归一化站点域名。
+    pub domain: String,
+    /// 数据库行中的启用状态。
+    pub is_active: bool,
+}
+
+/// 站点 Cookie 更新接口所需的轻量状态。
+///
+/// 只包含 `id`、`domain`、解密后的 `cookie` 与 `ua`，避免为了比较 Cookie 而解密
+/// 站点记录中的其他凭据字段。旧 Cookie 密文损坏时 `cookie` 为 `None`，管理员可
+/// 通过 Cookie 更新接口覆盖自愈。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteCookieState {
+    /// 站点主键。
+    pub id: i64,
+    /// 数据库行中保存的归一化站点域名。
+    pub domain: String,
+    /// 解密后的 Cookie；缺失、为空或密文损坏时为 `None`。
+    pub cookie: Option<String>,
+    /// 请求使用的 User-Agent。
+    pub ua: Option<String>,
+}
+
+/// 单个输入域名按候选顺序命中的首个站点，以及确定性择优所需的排序键。
+struct CookieSyncMatch {
+    site_id: i64,
+    stored_domain: String,
+    is_active: bool,
+    raw_cookie: Option<String>,
+    cookie: String,
+    exact_domain: bool,
+    candidate_index: usize,
+    input_domain: String,
+}
+
+impl CookieSyncMatch {
+    /// 是否应优先于同一站点的另一个命中项。
+    fn outranks(&self, other: &Self) -> bool {
+        (
+            !self.exact_domain,
+            self.candidate_index,
+            self.input_domain.as_str(),
+        ) < (
+            !other.exact_domain,
+            other.candidate_index,
+            other.input_domain.as_str(),
+        )
+    }
+}
+
 /// 站点仓储，对应 `sites` 表。
 ///
 /// `rss` / `cookie` / `apikey` / `token` / `note` 由 [`CredentialVault`] 透明加密，
@@ -508,6 +563,45 @@ impl SiteRepo {
             Some(row) => site_from_row(row, &self.vault).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// 按主键读取 Cookie 更新接口所需的轻量状态，仅解密 `cookie` 列。
+    ///
+    /// 旧 Cookie 密文损坏导致解密失败时记录警告并把 `cookie` 视为 `None`，使管理员
+    /// 可以通过 Cookie 更新接口覆盖自愈；`id`、`domain` 与 `ua` 仍正常返回。站点不
+    /// 存在时返回 `Ok(None)`。
+    pub async fn get_cookie_state(&self, id: i64) -> Result<Option<SiteCookieState>, StorageError> {
+        let row = sqlx::query("SELECT id, domain, cookie, ua FROM sites WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: i64 = row.try_get("id")?;
+        let domain: String = row.try_get("domain")?;
+        let ua: Option<String> = row.try_get("ua")?;
+        let raw_cookie: Option<String> = row.try_get("cookie")?;
+        let cookie = match raw_cookie {
+            Some(raw) if !raw.is_empty() => {
+                match self.vault.decrypt_field("sites", "cookie", id, &raw) {
+                    Ok(plaintext) => Some(plaintext),
+                    Err(error) => {
+                        eprintln!(
+                            "omni-storage: sites.cookie for row {id} cannot be decrypted; treating as unset: {error}"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        Ok(Some(SiteCookieState {
+            id,
+            domain,
+            cookie,
+            ua,
+        }))
     }
 
     /// 按域名查询站点；入参会先归一化为小写域名键。
@@ -798,46 +892,101 @@ impl SiteRepo {
         Ok(result.rows_affected())
     }
 
-    /// 在单个事务内按归一化域名批量写入 Cookie，返回实际更新的站点 ID。
+    /// 在单个事务内按归一化域名批量写入 Cookie，仅更新 Cookie 明文确实变化的站点。
+    ///
+    /// 每个输入域名按 [`cookie_match_candidates`] 的候选顺序取首个命中的站点；同一
+    /// 站点被多个输入命中时，按精确域名、候选索引、输入域名键字典序确定唯一胜出项。
+    /// 每个站点只解密一次旧明文、只比较一次，最多执行一次 `UPDATE` 并最多返回一条
+    /// 变更。明文相同的站点不执行 `UPDATE`、不刷新 `updated_at`，也不出现在返回值
+    /// 中。任一站点现有 Cookie 解密失败都会回滚整个事务并返回错误，绝不静默覆盖。
+    /// 返回值按 `site_id` 升序排列。
     pub async fn sync_cookies_by_domain(
         &self,
         cookies: &HashMap<String, String>,
-    ) -> Result<Vec<i64>, StorageError> {
+    ) -> Result<Vec<CookieSyncChange>, StorageError> {
         let now = unix_now();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let mut updated = Vec::new();
-        for (domain, cookie) in cookies {
+        let mut inputs: Vec<(&String, &String)> = cookies.iter().collect();
+        inputs.sort_by(|left, right| left.0.cmp(right.0));
+        let mut winners: BTreeMap<i64, CookieSyncMatch> = BTreeMap::new();
+        for (domain, cookie) in inputs {
             let normalized = normalize_domain(domain);
             if normalized.is_empty() {
                 continue;
             }
-            for candidate in cookie_match_candidates(&normalized) {
-                let row_id: Option<i64> =
-                    sqlx::query_scalar("SELECT id FROM sites WHERE domain = ?")
+            let mut matched: Option<CookieSyncMatch> = None;
+            for (candidate_index, candidate) in
+                cookie_match_candidates(&normalized).into_iter().enumerate()
+            {
+                let row =
+                    sqlx::query("SELECT id, domain, cookie, is_active FROM sites WHERE domain = ?")
                         .bind(&candidate)
                         .fetch_optional(&mut *transaction)
                         .await?;
-                let Some(row_id) = row_id else {
+                let Some(row) = row else {
                     continue;
                 };
-                let encrypted_cookie = self
-                    .vault
-                    .encrypt_field("sites", "cookie", row_id, cookie)?;
-                let result =
-                    sqlx::query("UPDATE sites SET cookie = ?, updated_at = ? WHERE id = ?")
-                        .bind(&encrypted_cookie)
-                        .bind(now)
-                        .bind(row_id)
-                        .execute(&mut *transaction)
-                        .await?;
-                if result.rows_affected() > 0 {
-                    updated.push(row_id);
-                    break;
+                let stored_domain: String = row.try_get("domain")?;
+                matched = Some(CookieSyncMatch {
+                    site_id: row.try_get("id")?,
+                    exact_domain: normalized == stored_domain,
+                    stored_domain,
+                    is_active: row.try_get("is_active")?,
+                    raw_cookie: row.try_get("cookie")?,
+                    cookie: cookie.clone(),
+                    candidate_index,
+                    input_domain: domain.clone(),
+                });
+                break;
+            }
+            let Some(matched) = matched else {
+                continue;
+            };
+            let replace = match winners.get(&matched.site_id) {
+                Some(current) => matched.outranks(current),
+                None => true,
+            };
+            if replace {
+                winners.insert(matched.site_id, matched);
+            }
+        }
+
+        let mut changes = Vec::with_capacity(winners.len());
+        for (site_id, winner) in winners {
+            let existing = match winner.raw_cookie {
+                Some(raw) if !raw.is_empty() => {
+                    match self.vault.decrypt_field("sites", "cookie", site_id, &raw) {
+                        Ok(plaintext) => Some(plaintext),
+                        Err(error) => {
+                            transaction.rollback().await?;
+                            return Err(error);
+                        }
+                    }
                 }
+                _ => None,
+            };
+            if existing.as_deref() == Some(winner.cookie.as_str()) {
+                continue;
+            }
+            let encrypted_cookie =
+                self.vault
+                    .encrypt_field("sites", "cookie", site_id, &winner.cookie)?;
+            let result = sqlx::query("UPDATE sites SET cookie = ?, updated_at = ? WHERE id = ?")
+                .bind(&encrypted_cookie)
+                .bind(now)
+                .bind(site_id)
+                .execute(&mut *transaction)
+                .await?;
+            if result.rows_affected() > 0 {
+                changes.push(CookieSyncChange {
+                    site_id,
+                    domain: winner.stored_domain,
+                    is_active: winner.is_active,
+                });
             }
         }
         transaction.commit().await?;
-        Ok(updated)
+        Ok(changes)
     }
 }
 
@@ -987,7 +1136,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        NewSite, SitePatch, SiteRepo, cookie_match_candidates, domain_candidates, normalize_domain,
+        CookieSyncChange, NewSite, SitePatch, SiteRepo, cookie_match_candidates, domain_candidates,
+        normalize_domain,
     };
     use crate::database::Database;
     use crate::error::StorageError;
@@ -1173,6 +1323,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_cookie_state_self_heals_corrupted_cookie() {
+        let (database, _dir) = test_database("site-cookie-state-heal").await;
+        let repo = repo(&database);
+        let site = repo
+            .create(&new_site("Heal", "heal.example.com"))
+            .await
+            .expect("site");
+        let healthy = repo
+            .get_cookie_state(site.id)
+            .await
+            .expect("state")
+            .expect("exists");
+        assert_eq!(healthy.id, site.id);
+        assert_eq!(healthy.domain, "heal.example.com");
+        assert_eq!(healthy.cookie.as_deref(), Some("site-cookie-secret"));
+        assert_eq!(healthy.ua.as_deref(), Some("OmniPilot/0.1"));
+        assert!(
+            repo.get_cookie_state(9_999)
+                .await
+                .expect("missing")
+                .is_none()
+        );
+
+        sqlx::query("UPDATE sites SET cookie = 'enc:v1:not-a-valid-ciphertext' WHERE id = ?")
+            .bind(site.id)
+            .execute(database.pool())
+            .await
+            .expect("corrupt cookie");
+        assert!(matches!(
+            repo.get_by_id(site.id).await,
+            Err(StorageError::Encryption(_))
+        ));
+        let damaged = repo
+            .get_cookie_state(site.id)
+            .await
+            .expect("lightweight state")
+            .expect("exists");
+        assert_eq!(damaged.id, site.id);
+        assert_eq!(damaged.domain, "heal.example.com");
+        assert_eq!(damaged.ua.as_deref(), Some("OmniPilot/0.1"));
+        assert_eq!(
+            damaged.cookie, None,
+            "corrupted cookie must be treated as unset"
+        );
+
+        assert!(
+            repo.set_cookie(site.id, "recovered-cookie", None)
+                .await
+                .expect("set cookie")
+        );
+        let loaded = repo.get_by_id(site.id).await.expect("get").expect("exists");
+        assert_eq!(loaded.cookie.as_deref(), Some("recovered-cookie"));
+        assert_eq!(loaded.ua.as_deref(), Some("OmniPilot/0.1"));
+        database.close().await;
+    }
+
+    #[tokio::test]
     async fn update_priorities_cookie_and_sync_refresh_timestamp() {
         let (database, _dir) = test_database("site-priority").await;
         let repo = repo(&database);
@@ -1225,12 +1432,14 @@ mod tests {
             .await
             .expect("reset");
         let cookies = HashMap::from([("example.com".to_owned(), "parent-cookie".to_owned())]);
+        let changes = repo.sync_cookies_by_domain(&cookies).await.expect("sync");
         assert_eq!(
-            repo.sync_cookies_by_domain(&cookies)
-                .await
-                .expect("sync")
-                .len(),
-            1
+            changes,
+            [CookieSyncChange {
+                site_id: first.id,
+                domain: "www.example.com".to_owned(),
+                is_active: true,
+            }]
         );
         let loaded = repo
             .get_by_domain("www.example.com")
@@ -1239,6 +1448,491 @@ mod tests {
             .expect("exists");
         assert_eq!(loaded.cookie.as_deref(), Some("parent-cookie"));
         assert!(loaded.updated_at > 1);
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_cookie_skips_unchanged_plaintext_without_touching_updated_at() {
+        let (database, _dir) = test_database("site-sync-unchanged").await;
+        let repo = repo(&database);
+        let site = repo
+            .create(&new_site("Same", "same.example.com"))
+            .await
+            .expect("site");
+        let raw_before: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+            .bind(site.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw cookie");
+        sqlx::query("UPDATE sites SET updated_at = 1 WHERE id = ?")
+            .bind(site.id)
+            .execute(database.pool())
+            .await
+            .expect("reset");
+        let cookies = HashMap::from([(
+            "same.example.com".to_owned(),
+            "site-cookie-secret".to_owned(),
+        )]);
+        let changes = repo.sync_cookies_by_domain(&cookies).await.expect("sync");
+        assert!(changes.is_empty());
+        let loaded = repo.get_by_id(site.id).await.expect("get").expect("exists");
+        assert_eq!(loaded.cookie.as_deref(), Some("site-cookie-secret"));
+        assert_eq!(
+            loaded.updated_at, 1,
+            "unchanged cookie must not refresh updated_at"
+        );
+        let raw_after: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+            .bind(site.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("raw cookie");
+        assert_eq!(
+            raw_after, raw_before,
+            "unchanged cookie must not be re-encrypted"
+        );
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_cookie_treats_null_and_empty_stored_cookie_as_changed() {
+        let (database, _dir) = test_database("site-sync-empty").await;
+        let repo = repo(&database);
+        let null_site = repo
+            .create(&new_site("Null", "null.example.com"))
+            .await
+            .expect("null site");
+        sqlx::query("UPDATE sites SET cookie = NULL WHERE id = ?")
+            .bind(null_site.id)
+            .execute(database.pool())
+            .await
+            .expect("null cookie");
+        let empty_site = repo
+            .create(&new_site("Empty", "empty.example.com"))
+            .await
+            .expect("empty site");
+        sqlx::query("UPDATE sites SET cookie = '' WHERE id = ?")
+            .bind(empty_site.id)
+            .execute(database.pool())
+            .await
+            .expect("empty cookie");
+        let cookies = HashMap::from([
+            ("null.example.com".to_owned(), "null-cookie".to_owned()),
+            ("empty.example.com".to_owned(), "empty-cookie".to_owned()),
+        ]);
+        let mut changes = repo.sync_cookies_by_domain(&cookies).await.expect("sync");
+        changes.sort_by_key(|change| change.site_id);
+        assert_eq!(
+            changes,
+            [
+                CookieSyncChange {
+                    site_id: null_site.id,
+                    domain: "null.example.com".to_owned(),
+                    is_active: true,
+                },
+                CookieSyncChange {
+                    site_id: empty_site.id,
+                    domain: "empty.example.com".to_owned(),
+                    is_active: true,
+                },
+            ]
+        );
+        let loaded = repo
+            .get_by_id(null_site.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(loaded.cookie.as_deref(), Some("null-cookie"));
+        let loaded = repo
+            .get_by_id(empty_site.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(loaded.cookie.as_deref(), Some("empty-cookie"));
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_cookie_updates_inactive_site_and_reports_inactive_change() {
+        let (database, _dir) = test_database("site-sync-inactive").await;
+        let repo = repo(&database);
+        let mut new = new_site("Disabled", "disabled.example.com");
+        new.cookie = Some("old-cookie".to_owned());
+        new.is_active = false;
+        let site = repo.create(&new).await.expect("site");
+        sqlx::query("UPDATE sites SET updated_at = 1 WHERE id = ?")
+            .bind(site.id)
+            .execute(database.pool())
+            .await
+            .expect("reset");
+        let cookies = HashMap::from([("disabled.example.com".to_owned(), "new-cookie".to_owned())]);
+        let changes = repo.sync_cookies_by_domain(&cookies).await.expect("sync");
+        assert_eq!(
+            changes,
+            [CookieSyncChange {
+                site_id: site.id,
+                domain: "disabled.example.com".to_owned(),
+                is_active: false,
+            }]
+        );
+        let loaded = repo.get_by_id(site.id).await.expect("get").expect("exists");
+        assert_eq!(loaded.cookie.as_deref(), Some("new-cookie"));
+        assert!(!loaded.is_active);
+        assert!(
+            loaded.updated_at > 1,
+            "inactive cookie change must refresh updated_at"
+        );
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_cookie_decryption_failure_rolls_back_every_change() {
+        let (database, _dir) = test_database("site-sync-rollback").await;
+        let repo = repo(&database);
+        let healthy = repo
+            .create(&new_site("Healthy", "healthy.example.com"))
+            .await
+            .expect("healthy");
+        let broken = repo
+            .create(&new_site("Broken", "broken.example.com"))
+            .await
+            .expect("broken");
+        sqlx::query("UPDATE sites SET cookie = ? WHERE id = ?")
+            .bind("enc:v1:not-a-valid-ciphertext")
+            .bind(broken.id)
+            .execute(database.pool())
+            .await
+            .expect("corrupt cookie");
+        sqlx::query("UPDATE sites SET updated_at = 1")
+            .execute(database.pool())
+            .await
+            .expect("reset");
+        let build_cookies = || {
+            HashMap::from([
+                ("healthy.example.com".to_owned(), "new-healthy".to_owned()),
+                ("broken.example.com".to_owned(), "new-broken".to_owned()),
+            ])
+        };
+        // HashMap 迭代顺序随机：重排到先处理正常站点，让失败发生在已经写入之后，
+        // 从而真正验证事务回滚，而不只是尚未执行到写入。
+        let mut cookies = build_cookies();
+        while cookies.keys().next().map(String::as_str) != Some("healthy.example.com") {
+            cookies = build_cookies();
+        }
+        assert!(matches!(
+            repo.sync_cookies_by_domain(&cookies).await,
+            Err(StorageError::Encryption(_))
+        ));
+        let healthy_cookie: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+            .bind(healthy.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("healthy cookie");
+        assert!(healthy_cookie.starts_with(CIPHERTEXT_PREFIX));
+        assert_eq!(
+            repo.get_by_id(healthy.id)
+                .await
+                .expect("get")
+                .expect("exists")
+                .cookie
+                .as_deref(),
+            Some("site-cookie-secret"),
+            "healthy site change must be rolled back"
+        );
+        let broken_raw: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+            .bind(broken.id)
+            .fetch_one(database.pool())
+            .await
+            .expect("broken cookie");
+        assert_eq!(broken_raw, "enc:v1:not-a-valid-ciphertext");
+        let healthy_updated_at: i64 =
+            sqlx::query_scalar("SELECT updated_at FROM sites WHERE id = ?")
+                .bind(healthy.id)
+                .fetch_one(database.pool())
+                .await
+                .expect("updated_at");
+        assert_eq!(
+            healthy_updated_at, 1,
+            "rolled back change must not refresh updated_at"
+        );
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_cookie_keeps_domain_candidate_matching_semantics() {
+        let (database, _dir) = test_database("site-sync-candidates").await;
+        let repo = repo(&database);
+        let parent = repo
+            .create(&new_site("Parent", "parent.example.com"))
+            .await
+            .expect("parent");
+        let www = repo
+            .create(&new_site("Www", "www.alt.example"))
+            .await
+            .expect("www");
+        let exact = repo
+            .create(&new_site("Exact", "www.parent.example.com"))
+            .await
+            .expect("exact");
+        let unrelated = repo
+            .create(&new_site("Other", "other.test"))
+            .await
+            .expect("other");
+        sqlx::query("UPDATE sites SET updated_at = 1")
+            .execute(database.pool())
+            .await
+            .expect("reset");
+        let cookies = HashMap::from([
+            (
+                "sub.parent.example.com".to_owned(),
+                "parent-cookie".to_owned(),
+            ),
+            ("alt.example".to_owned(), "www-cookie".to_owned()),
+            (
+                "www.parent.example.com".to_owned(),
+                "exact-cookie".to_owned(),
+            ),
+        ]);
+        let mut changes = repo.sync_cookies_by_domain(&cookies).await.expect("sync");
+        changes.sort_by_key(|change| change.site_id);
+        let mut expected = vec![
+            CookieSyncChange {
+                site_id: parent.id,
+                domain: "parent.example.com".to_owned(),
+                is_active: true,
+            },
+            CookieSyncChange {
+                site_id: www.id,
+                domain: "www.alt.example".to_owned(),
+                is_active: true,
+            },
+            CookieSyncChange {
+                site_id: exact.id,
+                domain: "www.parent.example.com".to_owned(),
+                is_active: true,
+            },
+        ];
+        expected.sort_by_key(|change| change.site_id);
+        assert_eq!(changes, expected);
+        for (id, cookie) in [
+            (parent.id, "parent-cookie"),
+            (www.id, "www-cookie"),
+            (exact.id, "exact-cookie"),
+            (unrelated.id, "site-cookie-secret"),
+        ] {
+            let loaded = repo.get_by_id(id).await.expect("get").expect("exists");
+            assert_eq!(loaded.cookie.as_deref(), Some(cookie));
+            if id == unrelated.id {
+                assert_eq!(loaded.updated_at, 1, "unmatched site must not be touched");
+            }
+        }
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_cookie_prefers_exact_domain_and_deduplicates_per_site() {
+        let (database, _dir) = test_database("site-sync-exact-dedupe").await;
+        let repo = repo(&database);
+        let site = repo
+            .create(&new_site("Exact", "example.com"))
+            .await
+            .expect("site");
+        sqlx::query("CREATE TABLE cookie_update_count (value INTEGER NOT NULL)")
+            .execute(database.pool())
+            .await
+            .expect("counter table");
+        sqlx::query(
+            "CREATE TRIGGER count_cookie_updates AFTER UPDATE OF cookie ON sites \
+             BEGIN INSERT INTO cookie_update_count (value) VALUES (1); END",
+        )
+        .execute(database.pool())
+        .await
+        .expect("counter trigger");
+        let build_cookies = || {
+            HashMap::from([
+                ("example.com".to_owned(), "A".to_owned()),
+                ("www.news.example.com".to_owned(), "B".to_owned()),
+            ])
+        };
+        for initial in ["A", "B", "C"] {
+            for _ in 0..16 {
+                assert!(
+                    repo.set_cookie(site.id, initial, None)
+                        .await
+                        .expect("reset cookie")
+                );
+                sqlx::query("UPDATE sites SET updated_at = 1 WHERE id = ?")
+                    .bind(site.id)
+                    .execute(database.pool())
+                    .await
+                    .expect("reset updated_at");
+                sqlx::query("DELETE FROM cookie_update_count")
+                    .execute(database.pool())
+                    .await
+                    .expect("reset update count");
+                // 每轮重建 HashMap，刻意扰动随机迭代顺序。
+                let cookies = build_cookies();
+                let changes = repo.sync_cookies_by_domain(&cookies).await.expect("sync");
+                let updates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cookie_update_count")
+                    .fetch_one(database.pool())
+                    .await
+                    .expect("update count");
+                let loaded = repo.get_by_id(site.id).await.expect("get").expect("exists");
+                assert_eq!(
+                    loaded.cookie.as_deref(),
+                    Some("A"),
+                    "exact domain example.com must win over www.news.example.com"
+                );
+                if initial == "A" {
+                    assert!(changes.is_empty(), "unchanged cookie must not be reported");
+                    assert_eq!(loaded.updated_at, 1);
+                    assert_eq!(updates, 0, "unchanged cookie must not be updated");
+                } else {
+                    assert_eq!(
+                        changes,
+                        [CookieSyncChange {
+                            site_id: site.id,
+                            domain: "example.com".to_owned(),
+                            is_active: true,
+                        }]
+                    );
+                    assert!(
+                        loaded.updated_at > 1,
+                        "changed cookie must refresh updated_at"
+                    );
+                    assert_eq!(updates, 1, "one site must be updated at most once");
+                }
+            }
+        }
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_cookie_breaks_candidate_index_ties_by_input_domain_key() {
+        let (database, _dir) = test_database("site-sync-tiebreak").await;
+        let repo = repo(&database);
+        let site = repo
+            .create(&new_site("Tie", "example.com"))
+            .await
+            .expect("site");
+        sqlx::query("CREATE TABLE cookie_update_count (value INTEGER NOT NULL)")
+            .execute(database.pool())
+            .await
+            .expect("counter table");
+        sqlx::query(
+            "CREATE TRIGGER count_cookie_updates AFTER UPDATE OF cookie ON sites \
+             BEGIN INSERT INTO cookie_update_count (value) VALUES (1); END",
+        )
+        .execute(database.pool())
+        .await
+        .expect("counter trigger");
+        for _ in 0..16 {
+            assert!(
+                repo.set_cookie(site.id, "old-cookie", None)
+                    .await
+                    .expect("reset cookie")
+            );
+            sqlx::query("UPDATE sites SET updated_at = 1 WHERE id = ?")
+                .bind(site.id)
+                .execute(database.pool())
+                .await
+                .expect("reset updated_at");
+            sqlx::query("DELETE FROM cookie_update_count")
+                .execute(database.pool())
+                .await
+                .expect("reset update count");
+            let cookies = HashMap::from([
+                ("b.example.com".to_owned(), "B".to_owned()),
+                ("a.example.com".to_owned(), "A".to_owned()),
+            ]);
+            let changes = repo.sync_cookies_by_domain(&cookies).await.expect("sync");
+            let updates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cookie_update_count")
+                .fetch_one(database.pool())
+                .await
+                .expect("update count");
+            assert_eq!(
+                changes,
+                [CookieSyncChange {
+                    site_id: site.id,
+                    domain: "example.com".to_owned(),
+                    is_active: true,
+                }]
+            );
+            assert_eq!(updates, 1, "tied inputs must produce a single update");
+            let loaded = repo.get_by_id(site.id).await.expect("get").expect("exists");
+            assert_eq!(
+                loaded.cookie.as_deref(),
+                Some("A"),
+                "lexicographically smaller input key must win the tie"
+            );
+            assert!(loaded.updated_at > 1);
+        }
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_cookie_prefers_candidate_index_over_input_domain_lexicographic_order() {
+        let (database, _dir) = test_database("site-sync-index-priority").await;
+        let repo = repo(&database);
+        let site = repo
+            .create(&new_site("Index", "example.com"))
+            .await
+            .expect("site");
+        assert!(
+            repo.set_cookie(site.id, "C", None)
+                .await
+                .expect("reset cookie")
+        );
+        let cookies = HashMap::from([
+            ("a.example.com".to_owned(), "A".to_owned()),
+            ("www.example.com".to_owned(), "W".to_owned()),
+        ]);
+        let changes = repo.sync_cookies_by_domain(&cookies).await.expect("sync");
+        assert_eq!(
+            changes,
+            [CookieSyncChange {
+                site_id: site.id,
+                domain: "example.com".to_owned(),
+                is_active: true,
+            }]
+        );
+        let loaded = repo.get_by_id(site.id).await.expect("get").expect("exists");
+        assert_eq!(
+            loaded.cookie.as_deref(),
+            Some("W"),
+            "candidate index 1 must outrank index 2 even though a.example.com sorts first"
+        );
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn get_cookie_state_ignores_corrupted_unrelated_columns() {
+        let (database, _dir) = test_database("site-cookie-state-light").await;
+        let repo = repo(&database);
+        let site = repo
+            .create(&new_site("Light", "light.example.com"))
+            .await
+            .expect("site");
+        sqlx::query(
+            "UPDATE sites SET rss = 'enc:v1:bad', apikey = 'enc:v1:bad', \
+             token = 'enc:v1:bad', note = 'enc:v1:bad' WHERE id = ?",
+        )
+        .bind(site.id)
+        .execute(database.pool())
+        .await
+        .expect("corrupt unrelated columns");
+        assert!(
+            repo.get_by_id(site.id).await.is_err(),
+            "full record must fail on unrelated corrupted credentials"
+        );
+        let state = repo
+            .get_cookie_state(site.id)
+            .await
+            .expect("lightweight state")
+            .expect("exists");
+        assert_eq!(state.id, site.id);
+        assert_eq!(state.domain, "light.example.com");
+        assert_eq!(state.ua.as_deref(), Some("OmniPilot/0.1"));
+        assert_eq!(state.cookie.as_deref(), Some("site-cookie-secret"));
         database.close().await;
     }
 

@@ -1011,6 +1011,14 @@ impl HttpClient {
         }
     }
 
+    /// 两个句柄是否指向同一个底层传输层实例（共享连接池、信号量与站点控制状态）。
+    ///
+    /// 用于验证全进程只构造了一个 [`HttpClient`]；配置热更新不得重建传输层。
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// 站点控制状态注册表（站点被修改/删除后可调用 [`Self::evict_site`] 淘汰）。
     #[must_use]
     pub fn controls(&self) -> Arc<SiteControlRegistry> {

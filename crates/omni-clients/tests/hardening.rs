@@ -926,7 +926,7 @@ async fn stale_generation_leader_skips_l2_write() {
     }
     assert_eq!(server.request_count(), 1, "loader is in flight");
     scraper.update_config(ScraperConfig {
-        global_concurrency: 4,
+        l2_max_entries: 32,
         ..config
     });
     let page = handle.await.expect("task joins").expect("search completes");

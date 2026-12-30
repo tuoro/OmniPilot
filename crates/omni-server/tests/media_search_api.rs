@@ -2,8 +2,8 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -790,6 +790,60 @@ async fn mock_cookiecloud(AxumPath(_key): AxumPath<String>) -> Json<Value> {
     Json(json!({"encrypted": encrypted}))
 }
 
+#[derive(Clone)]
+struct CookieCloudMock {
+    cookie_data: Arc<Mutex<Value>>,
+}
+
+fn dynamic_cookiecloud_router(cookie_data: Arc<Mutex<Value>>) -> Router {
+    Router::new()
+        .route("/get/{key}", get(mock_dynamic_cookiecloud))
+        .with_state(CookieCloudMock { cookie_data })
+}
+
+async fn mock_dynamic_cookiecloud(State(mock): State<CookieCloudMock>) -> Json<Value> {
+    let passphrase = derive_cookiecloud_key(CC_KEY, CC_PASSWORD);
+    let cookie_data = mock.cookie_data.lock().expect("cookie data lock").clone();
+    let plaintext = json!({ "cookie_data": cookie_data });
+    let bytes = serde_json::to_vec(&plaintext).expect("cookiecloud payload encodes");
+    let encrypted = encrypt_cookiecloud(&bytes, passphrase.as_bytes(), *b"12345678");
+    Json(json!({"encrypted": encrypted}))
+}
+
+async fn configure_cookiecloud(
+    app: &TestApp,
+    session: &common::Session,
+    cc_addr: std::net::SocketAddr,
+) {
+    put_setting(
+        app,
+        session,
+        "cookiecloud.host",
+        json!(format!("http://{cc_addr}")),
+    )
+    .await;
+    put_setting(app, session, "cookiecloud.key", json!(CC_KEY)).await;
+    put_setting(app, session, "cookiecloud.password", json!(CC_PASSWORD)).await;
+}
+
+fn site_update_events(
+    events: &mut tokio::sync::broadcast::Receiver<omni_core::Event>,
+) -> Vec<(i64, String)> {
+    let mut updates = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.event_type == omni_core::OmniEvent::SiteUpdated {
+            updates.push((
+                event.data["site_id"].as_i64().expect("site id"),
+                event.data["domain"]
+                    .as_str()
+                    .expect("event domain")
+                    .to_owned(),
+            ));
+        }
+    }
+    updates
+}
+
 #[tokio::test]
 async fn cookiecloud_sync_summary_updates_encrypted_cookie() {
     let cc_addr = spawn_router(cookiecloud_router()).await;
@@ -913,6 +967,374 @@ async fn cookiecloud_sync_summary_updates_encrypted_cookie() {
         )
         .await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn cookiecloud_sync_is_precise_about_changes_events_and_eviction() {
+    let cookie_data = Arc::new(Mutex::new(json!({
+        "mock.example": [
+            {"name": "session", "value": CC_COOKIE, "domain": ".mock.example"}
+        ]
+    })));
+    let cc_addr = spawn_router(dynamic_cookiecloud_router(Arc::clone(&cookie_data))).await;
+    let mock = SiteMock {
+        slow_active: Arc::new(AtomicUsize::new(0)),
+    };
+    let site_addr = spawn_router(mock_site_router(mock)).await;
+    let app = TestApp::new("cookiecloud-precise").await;
+    let (admin, _) = app.bootstrap_admin("cookiecloud-precise").await;
+    let site_id = create_site(
+        &app,
+        &admin,
+        site_addr,
+        "CCSite",
+        "mock.example",
+        "/api/torrents?search={keyword}&page={page}",
+    )
+    .await;
+    let other_site_id = create_site(
+        &app,
+        &admin,
+        site_addr,
+        "OtherSite",
+        "other.example",
+        "/api/torrents?search={keyword}&page={page}",
+    )
+    .await;
+    configure_cookiecloud(&app, &admin, cc_addr).await;
+    let controls = app.state.http.controls();
+
+    // 首次同步：NULL -> Cookie，活跃站点发生变化，必须 evict 并发布事件。
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    let _ = controls.state(other_site_id, omni_clients::SiteRateLimits::default());
+    assert_eq!(controls.len(), 2);
+    let mut events = app.state.events.subscribe();
+    let first = app
+        .request(
+            Method::POST,
+            "/api/v1/sites/cookiecloud/sync",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(first.json()["updated_sites"], 1);
+    assert_eq!(
+        site_update_events(&mut events),
+        [(site_id, "mock.example".to_owned())]
+    );
+    assert_eq!(
+        controls.len(),
+        1,
+        "only the changed active site control state may be evicted"
+    );
+
+    // 第二次相同同步：不写库、不发事件、不 evict 控制状态。
+    sqlx::query("UPDATE sites SET updated_at = 1")
+        .execute(app.state.db.pool())
+        .await
+        .expect("reset updated_at");
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    assert_eq!(controls.len(), 2);
+    let second = app
+        .request(
+            Method::POST,
+            "/api/v1/sites/cookiecloud/sync",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    let second_body = second.json();
+    assert_eq!(second_body["updated_sites"], 0);
+    assert!(
+        second_body["message"]
+            .as_str()
+            .expect("message")
+            .contains("更新 0 个站点")
+    );
+    assert!(site_update_events(&mut events).is_empty());
+    assert_eq!(
+        controls.len(),
+        2,
+        "unchanged sync must not evict any site control state"
+    );
+    let updated_at: i64 = sqlx::query_scalar("SELECT updated_at FROM sites WHERE id = ?")
+        .bind(site_id)
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("updated_at");
+    assert_eq!(
+        updated_at, 1,
+        "unchanged sync must not refresh site updated_at"
+    );
+
+    // Cookie 明文变化：活跃站点写库、发事件并 evict 其控制状态。
+    *cookie_data.lock().expect("cookie data lock") = json!({
+        "mock.example": [
+            {"name": "session", "value": "cc-rotated", "domain": ".mock.example"}
+        ]
+    });
+    let rotated = app
+        .request(
+            Method::POST,
+            "/api/v1/sites/cookiecloud/sync",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.text());
+    assert_eq!(rotated.json()["updated_sites"], 1);
+    assert_eq!(
+        site_update_events(&mut events),
+        [(site_id, "mock.example".to_owned())]
+    );
+    assert_eq!(
+        controls.len(),
+        1,
+        "changed active site control state must be evicted"
+    );
+    let stored = app
+        .state
+        .sites
+        .get_by_id(site_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(stored.cookie.as_deref(), Some("session=cc-rotated"));
+    assert!(stored.updated_at > 1);
+    let untouched = app
+        .state
+        .sites
+        .get_by_id(other_site_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(untouched.cookie, None);
+    assert_eq!(untouched.updated_at, 1);
+}
+
+#[tokio::test]
+async fn cookiecloud_sync_updates_disabled_site_without_evicting_its_control_state() {
+    let cookie_data = Arc::new(Mutex::new(json!({
+        "disabled.example": [
+            {"name": "session", "value": "disabled-v1", "domain": ".disabled.example"}
+        ]
+    })));
+    let cc_addr = spawn_router(dynamic_cookiecloud_router(Arc::clone(&cookie_data))).await;
+    let mock = SiteMock {
+        slow_active: Arc::new(AtomicUsize::new(0)),
+    };
+    let site_addr = spawn_router(mock_site_router(mock)).await;
+    let app = TestApp::new("cookiecloud-disabled").await;
+    let (admin, _) = app.bootstrap_admin("cookiecloud-disabled").await;
+    let site_id = create_site(
+        &app,
+        &admin,
+        site_addr,
+        "DisabledCC",
+        "disabled.example",
+        "/api/torrents?search={keyword}&page={page}",
+    )
+    .await;
+    let patched = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/sites/{site_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"is_active": false})),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    configure_cookiecloud(&app, &admin, cc_addr).await;
+    let controls = app.state.http.controls();
+
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    assert_eq!(controls.len(), 1);
+    let mut events = app.state.events.subscribe();
+    let synced = app
+        .request(
+            Method::POST,
+            "/api/v1/sites/cookiecloud/sync",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(synced.status, StatusCode::OK, "{}", synced.text());
+    assert_eq!(synced.json()["updated_sites"], 1);
+    assert_eq!(
+        site_update_events(&mut events),
+        [(site_id, "disabled.example".to_owned())]
+    );
+    assert_eq!(
+        controls.len(),
+        1,
+        "disabled site control state must not be evicted"
+    );
+    let stored = app
+        .state
+        .sites
+        .get_by_id(site_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(stored.cookie.as_deref(), Some("session=disabled-v1"));
+    assert!(!stored.is_active);
+
+    // 禁用站点再次换 Cookie：仍写库、仍发事件、仍不 evict。
+    sqlx::query("UPDATE sites SET updated_at = 1 WHERE id = ?")
+        .bind(site_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("reset updated_at");
+    *cookie_data.lock().expect("cookie data lock") = json!({
+        "disabled.example": [
+            {"name": "session", "value": "disabled-v2", "domain": ".disabled.example"}
+        ]
+    });
+    let synced = app
+        .request(
+            Method::POST,
+            "/api/v1/sites/cookiecloud/sync",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(synced.status, StatusCode::OK, "{}", synced.text());
+    assert_eq!(synced.json()["updated_sites"], 1);
+    assert_eq!(
+        site_update_events(&mut events),
+        [(site_id, "disabled.example".to_owned())]
+    );
+    assert_eq!(
+        controls.len(),
+        1,
+        "disabled site control state must survive repeated syncs"
+    );
+    let stored = app
+        .state
+        .sites
+        .get_by_id(site_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(stored.cookie.as_deref(), Some("session=disabled-v2"));
+    assert!(!stored.is_active);
+    assert!(stored.updated_at > 1);
+}
+
+#[tokio::test]
+async fn set_cookie_skips_unchanged_plaintext_and_ua_but_updates_when_either_changes() {
+    let app = TestApp::new("set-cookie-noop").await;
+    let (admin, _) = app.bootstrap_admin("set-cookie-noop").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/sites",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "CookieNoop",
+                "domain": "cookie-noop.example",
+                "url": "https://cookie-noop.example/",
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let site_id = created.json()["id"].as_i64().expect("site id");
+    let controls = app.state.http.controls();
+    let cookie_url = format!("/api/v1/sites/{site_id}/cookie");
+
+    let first = app
+        .request(
+            Method::PUT,
+            &cookie_url,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"cookie": "session=alpha", "ua": "UA/1"})),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::NO_CONTENT, "{}", first.text());
+    assert_eq!(controls.len(), 0, "changed cookie must evict control state");
+
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    sqlx::query("UPDATE sites SET updated_at = 1 WHERE id = ?")
+        .bind(site_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("reset updated_at");
+    let mut events = app.state.events.subscribe();
+
+    for body in [
+        json!({"cookie": "session=alpha"}),
+        json!({"cookie": "session=alpha", "ua": "UA/1"}),
+    ] {
+        let same = app
+            .request(
+                Method::PUT,
+                &cookie_url,
+                Auth::Bearer(&admin.access_token),
+                Some(&body),
+            )
+            .await;
+        assert_eq!(same.status, StatusCode::NO_CONTENT, "{}", same.text());
+        assert_eq!(
+            controls.len(),
+            1,
+            "unchanged set_cookie must not evict control state"
+        );
+        assert!(
+            site_update_events(&mut events).is_empty(),
+            "unchanged set_cookie must not publish site_updated"
+        );
+        let updated_at: i64 = sqlx::query_scalar("SELECT updated_at FROM sites WHERE id = ?")
+            .bind(site_id)
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("updated_at");
+        assert_eq!(
+            updated_at, 1,
+            "unchanged set_cookie must not refresh updated_at"
+        );
+    }
+
+    let ua_changed = app
+        .request(
+            Method::PUT,
+            &cookie_url,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"cookie": "session=alpha", "ua": "UA/2"})),
+        )
+        .await;
+    assert_eq!(
+        ua_changed.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        ua_changed.text()
+    );
+    assert_eq!(controls.len(), 0, "UA change must evict site control state");
+    assert_eq!(
+        site_update_events(&mut events),
+        [(site_id, "cookie-noop.example".to_owned())]
+    );
+    let stored = app
+        .state
+        .sites
+        .get_by_id(site_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(stored.cookie.as_deref(), Some("session=alpha"));
+    assert_eq!(stored.ua.as_deref(), Some("UA/2"));
+    assert!(stored.updated_at > 1);
+
+    let missing = app
+        .request(
+            Method::PUT,
+            "/api/v1/sites/999999/cookie",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"cookie": "session=alpha"})),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -1154,4 +1576,230 @@ async fn recognize_explicit_sources_propagate_provider_errors() {
         .await;
     assert_eq!(configured.status, StatusCode::OK, "{}", configured.text());
     assert!(configured.json()["media_info"].is_object());
+}
+
+#[tokio::test]
+async fn set_cookie_self_heals_corrupted_ciphertext_and_refreshes_state() {
+    let app = TestApp::new("set-cookie-heal").await;
+    let (admin, _) = app.bootstrap_admin("set-cookie-heal").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/sites",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "CookieHeal",
+                "domain": "cookie-heal.example",
+                "url": "https://cookie-heal.example/",
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let site_id = created.json()["id"].as_i64().expect("site id");
+    let cookie_url = format!("/api/v1/sites/{site_id}/cookie");
+    let first = app
+        .request(
+            Method::PUT,
+            &cookie_url,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"cookie": "old-cookie", "ua": "UA/1"})),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::NO_CONTENT, "{}", first.text());
+
+    let controls = app.state.http.controls();
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    assert_eq!(
+        controls.len(),
+        1,
+        "control state must exist before eviction"
+    );
+    sqlx::query(
+        "UPDATE sites SET cookie = 'enc:v1:not-a-valid-ciphertext', updated_at = 1 WHERE id = ?",
+    )
+    .bind(site_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("corrupt cookie");
+    assert!(
+        app.state.sites.get_by_id(site_id).await.is_err(),
+        "full record read must still fail closed on corrupted cookie ciphertext"
+    );
+    let mut events = app.state.events.subscribe();
+
+    let healed = app
+        .request(
+            Method::PUT,
+            &cookie_url,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"cookie": "recovered-cookie"})),
+        )
+        .await;
+    assert_eq!(healed.status, StatusCode::NO_CONTENT, "{}", healed.text());
+    assert_eq!(
+        site_update_events(&mut events),
+        [(site_id, "cookie-heal.example".to_owned())],
+        "self-healed cookie must publish site_updated exactly once"
+    );
+    assert_eq!(
+        controls.len(),
+        0,
+        "self-healed cookie must evict control state"
+    );
+
+    let stored = app
+        .state
+        .sites
+        .get_by_id(site_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(stored.cookie.as_deref(), Some("recovered-cookie"));
+    assert_eq!(stored.ua.as_deref(), Some("UA/1"));
+    assert!(
+        stored.updated_at > 1,
+        "self-healed cookie must refresh updated_at"
+    );
+    let raw_cookie: String = sqlx::query_scalar("SELECT cookie FROM sites WHERE id = ?")
+        .bind(site_id)
+        .fetch_one(app.state.db.pool())
+        .await
+        .expect("raw cookie");
+    assert_ne!(raw_cookie, "enc:v1:not-a-valid-ciphertext");
+    assert!(
+        raw_cookie.starts_with("enc:v1:"),
+        "healed cookie must be re-encrypted"
+    );
+}
+
+#[tokio::test]
+async fn cookiecloud_sync_dedupes_shared_site_deterministically() {
+    let cookie_data = Arc::new(Mutex::new(json!({
+        "example.com": [
+            {"name": "session", "value": "A", "domain": ".example.com"}
+        ],
+        "www.news.example.com": [
+            {"name": "session", "value": "B", "domain": ".www.news.example.com"}
+        ]
+    })));
+    let cc_addr = spawn_router(dynamic_cookiecloud_router(Arc::clone(&cookie_data))).await;
+    let mock = SiteMock {
+        slow_active: Arc::new(AtomicUsize::new(0)),
+    };
+    let site_addr = spawn_router(mock_site_router(mock)).await;
+    let app = TestApp::new("cookiecloud-dedupe").await;
+    let (admin, _) = app.bootstrap_admin("cookiecloud-dedupe").await;
+    let site_id = create_site(
+        &app,
+        &admin,
+        site_addr,
+        "SharedSite",
+        "example.com",
+        "/api/torrents?search={keyword}&page={page}",
+    )
+    .await;
+    configure_cookiecloud(&app, &admin, cc_addr).await;
+    let cookie_url = format!("/api/v1/sites/{site_id}/cookie");
+    let controls = app.state.http.controls();
+
+    for round in 0..4 {
+        let reset = app
+            .request(
+                Method::PUT,
+                &cookie_url,
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({"cookie": "C"})),
+            )
+            .await;
+        assert_eq!(
+            reset.status,
+            StatusCode::NO_CONTENT,
+            "round {round}: {}",
+            reset.text()
+        );
+        sqlx::query("UPDATE sites SET updated_at = 1 WHERE id = ?")
+            .bind(site_id)
+            .execute(app.state.db.pool())
+            .await
+            .expect("reset updated_at");
+        let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+        let mut events = app.state.events.subscribe();
+
+        let synced = app
+            .request(
+                Method::POST,
+                "/api/v1/sites/cookiecloud/sync",
+                Auth::Bearer(&admin.access_token),
+                None,
+            )
+            .await;
+        assert_eq!(
+            synced.status,
+            StatusCode::OK,
+            "round {round}: {}",
+            synced.text()
+        );
+        let body = synced.json();
+        assert_eq!(body["updated_sites"], 1, "round {round}");
+        assert_eq!(
+            site_update_events(&mut events),
+            [(site_id, "example.com".to_owned())],
+            "round {round}: event must be published once"
+        );
+        assert_eq!(
+            controls.len(),
+            0,
+            "round {round}: control state must be evicted once"
+        );
+        let stored = app
+            .state
+            .sites
+            .get_by_id(site_id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(
+            stored.cookie.as_deref(),
+            Some("session=A"),
+            "round {round}: exact domain example.com must win"
+        );
+        assert!(stored.updated_at > 1, "round {round}");
+    }
+
+    // 净未变：Cookie 已是 A；不得更新、不得刷新 updated_at、不得发事件或驱逐。
+    let _ = controls.state(site_id, omni_clients::SiteRateLimits::default());
+    let before = app
+        .state
+        .sites
+        .get_by_id(site_id)
+        .await
+        .expect("get")
+        .expect("exists")
+        .updated_at;
+    let mut events = app.state.events.subscribe();
+    let synced = app
+        .request(
+            Method::POST,
+            "/api/v1/sites/cookiecloud/sync",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(synced.status, StatusCode::OK, "{}", synced.text());
+    assert_eq!(synced.json()["updated_sites"], 0);
+    assert!(site_update_events(&mut events).is_empty());
+    assert_eq!(
+        controls.len(),
+        1,
+        "unchanged cookie must not evict control state"
+    );
+    let after = app
+        .state
+        .sites
+        .get_by_id(site_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(after.updated_at, before);
+    assert_eq!(after.cookie.as_deref(), Some("session=A"));
 }

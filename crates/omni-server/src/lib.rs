@@ -10,6 +10,7 @@ mod error;
 mod scraper_config;
 mod state;
 mod throttle;
+mod web_ui;
 
 pub use auth::{AuthUser, ResourceAuth, ResourceCookieAuth, Superuser};
 pub use error::{ApiError, ValidationIssue};
@@ -304,7 +305,7 @@ pub fn build_app(state: AppState) -> Router {
             &path("/webhooks/{id}/test"),
             post(api::webhook::test_webhook),
         )
-        .fallback(error::route_not_found)
+        .fallback(web_ui::fallback_handler)
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -593,6 +593,13 @@ pub(crate) async fn refresh_resource_cookie(
     request: Request,
     next: Next,
 ) -> Response {
+    // 仅 API 前缀下的请求可能携带需要刷新的资源 Cookie；静态 UI 资源与 HTML
+    // 页面绝不附加 `Set-Cookie`，避免污染 `Cache-Control: public` 缓存。
+    let path = request.uri().path();
+    let api_prefix = state.security.api_prefix.trim_end_matches('/');
+    if path != api_prefix && !path.starts_with(&format!("{api_prefix}/")) {
+        return next.run(request).await;
+    }
     let Ok(now) = current_timestamp() else {
         return next.run(request).await;
     };

@@ -22,8 +22,10 @@ pub use scrape::{
     MusicRelease, MusicReleaseTrack, MusicSearchItem, MusicSearchKind, MusicSearchResponse,
     THEAUDIODB_DEFAULT_KEY, TheAudioDbClient, validate_music_base_url,
 };
-pub use service::{MusicClients, MusicService, organize, read_tags, scan_directory, write_tags};
-pub use tag::{MusicTag, MusicTagPatch};
+pub use service::{
+    MusicClients, MusicService, organize, read_cover, read_tags, scan_directory, write_tags,
+};
+pub use tag::{MusicCover, MusicTag, MusicTagPatch};
 
 use std::path::Path;
 
@@ -39,6 +41,8 @@ pub const MAX_SCAN_DIRS: usize = 500;
 pub const MAX_SCAN_TAG_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// 单个音频文件读取上限（2 GiB）。
 pub const MAX_AUDIO_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 单张封面图片读取上限（2 MiB）。
+pub const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 /// 单个音频文件标签写回上限（32 MiB）。
 pub const MAX_TAG_WRITE_BYTES: u64 = 32 * 1024 * 1024;
 /// 单个标签文本字段最大字符数。

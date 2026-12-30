@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omni_agent::{McpContext, McpService};
 use omni_clients::{
@@ -136,6 +136,8 @@ impl fmt::Debug for SecurityConfig {
 /// 所有 HTTP 处理器共享的应用状态。
 #[derive(Clone)]
 pub struct AppState {
+    /// 进程状态初始化时捕获的启动时刻（用于只读运行时长指标）。
+    pub started_at: Instant,
     /// SQLite 数据库句柄。
     pub db: Database,
     /// 用户仓储。
@@ -543,6 +545,7 @@ impl Drop for SseUserSlotGuard {
 
 /// 创建数据目录、解析持久密钥、初始化数据库并装配应用状态。
 pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> {
+    let started_at = Instant::now();
     std::fs::create_dir_all(&config.data_dir)?;
     #[cfg(unix)]
     {
@@ -740,6 +743,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         .map_err(|_| CoreError::Config("argon2 hash task failed".to_owned()))??;
 
     let state = AppState {
+        started_at,
         db,
         users,
         system_settings,

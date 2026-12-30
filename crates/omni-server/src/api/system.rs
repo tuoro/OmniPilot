@@ -1,14 +1,14 @@
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use omni_core::Event;
 use omni_storage::{is_sensitive_setting_key, validate_setting_key};
 use serde_json::{Value, json};
 
 use crate::api::validation::{EmptyQuery, body_rejection, field_error, path_rejection};
-use crate::auth::{Superuser, validate_api_token};
+use crate::auth::{AuthUser, Superuser, validate_api_token};
 use crate::error::ApiError;
 use crate::state::{
     AppState, SettingOverride, get_setting_cached, invalidate_setting_cache, is_music_setting,
@@ -29,6 +29,92 @@ pub(crate) async fn info(
         "version": env!("CARGO_PKG_VERSION"),
         "initialized": initialized,
     })))
+}
+
+/// `GET /api/v1/system/metrics`：只读进程指标（handler 自身零数据库查询、零后台任务；
+/// 鉴权由 `AuthUser` 完成）。
+pub(crate) async fn metrics(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    _query: EmptyQuery,
+) -> Response {
+    let mut response = Json(json!({
+        "rss_bytes": current_rss_bytes(),
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Authorization, Cookie"),
+    );
+    response
+}
+
+/// 解析 `/proc/self/status` 的 `VmRSS:` 行（KiB × 1024）。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("VmRSS:")?;
+        let mut parts = rest.split_whitespace();
+        let kib = parts.next()?.parse::<u64>().ok()?;
+        let unit = parts.next()?;
+        if !unit.eq_ignore_ascii_case("kB") || parts.next().is_some() {
+            return None;
+        }
+        kib.checked_mul(1024)
+    })
+}
+
+/// 解析 `/proc/self/statm` 的第二个字段（常驻页数 × 页大小）。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_statm_rss_bytes(statm: &str, page_size: u64) -> Option<u64> {
+    if page_size == 0 {
+        return None;
+    }
+    let resident_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    resident_pages.checked_mul(page_size)
+}
+
+/// 从 `/proc/self/auxv` 读取 `AT_PAGESZ`（纯安全 Rust，不依赖 libc/unsafe）。
+#[cfg(any(target_os = "linux", test))]
+fn parse_auxv_page_size(auxv: &[u8]) -> Option<u64> {
+    const AT_PAGESZ: u64 = 6;
+    let word_size = std::mem::size_of::<usize>();
+    for chunk in auxv.chunks_exact(word_size * 2) {
+        let tag = usize::from_ne_bytes(chunk[..word_size].try_into().ok()?);
+        let value = usize::from_ne_bytes(chunk[word_size..].try_into().ok()?);
+        if u64::try_from(tag).ok()? == AT_PAGESZ && value > 0 {
+            return u64::try_from(value).ok();
+        }
+    }
+    None
+}
+
+/// 当前进程 RSS：Linux 读 `/proc/self/status`，失败时兜底 `/proc/self/statm`；
+/// 其他平台直接返回 `None`（JSON `null`）。不使用 `unsafe` 或外部命令。
+#[cfg(target_os = "linux")]
+pub(crate) fn current_rss_bytes() -> Option<u64> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(bytes) = parse_proc_status_vm_rss_bytes(&status) {
+            return Some(bytes);
+        }
+    }
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let page_size = std::fs::read("/proc/self/auxv")
+        .ok()
+        .and_then(|auxv| parse_auxv_page_size(&auxv))
+        .unwrap_or(4096);
+    parse_proc_statm_rss_bytes(&statm, page_size)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn current_rss_bytes() -> Option<u64> {
+    None
 }
 
 pub(crate) async fn get_setting(
@@ -307,4 +393,68 @@ fn validate_setting_value(state: &AppState, key: &str, value: &Value) -> Result<
         crate::api::blacklist::validate_cookiecloud_blacklist(value)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_auxv_page_size, parse_proc_statm_rss_bytes, parse_proc_status_vm_rss_bytes};
+
+    #[test]
+    fn parse_proc_status_vm_rss_bytes_reads_kib_and_rejects_malformed() {
+        let status = "Name:\tomnipilot\nVmSize:\t 100000 kB\nVmRSS:\t   31744 kB\nThreads:\t4\n";
+        assert_eq!(parse_proc_status_vm_rss_bytes(status), Some(31_744 * 1024));
+        assert_eq!(parse_proc_status_vm_rss_bytes("VmRSS: 0 kB\n"), Some(0));
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS:\t2048 kB\r\n"),
+            Some(2 * 1024 * 1024)
+        );
+        for malformed in [
+            "",
+            "VmSize: 100 kB\n",
+            "VmRSS: 123\n",
+            "VmRSS: abc kB\n",
+            "VmRSS: 12 MB\n",
+            "VmRSS: 12 kB extra\n",
+            "VmRSS: 18446744073709551615 kB\n",
+        ] {
+            assert_eq!(
+                parse_proc_status_vm_rss_bytes(malformed),
+                None,
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_proc_statm_rss_bytes_reads_second_field_and_scales_pages() {
+        assert_eq!(
+            parse_proc_statm_rss_bytes("1000 500 100 0 0 0 0\n", 4096),
+            Some(500 * 4096)
+        );
+        assert_eq!(parse_proc_statm_rss_bytes("1000 500", 0), None);
+        assert_eq!(parse_proc_statm_rss_bytes("1000", 4096), None);
+        assert_eq!(parse_proc_statm_rss_bytes("1000 x 0 0 0 0 0", 4096), None);
+        assert_eq!(parse_proc_statm_rss_bytes("", 4096), None);
+        assert_eq!(
+            parse_proc_statm_rss_bytes("1000 18446744073709551615 0 0 0 0 0", 4096),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_auxv_page_size_reads_at_pagesz_word() {
+        let mut auxv = Vec::new();
+        for (tag, value) in [(0_usize, 1_usize), (6, 4096), (0, 0)] {
+            auxv.extend_from_slice(&tag.to_ne_bytes());
+            auxv.extend_from_slice(&value.to_ne_bytes());
+        }
+        assert_eq!(parse_auxv_page_size(&auxv), Some(4096));
+        assert_eq!(parse_auxv_page_size(&[]), None);
+        assert_eq!(parse_auxv_page_size(&[0_u8; 3]), None);
+
+        let mut zero_pages = Vec::new();
+        zero_pages.extend_from_slice(&6_usize.to_ne_bytes());
+        zero_pages.extend_from_slice(&0_usize.to_ne_bytes());
+        assert_eq!(parse_auxv_page_size(&zero_pages), None);
+    }
 }

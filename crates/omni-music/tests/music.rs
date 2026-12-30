@@ -280,6 +280,8 @@ async fn file_io_semaphore_full_returns_busy() {
     let second = semaphore.clone().acquire_owned().await.expect("permit2");
     let result = service.read_tags(&path).await;
     assert!(matches!(result, Err(MusicError::Busy)));
+    let result = service.read_cover(&path).await;
+    assert!(matches!(result, Err(MusicError::Busy)));
     drop(first);
     drop(second);
     assert!(service.read_tags(&path).await.is_ok());
@@ -972,4 +974,104 @@ async fn parent_symlink_chain_is_rejected_for_tags_and_organize() {
         .expect_err("organize target through nested symlink");
     assert!(matches!(error, MusicError::InvalidPath(_)));
     assert!(!outside.join("sub").exists());
+}
+
+#[tokio::test]
+async fn read_cover_accepts_max_opus_cover_and_rejects_over_limit() {
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile as _, TaggedFileExt as _};
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::probe::Probe;
+
+    let dir = TempDir::new("cover-opus");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.opus");
+
+    // 2 MiB 上限封面在 Vorbis comment 中会以约 2.67 MiB base64 存储，
+    // 必须能在 3 MiB allocation limit / 4 MiB 总预算内读取成功；
+    // 超过 2 MiB 的封面必须按业务上限拒绝。
+    for (label, size, expected_ok) in [
+        ("max", omni_music::MAX_COVER_BYTES, true),
+        ("over", omni_music::MAX_COVER_BYTES + 1, false),
+    ] {
+        let path = dir.path.join(format!("cover-{label}.opus"));
+        std::fs::copy(&fixture, &path).expect("copy opus fixture");
+
+        let mut image = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        image.resize(size, 0x42);
+        let mut tagged = Probe::open(&path)
+            .expect("open opus")
+            .guess_file_type()
+            .expect("guess opus")
+            .read()
+            .expect("read opus");
+        let tag = tagged.primary_tag_mut().expect("opus vorbis comments");
+        tag.push_picture(
+            Picture::unchecked(image.clone())
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .build(),
+        );
+        tagged
+            .save_to_path(&path, WriteOptions::default())
+            .expect("save opus cover");
+
+        let result = omni_music::read_cover(&path).await;
+        if expected_ok {
+            let cover = result.unwrap_or_else(|error| panic!("read {label} cover: {error}"));
+            assert_eq!(cover.mime, "image/jpeg");
+            assert_eq!(cover.bytes, image);
+        } else {
+            let error = result.expect_err("over-limit cover must be rejected");
+            assert!(
+                matches!(&error, MusicError::InvalidInput(message) if message.contains("exceeds")),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_cover_rejects_multiple_large_covers_over_total_budget() {
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile as _, TaggedFileExt as _};
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::probe::Probe;
+
+    let dir = TempDir::new("cover-budget");
+    let path = dir.path.join("multiple.opus");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.opus"),
+        &path,
+    )
+    .expect("copy opus fixture");
+
+    // 两张 2 MiB 封面：base64 后约 5.34 MiB，超过 3 MiB 单项上限与 4 MiB 总预算，必须明确拒绝。
+    let mut image = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    image.resize(omni_music::MAX_COVER_BYTES, 0x42);
+    let mut tagged = Probe::open(&path)
+        .expect("open opus")
+        .guess_file_type()
+        .expect("guess opus")
+        .read()
+        .expect("read opus");
+    let tag = tagged.primary_tag_mut().expect("opus vorbis comments");
+    for _ in 0..2 {
+        tag.push_picture(
+            Picture::unchecked(image.clone())
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .build(),
+        );
+    }
+    tagged
+        .save_to_path(&path, WriteOptions::default())
+        .expect("save multiple opus covers");
+
+    let error = omni_music::read_cover(&path)
+        .await
+        .expect_err("multiple oversized covers must be rejected");
+    assert!(
+        matches!(&error, MusicError::InvalidInput(message) if message.contains("exceeds")),
+        "{error:?}"
+    );
 }

@@ -11,7 +11,7 @@ mod scraper_config;
 mod state;
 mod throttle;
 
-pub use auth::{AuthUser, ResourceAuth, Superuser};
+pub use auth::{AuthUser, ResourceAuth, ResourceCookieAuth, Superuser};
 pub use error::{ApiError, ValidationIssue};
 pub use state::{
     AppState, SecurityConfig, ServerError, get_setting_cached, init_state, invalidate_setting_cache,
@@ -43,6 +43,7 @@ pub fn build_app(state: AppState) -> Router {
         .route(&path("/auth/logout"), post(api::login::logout))
         // 系统信息与设置
         .route(&path("/system/info"), get(api::system::info))
+        .route(&path("/system/metrics"), get(api::system::metrics))
         .route(
             &path("/system/settings/{key}"),
             get(api::system::get_setting)
@@ -248,8 +249,9 @@ pub fn build_app(state: AppState) -> Router {
             &path("/subscriptions/{id}/check"),
             post(api::subscription::check_subscription),
         )
-        // 音乐库（登录用户搜索/发行版；超管扫描/标签/整理）
+        // 音乐库（登录用户搜索/发行版/封面；超管扫描/标签/整理）
         .route(&path("/music/search"), get(api::music::search_music))
+        .route(&path("/music/cover"), get(api::music::music_cover))
         .route(
             &path("/music/releases/{mbid}"),
             get(api::music::get_release),

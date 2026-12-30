@@ -345,7 +345,7 @@ export function getApiPrefix(): string {
     ?.getAttribute('content')
   if (!raw) return DEFAULT_API_PREFIX
   if (!raw.startsWith('/') || raw.startsWith('//')) return DEFAULT_API_PREFIX
-  if (/[\u0000-\u001f\u007f\s]/.test(raw)) return DEFAULT_API_PREFIX
+  if (/[\u0000-\u001f\u007f\s\\?#]/.test(raw)) return DEFAULT_API_PREFIX
   const normalized = raw.replace(/\/+$/, '')
   return normalized.length > 0 ? normalized : DEFAULT_API_PREFIX
 }
@@ -535,22 +535,57 @@ export async function apiRequest<T>(
   return data as T
 }
 
+let resourceCookieEpoch = 0
 let resourceCookiePromise: Promise<void> | null = null
+let resourceCookieController: AbortController | null = null
+let resourceCookieToken: string | null = null
+
+/** 登出、401 或切换令牌时中止并丢弃在途资源 Cookie 刷新，防止跨会话复用。 */
+export function resetResourceCookieRefresh(): void {
+  resourceCookieEpoch += 1
+  if (resourceCookieController) {
+    resourceCookieController.abort()
+    resourceCookieController = null
+  }
+  resourceCookiePromise = null
+  resourceCookieToken = null
+}
 
 /**
  * 调用 `GET /api/v1/users/me` 刷新 `omnipilot_resource` HttpOnly Cookie。
  * 流式搜索（EventSource）与 `/api/v1/music/cover` 只认这个 Cookie，发起前必须先调用。
- * 同键并发合并为一次普通 Bearer 请求。
+ * 仅在同一会话令牌内合并并发请求；切换令牌或会话重置会立即中止旧请求。
  */
 export function ensureResourceCookie(): Promise<void> {
-  if (!resourceCookiePromise) {
-    resourceCookiePromise = apiRequest<User>('/users/me', { method: 'GET' })
-      .then(() => undefined)
-      .finally(() => {
-        resourceCookiePromise = null
-      })
+  const token = hooks.getToken?.() ?? null
+  if (resourceCookiePromise && resourceCookieToken === token) {
+    return resourceCookiePromise
   }
-  return resourceCookiePromise
+  if (resourceCookiePromise) {
+    resetResourceCookieRefresh()
+  }
+  const epoch = resourceCookieEpoch
+  const controller = new AbortController()
+  resourceCookieController = controller
+  resourceCookieToken = token
+  const pending = apiRequest<User>('/users/me', {
+    method: 'GET',
+    signal: controller.signal,
+  })
+    .then(() => {
+      if (epoch !== resourceCookieEpoch) {
+        throw new ApiError(0, 'aborted', '会话已变更，请重试')
+      }
+    })
+    .finally(() => {
+      if (epoch === resourceCookieEpoch) {
+        resourceCookiePromise = null
+        resourceCookieController = null
+        resourceCookieToken = null
+      }
+    })
+  resourceCookiePromise = pending
+  return pending
 }
 
 export const authApi = {

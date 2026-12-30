@@ -9,52 +9,62 @@ pub(crate) const IF_NONE_MATCH_MAX_BYTES: usize = 4096;
 
 pub(crate) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let mut total = 0_usize;
+    let mut matched = false;
+    let mut seen_any = false;
     for value in headers.get_all(header::IF_NONE_MATCH).iter() {
+        seen_any = true;
         total = total.saturating_add(value.len());
         if total > IF_NONE_MATCH_MAX_BYTES {
             return false;
         }
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        let Some(line_matched) = parse_if_none_match_value(raw, etag) else {
+            return false;
+        };
+        if line_matched {
+            matched = true;
+        }
     }
-    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
-        value
-            .to_str()
-            .is_ok_and(|raw| if_none_match_value_matches(raw, etag))
-    })
+    seen_any && matched
 }
 
-/// RFC 9110 引号感知的 `If-None-Match` 单个字段值解析：仅接受规范 `*`、`"..."` 或
-/// `W/"..."` 列表；任意成员语法非法则整行不匹配，避免畸形头被逗号误拆后误命中 304。
-fn if_none_match_value_matches(raw: &str, etag: &str) -> bool {
+/// RFC 9110 引号感知的 `If-None-Match` 单个字段值解析：
+/// 返回 `None` 表示语法非法（整个头部集合直接判不匹配），`Some(bool)` 表示语法合法且是否命中。
+fn parse_if_none_match_value(raw: &str, etag: &str) -> Option<bool> {
     let bytes = raw.as_bytes();
     let mut position = 0_usize;
     skip_ows(bytes, &mut position);
     if position == bytes.len() {
-        return false;
+        return None;
     }
     if bytes[position] == b'*' {
         position += 1;
         skip_ows(bytes, &mut position);
-        return position == bytes.len();
+        return if position == bytes.len() {
+            Some(true)
+        } else {
+            None
+        };
     }
     let mut matched = false;
     loop {
-        let Some((_weak, opaque)) = parse_entity_tag(bytes, &mut position) else {
-            return false;
-        };
+        let (_weak, opaque) = parse_entity_tag(bytes, &mut position)?;
         if opaque == etag.as_bytes() {
             matched = true;
         }
         skip_ows(bytes, &mut position);
         match bytes.get(position).copied() {
-            None => return matched,
+            None => return Some(matched),
             Some(b',') => {
                 position += 1;
                 skip_ows(bytes, &mut position);
                 if position == bytes.len() {
-                    return false;
+                    return None;
                 }
             }
-            Some(_) => return false,
+            Some(_) => return None,
         }
     }
 }
@@ -100,19 +110,25 @@ fn is_etagc(byte: u8) -> bool {
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, header};
 
-    use super::{if_none_match_matches, if_none_match_value_matches};
+    use super::{if_none_match_matches, parse_if_none_match_value};
 
     #[test]
     fn parser_handles_quoted_commas_and_weak_tags() {
         let etag = "\"a,b\"";
-        assert!(if_none_match_value_matches(etag, etag));
-        assert!(if_none_match_value_matches("W/\"a,b\"", etag));
-        assert!(if_none_match_value_matches("\"x,y\", W/\"a,b\"", etag));
-        assert!(if_none_match_value_matches("  \"x\" ,  \"a,b\"  ", etag));
-        assert!(if_none_match_value_matches("*", etag));
-        assert!(if_none_match_value_matches(" * ", etag));
-        assert!(!if_none_match_value_matches("\"a\", \"b\"", etag));
-        assert!(!if_none_match_value_matches("\"a,b\"x", etag));
+        assert_eq!(parse_if_none_match_value(etag, etag), Some(true));
+        assert_eq!(parse_if_none_match_value("W/\"a,b\"", etag), Some(true));
+        assert_eq!(
+            parse_if_none_match_value("\"x,y\", W/\"a,b\"", etag),
+            Some(true)
+        );
+        assert_eq!(
+            parse_if_none_match_value("  \"x\" ,  \"a,b\"  ", etag),
+            Some(true)
+        );
+        assert_eq!(parse_if_none_match_value("*", etag), Some(true));
+        assert_eq!(parse_if_none_match_value(" * ", etag), Some(true));
+        assert_eq!(parse_if_none_match_value("\"a\", \"b\"", etag), Some(false));
+        assert_eq!(parse_if_none_match_value("\"a,b\"x", etag), None);
     }
 
     #[test]
@@ -138,13 +154,17 @@ mod tests {
             "\"a b\"",
             "\"abc\", \"def\" trailing",
         ] {
-            assert!(
-                !if_none_match_value_matches(malformed, etag),
-                "malformed header must not match: {malformed:?}"
+            assert_eq!(
+                parse_if_none_match_value(malformed, etag),
+                None,
+                "malformed header must be rejected: {malformed:?}"
             );
         }
-        assert!(if_none_match_value_matches("W/\"abc\"", etag));
-        assert!(if_none_match_value_matches("\"x\", W/\"abc\"", etag));
+        assert_eq!(parse_if_none_match_value("W/\"abc\"", etag), Some(true));
+        assert_eq!(
+            parse_if_none_match_value("\"x\", W/\"abc\"", etag),
+            Some(true)
+        );
 
         let mut headers = HeaderMap::new();
         let oversized = format!("{etag}, {}", " ".repeat(4096));
@@ -153,6 +173,15 @@ mod tests {
             HeaderValue::from_str(&oversized).expect("header"),
         );
         assert!(!if_none_match_matches(&headers, etag));
+
+        // 任一行畸形时整组头部不匹配，即使另一行匹配
+        let mut mixed = HeaderMap::new();
+        mixed.append(header::IF_NONE_MATCH, HeaderValue::from_static("garbage"));
+        mixed.append(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(etag).expect("header"),
+        );
+        assert!(!if_none_match_matches(&mixed, etag));
 
         let mut headers = HeaderMap::new();
         headers.insert(

@@ -1,0 +1,654 @@
+/**
+ * 决策 1A：轻量原生 fetch 封装。
+ *
+ * 约定：
+ * - 所有请求走站内相对路径；除 `/health/*` 与已带 `/api/` 前缀的路径外，自动拼 `/api/v1`。
+ * - 自动附带 `Authorization: Bearer <token>` 与 `credentials: 'same-origin'`。
+ * - 网络异常只标记引擎离线（通过钩子交给 auth store），不弹 toast、不自动重试。
+ * - 401 触发全局未认证回调（登录/首次设置页与显式 skipAuthRedirect 的请求除外）。
+ * - 429 只透出 retryAfter，由页面做内联倒计时，绝不死循环重试。
+ */
+
+import type {
+  ApiErrorDetail,
+  FieldErrors,
+  HealthResponse,
+  InitializationRequest,
+  InitializationStatus,
+  LoginRequest,
+  MediaInfo,
+  MediaRecognizeParams,
+  MediaRecognizePathParams,
+  MediaSearchParams,
+  MediaType,
+  Page,
+  PageQuery,
+  RecognizeContext,
+  SeasonInfo,
+  SystemInfo,
+  SystemMetricsResponse,
+  SystemSetting,
+  TokenResponse,
+  User,
+  UserCreateRequest,
+  UserPatchRequest,
+} from './types'
+
+const API_PREFIX = '/api/v1'
+const DEFAULT_TIMEOUT_MS = 15_000
+
+export type QueryValue = string | number | boolean | null | undefined
+
+export interface ApiRequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  /** 请求体；普通对象/数组会自动 JSON 序列化。 */
+  body?: unknown
+  /** 查询参数；undefined、null 与空字符串不会出现在 URL 上。 */
+  query?: Record<string, QueryValue>
+  headers?: Record<string, string>
+  signal?: AbortSignal
+  /** 不附带 Authorization（登录、首次设置等公开接口）。 */
+  skipAuth?: boolean
+  /** 401 时不触发全局跳转（由调用方自行处理）。 */
+  skipAuthRedirect?: boolean
+  /** 超时毫秒，默认 15000；传 0 关闭。 */
+  timeoutMs?: number
+}
+
+export interface ApiClientHooks {
+  getToken?: () => string | null
+  /** 401 回调；requestToken 是发起该请求时实际使用的 token，用于丢弃跨会话的过期响应。 */
+  onUnauthorized?: (error: ApiError, requestToken: string | null) => void
+  onOffline?: () => void
+  onReachable?: () => void
+}
+
+const hooks: ApiClientHooks = {}
+
+/** 由 auth store 安装 token/401/离线钩子；客户端不反向依赖 store。 */
+export function configureApi(patch: ApiClientHooks): void {
+  Object.assign(hooks, patch)
+}
+
+/** 服务端/网络错误的统一类型。`status === 0` 表示请求未到达服务器。 */
+export class ApiError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly details: ApiErrorDetail[]
+  readonly retryAfter: number | null
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: ApiErrorDetail[] = [],
+    retryAfter: number | null = null,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+    this.details = details
+    this.retryAfter = retryAfter
+    Object.setPrototypeOf(this, ApiError.prototype)
+  }
+}
+
+export function isApiError(error: unknown): error is ApiError {
+  return error instanceof ApiError
+}
+
+export function isAbortError(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 'aborted'
+}
+
+export function isUnauthorized(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401
+}
+
+export function isForbidden(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 403
+}
+
+export function isNotFound(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404
+}
+
+export function isValidationError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 422
+}
+
+/** 502/503（以及 provider_unavailable）表示上游或数据源不可用，可附「重试」。 */
+export function isProviderUnavailable(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.status === 502 || error.status === 503 || error.code === 'provider_unavailable')
+  )
+}
+
+/** 只把中文可读消息交给界面；未知异常一律回退到调用方给的兜底文案。 */
+export function errorMessage(error: unknown, fallback = '操作失败，请稍后重试'): string {
+  if (error instanceof ApiError) {
+    if (error.code === 'aborted') return fallback
+    const text = error.message.trim()
+    return text || fallback
+  }
+  return fallback
+}
+
+/**
+ * 把 422 的 `details[].location` 精确映射为字段错误。
+ * 例如 `['body', 'name']` → `{ name: '...' }`，`['body', 'rules', 'weights']` → `{ 'rules.weights': '...' }`。
+ */
+export function extractFieldErrors(error: unknown): FieldErrors {
+  const result: FieldErrors = {}
+  if (!(error instanceof ApiError) || error.details.length === 0) return result
+  for (const detail of error.details) {
+    const segments = [...detail.location]
+    if (
+      segments.length > 0 &&
+      (segments[0] === 'body' || segments[0] === 'query' || segments[0] === 'path')
+    ) {
+      segments.shift()
+    }
+    const key = segments.length > 0 ? segments.join('.') : 'form'
+    const text = detail.message.trim()
+    if (text && !(key in result)) result[key] = text
+  }
+  return result
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isApiErrorDetail(value: unknown): value is ApiErrorDetail {
+  if (!isRecord(value)) return false
+  return (
+    Array.isArray(value.location) &&
+    value.location.every((part) => typeof part === 'string') &&
+    typeof value.message === 'string' &&
+    typeof value.error_type === 'string'
+  )
+}
+
+interface ErrorPayload {
+  code?: string
+  message?: string
+  details?: ApiErrorDetail[]
+}
+
+function readErrorPayload(text: string): ErrorPayload {
+  if (!text.trim()) return {}
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!isRecord(parsed)) return {}
+    const payload: ErrorPayload = {}
+    if (typeof parsed.code === 'string' && parsed.code) payload.code = parsed.code
+    if (typeof parsed.message === 'string' && parsed.message) payload.message = parsed.message
+    if (Array.isArray(parsed.details)) {
+      payload.details = parsed.details.filter(isApiErrorDetail)
+    }
+    return payload
+  } catch {
+    return {}
+  }
+}
+
+function defaultCodeForStatus(status: number): string {
+  switch (status) {
+    case 400:
+      return 'bad_request'
+    case 401:
+      return 'unauthorized'
+    case 403:
+      return 'forbidden'
+    case 404:
+      return 'not_found'
+    case 405:
+      return 'method_not_allowed'
+    case 409:
+      return 'conflict'
+    case 422:
+      return 'validation_error'
+    case 429:
+      return 'rate_limited'
+    case 502:
+      return 'bad_gateway'
+    case 503:
+      return 'service_unavailable'
+    default:
+      return 'http_error'
+  }
+}
+
+function statusMessage(status: number): string {
+  if (status === 400) return '请求不正确，请检查后重试'
+  if (status === 401) return '登录已过期，请重新登录'
+  if (status === 403) return '没有权限执行这个操作'
+  if (status === 404) return '请求的内容不存在'
+  if (status === 405) return '这个操作暂时不可用'
+  if (status === 409) return '操作冲突，请稍后重试'
+  if (status === 422) return '填写的内容有误，请检查后重试'
+  if (status === 429) return '操作太频繁，请稍后再试'
+  if (status >= 500) return '服务暂时不可用，请稍后重试'
+  return '请求失败，请稍后重试'
+}
+
+function parseRetryAfter(value: string | null): number | null {
+  if (!value) return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10)
+    return Number.isFinite(seconds) ? Math.max(0, seconds) : null
+  }
+  const timestamp = Date.parse(trimmed)
+  if (Number.isNaN(timestamp)) return null
+  return Math.max(0, Math.ceil((timestamp - Date.now()) / 1000))
+}
+
+function isAuthPage(): boolean {
+  if (typeof window === 'undefined') return false
+  const path = window.location.pathname.replace(/\/+$/, '') || '/'
+  return path.endsWith('/login') || path.endsWith('/setup')
+}
+
+/** 把相对路径规范为站内 API 地址；拒绝绝对 URL 与协议相对 URL。 */
+export function resolveApiPath(path: string): string {
+  const trimmed = path.trim()
+  if (!trimmed) throw new ApiError(0, 'invalid_path', '请求地址不能为空')
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith('//')) {
+    throw new ApiError(0, 'invalid_path', '请求地址必须使用站内相对路径')
+  }
+  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  if (withSlash === '/health' || withSlash.startsWith('/health/')) {
+    return withSlash
+  }
+  return `${API_PREFIX}${withSlash}`
+}
+
+/** 拼接查询串；undefined、null、空字符串一律省略（后端 deny_unknown_fields 且空值易 422）。 */
+export function buildQueryString(query: Record<string, QueryValue> | undefined): string {
+  if (!query) return ''
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null) continue
+    const text = String(value)
+    if (text === '') continue
+    params.append(key, text)
+  }
+  const serialized = params.toString()
+  return serialized ? `?${serialized}` : ''
+}
+
+function notifyOffline(): void {
+  try {
+    hooks.onOffline?.()
+  } catch {
+    // 钩子异常不影响原始错误上抛。
+  }
+}
+
+function notifyReachable(): void {
+  try {
+    hooks.onReachable?.()
+  } catch {
+    // 钩子异常不影响正常响应。
+  }
+}
+
+function notifyUnauthorized(error: ApiError, requestToken: string | null): void {
+  try {
+    hooks.onUnauthorized?.(error, requestToken)
+  } catch {
+    // 钩子异常不覆盖 401 错误本身。
+  }
+}
+
+async function requestRaw(path: string, options: ApiRequestOptions = {}): Promise<unknown> {
+  const url = `${resolveApiPath(path)}${buildQueryString(options.query)}`
+  const method = options.method ?? 'GET'
+  const headers = new Headers(options.headers)
+  headers.set('Accept', 'application/json')
+
+  let body: BodyInit | undefined
+  if (options.body !== undefined) {
+    if (
+      options.body instanceof FormData ||
+      options.body instanceof Blob ||
+      options.body instanceof URLSearchParams
+    ) {
+      body = options.body
+    } else {
+      if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+      body = JSON.stringify(options.body)
+    }
+  }
+
+  let requestToken: string | null = null
+  if (!options.skipAuth) {
+    requestToken = hooks.getToken?.() ?? null
+    if (requestToken && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${requestToken}`)
+    }
+  }
+
+  const controller = new AbortController()
+  let timedOut = false
+  let timer: number | undefined
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  if (timeoutMs > 0) {
+    timer = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+  }
+  const callerSignal = options.signal
+  const onCallerAbort = (): void => controller.abort()
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort()
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+  }
+
+  const cleanup = (): void => {
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      timer = undefined
+    }
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
+
+  try {
+    let response: Response
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: controller.signal,
+      })
+    } catch {
+      if (callerSignal?.aborted) throw new ApiError(0, 'aborted', '请求已取消')
+      if (timedOut) {
+        notifyOffline()
+        throw new ApiError(0, 'timeout', '引擎响应超时，请稍后再试')
+      }
+      notifyOffline()
+      throw new ApiError(0, 'network_error', '无法连接到引擎，请确认服务正在运行')
+    }
+
+    notifyReachable()
+
+    let text: string
+    try {
+      text = response.status === 204 ? '' : await response.text()
+    } catch {
+      if (callerSignal?.aborted) throw new ApiError(0, 'aborted', '请求已取消')
+      if (timedOut) {
+        notifyOffline()
+        throw new ApiError(0, 'timeout', '引擎响应超时，请稍后再试')
+      }
+      notifyOffline()
+      throw new ApiError(0, 'network_error', '无法连接到引擎，请确认服务正在运行')
+    }
+
+    if (!response.ok) {
+      const payload = readErrorPayload(text)
+      const error = new ApiError(
+        response.status,
+        payload.code ?? defaultCodeForStatus(response.status),
+        payload.message?.trim() || statusMessage(response.status),
+        payload.details ?? [],
+        parseRetryAfter(response.headers.get('Retry-After')),
+      )
+      if (
+        response.status === 401 &&
+        error.code !== 'mfa_required' &&
+        !options.skipAuthRedirect &&
+        !isAuthPage()
+      ) {
+        notifyUnauthorized(error, requestToken)
+      }
+      throw error
+    }
+
+    if (response.status === 204 || !text.trim()) return undefined
+    try {
+      return JSON.parse(text) as unknown
+    } catch {
+      throw new ApiError(
+        response.status,
+        'invalid_response',
+        '引擎返回了无法识别的内容，请稍后再试',
+      )
+    }
+  } finally {
+    cleanup()
+  }
+}
+
+/** 发起一次强类型 API 请求；204 返回 undefined。 */
+export async function apiRequest<T>(
+  path: string,
+  options: ApiRequestOptions = {},
+): Promise<T> {
+  const data = await requestRaw(path, options)
+  return data as T
+}
+
+let resourceCookiePromise: Promise<void> | null = null
+
+/**
+ * 调用 `GET /api/v1/users/me` 刷新 `omnipilot_resource` HttpOnly Cookie。
+ * 流式搜索（EventSource）与 `/api/v1/music/cover` 只认这个 Cookie，发起前必须先调用。
+ * 同键并发合并为一次普通 Bearer 请求。
+ */
+export function ensureResourceCookie(): Promise<void> {
+  if (!resourceCookiePromise) {
+    resourceCookiePromise = apiRequest<User>('/users/me', { method: 'GET' })
+      .then(() => undefined)
+      .finally(() => {
+        resourceCookiePromise = null
+      })
+  }
+  return resourceCookiePromise
+}
+
+export const authApi = {
+  getInitialization(options: ApiRequestOptions = {}): Promise<InitializationStatus> {
+    return apiRequest<InitializationStatus>('/auth/initialization', {
+      ...options,
+      method: 'GET',
+      skipAuth: true,
+      skipAuthRedirect: true,
+    })
+  },
+  initialize(payload: InitializationRequest, options: ApiRequestOptions = {}): Promise<User> {
+    return apiRequest<User>('/auth/initialization', {
+      ...options,
+      method: 'POST',
+      body: payload,
+      skipAuth: true,
+      skipAuthRedirect: true,
+    })
+  },
+  login(payload: LoginRequest, options: ApiRequestOptions = {}): Promise<TokenResponse> {
+    return apiRequest<TokenResponse>('/auth/login', {
+      ...options,
+      method: 'POST',
+      body: payload,
+      skipAuth: true,
+      skipAuthRedirect: true,
+    })
+  },
+  logout(options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>('/auth/logout', {
+      ...options,
+      method: 'POST',
+      skipAuthRedirect: true,
+    })
+  },
+}
+
+export const systemApi = {
+  info(options: ApiRequestOptions = {}): Promise<SystemInfo> {
+    return apiRequest<SystemInfo>('/system/info', {
+      ...options,
+      method: 'GET',
+      skipAuth: true,
+      skipAuthRedirect: true,
+    })
+  },
+  metrics(options: ApiRequestOptions = {}): Promise<SystemMetricsResponse> {
+    return apiRequest<SystemMetricsResponse>('/system/metrics', { ...options, method: 'GET' })
+  },
+  ready(options: ApiRequestOptions = {}): Promise<HealthResponse> {
+    return apiRequest<HealthResponse>('/health/ready', {
+      timeoutMs: 5_000,
+      ...options,
+      method: 'GET',
+      skipAuth: true,
+      skipAuthRedirect: true,
+    })
+  },
+  live(options: ApiRequestOptions = {}): Promise<HealthResponse> {
+    return apiRequest<HealthResponse>('/health/live', {
+      timeoutMs: 5_000,
+      ...options,
+      method: 'GET',
+      skipAuth: true,
+      skipAuthRedirect: true,
+    })
+  },
+  getSetting(key: string, options: ApiRequestOptions = {}): Promise<SystemSetting> {
+    return apiRequest<SystemSetting>(`/system/settings/${encodeURIComponent(key)}`, {
+      ...options,
+      method: 'GET',
+    })
+  },
+  putSetting(key: string, value: unknown, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/system/settings/${encodeURIComponent(key)}`, {
+      ...options,
+      method: 'PUT',
+      body: value,
+    })
+  },
+  deleteSetting(key: string, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/system/settings/${encodeURIComponent(key)}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
+}
+
+export const usersApi = {
+  me(options: ApiRequestOptions = {}): Promise<User> {
+    return apiRequest<User>('/users/me', { ...options, method: 'GET' })
+  },
+  list(query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<User>> {
+    return apiRequest<Page<User>>('/users', {
+      ...options,
+      method: 'GET',
+      query: { page: query.page, page_size: query.page_size },
+    })
+  },
+  get(id: number, options: ApiRequestOptions = {}): Promise<User> {
+    return apiRequest<User>(`/users/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'GET',
+    })
+  },
+  create(payload: UserCreateRequest, options: ApiRequestOptions = {}): Promise<User> {
+    return apiRequest<User>('/users', { ...options, method: 'POST', body: payload })
+  },
+  update(id: number, payload: UserPatchRequest, options: ApiRequestOptions = {}): Promise<User> {
+    return apiRequest<User>(`/users/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  remove(id: number, options: ApiRequestOptions = {}): Promise<void> {
+    return apiRequest<void>(`/users/${encodeURIComponent(String(id))}`, {
+      ...options,
+      method: 'DELETE',
+    })
+  },
+}
+
+export const mediaApi = {
+  detail(
+    source: string,
+    id: string,
+    mediaType: MediaType | null = null,
+    options: ApiRequestOptions = {},
+  ): Promise<MediaInfo> {
+    const query: Record<string, QueryValue> = {}
+    if (mediaType && mediaType !== 'unknown') query.media_type = mediaType
+    return apiRequest<MediaInfo>(
+      `/media/${encodeURIComponent(source)}/${encodeURIComponent(id)}`,
+      { ...options, method: 'GET', query },
+    )
+  },
+  recognize(params: MediaRecognizeParams, options: ApiRequestOptions = {}): Promise<RecognizeContext> {
+    return apiRequest<RecognizeContext>('/media/recognize', {
+      ...options,
+      method: 'GET',
+      query: {
+        title: params.title,
+        subtitle: params.subtitle,
+        custom_words: params.custom_words,
+        sources: params.sources,
+      },
+    })
+  },
+  recognizePath(
+    params: MediaRecognizePathParams,
+    options: ApiRequestOptions = {},
+  ): Promise<RecognizeContext> {
+    return apiRequest<RecognizeContext>('/media/recognize-path', {
+      ...options,
+      method: 'GET',
+      query: { path: params.path, custom_words: params.custom_words, sources: params.sources },
+    })
+  },
+  search(params: MediaSearchParams, options: ApiRequestOptions = {}): Promise<Page<MediaInfo>> {
+    return apiRequest<Page<MediaInfo>>('/media/search', {
+      ...options,
+      method: 'GET',
+      query: {
+        title: params.title,
+        media_type: params.media_type,
+        page: params.page,
+        page_size: params.page_size,
+        sources: params.sources,
+      },
+    })
+  },
+  seasons(tmdbId: string | number, query: PageQuery = {}, options: ApiRequestOptions = {}): Promise<Page<SeasonInfo>> {
+    return apiRequest<Page<SeasonInfo>>(
+      `/media/tmdb/${encodeURIComponent(String(tmdbId))}/seasons`,
+      { ...options, method: 'GET', query: { page: query.page, page_size: query.page_size } },
+    )
+  },
+  season(
+    tmdbId: string | number,
+    season: number,
+    options: ApiRequestOptions = {},
+  ): Promise<SeasonInfo> {
+    return apiRequest<SeasonInfo>(
+      `/media/tmdb/${encodeURIComponent(String(tmdbId))}/seasons/${encodeURIComponent(String(season))}`,
+      { ...options, method: 'GET' },
+    )
+  },
+}
+
+export const musicApi = {
+  /** 音乐封面只认资源 Cookie，使用前先 `await ensureResourceCookie()`。 */
+  coverUrl(path: string): string {
+    return `${API_PREFIX}/music/cover?path=${encodeURIComponent(path)}`
+  },
+}

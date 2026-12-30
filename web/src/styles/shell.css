@@ -1447,42 +1447,6 @@
   font-size: var(--fs13);
 }
 
-.op-signedout {
-  position: absolute;
-  inset: 0;
-  z-index: 15;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  background: var(--bg);
-}
-
-.op-signedout-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 14px;
-  width: min(420px, 100%);
-  padding: 30px;
-  border-radius: 32px;
-}
-
-.op-signedout-card .op-kicker {
-  color: var(--t3);
-}
-
-.op-signedout-card h1 {
-  font-size: var(--fs26);
-  font-weight: var(--w3);
-  line-height: 1.2;
-}
-
-.op-signedout-card p:not(.op-kicker) {
-  color: var(--t2);
-  font-size: var(--fs14);
-  line-height: 1.65;
-}
-
 /* ---------- tablet ---------- */
 @container app (max-width: 1080px) {
   .cmdk span,
@@ -1802,10 +1766,6 @@
 
   .cmdk-foot {
     display: none;
-  }
-
-  .op-signedout-card {
-    padding: 24px;
   }
 }
 

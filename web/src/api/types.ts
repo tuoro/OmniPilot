@@ -1203,3 +1203,57 @@ export type SearchStreamEvent =
   | { type: 'result'; site: SearchSourcePage; results: SearchContext[]; diagnostics: SearchDiagnostics }
   | { type: 'done'; search_id: string; results: SearchContext[]; diagnostics: SearchDiagnostics }
   | { type: 'error'; code: string; message: string }
+
+// ---- 前端补充类型（第 3 步） ----
+
+/** GET /system/metrics：只读进程指标。rss_bytes 在非 Linux 平台为 null。 */
+export interface SystemMetricsResponse {
+  rss_bytes: number | null
+  uptime_secs: number
+  version: string
+}
+
+/** GET /health/live 与 GET /health/ready 的成功响应。 */
+export interface HealthResponse {
+  status: string
+}
+
+/** 单条校验问题（422 details 的条目）。 */
+export type ApiErrorDetail = {
+  location: string[]
+  message: string
+  error_type: string
+}
+
+/** 按字段名归并后的 422 校验错误；键为去掉 body/query/path 前缀后的 location 路径。 */
+export type FieldErrors = Record<string, string>
+
+/** 通用分页查询参数（页码从 1 开始）。 */
+export interface PageQuery {
+  page?: number
+  page_size?: number
+}
+
+/** GET /media/search 查询参数。 */
+export interface MediaSearchParams {
+  title: string
+  media_type?: MediaType
+  page?: number
+  page_size?: number
+  sources?: string
+}
+
+/** GET /media/recognize 查询参数。 */
+export interface MediaRecognizeParams {
+  title: string
+  subtitle?: string
+  custom_words?: string
+  sources?: string
+}
+
+/** GET /media/recognize-path 查询参数。 */
+export interface MediaRecognizePathParams {
+  path: string
+  custom_words?: string
+  sources?: string
+}

@@ -13,6 +13,7 @@ import {
   type ShellPageId,
 } from '../../lib/demoAssets'
 import { useShell } from '../../stores/shell'
+import { useAuth } from '../../stores/auth'
 
 const props = defineProps<{
   page: ShellPageId
@@ -26,8 +27,6 @@ const {
   tracked,
   completion,
   lastInspectionLabel,
-  engineStatusLabel,
-  engineVersion,
   searchQuery,
   searchRecognition,
   finishDownload,
@@ -36,6 +35,7 @@ const {
   formatRemaining,
   formatEpisode,
 } = useShell()
+const { engineStatusLabel, engineVersion } = useAuth()
 
 const config = computed(() => SHELL_PAGE_BY_ID[props.page])
 const posters = computed(() => DEMO_TITLES)
@@ -321,7 +321,9 @@ function downloadStateLabel(state: 'downloading' | 'paused' | 'completed'): stri
           </div>
           <div class="op-card">
             <h3>引擎状态</h3>
-            <p>{{ engineStatusLabel }} · 版本 v{{ engineVersion }}</p>
+            <p>
+              {{ engineStatusLabel }}<template v-if="engineVersion"> · 版本 v{{ engineVersion }}</template>
+            </p>
             <p class="op-card-note">
               后台任务：{{ activeDownloads.length }} 个下载 · {{ activeTracked.length }} 个追更
             </p>

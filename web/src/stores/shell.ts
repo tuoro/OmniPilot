@@ -7,21 +7,9 @@ import {
 } from '../lib/demoAssets'
 import type { Recognition } from '../lib/recognize'
 
-export interface EngineMetrics {
-  residentMemoryMb?: number
-  recognitionSpeed?: number
-  uptimeSeconds?: number
-}
-
 export interface CompletionState {
   task: DemoDownload
   phase: 'waiting' | 'ingested'
-}
-
-export interface ShellUser {
-  name: string
-  role: string
-  initial: string
 }
 
 const INGEST_WAIT_MS = 4000
@@ -30,13 +18,6 @@ const INGESTED_VISIBLE_MS = 5000
 export const paletteOpen = ref(false)
 export const engineOpen = ref(false)
 export const tabsCollapsed = ref(false)
-export const signedOut = ref(false)
-
-export const engineOnline = ref<boolean | null>(true)
-export const engineVersion = ref('0.1.0')
-export const engineMetrics = ref<EngineMetrics | null>(null)
-export const currentUser = ref<ShellUser>({ name: '林小满', role: '管理员', initial: '满' })
-
 export const downloads = ref<DemoDownload[]>(
   DEMO_DOWNLOAD_SEEDS.map((download) => ({ ...download })),
 )
@@ -51,7 +32,6 @@ export const lastInspectionLabel = ref('尚未巡检')
 
 let ingestTimer: number | undefined
 let clearCompletionTimer: number | undefined
-let healthCheckPromise: Promise<void> | null = null
 
 function clearCompletionTimers(): void {
   if (ingestTimer !== undefined) {
@@ -154,58 +134,6 @@ export function setSearch(query: string, recognition: Recognition | null): void 
   searchRecognition.value = recognition
 }
 
-export function signOut(): void {
-  signedOut.value = true
-  paletteOpen.value = false
-  engineOpen.value = false
-}
-
-export function signInDemo(): void {
-  signedOut.value = false
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
-export function checkEngineHealth(): Promise<void> {
-  if (healthCheckPromise) return healthCheckPromise
-  healthCheckPromise = (async () => {
-    engineOnline.value = null
-    const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), 2500)
-    try {
-      const response = await fetch('/health/ready', {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      })
-      engineOnline.value = response.ok
-      if (response.ok) {
-        try {
-          const infoResponse = await fetch('/api/v1/system/info', {
-            signal: controller.signal,
-            headers: { Accept: 'application/json' },
-          })
-          if (infoResponse.ok) {
-            const data: unknown = await infoResponse.json()
-            if (isRecord(data) && typeof data.version === 'string' && data.version) {
-              engineVersion.value = data.version
-            }
-          }
-        } catch {
-          // Version falls back to the package value when info is unavailable.
-        }
-      }
-    } catch {
-      engineOnline.value = false
-    } finally {
-      window.clearTimeout(timer)
-      healthCheckPromise = null
-    }
-  })()
-  return healthCheckPromise
-}
-
 export const activeDownloads = computed(() =>
   downloads.value.filter((download) => download.state === 'downloading'),
 )
@@ -228,11 +156,6 @@ export const toggleDownloadsLabel = computed(() =>
     ? '暂停全部下载'
     : '恢复全部下载',
 )
-export const engineStatusLabel = computed(() => {
-  if (engineOnline.value === null) return '正在检查引擎'
-  return engineOnline.value ? '引擎运行正常' : '引擎连接异常'
-})
-
 export function remainingSeconds(download: DemoDownload): number {
   if (download.state !== 'downloading' || download.speedMBps <= 0) return 0
   const remainingMb = download.sizeGB * 1024 * (1 - download.progress / 100)
@@ -274,11 +197,6 @@ export function useShell() {
     paletteOpen,
     engineOpen,
     tabsCollapsed,
-    signedOut,
-    engineOnline,
-    engineVersion,
-    engineMetrics,
-    currentUser,
     downloads,
     completion,
     tracked,
@@ -291,7 +209,6 @@ export function useShell() {
     hasCapsuleContent,
     canToggleDownloads,
     toggleDownloadsLabel,
-    engineStatusLabel,
     finishDownload,
     tickDemoDownloads,
     resetDemoDownloads,
@@ -300,9 +217,6 @@ export function useShell() {
     findTracked,
     inspectAllTrackings,
     setSearch,
-    signOut,
-    signInDemo,
-    checkEngineHealth,
     formatRemaining,
     formatUptime,
     formatEpisode,

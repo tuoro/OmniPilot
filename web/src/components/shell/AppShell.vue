@@ -6,26 +6,29 @@ import CommandPalette from './CommandPalette.vue'
 import LiveCapsule from './LiveCapsule.vue'
 import TabBar from './TabBar.vue'
 import TopBar from './TopBar.vue'
-import AppButton from '../AppButton.vue'
 import { Glass } from '../../lib/glass'
 import { amb } from '../../lib/ambient'
 import { inkSoon, startInk } from '../../lib/ink'
 import { SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/demoAssets'
+import { usePoller } from '../../lib/poller'
 import { useTheme } from '../../stores/theme'
 import { useShell } from '../../stores/shell'
+import { useAuth } from '../../stores/auth'
 
 const route = useRoute()
 const { theme } = useTheme()
 const shell = useShell()
-const {
-  tabsCollapsed,
-  signedOut,
-  paletteOpen,
-  engineOpen,
-  engineOnline,
-  tickDemoDownloads,
-  signInDemo,
-} = shell
+const { tabsCollapsed, paletteOpen, engineOpen, tickDemoDownloads } = shell
+const { markEngineOffline, checkEngineHealth } = useAuth()
+
+// 每 15 秒静默探测一次引擎（页面隐藏时暂停），断线与恢复都会自动反映。
+usePoller({
+  interval: 15_000,
+  immediate: false,
+  task: async () => {
+    await checkEngineHealth({ silent: true })
+  },
+})
 
 const appRef = ref<HTMLElement | null>(null)
 const scrollRef = ref<HTMLElement | null>(null)
@@ -119,7 +122,11 @@ function handleSpotlightUp(event: Event): void {
 }
 
 function handleOffline(): void {
-  engineOnline.value = false
+  markEngineOffline()
+}
+
+function handleOnline(): void {
+  void checkEngineHealth()
 }
 
 function syncPageGlass(): void {
@@ -168,21 +175,10 @@ watch(engineOpen, (open) => {
 
 watch([tabsCollapsed, onpic], syncAppClasses, { flush: 'post' })
 
-watch(signedOut, async (out) => {
-  if (out) {
-    appRef.value?.classList.remove('min', 'onpic')
-    return
-  }
-  await nextTick()
-  const page = SHELL_PAGE_BY_ID[pageId.value]
-  amb(page.id, page.ambientOpacity)
-  syncPageGlass()
-  updateScrollState()
-  inkSoon(0)
-  Glass.poke(1300)
-})
-
 onMounted(() => {
+  paletteOpen.value = false
+  engineOpen.value = false
+  tabsCollapsed.value = false
   appRef.value = document.getElementById('app')
   const app = appRef.value
   const page = SHELL_PAGE_BY_ID[pageId.value]
@@ -202,6 +198,7 @@ onMounted(() => {
   app?.addEventListener('pointerup', handleSpotlightUp, { passive: true })
   window.addEventListener('resize', onResize, { passive: true })
   window.addEventListener('offline', handleOffline)
+  window.addEventListener('online', handleOnline)
 })
 
 onBeforeUnmount(() => {
@@ -213,6 +210,7 @@ onBeforeUnmount(() => {
   app?.removeEventListener('pointerup', handleSpotlightUp)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('offline', handleOffline)
+  window.removeEventListener('online', handleOnline)
   if (ticker !== undefined) window.clearInterval(ticker)
   stopInk?.()
   stopInk = null
@@ -229,30 +227,19 @@ onBeforeUnmount(() => {
   <div class="shell-root">
     <AmbientLight />
 
-    <template v-if="!signedOut">
-      <main id="app-content" ref="scrollRef" class="scroll" @scroll.passive="onScroll">
-        <div id="page" class="page" @scroll.capture.passive="onPageScroll">
-          <RouterView v-slot="{ Component }">
-            <Transition name="page">
-              <component :is="Component" :key="route.path" />
-            </Transition>
-          </RouterView>
-        </div>
-      </main>
-      <div class="edge" :class="{ on: edgeVisible }" aria-hidden="true"></div>
-      <TopBar />
-      <LiveCapsule />
-      <TabBar />
-      <CommandPalette />
-    </template>
-
-    <div v-else class="op-signedout">
-      <section class="op-signedout-card glass pan">
-        <p class="op-kicker mono">OMNIPILOT</p>
-        <h1>已退出登录</h1>
-        <p>所有设备均已退出（演示）。第 3 步接入真实登录后，这里会返回登录页。</p>
-        <AppButton label="重新进入演示" variant="pri" @click="signInDemo" />
-      </section>
-    </div>
+    <main id="app-content" ref="scrollRef" class="scroll" @scroll.passive="onScroll">
+      <div id="page" class="page" @scroll.capture.passive="onPageScroll">
+        <RouterView v-slot="{ Component }">
+          <Transition name="page">
+            <component :is="Component" :key="route.path" />
+          </Transition>
+        </RouterView>
+      </div>
+    </main>
+    <div class="edge" :class="{ on: edgeVisible }" aria-hidden="true"></div>
+    <TopBar />
+    <LiveCapsule />
+    <TabBar />
+    <CommandPalette />
   </div>
 </template>

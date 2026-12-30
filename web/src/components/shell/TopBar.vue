@@ -6,10 +6,12 @@ import EnginePopover from './EnginePopover.vue'
 import { Glass } from '../../lib/glass'
 import { SHELL_PAGES, SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/demoAssets'
 import { useShell } from '../../stores/shell'
+import { useAuth } from '../../stores/auth'
 
 const route = useRoute()
 const router = useRouter()
-const { paletteOpen, engineOpen, engineOnline, currentUser } = useShell()
+const { paletteOpen, engineOpen } = useShell()
+const { engineOnline, userInitial } = useAuth()
 const modKey = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 
 const navRef = ref<HTMLElement | null>(null)
@@ -133,7 +135,7 @@ onBeforeUnmount(() => {
         :aria-expanded="engineOpen"
         @click="toggleEngine"
       >
-        <b>{{ currentUser.initial }}</b>
+        <b>{{ userInitial }}</b>
       </button>
     </div>
 

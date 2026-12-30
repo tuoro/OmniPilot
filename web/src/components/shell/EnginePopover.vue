@@ -4,6 +4,7 @@ import Icon from '../Icon.vue'
 import Popover from '../Popover.vue'
 import { formatNumber } from '../../lib/format'
 import { useShell } from '../../stores/shell'
+import { useAuth } from '../../stores/auth'
 import { useTheme } from '../../stores/theme'
 
 defineProps<{
@@ -15,18 +16,19 @@ const emit = defineEmits<{
   'update:open': [value: boolean]
 }>()
 
+const { formatUptime } = useShell()
 const {
   engineOnline,
   engineStatusLabel,
   engineVersion,
-  engineMetrics,
-  currentUser,
-  activeDownloads,
-  activeTracked,
+  residentMemoryMb,
+  uptimeSeconds,
+  user,
+  userInitial,
+  userRoleLabel,
   checkEngineHealth,
-  formatUptime,
-  signOut,
-} = useShell()
+  logout,
+} = useAuth()
 const { theme, toggleTheme } = useTheme()
 
 interface MetricRow {
@@ -35,20 +37,19 @@ interface MetricRow {
 }
 
 const metricRows = computed<MetricRow[]>(() => {
-  const metrics = engineMetrics.value
-  if (!metrics) return []
   const rows: MetricRow[] = []
-  if (typeof metrics.residentMemoryMb === 'number' && Number.isFinite(metrics.residentMemoryMb)) {
-    rows.push({ label: '常驻内存', value: `${formatNumber(metrics.residentMemoryMb)} MB` })
+  if (residentMemoryMb.value !== null && Number.isFinite(residentMemoryMb.value)) {
+    rows.push({ label: '常驻内存', value: `${formatNumber(residentMemoryMb.value)} MB` })
   }
-  if (typeof metrics.recognitionSpeed === 'number' && Number.isFinite(metrics.recognitionSpeed)) {
-    rows.push({ label: '识别速度', value: `${formatNumber(metrics.recognitionSpeed)} 条/秒` })
-  }
-  if (typeof metrics.uptimeSeconds === 'number' && Number.isFinite(metrics.uptimeSeconds)) {
-    rows.push({ label: '连续运行', value: formatUptime(metrics.uptimeSeconds) })
+  if (uptimeSeconds.value !== null && Number.isFinite(uptimeSeconds.value)) {
+    rows.push({ label: '连续运行', value: formatUptime(uptimeSeconds.value) })
   }
   return rows
 })
+
+const versionLabel = computed(() =>
+  engineVersion.value ? `OmniPilot 引擎 · v${engineVersion.value}` : 'OmniPilot 引擎',
+)
 
 function closePopover(): void {
   emit('update:open', false)
@@ -61,7 +62,7 @@ function onToggleTheme(): void {
 
 function onSignOut(): void {
   closePopover()
-  signOut()
+  void logout()
 }
 
 function onCheckEngine(): void {
@@ -84,7 +85,7 @@ const themeHint = computed(() => (theme.value === 'dark' ? '当前：深色' : '
         <span class="eng-dot" :class="{ warn: engineOnline === false }" aria-hidden="true"></span>
         <div class="eng-title">
           <b>{{ engineStatusLabel }}</b>
-          <span>OmniPilot 引擎 · v{{ engineVersion }}</span>
+          <span>{{ versionLabel }}</span>
         </div>
         <button
           class="eng-check"
@@ -104,20 +105,13 @@ const themeHint = computed(() => (theme.value === 'dark' ? '当前：深色' : '
         </div>
       </div>
 
-      <div class="eng-tasks">
-        <div class="eng-row">
-          <span>后台任务</span>
-          <b>{{ activeDownloads.length }} 个下载 · {{ activeTracked.length }} 个追更</b>
-        </div>
-      </div>
-
       <hr />
 
       <div class="eng-user">
-        <span class="eng-user-avatar" aria-hidden="true">{{ currentUser.initial }}</span>
+        <span class="eng-user-avatar" aria-hidden="true">{{ userInitial }}</span>
         <div class="eng-user-copy">
-          <b>{{ currentUser.name }}</b>
-          <span>{{ currentUser.role }}</span>
+          <b>{{ user?.name ?? '未登录' }}</b>
+          <span>{{ userRoleLabel }}</span>
         </div>
       </div>
 

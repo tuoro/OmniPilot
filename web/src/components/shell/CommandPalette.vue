@@ -7,6 +7,7 @@ import { prefersReducedMotion } from '../../lib/motion'
 import { POSTER_IMAGES, SEED_SAMPLES, SHELL_PAGES, type DemoTitle } from '../../lib/demoAssets'
 import { recognizeSeed, type Recognition } from '../../lib/recognize'
 import { useShell } from '../../stores/shell'
+import { useAuth } from '../../stores/auth'
 import { useTheme } from '../../stores/theme'
 
 interface PaletteItem {
@@ -34,7 +35,6 @@ const {
   lastInspectionLabel,
   canToggleDownloads,
   toggleDownloadsLabel,
-  engineStatusLabel,
   setSearch,
   addTracking,
   findTracked,
@@ -42,6 +42,7 @@ const {
   toggleAllDownloads,
 } = useShell()
 const { theme, toggleTheme } = useTheme()
+const { engineStatusLabel, isSuperuser } = useAuth()
 
 const dialogRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLInputElement | null>(null)
@@ -152,59 +153,68 @@ const goItems = computed<PaletteItem[]>(() =>
   })),
 )
 
-const actionItems = computed<PaletteItem[]>(() => [
-  {
-    id: 'inspect-track',
-    group: '操作',
-    label: '巡检全部追更',
-    hint: lastInspectionLabel.value,
-    icon: 'scan',
-    run: () => {
-      inspectAllTrackings()
-      closePalette()
-      void router.push('/track')
+const actionItems = computed<PaletteItem[]>(() => {
+  const items: PaletteItem[] = [
+    {
+      id: 'inspect-track',
+      group: '操作',
+      label: '巡检全部追更',
+      hint: lastInspectionLabel.value,
+      icon: 'scan',
+      run: () => {
+        inspectAllTrackings()
+        closePalette()
+        void router.push('/track')
+      },
     },
-  },
-  {
-    id: 'toggle-downloads',
-    group: '操作',
-    label: toggleDownloadsLabel.value,
-    hint: canToggleDownloads.value ? '全部下载任务' : '没有可操作的任务',
-    icon: canToggleDownloads.value && toggleDownloadsLabel.value === '暂停全部下载' ? 'pause' : 'play',
-    disabled: !canToggleDownloads.value,
-    run: () => {
-      toggleAllDownloads()
-      closePalette()
+    {
+      id: 'toggle-downloads',
+      group: '操作',
+      label: toggleDownloadsLabel.value,
+      hint: canToggleDownloads.value ? '全部下载任务' : '没有可操作的任务',
+      icon:
+        canToggleDownloads.value && toggleDownloadsLabel.value === '暂停全部下载' ? 'pause' : 'play',
+      disabled: !canToggleDownloads.value,
+      run: () => {
+        toggleAllDownloads()
+        closePalette()
+      },
     },
-  },
-  {
-    id: 'priority',
-    group: '操作',
-    label: '管理优先级方案',
-    hint: '前往控制中心',
-    icon: 'filter',
-    run: () => openPriority(),
-  },
-  {
-    id: 'toggle-theme',
-    group: '操作',
-    label: '切换主题',
-    hint: theme.value === 'dark' ? '当前：深色' : '当前：浅色',
-    icon: 'theme',
-    run: () => {
-      toggleTheme()
-      closePalette()
+  ]
+  // 优先级方案只有管理员能修改，普通成员不显示管理入口。
+  if (isSuperuser.value) {
+    items.push({
+      id: 'priority',
+      group: '操作',
+      label: '管理优先级方案',
+      hint: '前往控制中心',
+      icon: 'filter',
+      run: () => openPriority(),
+    })
+  }
+  items.push(
+    {
+      id: 'toggle-theme',
+      group: '操作',
+      label: '切换主题',
+      hint: theme.value === 'dark' ? '当前：深色' : '当前：浅色',
+      icon: 'theme',
+      run: () => {
+        toggleTheme()
+        closePalette()
+      },
     },
-  },
-  {
-    id: 'engine',
-    group: '操作',
-    label: '引擎状态',
-    hint: engineStatusLabel.value,
-    icon: 'gauge',
-    run: () => openEngineFromPalette(),
-  },
-])
+    {
+      id: 'engine',
+      group: '操作',
+      label: '引擎状态',
+      hint: engineStatusLabel.value,
+      icon: 'gauge',
+      run: () => openEngineFromPalette(),
+    },
+  )
+  return items
+})
 
 const inputItems = computed<PaletteItem[]>(() => {
   const rec = recognition.value

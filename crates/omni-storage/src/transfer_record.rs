@@ -6,9 +6,10 @@ use std::str::FromStr;
 use omni_core::MediaType;
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::watch_directory::TransferMode;
 
@@ -250,14 +251,14 @@ fn sanitize_error(raw: Option<&str>) -> Result<Option<String>, StorageError> {
 /// 转移记录仓储，对应 `transfer_records` 表。
 #[derive(Debug, Clone)]
 pub struct TransferRecordRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl TransferRecordRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 插入一条转移记录并返回落库后的记录。
@@ -294,7 +295,7 @@ impl TransferRecordRepo {
         .bind(error_message.as_deref())
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         let id = result.last_insert_rowid();
         self.get_by_id(id).await?.ok_or_else(|| {
@@ -320,7 +321,7 @@ impl TransferRecordRepo {
         .bind(source_path)
         .bind(watch_directory_id)
         .bind(file_size)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         Ok(handled.is_some())
     }
@@ -330,7 +331,7 @@ impl TransferRecordRepo {
         let sql = format!("SELECT {TRANSFER_COLUMNS} FROM transfer_records WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(transfer_from_row).transpose()
     }
@@ -437,7 +438,7 @@ impl TransferRecordRepo {
         .bind(error_value)
         .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         if result.rows_affected() == 0 {
             return Ok(None);
@@ -471,7 +472,7 @@ impl TransferRecordRepo {
         .bind(user_id)
         .bind(status.map(TransferStatus::as_str))
         .bind(status.map(TransferStatus::as_str))
-        .fetch_one(&self.pool)
+        .fetch_one(self.pools.read())
         .await?;
         let sql = format!(
             "SELECT {TRANSFER_COLUMNS} FROM transfer_records \
@@ -485,7 +486,7 @@ impl TransferRecordRepo {
             .bind(status.map(TransferStatus::as_str))
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let items = rows
             .iter()

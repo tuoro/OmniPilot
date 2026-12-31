@@ -8,10 +8,10 @@
 use std::fmt;
 
 use serde_json::Value;
-use sqlx::sqlite::SqlitePool;
 use url::Url;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::notification::validate_event_names;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
@@ -247,15 +247,18 @@ fn parse_row(row: WebhookRow, vault: &CredentialVault) -> Result<WebhookRecord, 
 /// Webhook 仓储。
 #[derive(Debug, Clone)]
 pub struct WebhookRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
 impl WebhookRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 创建 Webhook；名称重复（不区分大小写）返回 [`StorageError::Conflict`]。
@@ -267,7 +270,7 @@ impl WebhookRepo {
             None => None,
         };
         let events = validate_event_names(&input.events)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webhooks")
             .fetch_one(&mut *transaction)
             .await?;
@@ -326,7 +329,7 @@ impl WebhookRepo {
     pub async fn list_all(&self) -> Result<Vec<WebhookRecord>, StorageError> {
         let sql = format!("SELECT {WEBHOOK_COLUMNS} FROM webhooks ORDER BY id");
         let rows = sqlx::query_as::<_, WebhookRow>(&sql)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.into_iter()
             .map(|row| parse_row(row, &self.vault))
@@ -337,7 +340,7 @@ impl WebhookRepo {
     pub async fn list_enabled(&self) -> Result<Vec<WebhookRecord>, StorageError> {
         let sql = format!("SELECT {WEBHOOK_COLUMNS} FROM webhooks WHERE enabled = 1 ORDER BY id");
         let rows = sqlx::query_as::<_, WebhookRow>(&sql)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.into_iter()
             .map(|row| parse_row(row, &self.vault))
@@ -349,20 +352,30 @@ impl WebhookRepo {
         let sql = format!("SELECT {WEBHOOK_COLUMNS} FROM webhooks WHERE id = ?");
         let row = sqlx::query_as::<_, WebhookRow>(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.map(|row| parse_row(row, &self.vault)).transpose()
     }
 
     /// 部分更新 Webhook；密钥变更按当前行 AAD 重新加密。
+    ///
+    /// 读取当前行、合并补丁、写回与回读都在写池的 `BEGIN IMMEDIATE` 事务内完成，
+    /// 并发更新不同字段时不会用陈旧快照覆盖彼此的修改。
     pub async fn update(
         &self,
         id: i64,
         patch: &WebhookPatch,
     ) -> Result<Option<WebhookRecord>, StorageError> {
-        let Some(current) = self.get_by_id(id).await? else {
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let sql = format!("SELECT {WEBHOOK_COLUMNS} FROM webhooks WHERE id = ?");
+        let row = sqlx::query_as::<_, WebhookRow>(&sql)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let Some(row) = row else {
             return Ok(None);
         };
+        let current = parse_row(row, &self.vault)?;
         let name = match patch.name.as_deref() {
             Some(raw) => validate_name(raw)?,
             None => current.name.clone(),
@@ -411,7 +424,7 @@ impl WebhookRepo {
                 .bind(timeout_secs)
                 .bind(now)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *transaction)
                 .await
                 .map_err(map_unique_conflict)?;
             }
@@ -428,7 +441,7 @@ impl WebhookRepo {
                 .bind(timeout_secs)
                 .bind(now)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *transaction)
                 .await
                 .map_err(map_unique_conflict)?;
             }
@@ -444,19 +457,25 @@ impl WebhookRepo {
                 .bind(timeout_secs)
                 .bind(now)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *transaction)
                 .await
                 .map_err(map_unique_conflict)?;
             }
         }
-        self.get_by_id(id).await
+        let row = sqlx::query_as::<_, WebhookRow>(&sql)
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let record = parse_row(row, &self.vault)?;
+        transaction.commit().await?;
+        Ok(Some(record))
     }
 
     /// 删除 Webhook。
     pub async fn delete(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM webhooks WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }

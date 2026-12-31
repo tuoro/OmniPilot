@@ -38,7 +38,7 @@ pub use builtin_module::{
 };
 pub use cache::BoundedCache;
 pub use clock::unix_now;
-pub use database::Database;
+pub use database::{Database, DbPools};
 pub use download_task::{
     DownloadStatus, DownloadTaskPatch, DownloadTaskRecord, DownloadTaskRepo, NewDownloadTask,
 };

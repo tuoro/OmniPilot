@@ -3,8 +3,9 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
@@ -163,15 +164,18 @@ pub enum InitializationOutcome {
 /// 用户仓储，对应 `users` 表；`otp_secret` 由 [`CredentialVault`] 透明加密。
 #[derive(Debug, Clone)]
 pub struct UserRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
 impl UserRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 查询用户列表与总数。
@@ -183,7 +187,10 @@ impl UserRepo {
         page: Option<u32>,
         page_size: Option<u32>,
     ) -> Result<UserList, StorageError> {
-        let mut transaction = self.pool.begin().await?;
+        // 纯读分页在只读池上使用快照事务：read_pool 为 read_only + query_only，
+        // 不可能升级为写锁，也不会与写池的单连接 FIFO 写事务互相阻塞。显式
+        // BEGIN 仅用于读一致性快照，不涉及任何写路径。
+        let mut transaction = self.pools.read().begin_with("BEGIN").await?;
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&mut *transaction)
             .await?;
@@ -222,7 +229,7 @@ impl UserRepo {
     /// 返回用户精确总数。
     pub async fn count(&self) -> Result<u64, StorageError> {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         u64::try_from(total)
             .map_err(|_| StorageError::InvalidData("negative user count".to_owned()))
@@ -232,7 +239,7 @@ impl UserRepo {
     pub async fn get_by_id(&self, user_id: i64) -> Result<Option<User>, StorageError> {
         let row = sqlx::query(SELECT_USER_BY_ID)
             .bind(user_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref()
             .map(|row| user_from_row(row, &self.vault))
@@ -243,7 +250,7 @@ impl UserRepo {
     pub async fn get_by_name(&self, name: &str) -> Result<Option<User>, StorageError> {
         let row = sqlx::query(SELECT_USER_BY_NAME)
             .bind(name)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref()
             .map(|row| user_from_row(row, &self.vault))
@@ -253,7 +260,7 @@ impl UserRepo {
     /// 返回主键最小的启用超级管理员，用于 API Key 身份映射。
     pub async fn get_active_superuser(&self) -> Result<Option<User>, StorageError> {
         let row = sqlx::query(SELECT_ACTIVE_SUPERUSER)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref()
             .map(|row| user_from_row(row, &self.vault))
@@ -263,14 +270,14 @@ impl UserRepo {
     /// 判断系统中是否已经存在任意用户。
     pub async fn has_users(&self) -> Result<bool, StorageError> {
         let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users)")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         Ok(exists != 0)
     }
 
     /// 创建用户；用户名重复时返回 [`StorageError::UserNameConflict`]。
     pub async fn create(&self, new_user: &NewUser) -> Result<User, StorageError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(INSERT_USER)
             .bind(&new_user.name)
             .bind(&new_user.email)
@@ -304,7 +311,7 @@ impl UserRepo {
 
     /// 原子地部分更新用户字段。
     pub async fn update(&self, user_id: i64, patch: &UserPatch) -> Result<User, StorageError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(LOCK_SUPERUSERS)
             .execute(&mut *transaction)
             .await?;
@@ -422,14 +429,14 @@ impl UserRepo {
              WHERE id = ?",
         )
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         Ok(result.rows_affected() > 0)
     }
 
     /// 原子删除用户；删除最后一个启用的超级管理员会被拒绝。
     pub async fn delete(&self, user_id: i64) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(LOCK_SUPERUSERS)
             .execute(&mut *transaction)
             .await?;
@@ -479,7 +486,7 @@ impl UserRepo {
             &api_token_json,
         )?;
 
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO system_settings (key, value) VALUES ('auth.api_token', ?) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

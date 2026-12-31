@@ -9,9 +9,10 @@ use std::str::FromStr;
 use omni_core::MediaType;
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::downloader::encode_tags;
 use crate::error::StorageError;
 
@@ -204,14 +205,14 @@ pub struct DownloadTaskPatch {
 /// 下载任务仓储，对应 `download_tasks` 表。
 #[derive(Debug, Clone)]
 pub struct DownloadTaskRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl DownloadTaskRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 按 `(downloader_id, info_hash)` 幂等写入任务并返回落库后的记录。
@@ -234,7 +235,7 @@ impl DownloadTaskRepo {
         validate_media_source(task.media_source.as_deref())?;
         let tags = encode_tags(&task.tags)?;
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let select_sql = format!(
             "SELECT {TASK_COLUMNS} FROM download_tasks \
              WHERE downloader_id = ? AND (info_hash = ? OR alternate_hash = ?) \
@@ -331,7 +332,7 @@ impl DownloadTaskRepo {
         let row = sqlx::query(&sql)
             .bind(downloader_id)
             .bind(info_hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         match row.as_ref() {
             Some(row) => task_from_row(row).map(Some),
@@ -355,7 +356,7 @@ impl DownloadTaskRepo {
             .bind(info_hash)
             .bind(info_hash)
             .bind(info_hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         match row.as_ref() {
             Some(row) => task_from_row(row).map(Some),
@@ -382,7 +383,7 @@ impl DownloadTaskRepo {
                 let total: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM download_tasks WHERE user_id = ?")
                         .bind(user_id)
-                        .fetch_one(&self.pool)
+                        .fetch_one(self.pools.read())
                         .await?;
                 let sql = format!(
                     "SELECT {TASK_COLUMNS} FROM download_tasks WHERE user_id = ? \
@@ -392,13 +393,13 @@ impl DownloadTaskRepo {
                     .bind(user_id)
                     .bind(limit)
                     .bind(offset)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.pools.read())
                     .await?;
                 (total, rows)
             }
             None => {
                 let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM download_tasks")
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.pools.read())
                     .await?;
                 let sql = format!(
                     "SELECT {TASK_COLUMNS} FROM download_tasks \
@@ -407,7 +408,7 @@ impl DownloadTaskRepo {
                 let rows = sqlx::query(&sql)
                     .bind(limit)
                     .bind(offset)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.pools.read())
                     .await?;
                 (total, rows)
             }
@@ -438,7 +439,7 @@ impl DownloadTaskRepo {
                 sqlx::query(&sql)
                     .bind(user_id)
                     .bind(limit)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.pools.read())
                     .await?
             }
             None => {
@@ -446,7 +447,10 @@ impl DownloadTaskRepo {
                     "SELECT {TASK_COLUMNS} FROM download_tasks \
                      ORDER BY created_at DESC, id DESC LIMIT ?"
                 );
-                sqlx::query(&sql).bind(limit).fetch_all(&self.pool).await?
+                sqlx::query(&sql)
+                    .bind(limit)
+                    .fetch_all(self.pools.read())
+                    .await?
             }
         };
         rows.iter().map(task_from_row).collect()
@@ -465,7 +469,7 @@ impl DownloadTaskRepo {
         status: DownloadStatus,
     ) -> Result<Option<DownloadTaskRecord>, StorageError> {
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE download_tasks SET status = ?, updated_at = ? \
              WHERE downloader_id = ? AND info_hash = ? AND user_id = ? AND id = ?",
@@ -522,7 +526,7 @@ impl DownloadTaskRepo {
             None => None,
         };
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE download_tasks SET \
                 title = COALESCE(?, title), \
@@ -617,7 +621,7 @@ impl DownloadTaskRepo {
             ));
         }
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let select_or_alias = format!(
             "SELECT {TASK_COLUMNS} FROM download_tasks \
              WHERE downloader_id = ? AND (info_hash = ? OR alternate_hash = ?)"
@@ -684,7 +688,7 @@ impl DownloadTaskRepo {
             sqlx::query("DELETE FROM download_tasks WHERE downloader_id = ? AND info_hash = ?")
                 .bind(downloader_id)
                 .bind(info_hash)
-                .execute(&self.pool)
+                .execute(self.pools.write())
                 .await?;
         Ok(result.rows_affected() > 0)
     }

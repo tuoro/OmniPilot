@@ -12,12 +12,50 @@ use crate::error::StorageError;
 use crate::vault::CredentialVault;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// SQLite 读/写连接池对。
+///
+/// 写入统一经过单连接 FIFO `write` 池（WAL 下同一时刻只有一个写事务，避免
+/// `BEGIN DEFERRED` 锁升级死锁）；纯读查询走多连接只读 `read` 池，写事务进行
+/// 期间仍可并行读取提交前快照。单池构造通过 `From<SqlitePool>` 兼容既有测试。
+#[derive(Debug, Clone)]
+pub struct DbPools {
+    write: SqlitePool,
+    read: SqlitePool,
+}
+
+impl DbPools {
+    /// 由写池与读池构造。
+    #[must_use]
+    pub fn new(write: SqlitePool, read: SqlitePool) -> Self {
+        Self { write, read }
+    }
+
+    /// 返回写连接池（单连接 FIFO）。
+    #[must_use]
+    pub fn write(&self) -> &SqlitePool {
+        &self.write
+    }
+
+    /// 返回读连接池（只读多连接）。
+    #[must_use]
+    pub fn read(&self) -> &SqlitePool {
+        &self.read
+    }
+}
+
+impl From<SqlitePool> for DbPools {
+    fn from(pool: SqlitePool) -> Self {
+        Self::new(pool.clone(), pool)
+    }
+}
 
 /// SQLite 连接池与迁移入口。
 #[derive(Debug, Clone)]
 pub struct Database {
-    pool: SqlitePool,
+    pools: DbPools,
     database_path: Option<PathBuf>,
     credential_backfill_allowance: Arc<AtomicBool>,
 }
@@ -25,35 +63,50 @@ pub struct Database {
 impl Database {
     /// 打开数据库、执行标准 SQLx 迁移并收紧数据库文件权限。
     ///
-    /// 每个连接自动设置 WAL、`synchronous = NORMAL`、外键约束、5 秒
-    /// `busy_timeout` 与 `create_if_missing(true)`。Unix 下将数据库及其
-    /// `-wal`、`-shm` 文件权限收紧为 `0600`。
-    pub async fn init(database_url: &str, max_connections: u32) -> Result<Self, StorageError> {
+    /// `max_read_connections` 只控制只读读池并发（至少 1）；写池始终为单连接
+    /// FIFO（`max_connections(1)`），以 15 秒获取超时吸收突发写入排队。每个写
+    /// 连接自动设置 WAL、`synchronous = NORMAL`、外键约束、5 秒 `busy_timeout`、
+    /// `secure_delete = ON` 与 `temp_store = MEMORY`。文件型数据库的读池以
+    /// `read_only(true)` + `query_only = ON` 延迟建连，不执行任何写 PRAGMA；内存库
+    /// 读池复用写池（独立只读连接会打开另一个空库）。Unix 下将数据库及其
+    /// `-wal`、`-shm` 文件权限收紧为 `0600`。`file:` URI 路径（原始或百分号
+    /// 解码后）在打开数据库前直接返回 [`StorageError::InvalidData`]，仅支持
+    /// `sqlite://<path>`、`sqlite::memory:` 与精确的 `mode=memory`；打开写池后
+    /// 还会用 `PRAGMA database_list` 核对内存/文件判定，判定不一致同样拒绝启动。
+    pub async fn init(database_url: &str, max_read_connections: u32) -> Result<Self, StorageError> {
         let options = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
             .busy_timeout(BUSY_TIMEOUT)
-            .pragma("secure_delete", "ON");
+            .pragma("secure_delete", "ON")
+            .pragma("temp_store", "MEMORY");
         let filename = options.get_filename().to_path_buf();
-        reject_sqlite_symlinks(&filename)?;
+        // 内存/临时库没有磁盘路径，读池复用写池；其余仅接受真实本地文件路径，
+        // 后续的符号链接拒绝、0600 权限收紧与凭据迁移 pending 标记都针对该路径。
+        let location = resolve_database_location(database_url, &filename)?;
+        let database_path = match &location {
+            DatabaseLocation::Memory => None,
+            DatabaseLocation::File(path) => Some(path.clone()),
+        };
+        if let Some(path) = database_path.as_deref() {
+            reject_sqlite_symlinks(path)?;
+        }
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(max_connections.max(1))
+        let write_pool = SqlitePoolOptions::new()
+            .max_connections(1)
             .min_connections(0)
-            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
             .connect_with(options)
             .await?;
+        if let Err(error) = verify_sqlite_database_location(&write_pool, &location).await {
+            write_pool.close().await;
+            return Err(error);
+        }
 
-        let database_path = if filename == Path::new(":memory:") || filename.as_os_str().is_empty()
-        {
-            None
-        } else {
-            Some(filename.clone())
-        };
-        let database = Self {
-            pool,
+        let mut database = Self {
+            pools: DbPools::new(write_pool.clone(), write_pool.clone()),
             database_path,
             credential_backfill_allowance: Arc::new(AtomicBool::new(false)),
         };
@@ -61,26 +114,67 @@ impl Database {
         database
             .credential_backfill_allowance
             .store(just_applied_0004, Ordering::SeqCst);
-        tighten_sqlite_permissions(&filename)?;
+        if let Some(path) = database.database_path.as_deref() {
+            tighten_sqlite_permissions(path)?;
+        }
+
+        // 迁移与权限收紧完成后再打开读池；connect_lazy_with + min_connections(0)
+        // 保证此时不建立任何读连接，随后的 migrate_credentials 可独占执行
+        // VACUUM + TRUNCATE checkpoint；首个只读查询到来时才按需打开连接。
+        if database.database_path.is_some() {
+            let read_options = SqliteConnectOptions::from_str(database_url)?
+                .read_only(true)
+                .create_if_missing(false)
+                .foreign_keys(true)
+                .busy_timeout(BUSY_TIMEOUT)
+                .pragma("query_only", "ON")
+                .pragma("temp_store", "MEMORY");
+            let read_pool = SqlitePoolOptions::new()
+                .max_connections(max_read_connections.max(1))
+                .min_connections(0)
+                .acquire_timeout(READ_ACQUIRE_TIMEOUT)
+                .connect_lazy_with(read_options);
+            database.pools = DbPools::new(write_pool, read_pool);
+        }
         Ok(database)
     }
 
-    /// 返回底层连接池，供仓储实现与集成测试使用。
+    /// 返回写连接池，供仓储实现与集成测试使用（向后兼容旧 `pool()`）。
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
-        &self.pool
+        self.pools.write()
     }
 
-    /// 执行 SQLite 连通性检查（`SELECT 1`）。
+    /// 返回写连接池（单连接 FIFO）。
+    #[must_use]
+    pub fn write_pool(&self) -> &SqlitePool {
+        self.pools.write()
+    }
+
+    /// 返回读连接池（只读多连接；内存库与写池相同）。
+    #[must_use]
+    pub fn read_pool(&self) -> &SqlitePool {
+        self.pools.read()
+    }
+
+    /// 返回可克隆的读/写连接池对，用于注入各仓储。
+    #[must_use]
+    pub fn pools(&self) -> DbPools {
+        self.pools.clone()
+    }
+
+    /// 执行 SQLite 连通性检查（`SELECT 1`，走只读读池，不阻塞在写队列之后）。
     pub async fn health_check(&self) -> Result<(), StorageError> {
-        let _: i64 = sqlx::query_scalar("SELECT 1").fetch_one(&self.pool).await?;
+        let _: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(self.pools.read())
+            .await?;
         Ok(())
     }
 
     /// 回填旧明文/旧 AAD 凭据并清理旧页与 WAL；幂等，可在每次启动时调用。
     pub async fn migrate_credentials(&self, vault: &CredentialVault) -> Result<(), StorageError> {
         crate::credential_migration::run(
-            &self.pool,
+            self.pools.write(),
             vault,
             self.database_path.as_deref(),
             self.credential_backfill_allowance.as_ref(),
@@ -90,19 +184,21 @@ impl Database {
 
     /// 关闭连接池并等待所有连接释放。
     pub async fn close(&self) {
-        self.pool.close().await;
+        self.pools.write().close().await;
+        self.pools.read().close().await;
     }
 
     async fn run_migrations(&self) -> Result<bool, StorageError> {
         let migrator = sqlx::migrate!("./migrations");
-        let version_4_before = migration_version_applied(&self.pool, 4).await?;
-        let legacy_tables_before = sqlite_table_exists(&self.pool, "user").await?
-            || sqlite_table_exists(&self.pool, "site").await?;
-        reconcile_legacy_migration_checksums(&self.pool, &migrator).await?;
+        let pool = self.pools.write();
+        let version_4_before = migration_version_applied(pool, 4).await?;
+        let legacy_tables_before =
+            sqlite_table_exists(pool, "user").await? || sqlite_table_exists(pool, "site").await?;
+        reconcile_legacy_migration_checksums(pool, &migrator).await?;
         // 迁移（尤其 0011 的 CHECK 约束表重建）需要临时关闭外键级联；在单独借出的
         // 迁移连接上关闭，迁移事务结束后立即恢复，其他连接始终保持 foreign_keys=ON。
         {
-            let mut connection = self.pool.acquire().await?;
+            let mut connection = pool.acquire().await?;
             sqlx::query("PRAGMA foreign_keys = OFF")
                 .execute(&mut *connection)
                 .await?;
@@ -113,7 +209,7 @@ impl Database {
             result?;
             restore?;
         }
-        let version_4_after = migration_version_applied(&self.pool, 4).await?;
+        let version_4_after = migration_version_applied(pool, 4).await?;
         Ok(version_4_after && (!version_4_before || legacy_tables_before))
     }
 }
@@ -197,6 +293,151 @@ fn sqlite_sidecar_path(filename: &Path, suffix: &str) -> PathBuf {
     let mut candidate_os = filename.as_os_str().to_os_string();
     candidate_os.push(suffix);
     PathBuf::from(candidate_os)
+}
+
+/// 数据库位置解析结果。
+enum DatabaseLocation {
+    /// 内存或 SQLite 临时库：没有磁盘路径，读池复用写池。
+    Memory,
+    /// 真实本地文件路径。
+    File(PathBuf),
+}
+
+/// 按 sqlx 相同规则去掉 scheme 并按首个 `?` 切分连接 URL。
+fn split_sqlite_url(database_url: &str) -> (&str, Option<&str>) {
+    let stripped = database_url
+        .trim_start_matches("sqlite://")
+        .trim_start_matches("sqlite:");
+    match stripped.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (stripped, None),
+    }
+}
+
+/// 连接 URL 的查询参数是否显式指定 `mode=memory`（`url::form_urlencoded`
+/// 解码后精确匹配键 `mode` 与值 `memory`，值大小写不敏感）。不使用原始子串
+/// 匹配，避免路径中的 `mode=memory` 误判。
+fn url_requests_memory_mode(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, value)| key == "mode" && value.eq_ignore_ascii_case("memory"))
+    })
+}
+
+/// 按 SQLite URI 规则解码路径中的 `%XX`：仅当两位都是十六进制时解码，其余
+/// 字节原样保留；只用于识别 `file:` 前缀。
+fn percent_decode_sqlite_path(path: &str) -> Vec<u8> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+            {
+                decoded.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    decoded
+}
+
+/// 路径（原始或解码后）是否以 SQLite `file:` URI scheme 开头（大小写不敏感）。
+fn starts_with_sqlite_file_uri(path: &[u8]) -> bool {
+    path.len() >= 5 && path[..5].eq_ignore_ascii_case(b"file:")
+}
+
+/// 解析数据库位置：仅当 URL 路径字面为 `:memory:` 或空，或查询参数精确指定
+/// `mode=memory` 时返回 [`DatabaseLocation::Memory`]；其余一律视为真实文件。
+///
+/// `file:` URI 路径（原始或百分号解码后，大小写不敏感）在内存判定前直接拒绝：
+/// sqlx 会把 `file:` 文件名原样交给 SQLite 的 URI 解析器（带 `vfs=` 时还会
+/// 二次包装），路径语义无法可靠对齐，因此 fail-closed。文件名内嵌 `?`/`#`/
+/// NUL 同样直接拒绝。
+fn resolve_database_location(
+    database_url: &str,
+    filename: &Path,
+) -> Result<DatabaseLocation, StorageError> {
+    let (raw_path, query) = split_sqlite_url(database_url);
+    let reject_file_uri = || {
+        StorageError::InvalidData(
+            "SQLite file: URI paths are not supported; use sqlite://<path> or sqlite::memory:"
+                .to_owned(),
+        )
+    };
+    if starts_with_sqlite_file_uri(raw_path.as_bytes())
+        || starts_with_sqlite_file_uri(&percent_decode_sqlite_path(raw_path))
+    {
+        return Err(reject_file_uri());
+    }
+    let filename_text = filename.to_str().ok_or_else(|| {
+        StorageError::InvalidData("sqlite database path must be valid UTF-8".to_owned())
+    })?;
+    // sqlx 仅对字面 `:memory:` 生成内部合成名 `file:sqlx-in-memory-<seq>`，
+    // 其余以 `file:` 开头的文件名都意味着 SQLite 会按 URI 解析，直接拒绝。
+    if filename_text
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        && raw_path != ":memory:"
+    {
+        return Err(reject_file_uri());
+    }
+    if filename_text.contains('?') || filename_text.contains('#') || filename_text.contains('\0') {
+        return Err(StorageError::InvalidData(
+            "sqlite database path must not embed '?', '#' or NUL bytes".to_owned(),
+        ));
+    }
+    if raw_path == ":memory:" || raw_path.is_empty() || url_requests_memory_mode(query) {
+        return Ok(DatabaseLocation::Memory);
+    }
+    Ok(DatabaseLocation::File(filename.to_path_buf()))
+}
+
+/// 防御性核对 SQLite 实际打开的 `main` 数据库：内存判定必须对应空的 `file`
+/// 列，文件判定必须对应非空路径；不一致时返回 [`StorageError::InvalidData`]。
+async fn verify_sqlite_database_location(
+    pool: &SqlitePool,
+    location: &DatabaseLocation,
+) -> Result<(), StorageError> {
+    let databases: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+        .fetch_all(pool)
+        .await?;
+    let main_file = databases
+        .into_iter()
+        .find(|(_, name, _)| name == "main")
+        .map(|(_, _, file)| file)
+        .ok_or_else(|| {
+            StorageError::InvalidData(
+                "SQLite PRAGMA database_list did not report a main database".to_owned(),
+            )
+        })?;
+    match location {
+        DatabaseLocation::Memory if !main_file.is_empty() => {
+            Err(StorageError::InvalidData(format!(
+                "SQLite opened file-backed database {main_file:?} while an in-memory database was requested"
+            )))
+        }
+        DatabaseLocation::File(path) if main_file.is_empty() => {
+            Err(StorageError::InvalidData(format!(
+                "SQLite reported an in-memory main database for file path {}",
+                path.display()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn reject_sqlite_symlinks(filename: &Path) -> Result<(), StorageError> {
@@ -500,6 +741,60 @@ mod tests {
         }
         database.health_check().await.expect("health check");
         database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlx_memory_url_uses_synthetic_filename_and_pragma_location_check_is_fail_closed() {
+        use super::{DatabaseLocation, verify_sqlite_database_location};
+        use crate::StorageError;
+
+        // sqlx 0.8 把字面 `:memory:` 映射为共享缓存合成文件名；解析器必须允许
+        // 这一种 `file:` 文件名，而不是把它当作 file: URI 拒绝。
+        let memory_options: SqliteConnectOptions =
+            "sqlite::memory:".parse().expect("sqlite::memory: parses");
+        assert!(
+            memory_options
+                .get_filename()
+                .to_string_lossy()
+                .starts_with("file:sqlx-in-memory-"),
+            "unexpected sqlx synthetic memory filename: {:?}",
+            memory_options.get_filename()
+        );
+        let memory_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(memory_options)
+            .await
+            .expect("memory pool connects");
+        let error = verify_sqlite_database_location(
+            &memory_pool,
+            &DatabaseLocation::File(PathBuf::from(":memory:")),
+        )
+        .await
+        .expect_err("an in-memory database must not verify as a file");
+        assert!(matches!(error, StorageError::InvalidData(_)));
+        verify_sqlite_database_location(&memory_pool, &DatabaseLocation::Memory)
+            .await
+            .expect("in-memory database verifies as memory");
+        memory_pool.close().await;
+
+        let dir = temp_dir("pragma-location");
+        let db_path = dir.path().join("verify.db");
+        let file_options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let file_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(file_options)
+            .await
+            .expect("file pool connects");
+        let error = verify_sqlite_database_location(&file_pool, &DatabaseLocation::Memory)
+            .await
+            .expect_err("a file database must not verify as memory");
+        assert!(matches!(error, StorageError::InvalidData(_)));
+        verify_sqlite_database_location(&file_pool, &DatabaseLocation::File(db_path.clone()))
+            .await
+            .expect("file database verifies as file");
+        file_pool.close().await;
     }
 
     #[cfg(unix)]

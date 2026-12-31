@@ -1,8 +1,7 @@
-use serde_json::Value;
-use sqlx::SqlitePool;
-
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
+use serde_json::Value;
 
 /// 显式公开、允许明文存储的非敏感系统设置键白名单。
 ///
@@ -59,15 +58,18 @@ fn ensure_setting_key(key: &str) -> Result<(), StorageError> {
 /// `omnipilot:v1:system_settings:value:{key}` 为 AAD 透明加密；读取时透明解密。
 #[derive(Debug, Clone)]
 pub struct SystemSettingsRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
 impl SystemSettingsRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 按设置键读取 JSON 值；键不存在返回 `None`，显式存储的 JSON `null` 返回 `Some(Value::Null)`。
@@ -79,7 +81,7 @@ impl SystemSettingsRepo {
         let row: Option<Option<String>> =
             sqlx::query_scalar("SELECT value FROM system_settings WHERE key = ?")
                 .bind(key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.pools.read())
                 .await?;
         match row {
             None => Ok(None),
@@ -106,7 +108,7 @@ impl SystemSettingsRepo {
     /// 列出所有已存在的设置键（按字典序，不解密、不解析 JSON）。
     pub async fn list_keys(&self) -> Result<Vec<String>, StorageError> {
         let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM system_settings ORDER BY key")
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         Ok(keys)
     }
@@ -118,7 +120,7 @@ impl SystemSettingsRepo {
         ensure_setting_key(key)?;
         let row: Option<i64> = sqlx::query_scalar("SELECT 1 FROM system_settings WHERE key = ?")
             .bind(key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         Ok(row.is_some())
     }
@@ -149,7 +151,7 @@ impl SystemSettingsRepo {
         )
         .bind(key)
         .bind(stored)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         Ok(())
     }
@@ -159,7 +161,7 @@ impl SystemSettingsRepo {
         ensure_setting_key(key)?;
         let result = sqlx::query("DELETE FROM system_settings WHERE key = ?")
             .bind(key)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }

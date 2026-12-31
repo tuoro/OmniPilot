@@ -10,9 +10,10 @@ use std::str::FromStr;
 use omni_core::MediaType;
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 
 const SUBSCRIPTION_COLUMNS: &str = "id, user_id, title, media_type, media_source, media_id, year, \
@@ -485,14 +486,14 @@ fn decode_site_ids(raw: &str) -> Result<Vec<i64>, StorageError> {
 /// 订阅仓储，对应 `subscriptions` 表。
 #[derive(Debug, Clone)]
 pub struct SubscriptionRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl SubscriptionRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 创建订阅；同一用户对同一媒体的活跃/暂停项冲突时返回 [`StorageError::Conflict`]。
@@ -522,7 +523,7 @@ impl SubscriptionRepo {
         let next_check_at = subscription.next_check_at.unwrap_or(now);
         let downloaded_json = encode_episodes(&downloaded_episodes)?;
         let site_ids_json = encode_site_ids(&site_ids)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         ensure_priority_profile_exists(&mut transaction, priority_profile_id).await?;
         let duplicate: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM subscriptions \
@@ -587,7 +588,7 @@ impl SubscriptionRepo {
         let sql = format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(subscription_from_row).transpose()
     }
@@ -602,7 +603,7 @@ impl SubscriptionRepo {
         owner: Option<i64>,
         patch: &SubscriptionPatch,
     ) -> Result<Option<SubscriptionRecord>, StorageError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let sql = match owner {
             Some(_) => format!(
                 "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ? AND user_id = ?"
@@ -704,13 +705,13 @@ impl SubscriptionRepo {
                 sqlx::query("DELETE FROM subscriptions WHERE id = ? AND user_id = ?")
                     .bind(id)
                     .bind(user_id)
-                    .execute(&self.pool)
+                    .execute(self.pools.write())
                     .await?
             }
             None => {
                 sqlx::query("DELETE FROM subscriptions WHERE id = ?")
                     .bind(id)
-                    .execute(&self.pool)
+                    .execute(self.pools.write())
                     .await?
             }
         };
@@ -748,7 +749,7 @@ impl SubscriptionRepo {
         .bind(status_raw)
         .bind(media_type_raw)
         .bind(media_type_raw)
-        .fetch_one(&self.pool)
+        .fetch_one(self.pools.read())
         .await?;
         let sql = format!(
             "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions \
@@ -765,7 +766,7 @@ impl SubscriptionRepo {
             .bind(media_type_raw)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let items = rows
             .iter()
@@ -790,7 +791,7 @@ impl SubscriptionRepo {
         let rows = sqlx::query(sql)
             .bind(now)
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.iter().map(subscription_from_row).collect()
     }
@@ -809,7 +810,7 @@ impl SubscriptionRepo {
         let episodes = validate_episodes(update.downloaded_episodes)?;
         let episodes_json = encode_episodes(&episodes)?;
         let error = sanitize_error(update.last_error);
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let existing_sql = format!(
             "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ? AND user_id = ?"
         );
@@ -886,7 +887,7 @@ impl SubscriptionRepo {
         id: i64,
         owner: Option<i64>,
     ) -> Result<Option<SubscriptionRecord>, StorageError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let sql = match owner {
             Some(_) => format!(
                 "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ? AND user_id = ?"

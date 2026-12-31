@@ -10,10 +10,11 @@ use std::str::FromStr;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 use url::Url;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
@@ -337,21 +338,24 @@ pub(crate) fn encode_tags(tags: &[String]) -> Result<String, StorageError> {
 /// 下载器仓储，对应 `downloaders` 表。
 #[derive(Debug, Clone)]
 pub struct DownloaderRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
 impl DownloaderRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 返回全部下载器，按 `id` 升序。
     pub async fn list_all(&self) -> Result<Vec<DownloaderRecord>, StorageError> {
         let sql = format!("SELECT {DOWNLOADER_COLUMNS} FROM downloaders ORDER BY id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter()
             .map(|row| downloader_from_row(row, &self.vault))
             .collect()
@@ -371,14 +375,14 @@ impl DownloaderRepo {
         let offset = i64::try_from(offset)
             .map_err(|_| StorageError::InvalidData("pagination offset out of range".to_owned()))?;
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM downloaders")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         let sql =
             format!("SELECT {DOWNLOADER_COLUMNS} FROM downloaders ORDER BY id LIMIT ? OFFSET ?");
         let rows = sqlx::query(&sql)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let downloaders = rows
             .iter()
@@ -391,7 +395,7 @@ impl DownloaderRepo {
     pub async fn list_active(&self) -> Result<Vec<DownloaderRecord>, StorageError> {
         let sql =
             format!("SELECT {DOWNLOADER_COLUMNS} FROM downloaders WHERE is_active = 1 ORDER BY id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter()
             .map(|row| downloader_from_row(row, &self.vault))
             .collect()
@@ -411,7 +415,7 @@ impl DownloaderRepo {
         let offset = i64::try_from(offset)
             .map_err(|_| StorageError::InvalidData("page out of range".to_owned()))?;
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM downloaders WHERE is_active = 1")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         let sql = format!(
             "SELECT {DOWNLOADER_COLUMNS} FROM downloaders WHERE is_active = 1 ORDER BY id LIMIT ? OFFSET ?"
@@ -419,7 +423,7 @@ impl DownloaderRepo {
         let rows = sqlx::query(&sql)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let downloaders = rows
             .iter()
@@ -437,7 +441,10 @@ impl DownloaderRepo {
         let sql = format!(
             "SELECT {DOWNLOADER_COLUMNS} FROM downloaders WHERE is_active = 1 ORDER BY id LIMIT ?"
         );
-        let rows = sqlx::query(&sql).bind(limit).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql)
+            .bind(limit)
+            .fetch_all(self.pools.read())
+            .await?;
         rows.iter()
             .map(|row| downloader_from_row(row, &self.vault))
             .collect()
@@ -448,7 +455,7 @@ impl DownloaderRepo {
         let sql = format!("SELECT {DOWNLOADER_COLUMNS} FROM downloaders WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         match row.as_ref() {
             Some(row) => downloader_from_row(row, &self.vault).map(Some),
@@ -462,7 +469,7 @@ impl DownloaderRepo {
             "SELECT {DOWNLOADER_COLUMNS} FROM downloaders \
              WHERE is_default = 1 AND is_active = 1 ORDER BY id LIMIT 1"
         );
-        let row = sqlx::query(&sql).fetch_optional(&self.pool).await?;
+        let row = sqlx::query(&sql).fetch_optional(self.pools.read()).await?;
         match row.as_ref() {
             Some(row) => downloader_from_row(row, &self.vault).map(Some),
             None => Ok(None),
@@ -484,7 +491,7 @@ impl DownloaderRepo {
         let base_url = downloader.base_url.trim();
         let default_tags = encode_tags(&downloader.default_tags)?;
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let duplicate: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM downloaders WHERE lower(name) = lower(?))",
         )
@@ -592,7 +599,7 @@ impl DownloaderRepo {
             .and_then(|value| value.as_deref());
         let now = unix_now();
 
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let exists: i64 =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM downloaders WHERE id = ?)")
                 .bind(id)
@@ -682,7 +689,7 @@ impl DownloaderRepo {
     pub async fn delete(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM downloaders WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }

@@ -247,8 +247,7 @@ async fn setup_with_interval(
         harness.http.clone(),
         tracker.clone(),
     )
-    .with_check_interval(check_interval)
-    .with_verification_grace(Duration::from_millis(50));
+    .with_check_interval(check_interval);
     Fixture {
         harness,
         mock,
@@ -327,7 +326,6 @@ fn restart_service(fixture: &Fixture) -> PlaybackThrottleService {
         fixture.tracker.clone(),
     )
     .with_check_interval(Duration::from_millis(40))
-    .with_verification_grace(Duration::from_millis(50))
 }
 
 const TARGET_UP: u64 = 8_739_840;
@@ -1490,8 +1488,9 @@ async fn download_only_cooldown_restores_download_without_touching_upload() {
 }
 
 #[tokio::test]
-async fn verification_status_reports_throughput_and_recovery() {
-    let fixture = setup().await;
+async fn verification_waits_for_average_speed_then_reports_and_recovers() {
+    let interval = Duration::from_millis(100);
+    let fixture = setup_with_interval("verification-settle", interval, 0, 0).await;
     fixture
         .service
         .update_config(enabled_config(10_000, 256))
@@ -1500,20 +1499,27 @@ async fn verification_status_reports_throughput_and_recovery() {
     wan_session(&fixture, 8_000_000);
     fixture.service.tick().await.expect("apply");
     fixture.mock.state().up_speed = TARGET_UP * 2;
-    wait_check().await;
-    fixture.service.tick().await.expect("verify exceed");
-    let status = fixture.service.status().await.expect("status");
-    assert_eq!(
-        status.downloaders[0].upload.observed_bps,
-        Some((TARGET_UP * 2) as i64)
-    );
-    assert_eq!(status.downloaders[0].upload.verification_ok, Some(false));
-    assert_eq!(
-        status.downloaders[0].upload.diagnostic.as_deref(),
-        Some("throughput_exceeds_limit")
-    );
+    // 刚写入：只显示速度，不下结论；目标不变的复查也不会重新计时。
+    for expected in [
+        (None, None),
+        (Some(false), Some("throughput_exceeds_limit")),
+    ] {
+        tokio::time::sleep(if expected.0.is_none() {
+            interval
+        } else {
+            interval * 4
+        })
+        .await;
+        fixture.service.tick().await.expect("verify");
+        let upload = &fixture.service.status().await.expect("status").downloaders[0].upload;
+        assert_eq!(upload.observed_bps, Some((TARGET_UP * 2) as i64));
+        assert_eq!(
+            (upload.verification_ok, upload.diagnostic.as_deref()),
+            expected
+        );
+    }
     fixture.mock.state().up_speed = 100_000;
-    wait_check().await;
+    tokio::time::sleep(interval).await;
     fixture.service.tick().await.expect("verify ok");
     let status = fixture.service.status().await.expect("status");
     assert_eq!(status.downloaders[0].upload.verification_ok, Some(true));
@@ -2266,42 +2272,4 @@ async fn bandwidth_is_split_across_target_downloaders_and_recalculated() {
     assert_eq!(third_mock.state().regular_up, 1024);
     assert_eq!(fixture.mock.state().regular_dl, 1024);
     assert_eq!(third_mock.state().regular_dl, 1024);
-}
-
-#[tokio::test]
-async fn verification_waits_20_seconds_without_resetting_when_target_unchanged() {
-    let fixture = setup_with_interval("verify-grace", Duration::from_millis(10), 0, 0).await;
-    fixture
-        .service
-        .update_config(enabled_config(10_000, 256))
-        .await
-        .expect("enable");
-    wan_session(&fixture, 8_000_000);
-    fixture.service.tick().await.expect("apply");
-    fixture.mock.state().up_speed = TARGET_UP * 2;
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    fixture.service.tick().await.expect("within grace");
-    let status = fixture.service.status().await.expect("status");
-    assert_eq!(
-        status.downloaders[0].upload.observed_bps,
-        Some((TARGET_UP * 2) as i64)
-    );
-    assert_eq!(
-        status.downloaders[0].upload.verification_ok, None,
-        "verification must stay empty inside the post-write grace"
-    );
-    assert_eq!(status.downloaders[0].upload.diagnostic, None);
-
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    fixture.service.tick().await.expect("after grace");
-    let status = fixture.service.status().await.expect("status");
-    assert_eq!(
-        status.downloaders[0].upload.verification_ok,
-        Some(false),
-        "unchanged target must not reset the grace timer"
-    );
-    assert_eq!(
-        status.downloaders[0].upload.diagnostic.as_deref(),
-        Some("throughput_exceeds_limit")
-    );
 }

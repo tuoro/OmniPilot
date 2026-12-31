@@ -31,7 +31,7 @@ pub struct PlaybackThrottleConfig {
     pub total_upload_kib: i64,
     /// WAN 安全系数（`1.0..=3.0`）。
     pub wan_safety_factor: f64,
-    /// 保底上传（KiB/s，防止断种）。
+    /// 所有下载器合计的保底上传（KiB/s，防止断种）。
     pub min_upload_floor_kib: i64,
     /// 仅 LAN 播放时施加给所有下载器合计的下载限速（KiB/s，0 表示不启用）。
     pub lan_download_limit_kib: i64,

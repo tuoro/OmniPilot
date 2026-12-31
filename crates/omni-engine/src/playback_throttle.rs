@@ -34,8 +34,9 @@ pub const VERIFICATION_TOLERANCE_FACTOR: f64 = 1.25;
 pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// 默认成功对账后的复查间隔（5 秒）。
 pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// 写入限速后等待平均速度收敛再判断校验结果的默认时间（20 秒）。
-const DEFAULT_VERIFICATION_GRACE: Duration = Duration::from_secs(20);
+/// 写入限速后隔几个复查周期才判断是否生效（默认 20 秒）：qBittorrent 报告的是
+/// 平均速度，实际降速后还要十几秒才跟上。
+const SETTLE_CHECKS: u32 = 4;
 /// 诊断码：疑似 uTP/TCP 开销绕过。
 pub const DIAG_UTP_OR_OVERHEAD_BYPASS: &str = "utp_or_overhead_bypass_suspected";
 /// 诊断码：实际速度超过阈值。
@@ -158,6 +159,15 @@ impl Target {
     fn is_release(self) -> bool {
         self.upload.is_none() && self.download.is_none()
     }
+
+    /// 总额平均分给 `count` 台；每台至少 1 KiB，因为 0 在 qBittorrent 是不限速。
+    fn split(self, count: usize) -> Self {
+        let share = |total: u64| (total / count.max(1) as u64).max(1024);
+        Self {
+            upload: self.upload.map(share),
+            download: self.download.map(share),
+        }
+    }
 }
 
 /// 纯函数规划结果：新账本与需要写入下载器的值。
@@ -255,8 +265,7 @@ struct DirectionRuntime {
     observed_bps: Option<i64>,
     verification_ok: Option<bool>,
     diagnostic: Option<String>,
-    verification_since: Option<Instant>,
-    verification_target: Option<u64>,
+    settles_at: Option<Instant>,
 }
 
 impl DirectionRuntime {
@@ -297,7 +306,6 @@ struct Inner {
     runtime: Mutex<Runtime>,
     check_interval: Duration,
     tick_interval: Duration,
-    verification_grace: Duration,
 }
 
 impl std::fmt::Debug for PlaybackThrottleService {
@@ -343,7 +351,6 @@ impl PlaybackThrottleService {
                 }),
                 check_interval: DEFAULT_CHECK_INTERVAL,
                 tick_interval: DEFAULT_TICK_INTERVAL,
-                verification_grace: DEFAULT_VERIFICATION_GRACE,
             }),
         }
     }
@@ -359,15 +366,6 @@ impl PlaybackThrottleService {
     pub fn with_check_interval(mut self, interval: Duration) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.check_interval = interval.max(Duration::from_millis(1));
-        }
-        self
-    }
-
-    /// 覆盖写入限速后的校验等待时间（仅测试/调优使用；生产默认 20 秒）。
-    #[must_use]
-    pub fn with_verification_grace(mut self, grace: Duration) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.verification_grace = grace;
         }
         self
     }
@@ -651,41 +649,36 @@ impl Inner {
         Ok(())
     }
 
-    /// 唯一扫描入口：遍历全部下载器；启用且被配置选中用当前目标，否则放手。
-    async fn scan(&self, target: Target, now: Instant) -> Result<(), PlaybackThrottleError> {
+    /// 唯一扫描入口：遍历全部下载器；启用且被配置选中的平分目标总额，否则放手。
+    async fn scan(&self, total: Target, now: Instant) -> Result<(), PlaybackThrottleError> {
         let config = self.config().await?;
         let mut records = self.downloaders.list_all().await?;
         let states = self.repo.list_states().await?;
-        let state_by_id: HashMap<i64, PlaybackThrottleState> = states
+        let mut state_by_id: HashMap<i64, PlaybackThrottleState> = states
             .into_iter()
             .map(|state| (state.downloader_id, state))
             .collect();
         records.sort_by_key(|record| !state_by_id.contains_key(&record.id));
         let mut claimed: HashSet<(DownloaderKind, String)> = HashSet::new();
-        let mut jobs: Vec<(DownloaderRecord, Option<PlaybackThrottleState>, Target)> = Vec::new();
+        let mut jobs: Vec<(DownloaderRecord, Option<PlaybackThrottleState>, bool)> = Vec::new();
         for record in records {
-            let state = state_by_id.get(&record.id).cloned();
-            let desired = if config.targets(&record) {
-                target
-            } else {
-                Target::default()
-            };
-            if state.is_none() && desired.is_release() {
-                continue;
-            }
-            if !claimed.insert(endpoint_key(&record)) {
-                continue;
-            }
-            if self.should_reconcile(record.id, desired, now) {
-                jobs.push((record, state, desired));
+            let state = state_by_id.remove(&record.id);
+            let limited = config.targets(&record) && !total.is_release();
+            if (state.is_some() || limited) && claimed.insert(endpoint_key(&record)) {
+                jobs.push((record, state, limited));
             }
         }
-        let futures = jobs.into_iter().map(|(record, state, target)| async move {
-            let result = self
-                .reconcile_downloader(&record, state.as_ref(), target)
-                .await;
-            let finished = Instant::now();
-            self.mark_reconcile_result(record.id, finished, &result);
+        let share = total.split(jobs.iter().filter(|(_, _, limited)| *limited).count());
+        let futures = jobs.into_iter().filter_map(|(record, state, limited)| {
+            let target = if limited { share } else { Target::default() };
+            self.should_reconcile(record.id, target, now)
+                .then_some(async move {
+                    let result = self
+                        .reconcile_downloader(&record, state.as_ref(), target)
+                        .await;
+                    let finished = Instant::now();
+                    self.mark_reconcile_result(record.id, finished, &result);
+                })
         });
         join_all(futures).await;
         self.refresh_has_states().await?;
@@ -707,29 +700,22 @@ impl Inner {
             Target::default()
         } else {
             let (wan_sessions, lan_sessions, wan_total) = summarize_sessions(&snapshots);
-            let mut endpoints = HashSet::new();
-            let count = self
-                .downloaders
-                .list_all()
-                .await?
-                .into_iter()
-                .filter(|record| config.targets(record) && endpoints.insert(endpoint_key(record)))
-                .count() as i64;
-            let upload_raw = if wan_sessions > 0 && config.total_upload_kib > 0 && count > 0 {
+            let upload_raw = if wan_sessions > 0 && config.total_upload_kib > 0 {
                 let reserved = wan_reserved_kib(wan_total, config.wan_safety_factor);
-                let total = config
+                let kib = config
                     .total_upload_kib
                     .saturating_sub(reserved)
                     .max(config.min_upload_floor_kib);
-                let per = (total / count).max(1);
-                Some(u64::try_from(per).unwrap_or(0).saturating_mul(1024))
+                Some(u64::try_from(kib).unwrap_or(0).saturating_mul(1024))
             } else {
                 None
             };
-            let download_raw = if lan_sessions > 0 && config.lan_download_limit_kib > 0 && count > 0
-            {
-                let per = (config.lan_download_limit_kib / count).max(1);
-                Some(u64::try_from(per).unwrap_or(0).saturating_mul(1024))
+            let download_raw = if lan_sessions > 0 && config.lan_download_limit_kib > 0 {
+                Some(
+                    u64::try_from(config.lan_download_limit_kib)
+                        .unwrap_or(0)
+                        .saturating_mul(1024),
+                )
             } else {
                 None
             };
@@ -798,8 +784,7 @@ impl Inner {
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(record.id).or_default();
         downloader.alt_speed_enabled = snapshot.alt_speed_enabled;
-        let checked_at = Instant::now();
-        let grace = self.verification_grace;
+        let settle = self.check_interval * SETTLE_CHECKS;
         update_direction_runtime(
             &mut downloader.upload,
             &snapshot.upload,
@@ -807,7 +792,7 @@ impl Inner {
             up_desired,
             wrote_upload,
             final_state.upload.applied,
-            (checked_at, grace),
+            settle,
         );
         update_direction_runtime(
             &mut downloader.download,
@@ -816,7 +801,7 @@ impl Inner {
             dl_desired,
             wrote_download,
             final_state.download.applied,
-            (checked_at, grace),
+            settle,
         );
         Ok(())
     }
@@ -966,26 +951,15 @@ fn update_direction_runtime(
     desired: Option<u64>,
     wrote: bool,
     applied: Option<u64>,
-    timing: (Instant, Duration),
+    settle: Duration,
 ) {
-    let (now, grace) = timing;
-    let Some(desired) = desired else {
-        runtime.observed_bps = None;
-        runtime.verification_ok = None;
-        runtime.diagnostic = None;
-        runtime.verification_since = None;
-        runtime.verification_target = None;
+    let now = Instant::now();
+    if desired.is_none() || wrote {
+        *runtime = DirectionRuntime {
+            settles_at: wrote.then(|| now + settle),
+            ..DirectionRuntime::default()
+        };
         return;
-    };
-    if wrote || runtime.verification_target != Some(desired) {
-        runtime.verification_target = Some(desired);
-        runtime.verification_since = Some(now);
-        runtime.observed_bps = None;
-        runtime.verification_ok = None;
-        runtime.diagnostic = None;
-        if wrote {
-            return;
-        }
     }
     let Some(applied) = applied else {
         return;
@@ -994,15 +968,13 @@ fn update_direction_runtime(
         return;
     }
     runtime.observed_bps = Some(i64::try_from(direction.speed_bps).unwrap_or(i64::MAX));
-    let since = *runtime.verification_since.get_or_insert(now);
-    if now.saturating_duration_since(since) < grace {
-        runtime.verification_ok = None;
-        runtime.diagnostic = None;
+    runtime.verification_ok = None;
+    runtime.diagnostic = None;
+    if snapshot.alt_speed_enabled == Some(true) {
+        runtime.diagnostic = Some(DIAG_ALT_SPEED_ENABLED.to_owned());
         return;
     }
-    if snapshot.alt_speed_enabled == Some(true) {
-        runtime.verification_ok = None;
-        runtime.diagnostic = Some(DIAG_ALT_SPEED_ENABLED.to_owned());
+    if runtime.settles_at.is_some_and(|at| now < at) {
         return;
     }
     let threshold =

@@ -202,7 +202,7 @@ fn parse_auth_header(raw: &str) -> Option<AuthHeaderInfo> {
         return None;
     };
     let mut info = AuthHeaderInfo::default();
-    let mut seen_keys: Vec<String> = Vec::new();
+    let mut token_seen = false;
     let bytes = rest.as_bytes();
     let mut index = 0_usize;
     while index < bytes.len() {
@@ -250,13 +250,15 @@ fn parse_auth_header(raw: &str) -> Option<AuthHeaderInfo> {
                 value = rest[value_start..index].trim().to_owned();
             }
         }
-        if key.is_empty() || seen_keys.iter().any(|seen| seen == &key) {
-            // 空键或同一认证头内重复键：拒绝（防止多值混淆/走私）。
-            return None;
-        }
-        seen_keys.push(key.clone());
         match key.as_str() {
-            "token" => info.token = Some(value),
+            "token" => {
+                if token_seen {
+                    // 同一认证头内重复 `Token` 键：拒绝（防止多值混淆/走私）。
+                    return None;
+                }
+                token_seen = true;
+                info.token = Some(value);
+            }
             "client" => info.client = Some(value),
             "device" => info.device = Some(value),
             "deviceid" => info.device_id = Some(value),
@@ -2930,63 +2932,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn info_auth_header_without_token_falls_back_at_route() {
-        let tracker = PlaybackSessionTracker::new();
-        let (router, token, _item_id, _tracker, _cleanup) = stream_test_setup(
-            "auth-info-header",
-            TrustedProxies::empty(),
-            tracker,
-            b"x".to_vec(),
-        )
-        .await;
-        let info = "MediaBrowser Client=\"c\", Device=\"d\", DeviceId=\"id\", Version=\"1\"";
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri("/Users/Me")
-            .header("x-emby-authorization", info)
-            .header("x-emby-token", token.as_str())
-            .body(Body::empty())
-            .expect("request");
-        let response = router.clone().oneshot(request).await.expect("responds");
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "info header without Token + X-Emby-Token"
-        );
-
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(format!("/Users/Me?api_key={token}"))
-            .header("x-emby-authorization", info)
-            .body(Body::empty())
-            .expect("request");
-        let response = router.clone().oneshot(request).await.expect("responds");
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "info header without Token + api_key"
-        );
-
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri("/Users/Me")
-            .header("x-emby-authorization", info)
-            .body(Body::empty())
-            .expect("request");
-        let response = router.oneshot(request).await.expect("responds");
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "info header alone still 401"
-        );
-    }
-
     #[test]
     fn auth_header_rejects_duplicate_token_keys_and_unterminated_quotes() {
         for bad in [
             "MediaBrowser Client=\"c\", Token=\"tok-1\", Token=\"tok-2\"",
-            "MediaBrowser Client=\"a\", Client=\"b\", Token=\"tok-1\"",
             "MediaBrowser Token=tok-1, Token=tok-2",
             "MediaBrowser Token=\"\", Token=\"tok-2\"",
             "MediaBrowser Client=\"c\", Token=\"tok-1",

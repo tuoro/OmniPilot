@@ -470,3 +470,41 @@ async fn concurrent_not_found_requests_share_one_upstream_call_and_one_negative_
         "leader writes exactly one negative entry shared by waiters"
     );
 }
+
+#[tokio::test]
+async fn in_flight_old_404_does_not_refill_after_clear() {
+    let server =
+        MockServer::start(|_| MockResponse::text(404, "missing").delay(Duration::from_millis(120)))
+            .await;
+    let (repo, _dir) = test_repo("negative-in-flight-clear").await;
+    let scraper = MediaScraper::new(tmdb_only(&server), repo.clone()).expect("scraper builds");
+    let in_flight = {
+        let scraper = scraper.clone();
+        tokio::spawn(async move { scraper.search("Slow Missing", None, 1, 8).await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    scraper.clear_negative_cache();
+    let error = in_flight
+        .await
+        .expect("task joins")
+        .expect_err("404 is an error");
+    assert!(error.is_not_found(), "unexpected error: {error:?}");
+    assert_eq!(
+        scraper.negative_cache_len(),
+        0,
+        "in-flight old 404 must not refill the cleared negative cache"
+    );
+    assert_eq!(
+        server.request_count(),
+        1,
+        "only the in-flight request reached upstream so far"
+    );
+
+    let second = scraper
+        .search("Slow Missing", None, 1, 8)
+        .await
+        .expect_err("second 404");
+    assert!(second.is_not_found());
+    assert_eq!(server.request_count(), 2, "cleared key must refetch");
+    assert_eq!(scraper.negative_cache_len(), 1);
+}

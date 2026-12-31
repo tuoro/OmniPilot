@@ -8,16 +8,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Extension, Request, State};
 use axum::http::header::{self, HeaderName};
-use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use omni_core::TrustedProxies;
-use omni_emby::{EmbyError, LocalMediaFile, build_stream_response, open_contained_file};
+use omni_emby::{
+    EmbyError, LocalMediaFile, PlaybackStreamGuard, build_stream_response, open_contained_file,
+    wrap_playback_stream_body,
+};
 use omni_storage::{
     LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot, LibraryRootKind, LibrarySort,
     MusicAlbumListKind, MusicAlbumListQuery, MusicAlbumStats,
@@ -221,7 +225,7 @@ async fn dispatch(
         "download" => DispatchOutcome::Raw(
             stream_response(state, user_id, client_ip, params, headers, true, head_only).await?,
         ),
-        "scrobble" => DispatchOutcome::Payload(scrobble(state, user_id, params).await?),
+        "scrobble" => DispatchOutcome::Payload(scrobble(state, user_id, client_ip, params).await?),
         "star" => DispatchOutcome::Payload(set_star(state, user_id, params, true).await?),
         "unstar" => DispatchOutcome::Payload(set_star(state, user_id, params, false).await?),
         "getStarred2" => DispatchOutcome::Payload(get_starred2(state, user_id).await?),
@@ -635,7 +639,12 @@ async fn set_star(
     Ok(Node::payload())
 }
 
-async fn scrobble(state: &SubsonicState, user_id: i64, params: &Params) -> Result<Node, ApiError> {
+async fn scrobble(
+    state: &SubsonicState,
+    user_id: i64,
+    client_ip: IpAddr,
+    params: &Params,
+) -> Result<Node, ApiError> {
     let raw_id = params.required("id")?;
     let (track, _root) = resolve_track(state, raw_id).await?;
     if let Some(raw_time) = params.get("time") {
@@ -643,7 +652,18 @@ async fn scrobble(state: &SubsonicState, user_id: i64, params: &Params) -> Resul
             .parse::<u64>()
             .map_err(|_| ApiError::invalid("Invalid parameter: time"))?;
     }
-    if params.get("submission") != Some("false") {
+    let submission_false = params.get("submission") == Some("false");
+    if let Some(tracker) = state.playback_sessions.as_ref() {
+        let session_key = format!("subsonic:{user_id}:{}", track.id);
+        if submission_false {
+            if !client_ip.is_unspecified() {
+                tracker.report(session_key, client_ip, estimate_track_bitrate_bps(&track));
+            }
+        } else {
+            tracker.end(&session_key);
+        }
+    }
+    if !submission_false {
         state
             .play_states
             .set_played(user_id, track.id, true)
@@ -764,13 +784,6 @@ async fn stream_response(
 ) -> Result<Response, ApiError> {
     let raw_id = params.required("id")?;
     let (track, root) = resolve_track(state, raw_id).await?;
-    if let Some(tracker) = state.playback_sessions.as_ref() {
-        tracker.report(
-            format!("subsonic:{user_id}:{}", track.id),
-            client_ip,
-            estimate_track_bitrate_bps(&track),
-        );
-    }
     let permit = state
         .stream_semaphore
         .clone()
@@ -806,6 +819,22 @@ async fn stream_response(
             response
                 .headers_mut()
                 .insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
+    // 仅真实播放流（非 download、非 HEAD、文件打开成功）才注册/续期会话。
+    if !download && !head_only && response.status().is_success() && !client_ip.is_unspecified() {
+        if let Some(tracker) = state.playback_sessions.as_ref() {
+            let session_key = format!("subsonic:{user_id}:{}", track.id);
+            let bitrate = estimate_track_bitrate_bps(&track);
+            tracker.report(session_key.clone(), client_ip, bitrate);
+            let mut guard =
+                PlaybackStreamGuard::new(Arc::clone(tracker), session_key, client_ip, bitrate);
+            // 分段 Range 响应结束后不立即结束会话，避免分段之间的空档误恢复。
+            if response.status() == StatusCode::PARTIAL_CONTENT {
+                guard = guard.without_end_on_finish();
+            }
+            let (parts, body) = response.into_parts();
+            response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
         }
     }
     Ok(response)

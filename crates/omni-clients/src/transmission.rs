@@ -17,11 +17,11 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::downloader::{
-    AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, GlobalTransferLimits, GlobalTransferStatus, MAX_DOWNLOADER_TORRENTS,
-    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TR_ALT_SPEED_ENABLED, ThrottlePreflight,
-    TorrentDetail, TorrentFileEntry, TorrentSource, endpoint_url, is_success, normalize_hash,
-    sanitize_excerpt, sanitize_torrent_relative_path, status_error,
+    AddTorrentRequest, DirectionLimitUpdate, DownloaderAddOutcome, DownloaderControlRegistry,
+    DownloaderTaskUpdate, DownloaderTorrent, GlobalTransferLimits, GlobalTransferStatus,
+    MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TR_ALT_SPEED_ENABLED,
+    ThrottlePreflight, TorrentDetail, TorrentFileEntry, TorrentSource, endpoint_url, is_success,
+    normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -826,31 +826,46 @@ impl TransmissionClient {
         })
     }
 
-    /// `session-get`：读取当前常规限速（enabled 时 KB/s × 1024，否则 0）。
+    /// `session-get`：读取当前常规限速（原始数值按 KiB/s × 1024 保留，禁用态非零预设不清零）。
     pub async fn get_global_transfer_limits(&self) -> Result<GlobalTransferLimits, ClientError> {
         let raw = self.session_get().await?;
         Ok(tr_session_limits(&raw))
     }
 
-    /// `session-set`：写入当前常规限速（KB/s，非零按 1 KiB/s 向上取整）。
+    /// `session-set`：按方向可选写入当前常规限速（KB/s，非零按 1 KiB/s 向上取整）。
     ///
+    /// 仅写入 `Some` 的方向；恢复禁用态预设时仍写回原始 KiB 数值并置 `enabled=false`。
     /// 绝不发送 `alt-speed-enabled`，也不触碰替代限速模式。
     pub async fn set_global_transfer_limits(
         &self,
-        limits: &GlobalTransferLimits,
+        upload: Option<DirectionLimitUpdate>,
+        download: Option<DirectionLimitUpdate>,
     ) -> Result<(), ClientError> {
-        let (upload_enabled, upload_kib) = tr_limit_arguments(limits.upload_limit_bytes);
-        let (download_enabled, download_kib) = tr_limit_arguments(limits.download_limit_bytes);
-        self.rpc(
-            "session-set",
-            json!({
-                "speed-limit-up-enabled": upload_enabled,
-                "speed-limit-up": upload_kib,
-                "speed-limit-down-enabled": download_enabled,
-                "speed-limit-down": download_kib,
-            }),
-        )
-        .await?;
+        let mut arguments = Map::new();
+        if let Some(update) = upload {
+            arguments.insert(
+                "speed-limit-up-enabled".to_owned(),
+                Value::Bool(update.enabled),
+            );
+            arguments.insert(
+                "speed-limit-up".to_owned(),
+                json!(tr_update_kib(update.limit_bytes)),
+            );
+        }
+        if let Some(update) = download {
+            arguments.insert(
+                "speed-limit-down-enabled".to_owned(),
+                Value::Bool(update.enabled),
+            );
+            arguments.insert(
+                "speed-limit-down".to_owned(),
+                json!(tr_update_kib(update.limit_bytes)),
+            );
+        }
+        if arguments.is_empty() {
+            return Ok(());
+        }
+        self.rpc("session-set", Value::Object(arguments)).await?;
         Ok(())
     }
 
@@ -924,32 +939,33 @@ fn bytes_to_kilobytes(bytes: u64) -> u64 {
     bytes.div_ceil(1024).max(1)
 }
 
-/// 由 `session-get` 的常规限速字段换算全局限速（enabled 时 KB/s × 1024，否则 0）。
+/// 由 `session-get` 的常规限速字段换算全局限速。
+///
+/// 数值与启用标志原样保留：即使 `enabled == false`，`speed-limit-up/down`
+/// 的非零预设值也绝不清零（恢复时需精确写回）。
 fn tr_session_limits(raw: &TrSessionRaw) -> GlobalTransferLimits {
     GlobalTransferLimits {
-        upload_limit_bytes: tr_limit_bytes(raw.speed_limit_up, raw.speed_limit_up_enabled),
-        download_limit_bytes: tr_limit_bytes(raw.speed_limit_down, raw.speed_limit_down_enabled),
+        upload_limit_bytes: tr_limit_bytes_raw(raw.speed_limit_up),
+        upload_limit_enabled: raw.speed_limit_up_enabled == Some(true),
+        download_limit_bytes: tr_limit_bytes_raw(raw.speed_limit_down),
+        download_limit_enabled: raw.speed_limit_down_enabled == Some(true),
     }
 }
 
-fn tr_limit_bytes(value_kib: Option<i64>, enabled: Option<bool>) -> u64 {
-    if enabled == Some(true) {
-        value_kib
-            .unwrap_or(0)
-            .max(0)
-            .unsigned_abs()
-            .saturating_mul(1024)
-    } else {
-        0
-    }
+fn tr_limit_bytes_raw(value_kib: Option<i64>) -> u64 {
+    value_kib
+        .unwrap_or(0)
+        .max(0)
+        .unsigned_abs()
+        .saturating_mul(1024)
 }
 
-/// bytes/s → `(enabled, KB/s)`：0 表示不限速（enabled=false, 0 KB/s）。
-fn tr_limit_arguments(bytes: u64) -> (bool, u64) {
+/// 更新方向限速时换算 KiB/s：保留禁用态非零预设值（仅 0 保持 0）。
+fn tr_update_kib(bytes: u64) -> u64 {
     if bytes == 0 {
-        (false, 0)
+        0
     } else {
-        (true, bytes_to_kilobytes(bytes))
+        bytes_to_kilobytes(bytes)
     }
 }
 

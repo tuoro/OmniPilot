@@ -391,6 +391,8 @@ impl MediaScraper {
     }
 
     /// 清空负缓存；之后的同一查询会立即重新请求上游（不影响正缓存 L1/L2）。
+    ///
+    /// 递增 generation，确保清空前已发起的在途请求失败后不会把旧负结果写回。
     pub fn clear_negative_cache(&self) {
         let mut runtime = self
             .inner
@@ -398,9 +400,10 @@ impl MediaScraper {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         runtime.negative.clear();
+        runtime.generation = runtime.generation.wrapping_add(1);
     }
 
-    /// 失效单个缓存键对应的负缓存条目。
+    /// 失效单个缓存键对应的负缓存条目（递增 generation 防止在途旧结果回填）。
     pub fn invalidate_negative_cache(&self, cache_key: &str) {
         let mut runtime = self
             .inner
@@ -408,6 +411,7 @@ impl MediaScraper {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         runtime.negative.remove(cache_key);
+        runtime.generation = runtime.generation.wrapping_add(1);
     }
 
     /// 当前负缓存条目数（测试/观测用）。

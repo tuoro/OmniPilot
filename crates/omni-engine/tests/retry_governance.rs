@@ -2,11 +2,17 @@
 
 mod common;
 
-use common::Harness;
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use common::{Harness, spawn_router};
 use omni_clients::ScraperConfig;
 use omni_core::MediaType;
 use omni_storage::{
-    DownloaderKind, NewDownloader, NewPriorityProfile, NewSubscription, SubscriptionStatus,
+    DownloaderKind, NewDownloader, NewPriorityProfile, NewSite, NewSubscription, SubscriptionStatus,
 };
 
 #[tokio::test]
@@ -197,4 +203,199 @@ async fn subscription_check_failures_backoff_pause_and_manual_reset() {
     assert_eq!(recovered.subscription.next_retry_at, None);
     assert_eq!(recovered.subscription.last_error, None);
     assert_eq!(recovered.subscription.status, SubscriptionStatus::Active);
+}
+
+async fn spawn_rss_site(status: StatusCode, body: String) -> SocketAddr {
+    let router = Router::new().route(
+        "/feed.xml",
+        get(move || {
+            let body = body.clone();
+            async move {
+                (
+                    status,
+                    [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+                    body,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    spawn_router(router).await
+}
+
+async fn add_rss_site(harness: &Harness, name: &str, addr: SocketAddr) -> i64 {
+    let url = format!("http://{addr}");
+    harness
+        .sites
+        .create(&NewSite {
+            name: name.to_owned(),
+            domain: format!("{}.test", name.to_lowercase()),
+            url: url.clone(),
+            priority: 1,
+            rss: Some(format!("{url}/feed.xml")),
+            cookie: None,
+            ua: None,
+            apikey: None,
+            token: None,
+            filter: None,
+            note: None,
+            limit_interval: None,
+            limit_count: None,
+            limit_seconds: None,
+            timeout: 5,
+            is_active: true,
+        })
+        .await
+        .expect("site creates")
+        .id
+}
+
+async fn subscription_for_sites(
+    harness: &Harness,
+    admin: &omni_storage::User,
+    downloader_id: i64,
+    site_ids: Vec<i64>,
+) -> i64 {
+    harness
+        .subscription_service
+        .create(
+            admin,
+            NewSubscription {
+                user_id: admin.id,
+                title: "Show".to_owned(),
+                media_type: MediaType::Tv,
+                media_source: "tmdb".to_owned(),
+                media_id: "999".to_owned(),
+                year: Some(2024),
+                season: Some(2),
+                episode_offset: 0,
+                total_episodes: Some(2),
+                downloaded_episodes: Vec::new(),
+                quality_filter: None,
+                resolution_filter: None,
+                site_ids,
+                downloader_id: Some(downloader_id),
+                save_path: None,
+                status: SubscriptionStatus::Active,
+                check_interval_secs: 300,
+                next_check_at: None,
+                priority_profile_id: None,
+            },
+        )
+        .await
+        .expect("subscription creates")
+        .id
+}
+
+#[tokio::test]
+async fn subscription_all_sites_failed_backs_off_to_terminal_pause() {
+    let harness = Harness::new("sub-all-sites-failed", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let downloader_id = harness
+        .downloaders
+        .create(&NewDownloader {
+            name: "qb-failed-sites".to_owned(),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: "http://127.0.0.1:9".to_owned(),
+            username: Some("admin".to_owned()),
+            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: true,
+            is_active: true,
+            timeout_secs: 1,
+        })
+        .await
+        .expect("downloader creates")
+        .id;
+    let failing_addr = spawn_rss_site(StatusCode::INTERNAL_SERVER_ERROR, String::new()).await;
+    let site_id = add_rss_site(&harness, "FailSite", failing_addr).await;
+    let id = subscription_for_sites(&harness, &admin, downloader_id, vec![site_id]).await;
+
+    for index in 0..9 {
+        harness
+            .subscription_service
+            .check_due(id)
+            .await
+            .expect("all-sites-failed scheduled check completes");
+        let current = harness
+            .subscriptions
+            .get_by_id(id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(current.consecutive_failures, index + 1);
+        assert_eq!(current.status, SubscriptionStatus::Active);
+        assert_eq!(
+            current.last_error.as_deref(),
+            Some("search_failed: all_sites_failed")
+        );
+        assert!(current.next_retry_at.is_some(), "backoff scheduled");
+    }
+    harness
+        .subscription_service
+        .check_due(id)
+        .await
+        .expect("10th scheduled failure");
+    let terminal = harness
+        .subscriptions
+        .get_by_id(id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(terminal.consecutive_failures, 10);
+    assert_eq!(terminal.status, SubscriptionStatus::Paused);
+    assert!(
+        terminal
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("max_consecutive_failures")),
+        "{:?}",
+        terminal.last_error
+    );
+}
+
+#[tokio::test]
+async fn subscription_partial_site_failure_with_empty_success_is_not_counted() {
+    let harness = Harness::new("sub-partial-site-fail", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let downloader_id = harness
+        .downloaders
+        .create(&NewDownloader {
+            name: "qb-partial-sites".to_owned(),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: "http://127.0.0.1:9".to_owned(),
+            username: Some("admin".to_owned()),
+            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: true,
+            is_active: true,
+            timeout_secs: 1,
+        })
+        .await
+        .expect("downloader creates")
+        .id;
+    let failing_addr = spawn_rss_site(StatusCode::INTERNAL_SERVER_ERROR, String::new()).await;
+    let empty_feed = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><title>Empty</title><link>http://mock.local/</link><description>empty</description></channel></rss>".to_owned();
+    let empty_addr = spawn_rss_site(StatusCode::OK, empty_feed).await;
+    let failing_id = add_rss_site(&harness, "FailSite", failing_addr).await;
+    let empty_id = add_rss_site(&harness, "EmptySite", empty_addr).await;
+    let id =
+        subscription_for_sites(&harness, &admin, downloader_id, vec![failing_id, empty_id]).await;
+    let outcome = harness
+        .subscription_service
+        .check_subscription(&admin, id)
+        .await
+        .expect("partial failure check succeeds");
+    assert!(outcome.checked);
+    assert_eq!(outcome.message, "no_candidates");
+    assert_eq!(outcome.subscription.consecutive_failures, 0);
+    assert_eq!(outcome.subscription.next_retry_at, None);
+    assert_eq!(outcome.subscription.last_error, None);
+    assert_eq!(outcome.subscription.status, SubscriptionStatus::Active);
 }

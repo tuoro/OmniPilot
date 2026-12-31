@@ -161,6 +161,42 @@ impl PlaybackSessionTracker {
         inner.sessions.retain(|key, _| !key.starts_with(prefix));
     }
 
+    /// 续期以给定前缀开头的已有会话（不创建新会话）。
+    ///
+    /// 用于进度上报端点（例如 ABS 播放进度同步）在存在活跃播放流时延长其
+    /// 生命周期；若尚无会话则保持无操作，避免非播放请求注册会话。
+    pub fn refresh_with_prefix(
+        &self,
+        prefix: &str,
+        client_ip: IpAddr,
+        bitrate_bps: Option<u64>,
+    ) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_expired(&mut inner, now);
+        let mut refreshed = false;
+        for (key, entry) in &mut inner.sessions {
+            if key.starts_with(prefix) {
+                entry.client_ip = client_ip;
+                entry.is_lan = is_lan_ip(client_ip);
+                entry.bitrate_bps = bitrate_bps;
+                entry.expires_at = now + self.ttl;
+                entry.last_seen = now;
+                refreshed = true;
+            }
+        }
+        refreshed
+    }
+
+    /// 会话 TTL。
+    #[must_use]
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
     /// 清空全部会话。
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);

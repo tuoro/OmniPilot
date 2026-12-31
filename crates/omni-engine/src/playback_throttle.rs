@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use omni_clients::{DownloaderDriver, GlobalTransferLimits, HttpClient};
+use omni_clients::{DirectionLimitUpdate, DownloaderDriver, HttpClient};
 use omni_core::{PlaybackSessionSnapshot, PlaybackSessionTracker, is_lan_ip as core_is_lan_ip};
 use omni_storage::{
     DownloadStatus, DownloaderKind, DownloaderRecord, DownloaderRepo, PlaybackThrottleConfig,
@@ -31,6 +31,10 @@ pub const VERIFICATION_TOLERANCE_FACTOR: f64 = 1.25;
 pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// 默认下发限速后的实效校验延迟（5 秒）。
 pub const DEFAULT_VERIFICATION_DELAY: Duration = Duration::from_secs(5);
+/// 实效校验的最小间隔（秒）：同一激活状态 5 秒内绝不重复查询下载器。
+pub const MIN_VERIFICATION_INTERVAL_SECS: i64 = 5;
+/// 关闭态残留 `active` 状态恢复失败后的重试退避（30 秒）。
+pub const DISABLED_RESTORE_RETRY: Duration = Duration::from_secs(30);
 /// 诊断码：疑似 uTP/TCP 开销绕过。
 pub const DIAG_UTP_OR_OVERHEAD_BYPASS: &str = "utp_or_overhead_bypass_suspected";
 /// 诊断码：下载器当前限速被外部覆盖。
@@ -166,6 +170,7 @@ struct Inner {
     applied_at: Mutex<HashMap<i64, Instant>>,
     preflight_risks: Mutex<HashMap<i64, Vec<String>>>,
     restore_deadline: Mutex<Option<Instant>>,
+    disabled_retry_at: Mutex<Option<Instant>>,
     verification_delay: Duration,
     tick_interval: Duration,
     ticker: Mutex<Option<JoinHandle<()>>>,
@@ -211,6 +216,7 @@ impl PlaybackThrottleService {
                 applied_at: Mutex::new(HashMap::new()),
                 preflight_risks: Mutex::new(HashMap::new()),
                 restore_deadline: Mutex::new(None),
+                disabled_retry_at: Mutex::new(None),
                 verification_delay: DEFAULT_VERIFICATION_DELAY,
                 tick_interval: DEFAULT_TICK_INTERVAL,
                 ticker: Mutex::new(None),
@@ -338,6 +344,9 @@ impl PlaybackThrottleService {
         if previous.enabled && !updated.enabled {
             let _ = self.inner.restore_active_states_locked().await?;
             self.inner.clear_restore_deadline();
+            self.inner
+                .schedule_disabled_retry_if_active(Instant::now())
+                .await;
         } else if updated.enabled {
             if let Err(error) = self.inner.evaluate_locked().await {
                 tracing::debug!("playback throttle immediate evaluate failed: {error}");
@@ -346,6 +355,9 @@ impl PlaybackThrottleService {
             // 关闭状态下也清理可能残留的激活记录（防御性）。
             let _ = self.inner.restore_active_states_locked().await?;
             self.inner.clear_restore_deadline();
+            self.inner
+                .schedule_disabled_retry_if_active(Instant::now())
+                .await;
         }
         drop(_guard);
         self.status().await
@@ -372,6 +384,35 @@ impl Inner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = None;
+    }
+
+    fn disabled_retry_at(&self) -> Option<Instant> {
+        let guard = self
+            .disabled_retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard
+    }
+
+    fn set_disabled_retry_at(&self, at: Option<Instant>) {
+        let mut guard = self
+            .disabled_retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = at;
+    }
+
+    /// 关闭态恢复后若仍有残留 `active` 状态，安排 30 秒退避再重试。
+    async fn schedule_disabled_retry_if_active(&self, now: Instant) {
+        let remaining = match self.repo.list_states().await {
+            Ok(states) => states.into_iter().any(|state| state.active),
+            Err(_) => true,
+        };
+        self.set_disabled_retry_at(if remaining {
+            Some(now + DISABLED_RESTORE_RETRY)
+        } else {
+            None
+        });
     }
 
     async fn target_downloaders(
@@ -538,8 +579,33 @@ impl Inner {
     async fn evaluate_locked(&self) -> Result<(), PlaybackThrottleError> {
         let config = self.repo.get_config().await?;
         if !config.enabled {
-            let _ = self.restore_active_states_locked().await?;
             self.clear_restore_deadline();
+            let has_active = self
+                .repo
+                .list_states()
+                .await?
+                .into_iter()
+                .any(|state| state.active);
+            if !has_active {
+                self.set_disabled_retry_at(None);
+                return Ok(());
+            }
+            let now = Instant::now();
+            if self
+                .disabled_retry_at()
+                .is_some_and(|retry_at| now < retry_at)
+            {
+                return Ok(());
+            }
+            match self.restore_active_states_locked().await {
+                Ok(_) => {
+                    self.schedule_disabled_retry_if_active(now).await;
+                }
+                Err(error) => {
+                    self.set_disabled_retry_at(Some(now + DISABLED_RESTORE_RETRY));
+                    return Err(error);
+                }
+            }
             return Ok(());
         }
         let targets = self.target_downloaders(&config).await?;
@@ -665,9 +731,9 @@ impl Inner {
         }
         let original = ThrottleOriginalLimits {
             download_limit_bytes: i64::try_from(limits.download_limit_bytes).unwrap_or(i64::MAX),
-            download_limit_enabled: limits.download_limit_bytes > 0,
+            download_limit_enabled: limits.download_limit_enabled,
             upload_limit_bytes: i64::try_from(limits.upload_limit_bytes).unwrap_or(i64::MAX),
-            upload_limit_enabled: limits.upload_limit_bytes > 0,
+            upload_limit_enabled: limits.upload_limit_enabled,
         };
         let state = self
             .repo
@@ -685,6 +751,8 @@ impl Inner {
     ) -> Result<(), PlaybackThrottleError> {
         let (state, driver) = self.ensure_active(record, now_unix).await?;
         let orig_up_bytes = effective_original_upload_bytes(&state);
+        let orig_up_raw = raw_original_upload_bytes(&state);
+        let orig_up_enabled = state.orig_up_limit_enabled.unwrap_or(false);
         let applied_bytes = match target_up_kbps {
             Some(kbps) => {
                 let target_bytes = kbps
@@ -700,20 +768,40 @@ impl Inner {
             }
             None => None,
         };
-        let desired_upload = applied_bytes.unwrap_or(orig_up_bytes);
-        let current = driver
-            .get_global_transfer_limits()
-            .await
-            .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
-        if current.upload_limit_bytes != desired_upload {
-            let limits = GlobalTransferLimits {
-                upload_limit_bytes: desired_upload,
-                download_limit_bytes: current.download_limit_bytes,
+        let applied_opt = applied_bytes.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX));
+        // 仅当上传方向确实被我们修改/需要恢复时才读取并写入；绝不触碰下载方向。
+        if state.applied_up_limit_bytes != applied_opt {
+            let (desired_effective, update) = match applied_bytes {
+                Some(bytes) => (
+                    bytes,
+                    DirectionLimitUpdate {
+                        limit_bytes: bytes,
+                        enabled: true,
+                    },
+                ),
+                None => (
+                    orig_up_bytes,
+                    DirectionLimitUpdate {
+                        limit_bytes: orig_up_raw,
+                        enabled: orig_up_enabled,
+                    },
+                ),
             };
-            driver
-                .set_global_transfer_limits(&limits)
+            let current = driver
+                .get_global_transfer_limits()
                 .await
                 .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+            let current_effective = if current.upload_limit_enabled {
+                current.upload_limit_bytes
+            } else {
+                0
+            };
+            if current_effective != desired_effective {
+                driver
+                    .set_global_transfer_limits(Some(update), None)
+                    .await
+                    .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+            }
         }
         let mut paused = state.paused_hashes.clone();
         if !paused.is_empty() {
@@ -723,7 +811,6 @@ impl Inner {
                 .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
             paused.clear();
         }
-        let applied_opt = applied_bytes.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX));
         let changed = state.applied_up_limit_bytes != applied_opt || state.paused_hashes != paused;
         if changed {
             self.repo
@@ -752,19 +839,26 @@ impl Inner {
         }
         let (state, driver) = self.ensure_active(record, now_unix).await?;
         let orig_up_bytes = effective_original_upload_bytes(&state);
-        let current = driver
-            .get_global_transfer_limits()
-            .await
-            .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
-        if current.upload_limit_bytes != orig_up_bytes {
-            let limits = GlobalTransferLimits {
-                upload_limit_bytes: orig_up_bytes,
-                download_limit_bytes: current.download_limit_bytes,
+        if state.applied_up_limit_bytes.is_some() {
+            let update = DirectionLimitUpdate {
+                limit_bytes: raw_original_upload_bytes(&state),
+                enabled: state.orig_up_limit_enabled.unwrap_or(false),
             };
-            driver
-                .set_global_transfer_limits(&limits)
+            let current = driver
+                .get_global_transfer_limits()
                 .await
                 .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+            let current_effective = if current.upload_limit_enabled {
+                current.upload_limit_bytes
+            } else {
+                0
+            };
+            if current_effective != orig_up_bytes {
+                driver
+                    .set_global_transfer_limits(Some(update), None)
+                    .await
+                    .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+            }
         }
         let mut paused = state.paused_hashes.clone();
         if lan_pause_downloading {
@@ -782,15 +876,15 @@ impl Inner {
                 }
             }
             if !newly_paused_is_empty(&newly_paused) {
-                paused.extend(newly_paused.iter().cloned());
-                // 先持久化暂停意图，再执行暂停，保证崩溃恢复可还原。
-                self.repo
-                    .update_applied(record.id, None, &paused, now_unix)
-                    .await?;
+                // 先暂停成功，再持久化实际暂停成功的 hash，避免瞬时失败后永久跳过重试。
                 driver
                     .pause_torrents(&newly_paused)
                     .await
                     .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+                paused.extend(newly_paused.iter().cloned());
+                self.repo
+                    .update_applied(record.id, None, &paused, now_unix)
+                    .await?;
             }
         } else if !paused.is_empty() {
             driver
@@ -837,6 +931,13 @@ impl Inner {
             else {
                 continue;
             };
+            // 实效校验至少间隔 5 秒，避免每 1 秒 tick 重复打 RPC。
+            if state
+                .last_verified_at
+                .is_some_and(|last| now_unix.saturating_sub(last) < MIN_VERIFICATION_INTERVAL_SECS)
+            {
+                continue;
+            }
             let applied_at = self.applied_at_get(state.downloader_id).unwrap_or(now);
             if now.saturating_duration_since(applied_at) < self.verification_delay {
                 continue;
@@ -936,19 +1037,24 @@ impl Inner {
                 return Ok(false);
             }
         };
-        let limits = GlobalTransferLimits {
-            upload_limit_bytes: effective_original_upload_bytes(state),
-            download_limit_bytes: effective_original_download_bytes(state),
-        };
-        let limits_ok = match driver.set_global_transfer_limits(&limits).await {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(
-                    downloader_id = record.id,
-                    "playback throttle restore limits failed: {error}"
-                );
-                false
+        // 仅恢复实际被我们修改过的上传方向；绝不写入下载方向（可能已被管理员中途修改）。
+        let limits_ok = if state.applied_up_limit_bytes.is_some() {
+            let update = DirectionLimitUpdate {
+                limit_bytes: raw_original_upload_bytes(state),
+                enabled: state.orig_up_limit_enabled.unwrap_or(false),
+            };
+            match driver.set_global_transfer_limits(Some(update), None).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        downloader_id = record.id,
+                        "playback throttle restore limits failed: {error}"
+                    );
+                    false
+                }
             }
+        } else {
+            true
         };
         let hashes_ok = if state.paused_hashes.is_empty() {
             true
@@ -1032,18 +1138,14 @@ fn kind_label(kind: DownloaderKind) -> &'static str {
 
 fn effective_original_upload_bytes(state: &PlaybackThrottleState) -> u64 {
     if state.orig_up_limit_enabled.unwrap_or(false) {
-        u64::try_from(state.orig_up_limit_bytes.unwrap_or(0).max(0)).unwrap_or(0)
+        raw_original_upload_bytes(state)
     } else {
         0
     }
 }
 
-fn effective_original_download_bytes(state: &PlaybackThrottleState) -> u64 {
-    if state.orig_dl_limit_enabled.unwrap_or(false) {
-        u64::try_from(state.orig_dl_limit_bytes.unwrap_or(0).max(0)).unwrap_or(0)
-    } else {
-        0
-    }
+fn raw_original_upload_bytes(state: &PlaybackThrottleState) -> u64 {
+    u64::try_from(state.orig_up_limit_bytes.unwrap_or(0).max(0)).unwrap_or(0)
 }
 
 fn summarize_sessions(sessions: &[PlaybackSessionSnapshot]) -> (usize, usize, u64) {
@@ -1072,7 +1174,7 @@ fn wan_reserved_kbps(bitrates: &[Option<u64>], safety_factor: f64) -> i64 {
     let sum: u64 = bitrates.iter().fold(0u64, |acc, bitrate| {
         acc.saturating_add(effective_bitrate(*bitrate))
     });
-    let reserved = (sum as f64 / 8000.0 * safety_factor).ceil();
+    let reserved = (sum as f64 / 8192.0 * safety_factor).ceil();
     if !reserved.is_finite() {
         return i64::MAX;
     }
@@ -1099,11 +1201,11 @@ mod tests {
 
     #[test]
     fn reserved_kbps_uses_safety_factor_and_fallback() {
-        assert_eq!(wan_reserved_kbps(&[Some(12_000_000)], 1.5), 2250);
-        assert_eq!(wan_reserved_kbps(&[None], 1.5), 2250);
+        assert_eq!(wan_reserved_kbps(&[Some(12_000_000)], 1.5), 2198);
+        assert_eq!(wan_reserved_kbps(&[None], 1.5), 2198);
         assert_eq!(
             wan_reserved_kbps(&[Some(8_000_000), Some(4_000_000)], 1.5),
-            2250
+            2198
         );
         assert_eq!(wan_reserved_kbps(&[Some(1)], 1.0), 1);
         assert_eq!(wan_reserved_kbps(&[], 1.5), 0);

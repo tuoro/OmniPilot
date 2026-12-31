@@ -18,12 +18,12 @@ use url::Url;
 
 use crate::bencode::{parse_magnet_infohashes_checked, parse_torrent};
 use crate::downloader::{
-    AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, GlobalTransferLimits, GlobalTransferStatus, MAX_DOWNLOADER_TORRENTS,
-    MAX_SNAPSHOT_TIMEOUT_SECS, MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED,
-    QB_UTP_RATE_NOT_LIMITED, SnapshotBudget, ThrottlePreflight, TorrentDetail, TorrentFileEntry,
-    TorrentSource, endpoint_url, is_success, normalize_hash, sanitize_filename,
-    sanitize_torrent_relative_path, status_error,
+    AddTorrentRequest, DirectionLimitUpdate, DownloaderAddOutcome, DownloaderControlRegistry,
+    DownloaderTaskUpdate, DownloaderTorrent, GlobalTransferLimits, GlobalTransferStatus,
+    MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS, MAX_TORRENT_FILE_ENTRIES,
+    QB_ALT_SPEED_ENABLED, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
+    ThrottlePreflight, TorrentDetail, TorrentFileEntry, TorrentSource, endpoint_url, is_success,
+    normalize_hash, sanitize_filename, sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, HttpMethod};
@@ -948,6 +948,16 @@ impl QBittorrentClient {
         hashes: &[String],
     ) -> Result<(), ClientError> {
         let normalized = normalize_batch_hashes(hashes)?;
+        self.batch_action_normalized(primary, fallback, &normalized)
+            .await
+    }
+
+    async fn batch_action_normalized(
+        &self,
+        primary: &str,
+        fallback: &str,
+        normalized: &[String],
+    ) -> Result<(), ClientError> {
         if normalized.is_empty() {
             return Ok(());
         }
@@ -998,10 +1008,54 @@ impl QBittorrentClient {
             .await
     }
 
-    /// 批量恢复种子：校验/去重后以 `hashes=h1|h2|...` 单次提交（404 回退 v5 `/start`）。
+    /// 批量恢复种子：过滤非法 hash 并去重后单次提交（404 回退 v5 `/start`）。
+    ///
+    /// 整批请求被拒绝时回退逐 hash 恢复，并忽略已删除/不存在的单个种子
+    /// （仅当下载器本身不可达或返回 5xx 时才视为失败），避免单个已删种子
+    /// 让 `active` 永远卡在 1。
     pub async fn resume_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
-        self.batch_action_with_fallback("/api/v2/torrents/resume", "/api/v2/torrents/start", hashes)
+        let normalized = filter_batch_hashes(hashes)?;
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        match self
+            .batch_action_normalized(
+                "/api/v2/torrents/resume",
+                "/api/v2/torrents/start",
+                &normalized,
+            )
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(ClientError::Status { .. }) => {
+                self.resume_each_tolerating_missing(&normalized).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn resume_each_tolerating_missing(&self, hashes: &[String]) -> Result<(), ClientError> {
+        let mut first_error: Option<ClientError> = None;
+        for hash in hashes {
+            match self.resume(hash).await {
+                Ok(()) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => match &error {
+                    ClientError::Status {
+                        status: 400 | 404, ..
+                    } => {}
+                    _ => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                },
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     async fn fetch_preferences(&self) -> Result<QbPreferencesRaw, ClientError> {
@@ -1035,6 +1089,9 @@ impl QBittorrentClient {
         if prefs.limit_tcp_overhead == Some(false) {
             bypass_risks.push(QB_TCP_OVERHEAD_NOT_LIMITED.to_owned());
         }
+        if prefs.alternative_speed_limits == Some(true) {
+            bypass_risks.push(QB_ALT_SPEED_ENABLED.to_owned());
+        }
         let (download_limit_bytes, download_limit_enabled) = qb_preference_limit(prefs.dl_limit);
         let (upload_limit_bytes, upload_limit_enabled) = qb_preference_limit(prefs.up_limit);
         Ok(ThrottlePreflight {
@@ -1045,7 +1102,7 @@ impl QBittorrentClient {
             upload_limit_enabled,
             utp_rate_limited: prefs.limit_utp_rate,
             tcp_overhead_limited: prefs.limit_tcp_overhead,
-            alt_speed_enabled: None,
+            alt_speed_enabled: prefs.alternative_speed_limits,
         })
     }
 
@@ -1073,35 +1130,55 @@ impl QBittorrentClient {
     /// `GET /api/v2/transfer/info`：读取当前全局常规限速（字节/秒，0 表示不限速）。
     pub async fn get_global_transfer_limits(&self) -> Result<GlobalTransferLimits, ClientError> {
         let info = self.fetch_transfer_info().await?;
+        let upload = qb_non_negative(info.up_rate_limit);
+        let download = qb_non_negative(info.dl_rate_limit);
         Ok(GlobalTransferLimits {
-            upload_limit_bytes: qb_non_negative(info.up_rate_limit),
-            download_limit_bytes: qb_non_negative(info.dl_rate_limit),
+            upload_limit_bytes: upload,
+            upload_limit_enabled: upload > 0,
+            download_limit_bytes: download,
+            download_limit_enabled: download > 0,
         })
     }
 
-    /// `POST /api/v2/transfer/setUploadLimit` + `setDownloadLimit`（表单 `limit=<B/s>`）。
+    /// 按方向可选写入 `setUploadLimit` / `setDownloadLimit`（表单 `limit=<B/s>`）。
     ///
+    /// 仅写入 `Some` 的方向；`enabled=false` 写 0（qBittorrent 语义为不限速）。
     /// 绝不调用 `toggleSpeedLimitsMode`，也不修改任何用户偏好。
     pub async fn set_global_transfer_limits(
         &self,
-        limits: &GlobalTransferLimits,
+        upload: Option<DirectionLimitUpdate>,
+        download: Option<DirectionLimitUpdate>,
     ) -> Result<(), ClientError> {
-        let upload = limits.upload_limit_bytes.to_string();
-        let upload_form = [("limit", upload.as_str())];
-        self.post_form_labeled(
-            "/api/v2/transfer/setUploadLimit",
-            &upload_form,
-            "qBittorrent transfer limit",
-        )
-        .await?;
-        let download = limits.download_limit_bytes.to_string();
-        let download_form = [("limit", download.as_str())];
-        self.post_form_labeled(
-            "/api/v2/transfer/setDownloadLimit",
-            &download_form,
-            "qBittorrent transfer limit",
-        )
-        .await?;
+        if let Some(update) = upload {
+            let limit = if update.enabled {
+                update.limit_bytes
+            } else {
+                0
+            };
+            let upload = limit.to_string();
+            let upload_form = [("limit", upload.as_str())];
+            self.post_form_labeled(
+                "/api/v2/transfer/setUploadLimit",
+                &upload_form,
+                "qBittorrent transfer limit",
+            )
+            .await?;
+        }
+        if let Some(update) = download {
+            let limit = if update.enabled {
+                update.limit_bytes
+            } else {
+                0
+            };
+            let download = limit.to_string();
+            let download_form = [("limit", download.as_str())];
+            self.post_form_labeled(
+                "/api/v2/transfer/setDownloadLimit",
+                &download_form,
+                "qBittorrent transfer limit",
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -1254,6 +1331,26 @@ fn normalize_batch_hashes(hashes: &[String]) -> Result<Vec<String>, ClientError>
             return Err(ClientError::Config(
                 "invalid info hash for qBittorrent batch action".to_owned(),
             ));
+        };
+        if seen.insert(hash.clone()) {
+            normalized.push(hash);
+        }
+    }
+    if normalized.len() > MAX_BATCH_ACTION_HASHES {
+        return Err(ClientError::Config(format!(
+            "too many info hashes for qBittorrent batch action (max {MAX_BATCH_ACTION_HASHES})"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// 过滤非法 hash 并去重（用于恢复路径：绝不因单个非法值阻断整批恢复）。
+fn filter_batch_hashes(hashes: &[String]) -> Result<Vec<String>, ClientError> {
+    let mut normalized: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in hashes {
+        let Some(hash) = normalize_hash(raw) else {
+            continue;
         };
         if seen.insert(hash.clone()) {
             normalized.push(hash);
@@ -1459,6 +1556,7 @@ struct QbTorrentRaw {
 struct QbPreferencesRaw {
     limit_utp_rate: Option<bool>,
     limit_tcp_overhead: Option<bool>,
+    alternative_speed_limits: Option<bool>,
     dl_limit: Option<i64>,
     up_limit: Option<i64>,
     /// 替代限速模式的限速值（仅读取，不参与常规限速展示，也不写入）。

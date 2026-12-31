@@ -50,12 +50,12 @@ pub use cookiecloud::{
 pub use douban::{DoubanClient, DoubanConfig};
 pub use downloader::{
     AddTorrentRequest, DOWNLOADER_CONTROL_MAX_CAPACITY, DOWNLOADER_PER_CONCURRENCY,
-    DOWNLOADER_SESSION_TTL, DownloaderAddOutcome, DownloaderControlRegistry,
+    DOWNLOADER_SESSION_TTL, DirectionLimitUpdate, DownloaderAddOutcome, DownloaderControlRegistry,
     DownloaderControlState, DownloaderDriver, DownloaderTaskUpdate, DownloaderTorrent,
     GlobalTransferLimits, GlobalTransferStatus, MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_PATH_BYTES,
-    MAX_SNAPSHOT_TIMEOUT_SECS, MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED,
-    QB_UTP_RATE_NOT_LIMITED, SnapshotBudget, TR_ALT_SPEED_ENABLED, ThrottlePreflight,
-    TorrentDetail, TorrentFileEntry, TorrentSource,
+    MAX_SNAPSHOT_TIMEOUT_SECS, MAX_TORRENT_FILE_ENTRIES, QB_ALT_SPEED_ENABLED,
+    QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget, TR_ALT_SPEED_ENABLED,
+    ThrottlePreflight, TorrentDetail, TorrentFileEntry, TorrentSource,
 };
 pub use error::ClientError;
 pub use http::{

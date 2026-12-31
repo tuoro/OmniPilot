@@ -582,6 +582,25 @@ impl SubscriptionService {
                 "search produced no outcome".to_owned(),
             ));
         };
+        if search_all_sites_failed(&outcome) {
+            let message = "search_failed: all_sites_failed";
+            return self
+                .finish(
+                    record.clone(),
+                    record.downloaded_episodes.clone(),
+                    CheckOutcome {
+                        library_hit: false,
+                        submitted: false,
+                        torrent_title: None,
+                        info_hash: None,
+                        new_episodes: Vec::new(),
+                        message: message.to_owned(),
+                        status: SubscriptionStatus::Active,
+                        last_error: Some(message.to_owned()),
+                    },
+                )
+                .await;
+        }
 
         // 3. 过滤 + 评分优选：绑定方案 > 全局默认方案 > 内置默认权重，
         //    与订阅自身的 quality_filter / resolution_filter 叠加生效。
@@ -922,6 +941,29 @@ struct CandidatePlan {
     score: i64,
     seeders: u32,
     size: u64,
+}
+
+fn search_all_sites_failed(outcome: &crate::search::SearchOutcome) -> bool {
+    if !outcome.results.is_empty() {
+        return false;
+    }
+    let mut success_sites = 0usize;
+    let mut failed_sites = 0usize;
+    let mut cooldown_sites = 0usize;
+    for site in &outcome.diagnostics.searched_sites {
+        if !site.attempted {
+            if site.outcome == "cooldown" {
+                cooldown_sites += 1;
+            }
+            continue;
+        }
+        match site.outcome.as_str() {
+            "success" | "empty" => success_sites += 1,
+            "error" => failed_sites += 1,
+            _ => {}
+        }
+    }
+    success_sites == 0 && (failed_sites > 0 || cooldown_sites > 0)
 }
 
 fn truncate_message(raw: &str) -> String {

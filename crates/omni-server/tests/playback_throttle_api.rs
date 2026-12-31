@@ -523,10 +523,10 @@ mod startup_recovery {
             "startup must restore original upload limit: {requests:?}"
         );
         assert!(
-            requests.iter().any(|request| {
-                request == "POST /api/v2/transfer/setDownloadLimit limit=1000000"
-            }),
-            "startup must restore original download limit: {requests:?}"
+            requests
+                .iter()
+                .all(|request| !request.contains("/api/v2/transfer/setDownloadLimit")),
+            "startup must never write the unmodified download direction: {requests:?}"
         );
         assert!(
             requests.iter().any(|request| {

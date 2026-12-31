@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path as FsPath, PathBuf};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
@@ -29,6 +30,7 @@ use omni_storage::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::playback_stream::{PlaybackStreamGuard, wrap_playback_stream_body};
 use crate::stream::{
     build_stream_response, open_contained_file, permit_bytes_body, read_contained_bounded,
     resolve_strm_target, sniff_image_mime,
@@ -591,6 +593,17 @@ fn resolve_client_ip(
         .map(HeaderValue::as_bytes)
         .collect();
     trusted.resolve_client_ip_bytes(address.ip(), &forwarded)
+}
+
+/// 播放会话上报用的客户端 IP 解析：统一经过 `TrustedProxies`；缺少可靠
+/// `ConnectInfo` 时返回 `None`（不上报），绝不把匿名哨兵或反代内网 peer 当 LAN。
+fn resolve_playback_client_ip(
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+    trusted: &TrustedProxies,
+) -> Option<IpAddr> {
+    let ip = resolve_client_ip(peer, headers, trusted);
+    (!ip.is_unspecified()).then_some(ip)
 }
 
 fn user_json(state: &EmbyState, user: &EmbyUser) -> Value {
@@ -1593,22 +1606,18 @@ fn markers_list(markers: &Markers) -> Vec<Value> {
 async fn playback_info_get(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, EmbyError> {
-    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
-    let value = build_playback_info(&state, &auth, &id, client_ip).await?;
+    let value = build_playback_info(&state, &auth, &id).await?;
     Ok(playback_info_response(value))
 }
 
 async fn playback_info_post(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, EmbyError> {
-    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
-    let value = build_playback_info(&state, &auth, &id, client_ip).await?;
+    let value = build_playback_info(&state, &auth, &id).await?;
     Ok(playback_info_response(value))
 }
 
@@ -1806,7 +1815,6 @@ async fn build_playback_info(
     state: &EmbyState,
     auth: &EmbyAuthContext,
     id_raw: &str,
-    client_ip: Option<IpAddr>,
 ) -> Result<Value, EmbyError> {
     let item_id = parse_i64_id(id_raw).ok_or(EmbyError::NotFound)?;
     let item = state
@@ -1820,7 +1828,6 @@ async fn build_playback_info(
     ) {
         return Err(EmbyError::NotFound);
     }
-    report_emby_playback(state, auth, &item, client_ip);
     let root = visible_item_root(state, &item).await?;
     let media_streams = effective_media_streams(state, &item, &root).await?;
     let streams: Vec<Value> = media_streams
@@ -1919,7 +1926,7 @@ async fn video_stream(
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, EmbyError> {
-    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
     stream_item(
         &state,
         &auth,
@@ -1939,7 +1946,7 @@ async fn audio_stream(
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, EmbyError> {
-    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
     stream_item(
         &state,
         &auth,
@@ -1959,7 +1966,7 @@ async fn video_stream_variant(
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, EmbyError> {
-    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
     let lower = stream_name.to_ascii_lowercase();
     let extension = lower.strip_prefix("stream.").ok_or(EmbyError::NotFound)?;
     if !matches!(
@@ -2012,7 +2019,6 @@ async fn stream_item(
     ) {
         return Err(EmbyError::NotFound);
     }
-    report_emby_playback(state, auth, &item, client_ip);
     let root = visible_item_root(state, &item).await?;
     if item.is_strm {
         let root_for_strm = root.clone();
@@ -2050,14 +2056,29 @@ async fn stream_item(
     let range = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
-    Ok(build_stream_response(
+    let mut response = build_stream_response(
         opened.file,
         opened.len,
         opened.content_type,
         range,
         head_only,
         Some(permit),
-    ))
+    );
+    if !head_only && response.status().is_success() {
+        if let (Some(ip), Some(tracker)) = (client_ip, state.playback_sessions.as_ref()) {
+            report_emby_playback(state, auth, &item, Some(ip));
+            let guard = PlaybackStreamGuard::new(
+                Arc::clone(tracker),
+                playback_session_key(auth),
+                ip,
+                estimate_item_bitrate_bps(&item),
+            )
+            .without_end_on_finish();
+            let (parts, body) = response.into_parts();
+            response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
+        }
+    }
+    Ok(response)
 }
 
 /// 获取本地整文件读取许可；满载时返回 429（`EmbyError::Busy`）。
@@ -2632,9 +2653,10 @@ async fn session_playing(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
-    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
     report_progress(&state, &auth, payload, false, client_ip).await
 }
 
@@ -2642,9 +2664,10 @@ async fn session_progress(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
-    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
     report_progress(&state, &auth, payload, false, client_ip).await
 }
 
@@ -2652,9 +2675,10 @@ async fn session_stopped(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
-    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
     report_progress(&state, &auth, payload, true, client_ip).await
 }
 
@@ -2775,6 +2799,10 @@ async fn unmark_played(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use axum::http::Request;
+    use omni_core::PlaybackSessionTracker;
+    use tower::ServiceExt as _;
 
     #[tokio::test]
     async fn dropping_handler_future_keeps_permit_until_blocking_work_finishes() {
@@ -3854,6 +3882,218 @@ mod tests {
             .collect();
         found.sort();
         found
+    }
+
+    async fn stream_test_setup(
+        label: &str,
+        trusted: TrustedProxies,
+        tracker: PlaybackSessionTracker,
+        payload: Vec<u8>,
+    ) -> (axum::Router, String, i64, PlaybackSessionTracker, Cleanup) {
+        use omni_storage::NewLibraryItem;
+
+        let (mut state, _router, token, root_dir, root_id, _user_id, cleanup) =
+            image_test_setup(label, LibraryRootKind::Movies).await;
+        let movie_path = root_dir.join("Movie.mkv");
+        std::fs::write(&movie_path, &payload).expect("movie writes");
+        let mut draft = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::Movie,
+            "Movie",
+            movie_path.to_string_lossy().into_owned(),
+        );
+        draft.file_size = Some(payload.len() as i64);
+        draft.duration_ticks = Some(600_000_000);
+        draft.media_streams = vec![MediaStream::new(0, MediaStreamType::Video, "mkv")];
+        let item = state
+            .library
+            .upsert_item(&draft)
+            .await
+            .expect("movie item creates");
+        state.trusted_proxies = trusted;
+        state.playback_sessions = Some(Arc::new(tracker.clone()));
+        let router = crate::build_emby_router(state.clone());
+        (router, token, item.id, tracker, cleanup)
+    }
+
+    fn emby_request(
+        method: Method,
+        uri: &str,
+        token: &str,
+        peer: SocketAddr,
+        xff: Option<&str>,
+        body: Option<&str>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-emby-token", token);
+        if let Some(xff) = xff {
+            builder = builder.header("x-forwarded-for", xff);
+        }
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let mut request = builder
+            .body(body.map_or_else(Body::empty, |value| Body::from(value.to_owned())))
+            .expect("request builds");
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_forwarded_for_marks_wan_and_stream_keeps_session() {
+        let tracker = PlaybackSessionTracker::new();
+        let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
+        let (router, token, item_id, tracker, _cleanup) = stream_test_setup(
+            "proxy-trusted",
+            trusted,
+            tracker,
+            b"0123456789abcdef".to_vec(),
+        )
+        .await;
+        let request = emby_request(
+            Method::GET,
+            &format!("/Videos/{item_id}/stream"),
+            &token,
+            SocketAddr::from(([10, 0, 0, 5], 40_000)),
+            Some("203.0.113.10"),
+            None,
+        );
+        let response = router.oneshot(request).await.expect("stream responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("stream body");
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            snapshot[0].client_ip,
+            "203.0.113.10".parse::<IpAddr>().expect("ip")
+        );
+        assert!(!snapshot[0].is_lan, "forwarded public IP must be WAN");
+    }
+
+    #[tokio::test]
+    async fn untrusted_peer_cannot_spoof_lan_with_forwarded_for() {
+        let tracker = PlaybackSessionTracker::new();
+        let (router, token, item_id, tracker, _cleanup) = stream_test_setup(
+            "proxy-untrusted",
+            TrustedProxies::empty(),
+            tracker,
+            b"0123456789abcdef".to_vec(),
+        )
+        .await;
+        let request = emby_request(
+            Method::GET,
+            &format!("/Videos/{item_id}/stream"),
+            &token,
+            SocketAddr::from(([198, 51, 100, 9], 40_000)),
+            Some("127.0.0.1"),
+            None,
+        );
+        let response = router.oneshot(request).await.expect("stream responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("stream body");
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            snapshot[0].client_ip,
+            "198.51.100.9".parse::<IpAddr>().expect("ip")
+        );
+        assert!(
+            !snapshot[0].is_lan,
+            "untrusted X-Forwarded-For must be ignored"
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_info_does_not_register_playback_session() {
+        let tracker = PlaybackSessionTracker::new();
+        let (router, token, item_id, tracker, _cleanup) = stream_test_setup(
+            "playback-info-no-session",
+            TrustedProxies::empty(),
+            tracker,
+            b"0123456789abcdef".to_vec(),
+        )
+        .await;
+        for method in [Method::GET, Method::POST] {
+            let request = emby_request(
+                method,
+                &format!("/Items/{item_id}/PlaybackInfo"),
+                &token,
+                SocketAddr::from(([203, 0, 113, 20], 40_000)),
+                None,
+                None,
+            );
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("playback info responds");
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("playback info body");
+            assert!(
+                tracker.is_empty(),
+                "PlaybackInfo must not register a playback session"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn long_emby_stream_renews_session_past_ttl_and_stopped_ends_it() {
+        let tracker =
+            PlaybackSessionTracker::with_limits(std::time::Duration::from_millis(240), 16);
+        let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
+        let payload = vec![0xAB_u8; 1024 * 1024];
+        let (router, token, item_id, tracker, _cleanup) =
+            stream_test_setup("long-stream-ttl", trusted, tracker, payload).await;
+        let request = emby_request(
+            Method::GET,
+            &format!("/Videos/{item_id}/stream"),
+            &token,
+            SocketAddr::from(([10, 0, 0, 5], 40_000)),
+            Some("203.0.113.10"),
+            None,
+        );
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("stream responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let started = std::time::Instant::now();
+        let mut chunks = 0usize;
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            chunk.expect("stream chunk");
+            chunks += 1;
+            assert!(
+                !tracker.is_empty(),
+                "session expired mid-stream at chunk {chunks}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
+        assert!(chunks >= 4, "expected multiple chunks, got {chunks}");
+        assert!(
+            started.elapsed() > std::time::Duration::from_millis(240),
+            "stream must outlive TTL to exercise guard renewal"
+        );
+        let stop = emby_request(
+            Method::POST,
+            "/Sessions/Playing/Stopped",
+            &token,
+            SocketAddr::from(([10, 0, 0, 5], 40_000)),
+            Some("203.0.113.10"),
+            Some(&format!("{{\"ItemId\": {item_id}}}")),
+        );
+        let response = router.oneshot(stop).await.expect("stopped responds");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(tracker.is_empty(), "Stopped must end playback session");
     }
 
     #[tokio::test]

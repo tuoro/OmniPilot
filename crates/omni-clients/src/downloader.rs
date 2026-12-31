@@ -519,14 +519,32 @@ pub const QB_UTP_RATE_NOT_LIMITED: &str = "qb_utp_rate_not_limited";
 pub const QB_TCP_OVERHEAD_NOT_LIMITED: &str = "qb_tcp_overhead_not_limited";
 /// Transmission 风险码：`alt-speed-enabled == true`，替代限速模式处于开启状态。
 pub const TR_ALT_SPEED_ENABLED: &str = "tr_alt_speed_enabled";
+/// qBittorrent 风险码：`alternative_speed_limits == true`，替代限速模式处于开启状态。
+pub const QB_ALT_SPEED_ENABLED: &str = "qb_alt_speed_enabled";
 
 /// 全局传输限速（字节/秒，0 表示不限速）。
+///
+/// 数值与启用标志分别保留：Transmission 允许“禁用但保留非零预设值”，
+/// 恢复时必须原样写回数值与 `enabled=false`，绝不清零预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GlobalTransferLimits {
-    /// 上传限速（字节/秒；0 表示不限速）。
+    /// 上传限速原始数值（字节/秒；禁用时也可能非零）。
     pub upload_limit_bytes: u64,
-    /// 下载限速（字节/秒；0 表示不限速）。
+    /// 上传限速是否启用。
+    pub upload_limit_enabled: bool,
+    /// 下载限速原始数值（字节/秒；禁用时也可能非零）。
     pub download_limit_bytes: u64,
+    /// 下载限速是否启用。
+    pub download_limit_enabled: bool,
+}
+
+/// 单个方向的全局限速更新（按方向可选下发，避免覆盖未修改的方向）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DirectionLimitUpdate {
+    /// 该方向的限速数值（字节/秒；`enabled=false` 时仍保留原始预设值）。
+    pub limit_bytes: u64,
+    /// 该方向限速是否启用。
+    pub enabled: bool,
 }
 
 /// 全局传输实时状态与当前常规限速（字节/秒）。
@@ -681,14 +699,17 @@ impl DownloaderDriver {
         }
     }
 
-    /// 设置全局传输限速（字节/秒，0 表示不限速）。
+    /// 按方向可选更新全局传输限速（字节/秒）。
+    ///
+    /// 仅写入 `Some` 的方向；未修改的方向绝不发送请求，避免覆盖管理员中途修改。
     pub async fn set_global_transfer_limits(
         &self,
-        limits: &GlobalTransferLimits,
+        upload: Option<DirectionLimitUpdate>,
+        download: Option<DirectionLimitUpdate>,
     ) -> Result<(), ClientError> {
         match self {
-            Self::QBittorrent(client) => client.set_global_transfer_limits(limits).await,
-            Self::Transmission(client) => client.set_global_transfer_limits(limits).await,
+            Self::QBittorrent(client) => client.set_global_transfer_limits(upload, download).await,
+            Self::Transmission(client) => client.set_global_transfer_limits(upload, download).await,
         }
     }
 

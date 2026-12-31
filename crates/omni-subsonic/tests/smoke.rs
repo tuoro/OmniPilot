@@ -8,16 +8,19 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, Response, StatusCode};
 use md5::{Digest, Md5};
+use omni_core::PlaybackSessionTracker;
 use omni_emby::{EmbyAuth, EmbyError, LoginThrottle};
 use omni_storage::{
-    CredentialVault, Database, LibraryItemType, LibraryRepo, LibraryRootKind, NewLibraryItem,
-    NewLibraryRoot, NewUser, PlayStateRepo, SubsonicCredentialRepo, SubsonicStarRepo, UserRepo,
+    CredentialVault, Database, LibraryItemType, LibraryRepo, LibraryRootKind, MediaStream,
+    MediaStreamType, NewLibraryItem, NewLibraryRoot, NewUser, PlayStateRepo,
+    SubsonicCredentialRepo, SubsonicStarRepo, UserRepo,
 };
 use omni_subsonic::{SubsonicState, build_subsonic_router};
 use sha2::Sha256;
@@ -109,6 +112,10 @@ struct Fixture {
 }
 
 async fn setup() -> Fixture {
+    setup_with_ttl(Duration::from_secs(90)).await
+}
+
+async fn setup_with_ttl(playback_ttl: Duration) -> Fixture {
     let dir = temp_dir("main");
     let media_root = dir.0.join("media");
     let album_dir = media_root.join("Artist").join("Album");
@@ -313,7 +320,8 @@ async fn setup() -> Fixture {
         credentials,
         Arc::new(TestAuth),
     )
-    .with_server_version(SERVER_VERSION);
+    .with_server_version(SERVER_VERSION)
+    .with_playback_sessions(PlaybackSessionTracker::with_limits(playback_ttl, 64));
     let router = build_subsonic_router(state.clone());
     Fixture {
         router,
@@ -2254,4 +2262,148 @@ async fn unicode_search_genre_and_indexed_artist_id_use_rust_normalized_columns(
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_bytes(response).await, cover);
+}
+
+#[tokio::test]
+async fn subsonic_download_head_and_scrobble_lifecycle() {
+    let fixture = setup().await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+
+    // /rest/download 不注册播放会话。
+    let download = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/download?id=tr-{}", fixture.track1_id)),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(download.status(), StatusCode::OK);
+    let _ = body_bytes(download).await;
+    assert!(tracker.is_empty(), "download must not register session");
+
+    // HEAD /rest/stream 不注册播放会话。
+    let head = send(
+        &fixture.router,
+        Method::HEAD,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let _ = body_bytes(head).await;
+    assert!(tracker.is_empty(), "HEAD stream must not register session");
+
+    // Range 播放流成功打开后才注册会话（127.0.0.1 → LAN）。
+    let stream = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[("Range", "bytes=0-10")],
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = body_bytes(stream).await;
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert!(snapshot[0].is_lan);
+
+    // submission=false 续期。
+    let renew = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=false",
+            fixture.track1_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(renew.status(), StatusCode::OK);
+    let _ = body_bytes(renew).await;
+    assert_eq!(tracker.len(), 1);
+
+    // submission=true 立即结束会话。
+    let submitted = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=true",
+            fixture.track1_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::OK);
+    let _ = body_bytes(submitted).await;
+    assert!(tracker.is_empty(), "submission=true must end session");
+}
+
+#[tokio::test]
+async fn subsonic_long_stream_renews_past_short_ttl_and_ends_at_eof() {
+    let fixture = setup_with_ttl(Duration::from_millis(240)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let long_path = PathBuf::from(&fixture.root_path)
+        .join("Artist")
+        .join("Album")
+        .join("long.mp3");
+    let payload = vec![0x5A_u8; 1024 * 1024];
+    std::fs::write(&long_path, &payload).expect("long track writes");
+    let mut draft = NewLibraryItem::new(
+        fixture.root_id,
+        LibraryItemType::Audio,
+        "Long Track",
+        long_path.to_string_lossy().into_owned(),
+    );
+    draft.parent_id = Some(fixture.album_id);
+    draft.container = Some("mp3".to_owned());
+    draft.file_size = Some(payload.len() as i64);
+    draft.duration_ticks = Some(600 * 10_000_000);
+    draft.media_streams = vec![MediaStream::new(0, MediaStreamType::Audio, "mp3")];
+    let long = fixture
+        .state
+        .library
+        .upsert_item(&draft)
+        .await
+        .expect("long item creates");
+
+    let response = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", long.id)),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let started = std::time::Instant::now();
+    let mut chunks = 0usize;
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        chunk.expect("chunk");
+        chunks += 1;
+        assert!(
+            !tracker.is_empty(),
+            "session expired mid-stream at chunk {chunks}"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(chunks >= 4, "expected multiple chunks, got {chunks}");
+    assert!(
+        started.elapsed() > Duration::from_millis(240),
+        "stream must outlive TTL to exercise guard renewal"
+    );
+    assert!(tracker.is_empty(), "full response EOF ends session");
 }

@@ -8,8 +8,9 @@ mod support;
 use std::collections::HashMap;
 
 use omni_clients::{
-    ClientError, DownloaderDriver, GlobalTransferLimits, GlobalTransferStatus, HttpClient,
-    QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, TR_ALT_SPEED_ENABLED,
+    ClientError, DirectionLimitUpdate, DownloaderDriver, GlobalTransferLimits,
+    GlobalTransferStatus, HttpClient, QB_ALT_SPEED_ENABLED, QB_TCP_OVERHEAD_NOT_LIMITED,
+    QB_UTP_RATE_NOT_LIMITED, TR_ALT_SPEED_ENABLED,
 };
 use omni_storage::{DownloaderKind, DownloaderRecord};
 use serde_json::{Value, json};
@@ -179,7 +180,9 @@ async fn qb_set_limits_posts_exact_byte_limits_without_toggling_speed_mode() {
             .expect("get limits"),
         GlobalTransferLimits {
             upload_limit_bytes: 0,
+            upload_limit_enabled: false,
             download_limit_bytes: 4096,
+            download_limit_enabled: true,
         }
     );
     assert_eq!(
@@ -196,14 +199,29 @@ async fn qb_set_limits_posts_exact_byte_limits_without_toggling_speed_mode() {
     );
 
     client
-        .set_global_transfer_limits(&GlobalTransferLimits {
-            upload_limit_bytes: 1_000_000,
-            download_limit_bytes: 1_048_576,
-        })
+        .set_global_transfer_limits(
+            Some(DirectionLimitUpdate {
+                limit_bytes: 1_000_000,
+                enabled: true,
+            }),
+            Some(DirectionLimitUpdate {
+                limit_bytes: 1_048_576,
+                enabled: true,
+            }),
+        )
         .await
         .expect("set limits");
     client
-        .set_global_transfer_limits(&GlobalTransferLimits::default())
+        .set_global_transfer_limits(
+            Some(DirectionLimitUpdate {
+                limit_bytes: 0,
+                enabled: false,
+            }),
+            Some(DirectionLimitUpdate {
+                limit_bytes: 0,
+                enabled: false,
+            }),
+        )
         .await
         .expect("set unlimited");
 
@@ -411,7 +429,7 @@ async fn transmission_preflight_flags_alt_speed_and_session_set_uses_kib_without
     );
     assert_eq!(preflight.upload_limit_bytes, 512 * 1024);
     assert!(preflight.upload_limit_enabled);
-    assert_eq!(preflight.download_limit_bytes, 0);
+    assert_eq!(preflight.download_limit_bytes, 999 * 1024);
     assert!(!preflight.download_limit_enabled);
     assert_eq!(preflight.utp_rate_limited, Some(true));
     assert_eq!(preflight.tcp_overhead_limited, None);
@@ -424,21 +442,42 @@ async fn transmission_preflight_flags_alt_speed_and_session_set_uses_kib_without
     );
 
     client
-        .set_global_transfer_limits(&GlobalTransferLimits {
-            upload_limit_bytes: 1_000_000,
-            download_limit_bytes: 1_048_576,
-        })
+        .set_global_transfer_limits(
+            Some(DirectionLimitUpdate {
+                limit_bytes: 1_000_000,
+                enabled: true,
+            }),
+            Some(DirectionLimitUpdate {
+                limit_bytes: 1_048_576,
+                enabled: true,
+            }),
+        )
         .await
         .expect("set limits");
     client
-        .set_global_transfer_limits(&GlobalTransferLimits {
-            upload_limit_bytes: 1,
-            download_limit_bytes: 1025,
-        })
+        .set_global_transfer_limits(
+            Some(DirectionLimitUpdate {
+                limit_bytes: 1,
+                enabled: true,
+            }),
+            Some(DirectionLimitUpdate {
+                limit_bytes: 1025,
+                enabled: true,
+            }),
+        )
         .await
         .expect("set rounded limits");
     client
-        .set_global_transfer_limits(&GlobalTransferLimits::default())
+        .set_global_transfer_limits(
+            Some(DirectionLimitUpdate {
+                limit_bytes: 0,
+                enabled: false,
+            }),
+            Some(DirectionLimitUpdate {
+                limit_bytes: 0,
+                enabled: false,
+            }),
+        )
         .await
         .expect("set unlimited");
 
@@ -523,7 +562,7 @@ async fn transmission_status_merges_session_stats_speeds_with_regular_limits() {
             upload_speed_bps: 12345,
             download_speed_bps: 67890,
             upload_limit_bytes: 512 * 1024,
-            download_limit_bytes: 0,
+            download_limit_bytes: 999 * 1024,
         }
     );
     let methods: Vec<String> = accepted_requests(&server).iter().map(rpc_method).collect();
@@ -607,4 +646,246 @@ async fn transmission_batch_pause_resume_maps_ids_and_skips_missing_hashes() {
         .await
         .expect_err("missing single pause");
     assert!(matches!(error, ClientError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn qb_preflight_reports_alt_speed_enabled_read_only() {
+    let server = MockServer::start(|request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => MockResponse::text(200, "Ok.")
+            .header("Set-Cookie", "SID=throttle-sid; HttpOnly; Path=/"),
+        "/api/v2/app/preferences" => MockResponse::json(
+            200,
+            json!({
+                "limit_utp_rate": true,
+                "limit_tcp_overhead": true,
+                "alternative_speed_limits": true,
+                "dl_limit": 0,
+                "up_limit": 0
+            }),
+        ),
+        _ => MockResponse::text(404, "Not Found"),
+    })
+    .await;
+    let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
+    let preflight = client.preflight_throttle().await.expect("preflight");
+    assert_eq!(
+        preflight.bypass_risks,
+        vec![QB_ALT_SPEED_ENABLED.to_owned()]
+    );
+    assert_eq!(preflight.alt_speed_enabled, Some(true));
+    let requests = server.requests();
+    assert_eq!(
+        server.paths(),
+        vec!["/api/v2/auth/login", "/api/v2/app/preferences"]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.path != "/api/v2/app/preferences"
+                || (request.method == "GET" && request.body.is_empty())),
+        "preflight must only GET preferences and never write"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.path.contains("toggleSpeedLimitsMode")),
+        "must never toggle alternative speed limits mode"
+    );
+}
+
+#[tokio::test]
+async fn qb_set_limits_only_writes_requested_direction() {
+    let server = MockServer::start(qb_handler).await;
+    let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
+    client
+        .set_global_transfer_limits(
+            Some(DirectionLimitUpdate {
+                limit_bytes: 123_456,
+                enabled: true,
+            }),
+            None,
+        )
+        .await
+        .expect("upload only");
+    client
+        .set_global_transfer_limits(
+            None,
+            Some(DirectionLimitUpdate {
+                limit_bytes: 65_536,
+                enabled: true,
+            }),
+        )
+        .await
+        .expect("download only");
+    let paths = server.paths();
+    assert!(paths.contains(&"/api/v2/transfer/setUploadLimit".to_owned()));
+    assert!(paths.contains(&"/api/v2/transfer/setDownloadLimit".to_owned()));
+    let upload_forms: Vec<HashMap<String, String>> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/v2/transfer/setUploadLimit")
+        .map(|request| form_map(&request.body))
+        .collect();
+    let download_forms: Vec<HashMap<String, String>> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/v2/transfer/setDownloadLimit")
+        .map(|request| form_map(&request.body))
+        .collect();
+    assert_eq!(upload_forms.len(), 1);
+    assert_eq!(download_forms.len(), 1);
+    assert_eq!(
+        upload_forms[0].get("limit").map(String::as_str),
+        Some("123456")
+    );
+    assert_eq!(
+        download_forms[0].get("limit").map(String::as_str),
+        Some("65536")
+    );
+}
+
+#[tokio::test]
+async fn qb_batch_resume_falls_back_per_hash_and_tolerates_deleted_torrents() {
+    let server = MockServer::start(|request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => MockResponse::text(200, "Ok.")
+            .header("Set-Cookie", "SID=throttle-sid; HttpOnly; Path=/"),
+        "/api/v2/torrents/resume" => {
+            let form = form_map(&request.body);
+            let hashes = form.get("hashes").map(String::as_str).unwrap_or_default();
+            if hashes.contains(HASH_MISSING) {
+                MockResponse::text(400, "Bad Request")
+            } else {
+                MockResponse::text(200, "Ok.")
+            }
+        }
+        _ => MockResponse::text(404, "Not Found"),
+    })
+    .await;
+    let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
+    let hashes = vec![
+        HASH_A.to_owned(),
+        HASH_MISSING.to_owned(),
+        "not-a-valid-hash".to_owned(),
+        HASH_B.to_owned(),
+    ];
+    client
+        .resume_torrents(&hashes)
+        .await
+        .expect("batch fallback tolerates missing hash and invalid entries");
+
+    let requests = server.requests();
+    let batch = requests
+        .iter()
+        .find(|request| {
+            request.path == "/api/v2/torrents/resume"
+                && form_map(&request.body)
+                    .get("hashes")
+                    .is_some_and(|value| value.contains('|'))
+        })
+        .expect("batch request");
+    let batch_hashes = form_map(&batch.body)
+        .get("hashes")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !batch_hashes.contains("not-a-valid-hash"),
+        "invalid hashes must be filtered before the batch request"
+    );
+    assert!(batch_hashes.contains(HASH_A));
+    assert!(batch_hashes.contains(HASH_MISSING));
+    assert!(batch_hashes.contains(HASH_B));
+
+    let single_hashes: Vec<String> = requests
+        .iter()
+        .filter(|request| {
+            request.path == "/api/v2/torrents/resume"
+                && form_map(&request.body)
+                    .get("hashes")
+                    .is_some_and(|value| !value.contains('|'))
+        })
+        .filter_map(|request| form_map(&request.body).get("hashes").cloned())
+        .collect();
+    assert!(single_hashes.contains(&HASH_A.to_owned()));
+    assert!(single_hashes.contains(&HASH_MISSING.to_owned()));
+    assert!(single_hashes.contains(&HASH_B.to_owned()));
+}
+
+#[tokio::test]
+async fn transmission_preserves_disabled_presets_and_writes_upload_direction_only() {
+    let server = MockServer::start(tr_handler(TrMock {
+        session: json!({
+            "version": "4.0.6",
+            "speed-limit-up": 500,
+            "speed-limit-up-enabled": false,
+            "speed-limit-down": 800,
+            "speed-limit-down-enabled": false,
+            "utp-enabled": true,
+            "alt-speed-enabled": false
+        }),
+        stats: json!({"uploadSpeed": 0, "downloadSpeed": 0}),
+        torrents: json!([]),
+    }))
+    .await;
+    let client = driver(DownloaderKind::Transmission, &server.base_url());
+    assert_eq!(
+        client
+            .get_global_transfer_limits()
+            .await
+            .expect("get limits"),
+        GlobalTransferLimits {
+            upload_limit_bytes: 500 * 1024,
+            upload_limit_enabled: false,
+            download_limit_bytes: 800 * 1024,
+            download_limit_enabled: false,
+        }
+    );
+    client
+        .set_global_transfer_limits(
+            Some(DirectionLimitUpdate {
+                limit_bytes: 300 * 1024,
+                enabled: true,
+            }),
+            None,
+        )
+        .await
+        .expect("apply upload limit");
+    client
+        .set_global_transfer_limits(
+            Some(DirectionLimitUpdate {
+                limit_bytes: 500 * 1024,
+                enabled: false,
+            }),
+            None,
+        )
+        .await
+        .expect("restore disabled preset");
+
+    let set_arguments: Vec<Value> = accepted_requests(&server)
+        .iter()
+        .filter(|request| rpc_method(request) == "session-set")
+        .map(|request| rpc_payload(request)["arguments"].clone())
+        .collect();
+    assert_eq!(set_arguments.len(), 2);
+    assert_eq!(
+        set_arguments[0],
+        json!({
+            "speed-limit-up-enabled": true,
+            "speed-limit-up": 300
+        }),
+        "apply must only write the upload direction"
+    );
+    assert_eq!(
+        set_arguments[1],
+        json!({
+            "speed-limit-up-enabled": false,
+            "speed-limit-up": 500
+        }),
+        "restore must preserve the disabled preset value"
+    );
+    assert!(
+        accepted_requests(&server)
+            .iter()
+            .all(|request| !String::from_utf8_lossy(&request.body).contains("alt-speed-enabled")),
+        "must never write alt-speed-enabled"
+    );
 }

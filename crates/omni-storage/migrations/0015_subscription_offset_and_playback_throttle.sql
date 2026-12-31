@@ -2,8 +2,6 @@
 -- 所有新增列均带兼容存量数据的默认值；播放限速默认关闭（enabled = 0）。
 
 ALTER TABLE subscriptions ADD COLUMN episode_offset INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE subscriptions ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE subscriptions ADD COLUMN next_retry_at INTEGER;
 
 CREATE TABLE playback_throttle_config (
     id INTEGER PRIMARY KEY CHECK (id = 1),

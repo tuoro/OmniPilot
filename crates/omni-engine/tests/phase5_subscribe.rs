@@ -906,8 +906,6 @@ async fn scheduler_checks_due_subscriptions_and_stops_after_shutdown() {
                 last_checked_at: last_checked.unwrap_or_default(),
                 next_check_at: omni_storage::unix_now() - 10,
                 last_error: None,
-                consecutive_failures: 0,
-                next_retry_at: None,
             },
         )
         .await

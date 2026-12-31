@@ -58,9 +58,8 @@ pub use search::{
     score_context_with_rules, score_context_with_weights, sort_results,
 };
 pub use subscribe::{
-    DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY, DEFAULT_SCHEDULER_TICK,
-    MAX_CONSECUTIVE_FAILURES, SubscribeError, SubscriptionCheckResult, SubscriptionScheduler,
-    SubscriptionService,
+    DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY, DEFAULT_SCHEDULER_TICK, SubscribeError,
+    SubscriptionCheckResult, SubscriptionScheduler, SubscriptionService,
 };
 pub use transfer::{
     MAX_TRANSFER_CONCURRENCY, MEDIA_EXTENSIONS, TransferError, TransferService, is_media_file_name,

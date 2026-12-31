@@ -124,8 +124,6 @@ async fn episode_offset_round_trip_and_range_validation() {
         .await
         .expect("create");
     assert_eq!(created.episode_offset, -12);
-    assert_eq!(created.consecutive_failures, 0);
-    assert_eq!(created.next_retry_at, None);
 
     let updated = repo
         .update(created.id, Some(user.id), &patch_offset(2_000))
@@ -162,122 +160,6 @@ async fn episode_offset_round_trip_and_range_validation() {
         .expect("get")
         .expect("exists");
     assert_eq!(fetched.episode_offset, -2_000);
-}
-
-#[tokio::test]
-async fn consecutive_failures_backoff_terminal_state_and_reset() {
-    let (db, vault, _dir) = test_db("retry").await;
-    let user = create_user(&db, &vault, "bob").await;
-    let repo = SubscriptionRepo::new(db.pool().clone());
-    let mut record = repo
-        .create(&new_subscription(user.id, "200", 0))
-        .await
-        .expect("create");
-    let mut expected_delays = vec![60_i64, 120, 240, 480, 960, 1_920, 3_600, 3_600, 3_600];
-    for (index, delay) in expected_delays.drain(..).enumerate() {
-        let now = 10_000 + index as i64 * 100;
-        let updated = repo
-            .record_check_failure(
-                record.id,
-                user.id,
-                record.updated_at,
-                "search_failed",
-                10,
-                now,
-            )
-            .await
-            .expect("record failure")
-            .expect("cas hit");
-        assert_eq!(updated.consecutive_failures, index as i64 + 1);
-        assert_eq!(updated.next_retry_at, Some(now + delay));
-        assert_eq!(updated.next_check_at, now + delay);
-        assert_eq!(updated.status, SubscriptionStatus::Active);
-        record = updated;
-    }
-    // 旧 updated_at 的失败记录不得覆盖（CAS）。
-    let stale = repo
-        .record_check_failure(
-            record.id,
-            user.id,
-            record.updated_at - 1,
-            "stale",
-            10,
-            20_000,
-        )
-        .await
-        .expect("stale");
-    assert!(stale.is_none());
-
-    // 第 10 次失败进入 paused 终态。
-    let terminal = repo
-        .record_check_failure(
-            record.id,
-            user.id,
-            record.updated_at,
-            "search_failed",
-            10,
-            30_000,
-        )
-        .await
-        .expect("terminal")
-        .expect("cas hit");
-    assert_eq!(terminal.consecutive_failures, 10);
-    assert_eq!(terminal.status, SubscriptionStatus::Paused);
-    assert_eq!(terminal.next_retry_at, Some(30_000 + 3_600));
-    assert!(
-        terminal
-            .last_error
-            .as_deref()
-            .is_some_and(|message| message.contains("max_consecutive_failures")),
-        "{:?}",
-        terminal.last_error
-    );
-
-    // 暂停后不再接受失败记录 CAS。
-    let after_pause = repo
-        .record_check_failure(
-            terminal.id,
-            user.id,
-            terminal.updated_at,
-            "search_failed",
-            10,
-            31_000,
-        )
-        .await
-        .expect("after pause");
-    assert!(after_pause.is_none());
-
-    // resume 清零失败计数并立即进入调度窗口。
-    let resumed = repo
-        .resume(terminal.id, Some(user.id))
-        .await
-        .expect("resume")
-        .expect("exists");
-    assert_eq!(resumed.status, SubscriptionStatus::Active);
-    assert_eq!(resumed.consecutive_failures, 0);
-    assert_eq!(resumed.next_retry_at, None);
-
-    // 再次失败后 reset_backoff 清零并立即重试。
-    let failed = repo
-        .record_check_failure(resumed.id, user.id, resumed.updated_at, "oops", 10, 40_000)
-        .await
-        .expect("fail")
-        .expect("cas hit");
-    assert_eq!(failed.consecutive_failures, 1);
-    let reset = repo
-        .reset_backoff(failed.id, Some(user.id))
-        .await
-        .expect("reset")
-        .expect("exists");
-    assert_eq!(reset.consecutive_failures, 0);
-    assert_eq!(reset.next_retry_at, None);
-    assert_eq!(reset.next_check_at, omni_storage::unix_now());
-    // 其它用户无法重置。
-    let other = repo
-        .reset_backoff(reset.id, Some(999))
-        .await
-        .expect("other");
-    assert!(other.is_none());
 }
 
 async fn create_downloader(db: &Database, vault: &CredentialVault, name: &str) -> i64 {

@@ -687,8 +687,6 @@ async fn subscription_due_query_and_check_state_round_trip() {
                 last_checked_at: 1_000,
                 next_check_at: 4_600,
                 last_error: Some("  some error\n"),
-                consecutive_failures: 0,
-                next_retry_at: None,
             },
         )
         .await
@@ -711,8 +709,6 @@ async fn subscription_due_query_and_check_state_round_trip() {
                 last_checked_at: 1_100,
                 next_check_at: 4_700,
                 last_error: None,
-                consecutive_failures: 0,
-                next_retry_at: None,
             },
         )
         .await
@@ -729,8 +725,6 @@ async fn subscription_due_query_and_check_state_round_trip() {
                 last_checked_at: 1_000,
                 next_check_at: 4_600,
                 last_error: None,
-                consecutive_failures: 0,
-                next_retry_at: None,
             },
         )
         .await
@@ -750,8 +744,6 @@ async fn subscription_due_query_and_check_state_round_trip() {
                 last_checked_at: 1_200,
                 next_check_at: 4_800,
                 last_error: None,
-                consecutive_failures: 0,
-                next_retry_at: None,
             },
         )
         .await
@@ -824,8 +816,6 @@ async fn subscription_same_second_cas_is_monotonic_and_completed_is_terminal() {
                 last_checked_at: 1_000,
                 next_check_at: 1_300,
                 last_error: None,
-                consecutive_failures: 0,
-                next_retry_at: None,
             },
         )
         .await
@@ -864,8 +854,6 @@ async fn subscription_same_second_cas_is_monotonic_and_completed_is_terminal() {
                 last_checked_at: 1_100,
                 next_check_at: 1_400,
                 last_error: None,
-                consecutive_failures: 0,
-                next_retry_at: None,
             },
         )
         .await

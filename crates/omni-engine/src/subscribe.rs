@@ -87,21 +87,8 @@ fn invalid(field: &'static str, message: impl Into<String>) -> SubscribeError {
     }
 }
 
-/// 连续失败达到该阈值后订阅转入 `paused` 终态，等待管理员手动 `resume`。
-pub const MAX_CONSECUTIVE_FAILURES: i64 = 10;
-/// 失败退避基数（秒）。
-const FAILURE_BACKOFF_BASE_SECS: i64 = 60;
-/// 失败退避上限（秒）。
-const FAILURE_BACKOFF_MAX_SECS: i64 = 3_600;
-
-/// 指数退避：`60s -> 120s -> 240s -> ...`，上限 3600s。
-fn failure_backoff_secs(failures: i64) -> i64 {
-    let exponent = u32::try_from(failures.saturating_sub(1).clamp(0, 10)).unwrap_or(0);
-    let factor = 1_i64.checked_shl(exponent).unwrap_or(1024);
-    FAILURE_BACKOFF_BASE_SECS
-        .saturating_mul(factor)
-        .min(FAILURE_BACKOFF_MAX_SECS)
-}
+/// 失败后的最大重试间隔（秒）：下一次检查取巡检间隔与该值的较小者。
+const FAILURE_RETRY_MAX_SECS: i64 = 1_800;
 
 /// 单次订阅检查结果。
 #[derive(Debug, Clone, Serialize)]
@@ -397,16 +384,6 @@ impl SubscriptionService {
         id: i64,
     ) -> Result<SubscriptionCheckResult, SubscribeError> {
         let record = self.get(actor, id).await?;
-        // 手动检查会重置退避状态并立刻重试（暂停/完结订阅仍保持既有语义）。
-        let record = if record.status == SubscriptionStatus::Active {
-            self.subscriptions
-                .reset_backoff(id, Self::owner_filter(actor))
-                .await
-                .map_err(map_storage_error)?
-                .unwrap_or(record)
-        } else {
-            record
-        };
         self.run_check(record, None).await
     }
 
@@ -426,28 +403,7 @@ impl SubscriptionService {
         if record.status != SubscriptionStatus::Active {
             return Ok(());
         }
-        let result = self.run_check(record.clone(), cancel).await;
-        if let Err(error) = &result {
-            // 状态冲突/取消/不存在不计入失败；真实检查错误施加有界指数退避。
-            if !matches!(
-                error,
-                SubscribeError::Conflict(_) | SubscribeError::NotFound(_)
-            ) {
-                let message = truncate_message(&format!("check_failed: {error}"));
-                let _ = self
-                    .subscriptions
-                    .record_check_failure(
-                        record.id,
-                        record.user_id,
-                        record.updated_at,
-                        &message,
-                        MAX_CONSECUTIVE_FAILURES,
-                        unix_now(),
-                    )
-                    .await;
-            }
-        }
-        result.map(|_| ())
+        self.run_check(record, cancel).await.map(|_| ())
     }
 
     async fn run_check(
@@ -827,25 +783,12 @@ impl SubscriptionService {
         let now = unix_now();
         let failed =
             outcome.last_error.is_some() && outcome.status != SubscriptionStatus::Completed;
-        let mut status = outcome.status;
-        let mut last_error = outcome.last_error.clone();
-        let (consecutive_failures, next_retry_at, next_check_at) = if failed {
-            let failures = record.consecutive_failures.saturating_add(1).max(1);
-            let delay = failure_backoff_secs(failures);
-            let retry_at = now.saturating_add(delay);
-            if failures >= MAX_CONSECUTIVE_FAILURES {
-                status = SubscriptionStatus::Paused;
-                let base = last_error
-                    .clone()
-                    .unwrap_or_else(|| "check_failed".to_owned());
-                let suffix = "; max_consecutive_failures";
-                let budget = MAX_MESSAGE_CHARS.saturating_sub(suffix.chars().count());
-                let prefix: String = base.chars().take(budget).collect();
-                last_error = Some(format!("{prefix}{suffix}"));
-            }
-            (failures, Some(retry_at), retry_at)
+        let status = outcome.status;
+        let last_error = outcome.last_error.clone();
+        let next_check_at = if failed {
+            now.saturating_add(record.check_interval_secs.min(FAILURE_RETRY_MAX_SECS))
         } else {
-            (0, None, now.saturating_add(record.check_interval_secs))
+            now.saturating_add(record.check_interval_secs)
         };
         let updated = self
             .subscriptions
@@ -859,8 +802,6 @@ impl SubscriptionService {
                     last_checked_at: now,
                     next_check_at,
                     last_error: last_error.as_deref(),
-                    consecutive_failures,
-                    next_retry_at,
                 },
             )
             .await?;
@@ -1443,8 +1384,6 @@ mod tests {
             last_checked_at: None,
             next_check_at: 0,
             last_error: None,
-            consecutive_failures: 0,
-            next_retry_at: None,
             created_at: 0,
             updated_at: 0,
         }

@@ -2421,7 +2421,6 @@ async fn emby_explicit_auth_headers_fail_closed_without_query_fallback() {
         ("Authorization", "Basic dXNlcjpwYXNz"),
         ("Authorization", "Bearer "),
         ("X-Emby-Authorization", "Token=\"x\""),
-        ("X-Emby-Authorization", "MediaBrowser Client=\"x\""),
         ("X-MediaBrowser-Token", "   "),
     ] {
         let response = send(
@@ -2478,6 +2477,42 @@ async fn emby_explicit_auth_headers_fail_closed_without_query_fallback() {
         .await
         .expect("router responds");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // 仅信息头不提供令牌：可回退到 X-Emby-Token 或 ?api_key=；单独使用仍 401。
+    let info_header = "MediaBrowser Client=\"x\"";
+    let response = send(
+        &router,
+        Method::GET,
+        "/Users/Me",
+        "",
+        &[
+            ("X-Emby-Authorization", info_header),
+            ("X-Emby-Token", token.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let response = send(
+        &router,
+        Method::GET,
+        &query_path,
+        "",
+        &[("X-Emby-Authorization", info_header)],
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let response = send(
+        &router,
+        Method::GET,
+        "/Users/Me",
+        "",
+        &[("X-Emby-Authorization", info_header)],
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
 
     // 合法 Bearer 可用；无显式头时 ?api_key= 回退仍可用。
     let bearer = format!("Bearer {token}");

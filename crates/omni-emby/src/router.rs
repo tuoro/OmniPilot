@@ -136,18 +136,17 @@ const AUTH_HEADERS: [&str; 4] = [
 
 /// 从显式认证头提取令牌。
 ///
-/// 返回 `Ok(None)` 表示四个认证头均未出现（调用方可以回退 `?api_key=`）；
-/// 任一认证头为空值、非 UTF-8、重复出现、scheme 非法或彼此令牌冲突时返回
-/// `Err(Unauthorized)`，绝不静默回退。
+/// 返回 `Ok(None)` 表示没有提供令牌（四个认证头均未出现，或只出现不带 `Token`
+/// 键的信息头），调用方可以继续查看其他头并回退 `?api_key=`；任一认证头为空值、
+/// 非 UTF-8、重复出现、scheme 非法、信息头语法非法或彼此令牌冲突时返回
+/// `Err(Unauthorized)`。
 fn extract_explicit_token(headers: &HeaderMap) -> Result<Option<String>, EmbyError> {
-    let mut present = false;
     let mut tokens: Vec<String> = Vec::new();
     for name in AUTH_HEADERS {
         let values: Vec<&HeaderValue> = headers.get_all(name).iter().collect();
         if values.is_empty() {
             continue;
         }
-        present = true;
         if values.len() != 1 {
             return Err(EmbyError::Unauthorized);
         }
@@ -156,22 +155,23 @@ fn extract_explicit_token(headers: &HeaderMap) -> Result<Option<String>, EmbyErr
         if trimmed.is_empty() {
             return Err(EmbyError::Unauthorized);
         }
-        let token = match name {
-            "x-emby-token" | "x-mediabrowser-token" => trimmed.to_owned(),
+        match name {
+            "x-emby-token" | "x-mediabrowser-token" => tokens.push(trimmed.to_owned()),
             _ => {
                 let info = parse_auth_header(trimmed).ok_or(EmbyError::Unauthorized)?;
-                info.token
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty())
-                    .ok_or(EmbyError::Unauthorized)?
+                if let Some(value) = info.token {
+                    let token = value.trim();
+                    if token.is_empty() {
+                        return Err(EmbyError::Unauthorized);
+                    }
+                    tokens.push(token.to_owned());
+                }
             }
-        };
-        tokens.push(token);
+        }
     }
-    if !present {
+    let Some(first) = tokens.first().cloned() else {
         return Ok(None);
-    }
-    let first = tokens.first().cloned().unwrap_or_default();
+    };
     if tokens.iter().any(|token| token != &first) {
         return Err(EmbyError::Unauthorized);
     }
@@ -202,7 +202,7 @@ fn parse_auth_header(raw: &str) -> Option<AuthHeaderInfo> {
         return None;
     };
     let mut info = AuthHeaderInfo::default();
-    let mut token_seen = false;
+    let mut seen_keys: Vec<String> = Vec::new();
     let bytes = rest.as_bytes();
     let mut index = 0_usize;
     while index < bytes.len() {
@@ -250,15 +250,13 @@ fn parse_auth_header(raw: &str) -> Option<AuthHeaderInfo> {
                 value = rest[value_start..index].trim().to_owned();
             }
         }
+        if key.is_empty() || seen_keys.iter().any(|seen| seen == &key) {
+            // 空键或同一认证头内重复键：拒绝（防止多值混淆/走私）。
+            return None;
+        }
+        seen_keys.push(key.clone());
         match key.as_str() {
-            "token" => {
-                if token_seen {
-                    // 同一认证头内重复 `Token` 键：拒绝（防止多值混淆/走私）。
-                    return None;
-                }
-                token_seen = true;
-                info.token = Some(value);
-            }
+            "token" => info.token = Some(value),
             "client" => info.client = Some(value),
             "device" => info.device = Some(value),
             "deviceid" => info.device_id = Some(value),
@@ -2825,7 +2823,6 @@ mod tests {
         for bad in [
             "Basic dXNlcjpwYXNz",
             "MediaBrowser",
-            "MediaBrowser Client=\"x\"",
             "Bearer",
             "Bearer   ",
             "Token=\"tok\"",
@@ -2904,9 +2901,92 @@ mod tests {
     }
 
     #[test]
+    fn info_auth_header_without_token_falls_back_to_other_sources() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-emby-authorization",
+            HeaderValue::from_static(
+                "MediaBrowser Client=\"c\", Device=\"d\", DeviceId=\"id\", Version=\"1\"",
+            ),
+        );
+        assert_eq!(
+            extract_explicit_token(&headers).expect("info header without token"),
+            None,
+            "info header alone does not provide a token"
+        );
+
+        let mut with_token = headers.clone();
+        with_token.insert("x-emby-token", HeaderValue::from_static("tok-1"));
+        assert_eq!(
+            extract_explicit_token(&with_token).expect("token header"),
+            Some("tok-1".to_owned())
+        );
+
+        let mut with_bearer = headers.clone();
+        with_bearer.insert("authorization", HeaderValue::from_static("Bearer tok-2"));
+        assert_eq!(
+            extract_explicit_token(&with_bearer).expect("bearer header"),
+            Some("tok-2".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn info_auth_header_without_token_falls_back_at_route() {
+        let tracker = PlaybackSessionTracker::new();
+        let (router, token, _item_id, _tracker, _cleanup) = stream_test_setup(
+            "auth-info-header",
+            TrustedProxies::empty(),
+            tracker,
+            b"x".to_vec(),
+        )
+        .await;
+        let info = "MediaBrowser Client=\"c\", Device=\"d\", DeviceId=\"id\", Version=\"1\"";
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/Users/Me")
+            .header("x-emby-authorization", info)
+            .header("x-emby-token", token.as_str())
+            .body(Body::empty())
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("responds");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "info header without Token + X-Emby-Token"
+        );
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/Users/Me?api_key={token}"))
+            .header("x-emby-authorization", info)
+            .body(Body::empty())
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("responds");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "info header without Token + api_key"
+        );
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/Users/Me")
+            .header("x-emby-authorization", info)
+            .body(Body::empty())
+            .expect("request");
+        let response = router.oneshot(request).await.expect("responds");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "info header alone still 401"
+        );
+    }
+
+    #[test]
     fn auth_header_rejects_duplicate_token_keys_and_unterminated_quotes() {
         for bad in [
             "MediaBrowser Client=\"c\", Token=\"tok-1\", Token=\"tok-2\"",
+            "MediaBrowser Client=\"a\", Client=\"b\", Token=\"tok-1\"",
             "MediaBrowser Token=tok-1, Token=tok-2",
             "MediaBrowser Token=\"\", Token=\"tok-2\"",
             "MediaBrowser Client=\"c\", Token=\"tok-1",

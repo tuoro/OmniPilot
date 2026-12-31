@@ -51,7 +51,8 @@ pub use downloader::{
     AddTorrentRequest, DOWNLOADER_CONTROL_MAX_CAPACITY, DOWNLOADER_PER_CONCURRENCY,
     DOWNLOADER_SESSION_TTL, DownloaderAddOutcome, DownloaderControlRegistry,
     DownloaderControlState, DownloaderDriver, DownloaderTaskUpdate, DownloaderTorrent,
-    TorrentSource,
+    MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_PATH_BYTES, MAX_SNAPSHOT_TIMEOUT_SECS,
+    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource,
 };
 pub use error::ClientError;
 pub use http::{

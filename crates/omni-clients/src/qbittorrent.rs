@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::StreamExt as _;
 use omni_storage::{DownloadStatus, DownloaderKind, DownloaderRecord};
 use serde::Deserialize;
 use serde::Deserializer as _;
@@ -17,8 +18,10 @@ use url::Url;
 use crate::bencode::{parse_magnet_infohashes_checked, parse_torrent};
 use crate::downloader::{
     AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, TorrentSource, endpoint_url, is_success,
-    normalize_hash, sanitize_filename, status_error,
+    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS,
+    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource,
+    endpoint_url, is_success, normalize_hash, sanitize_filename, sanitize_torrent_relative_path,
+    status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, HttpMethod};
@@ -578,6 +581,257 @@ impl QBittorrentClient {
         }))
     }
 
+    async fn fetch_torrent_info_raw(&self, path: &str) -> Result<Vec<QbTorrentRaw>, ClientError> {
+        let response = self.send(HttpMethod::Get, path, None, None, &[]).await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        if !is_success(&response) {
+            return Err(status_error(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent list",
+            ));
+        }
+        serde_json::from_slice(&response.body).map_err(|error| {
+            ClientError::InvalidResponse(format!("qBittorrent returned invalid json: {error}"))
+        })
+    }
+
+    async fn fetch_torrent_files(
+        &self,
+        torrent_id: &str,
+    ) -> Result<(Vec<TorrentFileEntry>, usize), ClientError> {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("hash", torrent_id)
+            .finish();
+        let path = format!("/api/v2/torrents/files?{encoded}");
+        let response = self.send(HttpMethod::Get, &path, None, None, &[]).await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        if !is_success(&response) {
+            return Err(status_error(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent files",
+            ));
+        }
+        let raw: Vec<QbFileRaw> = serde_json::from_slice(&response.body).map_err(|error| {
+            ClientError::InvalidResponse(format!("qBittorrent returned invalid file list: {error}"))
+        })?;
+        let raw_file_count = raw.len();
+        if raw_file_count > MAX_TORRENT_FILE_ENTRIES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "torrent file count",
+            });
+        }
+        let mut files = Vec::with_capacity(raw_file_count);
+        for item in raw {
+            let Some(relative_path) = sanitize_torrent_relative_path(&item.name) else {
+                continue;
+            };
+            let mut progress = if item.progress.is_finite() {
+                item.progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if progress <= 0.0 {
+                if let Some(completed) = item.bytes_completed {
+                    if item.size > 0 && completed >= item.size {
+                        progress = 1.0;
+                    } else if item.size > 0 {
+                        progress = (completed as f64 / item.size as f64).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            files.push(TorrentFileEntry {
+                relative_path,
+                size_bytes: item.size,
+                progress,
+                is_complete: progress >= 1.0,
+            });
+        }
+        Ok((files, raw_file_count))
+    }
+
+    fn detail_from_raw(
+        item: QbTorrentRaw,
+        hash: String,
+        files: Vec<TorrentFileEntry>,
+        raw_file_count: usize,
+        secrets: &[&str],
+    ) -> TorrentDetail {
+        let progress = if item.progress.is_finite() {
+            item.progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let state = sanitize_output(&item.state, secrets, 64);
+        let state = if state.is_empty() {
+            if progress >= 1.0 {
+                "completed".to_owned()
+            } else {
+                "downloading".to_owned()
+            }
+        } else {
+            state
+        };
+        let is_downloading = matches!(
+            state.as_str(),
+            "downloading"
+                | "metaDL"
+                | "forcedMetaDL"
+                | "queuedDL"
+                | "stalledDL"
+                | "checkingDL"
+                | "forcedDL"
+                | "pausedDL"
+                | "stoppedDL"
+                | "allocating"
+                | "checkingResumeData"
+                | "moving"
+                | "checkingUP"
+        );
+        let is_complete = progress >= 1.0;
+        // pausedUP/stoppedUP 已完成但处于暂停，不属于正在做种；也不计入 is_downloading。
+        let is_seeding = is_complete
+            && !is_downloading
+            && !matches!(state.as_str(), "pausedUP" | "stoppedUP")
+            && state != "error"
+            && state != "missingFiles";
+        TorrentDetail {
+            hash,
+            name: sanitize_output(&item.name, secrets, 512),
+            state,
+            progress,
+            total_size_bytes: if item.total_size > 0 {
+                item.total_size
+            } else {
+                item.size
+            },
+            ratio: if item.ratio.is_finite() {
+                item.ratio.max(0.0)
+            } else {
+                0.0
+            },
+            seeding_time_secs: item.seeding_time.max(0).unsigned_abs(),
+            save_path: sanitize_output(&item.save_path, secrets, 1024),
+            is_downloading,
+            is_seeding,
+            is_complete,
+            files,
+            raw_file_count,
+        }
+    }
+
+    /// `GET /api/v2/torrents/info` + 逐个 `/api/v2/torrents/files`：全部种子详情。
+    ///
+    /// 文件列表请求以 4 路并发上限执行；每个请求仍受 HttpClient 单下载器信号量、
+    /// 超时与 4 MiB 响应体上限约束。
+    pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
+        let raw = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
+        if raw.len() > MAX_DOWNLOADER_TORRENTS {
+            return Err(ClientError::SnapshotLimit {
+                limit: "torrent count",
+            });
+        }
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        let items: Vec<(String, String, QbTorrentRaw)> = raw
+            .into_iter()
+            .take(MAX_DOWNLOADER_TORRENTS)
+            .filter_map(|item| {
+                let hash = normalize_hash(&item.hash)?;
+                let torrent_id = item.hash.clone();
+                Some((torrent_id, hash, item))
+            })
+            .collect();
+        // 按种子数量放宽总预算（每轮 4 路并发 × 单请求超时），并受硬上界约束。
+        let rounds = items.len().div_ceil(4).saturating_add(1);
+        let budget = self
+            .timeout
+            .saturating_mul(u32::try_from(rounds).unwrap_or(u32::MAX))
+            .min(Duration::from_secs(MAX_SNAPSHOT_TIMEOUT_SECS));
+        let snapshot = tokio::time::timeout(budget, async {
+            let mut stream = futures_util::stream::iter(items.into_iter().map(
+                |(torrent_id, hash, item)| async move {
+                    let (files, raw_file_count) = self.fetch_torrent_files(&torrent_id).await?;
+                    Ok::<_, ClientError>((item, hash, files, raw_file_count))
+                },
+            ))
+            .buffer_unordered(4);
+            let mut budget = SnapshotBudget::new();
+            let mut details = Vec::new();
+            while let Some(result) = stream.next().await {
+                let (item, hash, files, raw_file_count) = result?;
+                let detail = Self::detail_from_raw(item, hash, files, raw_file_count, &secrets);
+                budget.try_add_detail(&detail)?;
+                details.push(detail);
+            }
+            Ok::<_, ClientError>(details)
+        })
+        .await;
+        match snapshot {
+            Ok(result) => result,
+            Err(_) => Err(ClientError::Timeout(
+                "qBittorrent file snapshot budget exhausted".to_owned(),
+            )),
+        }
+    }
+
+    /// 查询单个种子实时详情；先按 hashes 过滤，空结果时回退全量列表按 v1/v2 别名匹配。
+    pub async fn get_torrent_detail(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<TorrentDetail>, ClientError> {
+        let Some(normalized) = normalize_hash(info_hash) else {
+            return Ok(None);
+        };
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("hashes", &normalized)
+            .finish();
+        let mut raw = self
+            .fetch_torrent_info_raw(&format!("/api/v2/torrents/info?{encoded}"))
+            .await?;
+        if raw.len() > MAX_DOWNLOADER_TORRENTS {
+            return Err(ClientError::InvalidResponse(
+                "qBittorrent torrent list exceeds safety limit".to_owned(),
+            ));
+        }
+        let mut found = raw
+            .drain(..)
+            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)));
+        if found.is_none() {
+            let all = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
+            if all.len() > MAX_DOWNLOADER_TORRENTS {
+                return Err(ClientError::InvalidResponse(
+                    "qBittorrent torrent list exceeds safety limit".to_owned(),
+                ));
+            }
+            found = all
+                .into_iter()
+                .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)));
+        }
+        let Some(item) = found else {
+            return Ok(None);
+        };
+        let Some(hash) = normalize_hash(&item.hash) else {
+            return Ok(None);
+        };
+        let torrent_id = item.hash.clone();
+        let (files, raw_file_count) = self.fetch_torrent_files(&torrent_id).await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        Ok(Some(Self::detail_from_raw(
+            item,
+            hash,
+            files,
+            raw_file_count,
+            &secrets,
+        )))
+    }
+
     /// `GET /api/v2/torrents/info`：归一化列表。
     pub async fn list_torrents(&self) -> Result<Vec<DownloaderTorrent>, ClientError> {
         self.list_torrents_at("/api/v2/torrents/info").await
@@ -735,7 +989,12 @@ impl QBittorrentClient {
             .await?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        if is_success(&response) {
+        if is_success(&response)
+            && !String::from_utf8_lossy(&response.body)
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("fails")
+        {
             Ok(())
         } else {
             Err(status_error(
@@ -954,6 +1213,16 @@ impl<'de> Visitor<'de> for QbTorrentScan<'_> {
     }
 }
 
+fn raw_matches_hashes(item: &QbTorrentRaw, hashes: &[String]) -> bool {
+    let probe = QbTorrentProbe {
+        hash: item.hash.clone(),
+        infohash_v1: item.infohash_v1.clone(),
+        infohash_v2: item.infohash_v2.clone(),
+        name: String::new(),
+    };
+    probe_matches_hashes(&probe, hashes)
+}
+
 fn probe_matches_hashes(probe: &QbTorrentProbe, hashes: &[String]) -> bool {
     let hash = normalize_hash(&probe.hash);
     let v1 = normalize_hash(&probe.infohash_v1);
@@ -987,12 +1256,23 @@ struct QbTorrentRaw {
     category: String,
     tags: String,
     ratio: f64,
+    seeding_time: i64,
     num_seeds: Option<u32>,
     num_leechs: Option<u32>,
     added_on: Option<i64>,
     completion_on: Option<i64>,
     dl_limit: Option<i64>,
     up_limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct QbFileRaw {
+    name: String,
+    size: u64,
+    progress: f64,
+    #[serde(rename = "bytesCompleted")]
+    bytes_completed: Option<u64>,
 }
 
 #[cfg(test)]
@@ -1060,6 +1340,33 @@ mod tests {
             "evilname.torrent"
         );
         assert_eq!(sanitize_filename("bad"), "upload.torrent");
+    }
+
+    #[test]
+    fn completed_paused_torrents_are_complete_but_not_seeding() {
+        let hash = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        for state in ["pausedUP", "stoppedUP"] {
+            let raw = QbTorrentRaw {
+                state: state.to_owned(),
+                progress: 1.0,
+                ..QbTorrentRaw::default()
+            };
+            let detail = QBittorrentClient::detail_from_raw(raw, hash.clone(), Vec::new(), 0, &[]);
+            assert!(detail.is_complete, "{state} must stay complete");
+            assert!(
+                !detail.is_downloading,
+                "{state} must not count as downloading"
+            );
+            assert!(!detail.is_seeding, "{state} must not count as seeding");
+        }
+        let raw = QbTorrentRaw {
+            state: "uploading".to_owned(),
+            progress: 1.0,
+            ..QbTorrentRaw::default()
+        };
+        let detail = QBittorrentClient::detail_from_raw(raw, hash, Vec::new(), 0, &[]);
+        assert!(detail.is_complete);
+        assert!(detail.is_seeding, "uploading must still count as seeding");
     }
 
     #[test]

@@ -4832,3 +4832,149 @@ async fn bare_external_get_rejects_redirect_and_ignores_proxy_environment() {
         "external_get must not connect to HTTP_PROXY"
     );
 }
+
+#[tokio::test]
+async fn downloader_path_mappings_api_crud_validation_and_persistence() {
+    let app = TestApp::new("p4-downloader-path-mappings").await;
+    let (admin, _) = app.bootstrap_admin("p4-mappings").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/downloaders",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "mapped-qb",
+                "kind": "qbittorrent",
+                "base_url": "http://127.0.0.1:8080",
+                "username": "admin",
+                "password": QB_PASSWORD,
+                "default_save_path": "/downloads/movies",
+                "path_mappings": [
+                    {"remote_prefix": "/downloads/", "local_prefix": "/media/movies/"},
+                    {"remote_prefix": "D:\\Downloads\\", "local_prefix": "E:\\Media\\"}
+                ],
+                "is_default": false,
+                "is_active": true,
+                "timeout_secs": 3,
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let created_body = created.json();
+    let id = created_body["id"].as_i64().expect("id");
+    assert_eq!(
+        created_body["path_mappings"],
+        json!([
+            {"remote_prefix": "/downloads", "local_prefix": "/media/movies"},
+            {"remote_prefix": "D:/Downloads", "local_prefix": "E:/Media"}
+        ])
+    );
+    assert_eq!(created_body["password"], "[REDACTED]");
+    assert!(!created.text().contains(QB_PASSWORD));
+    let stored = app
+        .state
+        .downloaders
+        .get_by_id(id)
+        .await
+        .expect("db read")
+        .expect("record");
+    assert_eq!(stored.path_mappings.len(), 2);
+
+    // PATCH 缺省 path_mappings 保持原值。
+    let patched = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloaders/{id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"name": "mapped-qb-2"})),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    assert_eq!(
+        patched.json()["path_mappings"],
+        created_body["path_mappings"]
+    );
+
+    // PATCH 替换与显式清空。
+    let replaced = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloaders/{id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "path_mappings": [{"remote_prefix": "/new", "local_prefix": "/local"}]
+            })),
+        )
+        .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text());
+    assert_eq!(
+        replaced.json()["path_mappings"],
+        json!([{"remote_prefix": "/new", "local_prefix": "/local"}])
+    );
+    let cleared = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloaders/{id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"path_mappings": []})),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text());
+    assert_eq!(cleared.json()["path_mappings"], json!([]));
+
+    // 校验失败：..、控制字符、规范化后重复 remote_prefix。
+    for mappings in [
+        json!([{"remote_prefix": "/downloads/../etc", "local_prefix": "/media"}]),
+        json!([{"remote_prefix": "/downloads", "local_prefix": "/media\nbad"}]),
+        json!([
+            {"remote_prefix": "/downloads/", "local_prefix": "/a"},
+            {"remote_prefix": "/downloads", "local_prefix": "/b"}
+        ]),
+    ] {
+        let response = app
+            .request(
+                Method::PATCH,
+                &format!("/api/v1/downloaders/{id}"),
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({"path_mappings": mappings})),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            response.text()
+        );
+    }
+    let stored = app
+        .state
+        .downloaders
+        .get_by_id(id)
+        .await
+        .expect("db read")
+        .expect("record");
+    assert!(
+        stored.path_mappings.is_empty(),
+        "rejected PATCH must not persist mappings"
+    );
+
+    let bad_create = app
+        .request(
+            Method::POST,
+            "/api/v1/downloaders",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "bad-mapped",
+                "kind": "qbittorrent",
+                "base_url": "http://127.0.0.1:8080",
+                "path_mappings": [{"remote_prefix": "/downloads", "local_prefix": "/local/../x"}]
+            })),
+        )
+        .await;
+    assert_eq!(
+        bad_create.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_create.text()
+    );
+}

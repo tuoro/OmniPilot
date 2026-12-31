@@ -37,6 +37,158 @@ pub const DOWNLOADER_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 const DOWNLOADER_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(65 * 60);
 /// 单次下载器列表返回的最大种子数（响应体本身另受 4 MiB 上限约束）。
 pub(crate) const MAX_DOWNLOADER_TORRENTS: usize = 2_000;
+/// 单个种子最多解析的文件条目数量（响应体同时受 4 MiB 上限约束）。
+pub const MAX_TORRENT_FILE_ENTRIES: usize = 10_000;
+/// 单次下载器快照聚合允许的最大文件条目总数。
+pub const MAX_SNAPSHOT_FILES: usize = 50_000;
+/// 单次下载器快照聚合允许的最大文件路径字节总数。
+pub const MAX_SNAPSHOT_PATH_BYTES: usize = 32 * 1024 * 1024;
+/// 单次下载器快照拉取的外层超时硬上界（秒），防止无限卡死。
+pub const MAX_SNAPSHOT_TIMEOUT_SECS: u64 = 600;
+
+/// 下载器快照级聚合预算：累计文件条目数与路径字节数，超限立即失败。
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotBudget {
+    files: usize,
+    path_bytes: usize,
+}
+
+impl SnapshotBudget {
+    /// 创建空预算。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前累计文件条目数。
+    #[must_use]
+    pub const fn files(&self) -> usize {
+        self.files
+    }
+
+    /// 当前累计路径字节数。
+    #[must_use]
+    pub const fn path_bytes(&self) -> usize {
+        self.path_bytes
+    }
+
+    /// 累计单个种子详情的文件条目与路径字节；超限返回 [`ClientError::SnapshotLimit`]。
+    pub fn try_add_detail(&mut self, detail: &TorrentDetail) -> Result<(), ClientError> {
+        let file_count = detail.files.len().max(detail.raw_file_count);
+        self.files = self.files.saturating_add(file_count);
+        if self.files > MAX_SNAPSHOT_FILES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "total file count",
+            });
+        }
+        let path_bytes: usize = detail
+            .files
+            .iter()
+            .map(|file| file.relative_path.len())
+            .fold(0usize, usize::saturating_add);
+        self.path_bytes = self.path_bytes.saturating_add(path_bytes);
+        if self.path_bytes > MAX_SNAPSHOT_PATH_BYTES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "total path bytes",
+            });
+        }
+        Ok(())
+    }
+
+    /// 仅累计文件路径字节（用于流式解析阶段提前中止）。
+    pub fn try_add_path_bytes(&mut self, bytes: usize) -> Result<(), ClientError> {
+        self.path_bytes = self.path_bytes.saturating_add(bytes);
+        if self.path_bytes > MAX_SNAPSHOT_PATH_BYTES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "total path bytes",
+            });
+        }
+        Ok(())
+    }
+
+    /// 累计文件条目数（用于流式解析阶段提前中止）。
+    pub fn try_add_files(&mut self, files: usize) -> Result<(), ClientError> {
+        self.files = self.files.saturating_add(files);
+        if self.files > MAX_SNAPSHOT_FILES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "total file count",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 下载器种子的单个文件条目（相对种子根目录的受控相对路径）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TorrentFileEntry {
+    /// 相对种子保存目录的路径（已拒绝绝对路径、`..` 与控制字符）。
+    pub relative_path: String,
+    /// 文件大小（字节）。
+    pub size_bytes: u64,
+    /// 完成进度（0.0..=1.0）。
+    pub progress: f64,
+    /// 是否已完成。
+    pub is_complete: bool,
+}
+
+/// 下载器种子实时详情（含文件列表），覆盖下载器中全部种子。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TorrentDetail {
+    /// 统一小写十六进制 info hash。
+    pub hash: String,
+    /// 种子名称。
+    pub name: String,
+    /// 归一化状态文本。
+    pub state: String,
+    /// 完成进度（0.0..=1.0）。
+    pub progress: f64,
+    /// 种子总大小（字节）。
+    pub total_size_bytes: u64,
+    /// 分享率。
+    pub ratio: f64,
+    /// 已做种秒数。
+    pub seeding_time_secs: u64,
+    /// 下载器保存目录。
+    pub save_path: String,
+    /// 是否正在下载/校验/移动中。
+    pub is_downloading: bool,
+    /// 是否已完成且处于可做种状态。
+    pub is_seeding: bool,
+    /// 是否已完成。
+    pub is_complete: bool,
+    /// 文件列表（受数量与响应体上限约束）。
+    pub files: Vec<TorrentFileEntry>,
+    /// 下载器报告的原始文件条目总数（用于识别被清洗/截断的文件，爆炸半径不可只看清洗后列表）。
+    pub raw_file_count: usize,
+}
+
+/// 将下载器返回的文件相对路径规范化为 `/` 分隔的安全相对路径。
+pub(crate) fn sanitize_torrent_relative_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        if part.chars().any(char::is_control) {
+            return None;
+        }
+        // 拒绝 Windows 盘符/ADS 形态（第二字节为冒号）及 Windows 平台任意冒号；
+        // Unix 合法文件名中的普通冒号（如 "Show: S01E02.mkv"）允许保留。
+        if part.as_bytes().get(1) == Some(&b':') || (cfg!(windows) && part.contains(':')) {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
 /// 错误摘要最大字符数。
 pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 256;
 
@@ -419,6 +571,26 @@ impl DownloaderDriver {
         }
     }
 
+    /// 查询全部种子实时详情与文件列表（qBittorrent 并发流式拉取文件列表，
+    /// Transmission 先拉基础字段再按批拉取 files/fileStats，均受快照聚合预算约束）。
+    pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.list_torrent_details().await,
+            Self::Transmission(client) => client.list_torrent_details().await,
+        }
+    }
+
+    /// 查询单个种子实时详情；种子不存在返回 `Ok(None)`。
+    pub async fn get_torrent_detail(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<TorrentDetail>, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.get_torrent_detail(info_hash).await,
+            Self::Transmission(client) => client.get_torrent_detail(info_hash).await,
+        }
+    }
+
     /// 解析远端当前 TorrentID；qBittorrent 在 hybrid metadata 到达后可能迁移 TorrentID。
     pub async fn resolve_info_hash(&self, info_hash: &str) -> Result<String, ClientError> {
         match self {
@@ -595,5 +767,27 @@ mod tests {
         let debug = format!("{source:?}");
         assert!(!debug.contains("passkey"));
         assert!(!debug.contains("secret"));
+    }
+
+    #[test]
+    fn snapshot_budget_enforces_file_and_path_byte_limits() {
+        let mut files = SnapshotBudget::new();
+        files.try_add_files(MAX_SNAPSHOT_FILES).expect("at limit");
+        assert!(matches!(
+            files.try_add_files(1),
+            Err(ClientError::SnapshotLimit {
+                limit: "total file count"
+            })
+        ));
+        let mut bytes = SnapshotBudget::new();
+        bytes
+            .try_add_path_bytes(MAX_SNAPSHOT_PATH_BYTES)
+            .expect("at limit");
+        assert!(matches!(
+            bytes.try_add_path_bytes(1),
+            Err(ClientError::SnapshotLimit {
+                limit: "total path bytes"
+            })
+        ));
     }
 }

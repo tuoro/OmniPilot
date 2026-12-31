@@ -704,7 +704,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 
         let user_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('users') ORDER BY cid")
@@ -1033,7 +1033,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 
         let user_row: (String, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name, email, otp_secret FROM users WHERE name = 'legacy-user'")
@@ -1832,7 +1832,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 
         // 既有行与自增 ID 保留，新元数据列默认 NULL。
         let root_kind: String = sqlx::query_scalar("SELECT kind FROM library_roots WHERE id = 7")
@@ -2061,7 +2061,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 
         // 高水位保留：被删除的 5/11 不得复用。
         let root_seq: i64 =

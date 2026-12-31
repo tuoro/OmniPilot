@@ -18,6 +18,12 @@ pub enum ClientError {
         /// 允许的最大字节数。
         limit: usize,
     },
+    /// 下载器快照聚合超过安全上限（文件总数/路径字节/单种子文件数）。
+    #[error("downloader snapshot exceeds safety limit: {limit}")]
+    SnapshotLimit {
+        /// 被触发的上限名称。
+        limit: &'static str,
+    },
     /// 客户端或数据源配置不合法。
     #[error("invalid client configuration: {0}")]
     Config(String),
@@ -87,6 +93,7 @@ impl ClientError {
             Self::Http(message) => Self::Http(redact(message)),
             Self::Timeout(message) => Self::Timeout(redact(message)),
             Self::ResponseTooLarge { limit } => Self::ResponseTooLarge { limit },
+            Self::SnapshotLimit { limit } => Self::SnapshotLimit { limit },
             Self::Config(message) => Self::Config(redact(message)),
             Self::InvalidResponse(message) => Self::InvalidResponse(redact(message)),
             Self::Status { status, message } => Self::Status {
@@ -114,6 +121,7 @@ impl ClientError {
     pub fn counts_as_provider_failure(&self) -> bool {
         match self {
             Self::Http(_) | Self::Timeout(_) | Self::ResponseTooLarge { .. } => true,
+            Self::SnapshotLimit { .. } => true,
             Self::InvalidResponse(_) => true,
             Self::Status { status, .. } => *status >= 500,
             _ => false,

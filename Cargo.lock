@@ -1642,6 +1642,7 @@ dependencies = [
  "aes",
  "base64 0.22.1",
  "cbc",
+ "futures-util",
  "html5ever",
  "md-5",
  "moka",

@@ -21,8 +21,8 @@ use omni_clients::{HttpClient, MediaInfo, MediaScraper, ProviderKind};
 use omni_core::MediaType;
 use omni_meta::{CustomWordRules, MetaInfo, recognize_path};
 use omni_storage::{
-    LibraryIdentityUpdate, LibraryItem, LibraryItemType, LibraryRepo, LibraryRoot, LibraryRootKind,
-    NewLibraryItem, StorageError, WatchDirectoryRepo, virtual_series_path,
+    DownloaderRepo, LibraryIdentityUpdate, LibraryItem, LibraryItemType, LibraryRepo, LibraryRoot,
+    LibraryRootKind, NewLibraryItem, StorageError, WatchDirectoryRepo, virtual_series_path,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -221,6 +221,7 @@ pub struct ScrapeService {
     artwork_allow_private: Arc<AtomicBool>,
     task_permits: Arc<Semaphore>,
     managed_media_dir: Option<PathBuf>,
+    downloaders: Option<DownloaderRepo>,
 }
 
 impl fmt::Debug for ScrapeService {
@@ -256,7 +257,15 @@ impl ScrapeService {
             artwork_allow_private: Arc::new(AtomicBool::new(env_allow)),
             task_permits: Arc::new(Semaphore::new(MAX_SCRAPE_TASKS)),
             managed_media_dir: None,
+            downloaders: None,
         }
+    }
+
+    /// 注入下载器仓储，使后台重扫同样实时联动未完成种子并回填/清理绑定。
+    #[must_use]
+    pub fn with_downloaders(mut self, downloaders: DownloaderRepo) -> Self {
+        self.downloaders = Some(downloaders);
+        self
     }
 
     /// 注入托管媒体数据根目录（`{data_dir}/media`）；`managed` 模式必需。
@@ -361,7 +370,24 @@ impl ScrapeService {
                 || report.artwork_written_count > 0
                 || report.items.iter().any(|item| item.metadata_written))
         {
-            omni_emby::scan_library_root(&self.library, &root).await?;
+            if let Some(downloaders) = &self.downloaders {
+                crate::library_safety::scan_library_root_with_downloaders(
+                    &self.http,
+                    downloaders,
+                    &self.library,
+                    &root,
+                    self.managed_media_dir.as_deref(),
+                )
+                .await?;
+            } else {
+                omni_emby::scan_library_root_with_downloader_state(
+                    &self.library,
+                    &root,
+                    self.managed_media_dir.as_deref(),
+                    &omni_emby::DownloaderScanState::default(),
+                )
+                .await?;
+            }
             report.rescanned = true;
         }
         Ok(report)

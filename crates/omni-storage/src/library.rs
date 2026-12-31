@@ -26,6 +26,10 @@ const ITEM_COLUMNS: &str = "id, root_id, parent_id, item_type, title, sort_title
 const ITEM_COLUMNS_S: &str = "s.id, s.root_id, s.parent_id, s.item_type, s.title, s.sort_title, s.original_title, s.overview, s.year, s.premiere_date, s.season_number, s.episode_number, s.tmdb_id, s.douban_id, s.imdb_id, s.path, s.is_strm, s.container, s.file_size, s.file_mtime, s.duration_ticks, s.media_streams_json, s.chapters_json, s.markers_json, s.markers_locked, s.metadata_locked, s.poster_path, s.backdrop_path, s.poster_url, s.backdrop_url, s.etag, s.created_at, s.updated_at, s.artist, s.album_artist, s.narrator, s.genre, s.bitrate_kbps, s.source_dev, s.source_ino, s.downloader_id, s.torrent_hash, s.missing_since";
 const SESSION_COLUMNS: &str = "id, user_id, token_hash, token_version, client_name, device_id, device_name, created_at, last_active_at, expires_at";
 
+/// 播放器可见性条件：`Series`/`Season` 必须至少有一个活跃（未失联）的 `Episode` 叶子后代，
+/// 避免整剧失联后仍向播放器暴露空壳容器。
+const VISIBLE_CONTAINER_FILTER: &str = " AND (item_type NOT IN ('Series', 'Season') OR EXISTS (SELECT 1 FROM library_items AS leaf WHERE leaf.missing_since IS NULL AND leaf.item_type = 'Episode' AND (leaf.parent_id = library_items.id OR leaf.parent_id IN (SELECT s.id FROM library_items AS s WHERE s.parent_id = library_items.id))))";
+
 /// 媒体库根目录类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -674,6 +678,8 @@ pub struct LibraryItemFilter {
     pub offset: u64,
     /// 最大返回条数。
     pub limit: Option<u64>,
+    /// 是否包含 `missing_since IS NOT NULL` 的失联条目（默认隐藏）。
+    pub include_missing: bool,
 }
 
 /// 按类型统计的媒体条目数量。
@@ -925,7 +931,7 @@ async fn upsert_item_on(
              source_ino = COALESCE(excluded.source_ino, library_items.source_ino), \
              downloader_id = COALESCE(excluded.downloader_id, library_items.downloader_id), \
              torrent_hash = COALESCE(excluded.torrent_hash, library_items.torrent_hash), \
-             missing_since = COALESCE(excluded.missing_since, library_items.missing_since), \
+             missing_since = excluded.missing_since, \
              updated_at = CASE WHEN \
                  library_items.parent_id IS excluded.parent_id \
                  AND (library_items.metadata_locked = 1 OR library_items.item_type = excluded.item_type) \
@@ -968,7 +974,7 @@ async fn upsert_item_on(
                  AND library_items.source_ino IS COALESCE(excluded.source_ino, library_items.source_ino) \
                  AND library_items.downloader_id IS COALESCE(excluded.downloader_id, library_items.downloader_id) \
                  AND library_items.torrent_hash IS COALESCE(excluded.torrent_hash, library_items.torrent_hash) \
-                 AND library_items.missing_since IS COALESCE(excluded.missing_since, library_items.missing_since) \
+                 AND library_items.missing_since IS excluded.missing_since \
              THEN library_items.updated_at \
              ELSE MAX(excluded.updated_at, library_items.updated_at + 1) END",
         )
@@ -1126,9 +1132,15 @@ impl LibraryRepo {
         }
         let hosts_json = serde_json::to_string(&hosts)
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+        // 修改根路径时清空挂载盘号基线，等待下一次健康扫描重新建立，避免旧盘号永久失配。
+        let root_dev = if path != existing.path {
+            None
+        } else {
+            existing.root_dev
+        };
         let updated_at = unix_now().max(existing.updated_at.saturating_add(1));
         sqlx::query(
-            "UPDATE library_roots SET name = ?, kind = ?, path = ?, strm_enabled = ?, strm_allowed_hosts_json = ?, enabled = ?, updated_at = ? WHERE id = ?",
+            "UPDATE library_roots SET name = ?, kind = ?, path = ?, strm_enabled = ?, strm_allowed_hosts_json = ?, enabled = ?, root_dev = ?, updated_at = ? WHERE id = ?",
         )
         .bind(&name)
         .bind(kind.as_str())
@@ -1136,6 +1148,7 @@ impl LibraryRepo {
         .bind(strm_enabled)
         .bind(&hosts_json)
         .bind(enabled)
+        .bind(root_dev)
         .bind(updated_at)
         .bind(id)
         .execute(&mut *tx)
@@ -1181,6 +1194,19 @@ impl LibraryRepo {
         let row = sqlx::query(&sql)
             .bind(root_id)
             .bind(path)
+            .fetch_optional(self.pools.read())
+            .await?;
+        row.as_ref().map(item_from_row).transpose()
+    }
+
+    /// 按 ID 查询面向播放器的可见条目（默认过滤 `missing_since IS NOT NULL` 与空壳
+    /// `Series`/`Season` 容器）。
+    pub async fn get_visible_item(&self, id: i64) -> Result<Option<LibraryItem>, StorageError> {
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ? AND missing_since IS NULL{VISIBLE_CONTAINER_FILTER}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
             .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(item_from_row).transpose()
@@ -1326,10 +1352,12 @@ impl LibraryRepo {
 
     /// 按 ID 删除媒体条目（级联删除子条目与播放状态）。
     pub async fn delete_item(&self, id: i64) -> Result<bool, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query("DELETE FROM library_items WHERE id = ?")
             .bind(id)
-            .execute(self.pools.write())
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -1339,11 +1367,155 @@ impl LibraryRepo {
         root_id: i64,
         path: &str,
     ) -> Result<bool, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query("DELETE FROM library_items WHERE root_id = ? AND path = ?")
             .bind(root_id)
             .bind(path)
-            .execute(self.pools.write())
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 将仍活跃的视频条目原子标记为失联（保留行、播放进度、托管封面与字幕）。
+    pub async fn mark_items_missing(
+        &self,
+        root_id: i64,
+        ids: &[i64],
+        now: i64,
+    ) -> Result<u64, StorageError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let mut updated = 0_u64;
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "UPDATE library_items SET missing_since = COALESCE(missing_since, ?), updated_at = MAX(?, updated_at + 1) WHERE root_id = ? AND missing_since IS NULL AND item_type IN ('Movie', 'Episode') AND id IN ({placeholders})"
+            );
+            let mut query = sqlx::query(&sql).bind(now).bind(now).bind(root_id);
+            for id in chunk {
+                query = query.bind(*id);
+            }
+            let result = query.execute(&mut *tx).await?;
+            updated = updated.saturating_add(result.rows_affected());
+        }
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// 列出全部失联条目（按根目录、条目 ID 升序），仅供孤儿巡检与显式清理使用。
+    pub async fn list_missing_items(&self) -> Result<Vec<LibraryItem>, StorageError> {
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE missing_since IS NOT NULL ORDER BY root_id ASC, id ASC"
+        );
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
+        rows.iter().map(item_from_row).collect()
+    }
+
+    /// 仅删除仍处于失联状态的叶子条目；活跃条目或仍有子条目的条目返回 false。
+    pub async fn delete_item_if_missing(&self, id: i64) -> Result<bool, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "DELETE FROM library_items WHERE id = ? AND missing_since IS NOT NULL AND NOT EXISTS (SELECT 1 FROM library_items AS child WHERE child.parent_id = library_items.id)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 原子删除一组失联条目；任意一条不满足「存在、失联、无子条目」即整体回滚。
+    pub async fn delete_missing_items(&self, ids: &[i64]) -> Result<bool, StorageError> {
+        if ids.is_empty() {
+            return Ok(true);
+        }
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        for id in ids {
+            let result = sqlx::query(
+                "DELETE FROM library_items WHERE id = ? AND missing_since IS NOT NULL AND NOT EXISTS (SELECT 1 FROM library_items AS child WHERE child.parent_id = library_items.id)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            if result.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// 原子删除一组条目（显式安全删除使用；删除前调用方已完成全部护栏校验）。
+    pub async fn delete_items(&self, ids: &[i64]) -> Result<Vec<i64>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let mut deleted = Vec::new();
+        for chunk in ids.chunks(500) {
+            let mut builder =
+                QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM library_items WHERE id IN (");
+            for (index, id) in chunk.iter().enumerate() {
+                if index > 0 {
+                    builder.push(", ");
+                }
+                builder.push_bind(*id);
+            }
+            builder.push(") RETURNING id");
+            let rows: Vec<i64> = builder.build_query_scalar().fetch_all(&mut *tx).await?;
+            deleted.extend(rows);
+        }
+        tx.commit().await?;
+        deleted.sort_unstable();
+        deleted.dedup();
+        Ok(deleted)
+    }
+
+    /// 原子写入条目的下载器/种子绑定。
+    pub async fn set_item_torrent_binding(
+        &self,
+        item_id: i64,
+        root_id: i64,
+        downloader_id: i64,
+        torrent_hash: &str,
+    ) -> Result<bool, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE library_items SET downloader_id = ?, torrent_hash = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ? AND root_id = ? AND missing_since IS NULL",
+        )
+        .bind(downloader_id)
+        .bind(torrent_hash)
+        .bind(unix_now())
+        .bind(item_id)
+        .bind(root_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 仅当绑定仍匹配时原子清除（避免竞态覆盖新绑定）。
+    pub async fn clear_item_torrent_binding(
+        &self,
+        item_id: i64,
+        downloader_id: i64,
+        torrent_hash: &str,
+    ) -> Result<bool, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE library_items SET downloader_id = NULL, torrent_hash = NULL, updated_at = MAX(?, updated_at + 1) WHERE id = ? AND downloader_id = ? AND torrent_hash = ?",
+        )
+        .bind(unix_now())
+        .bind(item_id)
+        .bind(downloader_id)
+        .bind(torrent_hash)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -1423,7 +1595,7 @@ impl LibraryRepo {
         }
         let now = unix_now();
         sqlx::query(
-            "UPDATE library_items SET path = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ? AND root_id = ? AND source_dev = ? AND source_ino = ? AND path = ?",
+            "UPDATE library_items SET path = ?, missing_since = NULL, updated_at = MAX(?, updated_at + 1) WHERE id = ? AND root_id = ? AND source_dev = ? AND source_ino = ? AND path = ?",
         )
         .bind(new_path)
         .bind(now)
@@ -1670,9 +1842,9 @@ impl LibraryRepo {
         let rows: Vec<(String, i64)> = match root_ids {
             Some([]) => return Ok(counts),
             Some(ids) => {
-                let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT item_type, COUNT(*) FROM library_items WHERE root_id IN (",
-                );
+                let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+                    "SELECT item_type, COUNT(*) FROM library_items WHERE missing_since IS NULL{VISIBLE_CONTAINER_FILTER} AND root_id IN ("
+                ));
                 for (index, id) in ids.iter().enumerate() {
                     if index > 0 {
                         builder.push(", ");
@@ -1686,9 +1858,10 @@ impl LibraryRepo {
                     .await?
             }
             None => {
-                sqlx::query_as("SELECT item_type, COUNT(*) FROM library_items GROUP BY item_type")
-                    .fetch_all(self.pools.read())
-                    .await?
+                let sql = format!(
+                    "SELECT item_type, COUNT(*) FROM library_items WHERE missing_since IS NULL{VISIBLE_CONTAINER_FILTER} GROUP BY item_type"
+                );
+                sqlx::query_as(&sql).fetch_all(self.pools.read()).await?
             }
         };
         for (item_type, count) in rows {
@@ -2258,6 +2431,10 @@ fn push_conditions(
     filter: &LibraryItemFilter,
     recursive_parent: Option<i64>,
 ) {
+    if !filter.include_missing {
+        builder.push(" AND missing_since IS NULL");
+        builder.push(VISIBLE_CONTAINER_FILTER);
+    }
     if let Some(root_ids) = &filter.root_ids {
         push_in_i64(builder, "root_id", root_ids);
     }
@@ -2818,7 +2995,7 @@ impl PlayStateRepo {
     ) -> Result<Vec<UserPlayState>, StorageError> {
         let limit = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let rows = sqlx::query(
-            "SELECT user_id, item_id, position_ticks, played, play_count, last_played_at, updated_at FROM user_play_states WHERE user_id = ? AND last_played_at IS NOT NULL ORDER BY last_played_at DESC, item_id ASC LIMIT ?",
+            "SELECT user_id, item_id, position_ticks, played, play_count, last_played_at, updated_at FROM user_play_states WHERE user_id = ? AND last_played_at IS NOT NULL AND EXISTS (SELECT 1 FROM library_items i WHERE i.id = user_play_states.item_id AND i.missing_since IS NULL) ORDER BY last_played_at DESC, item_id ASC LIMIT ?",
         )
         .bind(user_id)
         .bind(limit)
@@ -2844,7 +3021,7 @@ impl PlayStateRepo {
             sql.push_str(column);
             sql.push_str(", ");
         }
-        sql.push_str("p.user_id AS ps_user_id, p.position_ticks AS ps_position_ticks, p.played AS ps_played, p.play_count AS ps_play_count, p.last_played_at AS ps_last_played_at, p.updated_at AS ps_updated_at FROM user_play_states p JOIN library_items i ON i.id = p.item_id JOIN library_roots r ON r.id = i.root_id WHERE p.user_id = ? AND p.played = 0 AND p.position_ticks > 0 AND i.item_type IN ('Movie', 'Episode', 'Audio') AND r.kind != 'audiobooks' ORDER BY COALESCE(p.last_played_at, 0) DESC, i.id ASC LIMIT ?");
+        sql.push_str("p.user_id AS ps_user_id, p.position_ticks AS ps_position_ticks, p.played AS ps_played, p.play_count AS ps_play_count, p.last_played_at AS ps_last_played_at, p.updated_at AS ps_updated_at FROM user_play_states p JOIN library_items i ON i.id = p.item_id JOIN library_roots r ON r.id = i.root_id WHERE p.user_id = ? AND p.played = 0 AND p.position_ticks > 0 AND i.missing_since IS NULL AND i.item_type IN ('Movie', 'Episode', 'Audio') AND r.kind != 'audiobooks' ORDER BY COALESCE(p.last_played_at, 0) DESC, i.id ASC LIMIT ?");
         let rows = sqlx::query(&sql)
             .bind(user_id)
             .bind(limit)
@@ -3680,6 +3857,7 @@ impl AudiobookProgressRepo {
              JOIN library_items i ON i.id = p.item_id \
              JOIN library_roots r ON r.id = i.root_id \
              WHERE p.user_id = ? \
+               AND i.missing_since IS NULL \
                AND i.item_type = 'Audiobook' \
                AND r.enabled = 1 \
                AND r.kind = 'audiobooks' \
@@ -3715,6 +3893,7 @@ impl AudiobookProgressRepo {
              WHERE p.user_id = ? \
                AND p.is_finished = 0 \
                AND p.current_time_secs > 0 \
+               AND i.missing_since IS NULL \
                AND i.item_type = 'Audiobook' \
                AND r.enabled = 1 \
                AND r.kind = 'audiobooks' \

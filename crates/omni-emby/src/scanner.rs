@@ -13,9 +13,9 @@ use std::time::UNIX_EPOCH;
 
 use omni_meta::{CustomWordRules, recognize_path};
 use omni_storage::{
-    Chapter, LIBRARY_UPSERT_BATCH_SIZE, LibraryItem, LibraryItemFilter, LibraryItemType,
-    LibraryRepo, LibraryRoot, LibraryRootKind, Markers, MediaStream, MediaStreamType,
-    NewLibraryItem, virtual_season_path, virtual_series_path,
+    Chapter, DownloaderPathMapping, LIBRARY_UPSERT_BATCH_SIZE, LibraryItem, LibraryItemFilter,
+    LibraryItemType, LibraryRepo, LibraryRoot, LibraryRootKind, Markers, MediaStream,
+    MediaStreamType, NewLibraryItem, virtual_season_path, virtual_series_path,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -1502,6 +1502,9 @@ fn video_is_unchanged(
         return false;
     }
     if existing.file_size != Some(file.size) || existing.file_mtime != Some(file.mtime) {
+        return false;
+    }
+    if existing.missing_since.is_some() {
         return false;
     }
     match tv {
@@ -3459,7 +3462,10 @@ async fn process_folder_audiobook(
 
 /// 每个根目录一把扫描互斥锁：同一根目录并发扫描以 `try_lock` 快速返回
 /// [`EmbyError::ScanInProgress`]，不同根目录互不阻塞。
-fn scan_root_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+///
+/// 删除/孤儿清理等写操作可通过本函数按 `root_id` 获取同一把锁，与根扫描互斥。
+#[must_use]
+pub fn library_root_scan_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
         OnceLock::new();
     let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -3471,6 +3477,10 @@ fn scan_root_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
             .entry(root_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
     )
+}
+
+fn scan_root_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    library_root_scan_lock(root_id)
 }
 
 /// 清理前复核根目录身份：canonical 路径与 Unix `(dev, ino)` 都必须与遍历开始时一致。
@@ -3493,6 +3503,44 @@ fn revalidate_root_before_prune(
     Ok(())
 }
 
+/// 下载器实时扫描快照中的单个文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentScanFile {
+    /// 相对种子保存目录的受控相对路径。
+    pub relative_path: String,
+    /// 文件是否已完成。
+    pub is_complete: bool,
+}
+
+/// 下载器实时扫描快照中的单个种子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentScanEntry {
+    /// 下载器 ID。
+    pub downloader_id: i64,
+    /// 统一小写十六进制 info hash。
+    pub torrent_hash: String,
+    /// 种子是否已完成。
+    pub is_complete: bool,
+    /// 下载器保存目录。
+    pub save_path: String,
+    /// 文件列表。
+    pub files: Vec<TorrentScanFile>,
+    /// 下载器报告的原始文件总数（含被安全清洗丢弃的条目）。
+    pub raw_file_count: usize,
+}
+
+/// 扫描前从全部已启用下载器收集的实时快照；离线下载器不在 `online_downloader_ids` 中，
+/// 扫描器因此永不清理其既有绑定。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloaderScanState {
+    /// 本次成功返回完整种子列表的下载器 ID。
+    pub online_downloader_ids: Vec<i64>,
+    /// 在线下载器的全部种子与文件列表。
+    pub torrents: Vec<TorrentScanEntry>,
+    /// 每下载器的显式远程路径到本地路径映射（键为下载器 ID）。
+    pub path_mappings_by_downloader: HashMap<i64, Vec<DownloaderPathMapping>>,
+}
+
 /// 扫描单个媒体库根目录并增量入库。
 ///
 /// 根目录不存在或不可 canonicalize 时返回 [`EmbyError::Io`]；不是目录时返回
@@ -3502,7 +3550,7 @@ pub async fn scan_library_root(
     library: &LibraryRepo,
     root: &LibraryRoot,
 ) -> Result<ScanStats, EmbyError> {
-    scan_library_root_internal(library, root, &HashSet::new(), None).await
+    scan_library_root_internal(library, root, &HashSet::new(), None, None).await
 }
 
 /// 扫描单个媒体库根目录，并清理 prune 删除条目对应的托管封面/字幕目录。
@@ -3511,7 +3559,14 @@ pub async fn scan_library_root_with_managed_media(
     root: &LibraryRoot,
     managed_media_dir: &Path,
 ) -> Result<ScanStats, EmbyError> {
-    scan_library_root_internal(library, root, &HashSet::new(), Some(managed_media_dir)).await
+    scan_library_root_internal(
+        library,
+        root,
+        &HashSet::new(),
+        Some(managed_media_dir),
+        None,
+    )
+    .await
 }
 
 /// 扫描单个媒体库根目录，并跳过调用方提供的未完成下载文件路径集合
@@ -3521,7 +3576,50 @@ pub async fn scan_library_root_with_skip_paths(
     root: &LibraryRoot,
     skip_paths: &HashSet<PathBuf>,
 ) -> Result<ScanStats, EmbyError> {
-    scan_library_root_internal(library, root, skip_paths, None).await
+    scan_library_root_internal(library, root, skip_paths, None, None).await
+}
+
+/// 扫描单个媒体库根目录，并应用下载器实时种子/文件快照：未完成文件进入 skip，
+/// 已完成匹配文件回填绑定，在线下载器确认缺失的种子清理陈旧绑定。
+pub async fn scan_library_root_with_downloader_state(
+    library: &LibraryRepo,
+    root: &LibraryRoot,
+    managed_media_dir: Option<&Path>,
+    downloader_state: &DownloaderScanState,
+) -> Result<ScanStats, EmbyError> {
+    scan_library_root_internal(
+        library,
+        root,
+        &HashSet::new(),
+        managed_media_dir,
+        Some(downloader_state),
+    )
+    .await
+}
+
+fn sanitize_scan_relative_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        if part.chars().any(char::is_control) {
+            return None;
+        }
+        if part.as_bytes().get(1) == Some(&b':') || (cfg!(windows) && part.contains(':')) {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -3536,6 +3634,92 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+fn normalize_mapping_prefix(raw: &str) -> String {
+    let mut normalized = raw.trim().replace('\\', "/");
+    while normalized.len() > 1
+        && normalized.ends_with('/')
+        && !is_windows_drive_root_prefix(&normalized)
+    {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn is_windows_drive_root_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+}
+
+fn join_remote_path(save_path: &str, relative: &str) -> String {
+    let base = save_path.replace('\\', "/");
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        relative.to_owned()
+    } else {
+        format!("{base}/{relative}")
+    }
+}
+
+/// 按下载器显式 `remote_prefix -> local_prefix` 映射远程完整路径。
+///
+/// 统一分隔符为 `/` 后做**组件边界最长前缀匹配**：`/downloads` 可匹配
+/// `/downloads/movies/a.mkv`，但绝不误匹配 `/downloads2/a.mkv`。命中时返回
+/// `local_prefix + 剩余相对路径`；未命中时原样返回 `remote_full_path`。
+/// 本函数只做显式前缀替换，不做任何目录后缀/文件名猜测。
+#[must_use]
+pub fn map_remote_path(remote_full_path: &str, mappings: &[DownloaderPathMapping]) -> String {
+    let path = remote_full_path.replace('\\', "/");
+    let mut best: Option<(usize, String)> = None;
+    for mapping in mappings {
+        let remote_prefix = normalize_mapping_prefix(&mapping.remote_prefix);
+        if remote_prefix.is_empty() {
+            continue;
+        }
+        let matched = if remote_prefix == "/" || is_windows_drive_root_prefix(&remote_prefix) {
+            path.starts_with(&remote_prefix)
+        } else {
+            path == remote_prefix
+                || (path.starts_with(&remote_prefix)
+                    && path.as_bytes().get(remote_prefix.len()) == Some(&b'/'))
+        };
+        if !matched {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_some_and(|(best_len, _)| *best_len >= remote_prefix.len())
+        {
+            continue;
+        }
+        let remainder = if path.len() == remote_prefix.len() {
+            ""
+        } else {
+            let rest = &path[remote_prefix.len()..];
+            rest.strip_prefix('/').unwrap_or(rest)
+        };
+        let local_prefix = normalize_mapping_prefix(&mapping.local_prefix);
+        let local_prefix = if local_prefix.is_empty() {
+            "/".to_owned()
+        } else {
+            local_prefix
+        };
+        let mapped = if remainder.is_empty() {
+            local_prefix
+        } else if local_prefix == "/" {
+            format!("/{remainder}")
+        } else if local_prefix.ends_with('/') {
+            format!("{local_prefix}{remainder}")
+        } else {
+            format!("{local_prefix}/{remainder}")
+        };
+        best = Some((remote_prefix.len(), mapped));
+    }
+    match best {
+        Some((_, mapped)) => mapped,
+        None => remote_full_path.to_owned(),
+    }
 }
 
 fn subtree_item_ids(existing: &HashMap<String, LibraryItem>, root_id: i64) -> Vec<i64> {
@@ -3563,6 +3747,7 @@ async fn scan_library_root_internal(
     root: &LibraryRoot,
     skip_paths: &HashSet<PathBuf>,
     managed_media_dir: Option<&Path>,
+    downloader_state: Option<&DownloaderScanState>,
 ) -> Result<ScanStats, EmbyError> {
     let lock = scan_root_lock(root.id);
     let _scan_guard = lock.try_lock().map_err(|_| EmbyError::ScanInProgress)?;
@@ -3572,6 +3757,7 @@ async fn scan_library_root_internal(
         .list_items(&LibraryItemFilter {
             root_ids: Some(vec![root.id]),
             limit: None,
+            include_missing: true,
             ..LibraryItemFilter::default()
         })
         .await?;
@@ -3604,11 +3790,10 @@ async fn scan_library_root_internal(
         #[cfg(unix)]
         root_identity,
         root_dev,
-        files,
+        mut files,
         traversal_errors,
         truncated,
     } = walk;
-    library.set_root_dev(root.id, root_dev).await?;
 
     // 同盘挪动无损继承：旧路径消失但同根内出现相同 (st_dev, st_ino) 的新路径时，
     // 原地更新旧条目的 path，保留条目 ID、锁定标记、播放进度、托管封面与字幕。
@@ -3731,6 +3916,93 @@ async fn scan_library_root_internal(
         }
     }
 
+    let mut torrent_bindings: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    let mut skip_paths_effective = skip_for_seen.clone();
+    let mut effective_downloader_state = downloader_state;
+    if let Some(state) = downloader_state {
+        // 防御性快照聚合预算：超限时整份下载器快照按 Fail-Open 忽略（保留既有绑定，
+        // 不误清理），与 omni-clients / library_safety 的聚合上限保持一致。
+        const MAX_SCAN_SNAPSHOT_FILES: usize = 50_000;
+        const MAX_SCAN_SNAPSHOT_PATH_BYTES: usize = 32 * 1024 * 1024;
+        let mut snapshot_files = 0usize;
+        let mut snapshot_path_bytes = 0usize;
+        let mut snapshot_oversized = false;
+        for torrent in &state.torrents {
+            snapshot_files =
+                snapshot_files.saturating_add(torrent.files.len().max(torrent.raw_file_count));
+            for file in &torrent.files {
+                snapshot_path_bytes = snapshot_path_bytes.saturating_add(file.relative_path.len());
+            }
+        }
+        if snapshot_files > MAX_SCAN_SNAPSHOT_FILES
+            || snapshot_path_bytes > MAX_SCAN_SNAPSHOT_PATH_BYTES
+        {
+            snapshot_oversized = true;
+            tracing::warn!(
+                snapshot_files,
+                snapshot_path_bytes,
+                "下载器快照超过安全上限，已按 Fail-Open 忽略本次快照并保留既有绑定"
+            );
+        }
+        if !snapshot_oversized {
+            let scanned_by_path: HashMap<String, usize> = files
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.path_string.clone(), index))
+                .collect();
+            let mut incomplete_paths: HashSet<String> = HashSet::new();
+            for torrent in &state.torrents {
+                let hash = torrent.torrent_hash.to_ascii_lowercase();
+                let mappings = state
+                    .path_mappings_by_downloader
+                    .get(&torrent.downloader_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for file in &torrent.files {
+                    let Some(relative) = sanitize_scan_relative_path(&file.relative_path) else {
+                        continue;
+                    };
+                    // 先做每下载器显式远程路径映射，再做精确规范化路径匹配：
+                    // 映射后的完整路径必须精确命中当前 canonical_root 下的真实文件；
+                    // 绝不按文件名/后缀跨目录猜测。
+                    let remote_full = join_remote_path(&torrent.save_path, &relative);
+                    let mapped = map_remote_path(&remote_full, mappings);
+                    let direct = normalize_lexical_path(Path::new(&mapped));
+                    let direct = std::fs::canonicalize(&direct).unwrap_or(direct);
+                    if !direct.starts_with(&canonical_root) {
+                        continue;
+                    }
+                    let direct_string = direct.to_string_lossy().into_owned();
+                    let incomplete = !torrent.is_complete || !file.is_complete;
+                    if incomplete {
+                        incomplete_paths.insert(direct_string);
+                    } else if let Some(&index) = scanned_by_path.get(&direct_string) {
+                        torrent_bindings
+                            .entry(files[index].path_string.clone())
+                            .or_default()
+                            .push((torrent.downloader_id, hash.clone()));
+                    }
+                }
+            }
+            if !incomplete_paths.is_empty() {
+                files.retain(|file| !incomplete_paths.contains(&file.path_string));
+                for path in &incomplete_paths {
+                    torrent_bindings.remove(path);
+                }
+                skip_paths_effective.extend(incomplete_paths.iter().map(PathBuf::from));
+            }
+            for candidates in torrent_bindings.values_mut() {
+                candidates.sort();
+                candidates.dedup();
+            }
+        } else {
+            effective_downloader_state = None;
+        }
+    }
+    let downloader_state = effective_downloader_state;
+
+    let existing_was_empty = existing_items.is_empty();
+    let saw_scanned_files = !files.is_empty();
     let mut context = ScanContext {
         library,
         root_id: root.id,
@@ -3759,7 +4031,7 @@ async fn scan_library_root_internal(
     // skip_paths 命中的既有数据库路径必须视为本次扫描仍存在：不探测、不 upsert，
     // 也不被 prune 误删。
     for item in context.existing.values() {
-        if skip_for_seen.contains(Path::new(&item.path)) {
+        if skip_paths_effective.contains(Path::new(&item.path)) {
             context.seen.insert(item.path.clone());
         }
     }
@@ -3844,11 +4116,104 @@ async fn scan_library_root_internal(
     // 所有叶子条目必须在清理判定前落库并计入 `seen`（否则新库会被误判为空挂载）。
     context.flush_leaves().await?;
 
+    // 挂载盘号基线（root_dev）：只在健康扫描且确实见到文件时持久化，绝不把首次
+    // 空目录/未挂载时的父盘 st_dev 写入而永久锁死根目录。若当前盘号与基线不一致，
+    // 但该根在 DB 中没有任何条目且本次健康见到文件，则允许重新建立基线。
+    let scan_healthy = !context.stats.truncated
+        && context.stats.traversal_errors == 0
+        && context.stats.file_errors == 0;
+    let saw_files = saw_scanned_files;
+    let root_dev_consistent = root.root_dev.is_none()
+        || root.root_dev == root_dev
+        || (existing_was_empty && scan_healthy && saw_files);
+    if root_dev_consistent && scan_healthy && saw_files && root.root_dev != root_dev {
+        library.set_root_dev(root.id, root_dev).await?;
+    }
+
+    // 下载器绑定回填与陈旧绑定清理：只处理在线下载器；离线下载器的绑定原样保留。
+    if let Some(state) = downloader_state {
+        let mut online_hashes: HashMap<i64, HashSet<String>> = HashMap::new();
+        for id in &state.online_downloader_ids {
+            online_hashes.insert(*id, HashSet::new());
+        }
+        for torrent in &state.torrents {
+            online_hashes
+                .entry(torrent.downloader_id)
+                .or_default()
+                .insert(torrent.torrent_hash.to_ascii_lowercase());
+        }
+        let reconcile_bindings = root_dev_consistent
+            && !context.stats.truncated
+            && context.stats.traversal_errors == 0
+            && context.stats.file_errors == 0;
+        let current_items = library
+            .list_items(&LibraryItemFilter {
+                root_ids: Some(vec![root.id]),
+                limit: None,
+                include_missing: true,
+                ..LibraryItemFilter::default()
+            })
+            .await?;
+        for item in current_items {
+            let mut effective_downloader = item.downloader_id;
+            let mut effective_hash = item.torrent_hash.clone();
+            if let (Some(downloader_id), Some(hash)) =
+                (effective_downloader, effective_hash.as_deref())
+            {
+                let normalized_hash = hash.to_ascii_lowercase();
+                if let Some(hashes) = online_hashes.get(&downloader_id) {
+                    if !hashes.contains(&normalized_hash)
+                        && library
+                            .clear_item_torrent_binding(item.id, downloader_id, hash)
+                            .await?
+                    {
+                        effective_downloader = None;
+                        effective_hash = None;
+                    }
+                }
+            }
+            if !reconcile_bindings || item.missing_since.is_some() {
+                continue;
+            }
+            let Some(candidates) = torrent_bindings.get(&item.path) else {
+                continue;
+            };
+            if candidates.len() != 1 {
+                tracing::warn!(
+                    item_id = item.id,
+                    candidate_count = candidates.len(),
+                    "ambiguous torrent binding skipped"
+                );
+                continue;
+            }
+            let (downloader_id, hash) = &candidates[0];
+            if effective_downloader == Some(*downloader_id)
+                && effective_hash.as_deref() == Some(hash.as_str())
+            {
+                continue;
+            }
+            if let (Some(old_downloader), Some(old_hash)) =
+                (effective_downloader, effective_hash.as_deref())
+            {
+                let old_still_present = online_hashes
+                    .get(&old_downloader)
+                    .is_none_or(|hashes| hashes.contains(&old_hash.to_ascii_lowercase()));
+                if old_still_present {
+                    continue;
+                }
+            }
+            library
+                .set_item_torrent_binding(item.id, root.id, *downloader_id, hash)
+                .await?;
+        }
+    }
+
     // 清理保护：截断、目录遍历错误（如无权限子目录/子目录被替换为 symlink）、任何
     // 单文件读取/解析错误或空挂载（root 为空但库里仍有条目，典型于 NFS/SMB 挂载
     // 掉线）时绝不删除任何条目与用户播放状态。
     let empty_mount = context.seen.is_empty() && !context.existing.is_empty();
-    if !context.stats.truncated
+    if root_dev_consistent
+        && !context.stats.truncated
         && context.stats.traversal_errors == 0
         && context.stats.file_errors == 0
         && !empty_mount
@@ -3861,12 +4226,39 @@ async fn scan_library_root_internal(
         revalidate_root_before_prune(&root_path, &canonical_root)?;
         let root_ids = [root.id];
         let before = library.item_counts(Some(&root_ids)).await?.total;
-        // 保护所有活跃条目的祖先父行（Series/Season）：即使父行自身路径不在本次
-        // seen 中（例如锁定单集/跨季移动后的旧季），也绝不删除仍被活跃子条目引用的
-        // 父行，避免 ON DELETE CASCADE 级联误删 Episode。
+        // 视频条目源文件消失：不硬删行（保留观看进度/托管封面/字幕），原子写入
+        // missing_since；后续健康扫描若文件恢复则 upsert 自动清空。
+        let soft_missing_ids: HashSet<i64> = context
+            .existing
+            .values()
+            .filter(|item| {
+                matches!(
+                    item.item_type,
+                    LibraryItemType::Movie | LibraryItemType::Episode
+                ) && item.missing_since.is_none()
+                    && !item.path.starts_with("virtual://")
+                    && !context.seen.contains(&item.path)
+            })
+            .map(|item| item.id)
+            .collect();
+        if !soft_missing_ids.is_empty() {
+            let ids: Vec<i64> = soft_missing_ids.iter().copied().collect();
+            library
+                .mark_items_missing(root.id, &ids, omni_storage::unix_now())
+                .await?;
+        }
+        // 保护所有活跃/失联条目的祖先父行（Series/Season）：即使父行自身路径不在本次
+        // seen 中（例如锁定单集/跨季移动后的旧季），也绝不删除仍被活跃或失联子条目引用的
+        // 父行，避免 ON DELETE CASCADE 级联误删 Episode 与失联记录。
         let mut protected_parent_ids: HashSet<i64> = HashSet::new();
         for item in context.existing.values() {
-            if !context.seen.contains(&item.path) {
+            let kept = context.seen.contains(&item.path)
+                || soft_missing_ids.contains(&item.id)
+                || (matches!(
+                    item.item_type,
+                    LibraryItemType::Movie | LibraryItemType::Episode
+                ) && item.missing_since.is_some());
+            if !kept {
                 continue;
             }
             let mut parent_id = item.parent_id;
@@ -3898,6 +4290,13 @@ async fn scan_library_root_internal(
             let Some(item) = context.existing.get(&path) else {
                 continue;
             };
+            if matches!(
+                item.item_type,
+                LibraryItemType::Movie | LibraryItemType::Episode
+            ) && (soft_missing_ids.contains(&item.id) || item.missing_since.is_some())
+            {
+                continue;
+            }
             if path.starts_with("virtual://") {
                 if !protected_parent_ids.contains(&item.id) {
                     virtual_stale.push((path, item.id));
@@ -3956,6 +4355,7 @@ async fn scan_library_root_internal(
             traversal_errors = context.stats.traversal_errors,
             file_errors = context.stats.file_errors,
             empty_mount,
+            root_dev_consistent,
             "library scan skipped stale item pruning"
         );
     }
@@ -7514,10 +7914,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prune_cleans_managed_artwork_and_subtitle_directories() {
+    async fn soft_missing_preserves_managed_artwork_and_subtitle_directories() {
         let _scan_guard = SCAN_TEST_LOCK.lock().await;
-        let (dir, _database, library, root) =
-            setup("prune-managed-cleanup", LibraryRootKind::Movies, false, &[]).await;
+        let (dir, _database, library, root) = setup(
+            "soft-missing-managed-preserve",
+            LibraryRootKind::Movies,
+            false,
+            &[],
+        )
+        .await;
         let root_dir = dir.path().join("library");
         let keep = root_dir.join("Keep (2020).mkv");
         let remove = root_dir.join("Remove (2020).mkv");
@@ -7540,18 +7945,25 @@ mod tests {
         std::fs::remove_file(&remove).expect("remove movie file");
         let stats = scan_library_root_with_managed_media(&library, &root, &managed)
             .await
-            .expect("prune scan");
+            .expect("soft missing scan");
         assert_eq!(stats.items_removed, 1);
         let items = all_items(&library, &root).await;
         assert_eq!(items.len(), 1);
         assert_eq_keep_path(&items[0].path, &canonical_string(&keep));
+        let missing = library
+            .list_missing_items()
+            .await
+            .expect("missing items are listed");
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, remove_item.id);
+        assert!(missing[0].missing_since.is_some());
         assert!(
-            !artwork_dir.exists(),
-            "pruned item artwork dir must be cleaned"
+            artwork_dir.exists(),
+            "soft-missing item artwork dir must be preserved until explicit deletion"
         );
         assert!(
-            !subtitle_dir.exists(),
-            "pruned item subtitle dir must be cleaned"
+            subtitle_dir.exists(),
+            "soft-missing item subtitle dir must be preserved until explicit deletion"
         );
     }
 
@@ -7823,5 +8235,58 @@ mod tests {
         let items = all_items(&library, &root).await;
         assert_eq!(items.len(), 1);
         assert!(items[0].path.ends_with("The Sample.mkv"));
+    }
+}
+
+#[cfg(test)]
+mod path_mapping_tests {
+    use super::map_remote_path;
+    use omni_storage::DownloaderPathMapping;
+
+    fn mapping(remote_prefix: &str, local_prefix: &str) -> DownloaderPathMapping {
+        DownloaderPathMapping {
+            remote_prefix: remote_prefix.to_owned(),
+            local_prefix: local_prefix.to_owned(),
+        }
+    }
+
+    #[test]
+    fn map_remote_path_uses_component_boundary_longest_prefix() {
+        let mappings = vec![
+            mapping("/downloads", "/media"),
+            mapping("/downloads/movies", "/movies"),
+        ];
+        assert_eq!(
+            map_remote_path("/downloads/movies/a.mkv", &mappings),
+            "/movies/a.mkv"
+        );
+        assert_eq!(
+            map_remote_path("/downloads/tv/a.mkv", &mappings),
+            "/media/tv/a.mkv"
+        );
+        assert_eq!(
+            map_remote_path("/downloads2/a.mkv", &mappings),
+            "/downloads2/a.mkv",
+            "/downloads must not match /downloads2"
+        );
+        assert_eq!(map_remote_path("/other/a.mkv", &mappings), "/other/a.mkv");
+        assert_eq!(map_remote_path("/downloads", &mappings), "/media");
+        assert_eq!(map_remote_path("/downloads/", &mappings), "/media");
+
+        let windows = vec![mapping("C:\\Downloads\\", "D:\\Media\\")];
+        assert_eq!(
+            map_remote_path("C:\\Downloads\\movies\\a.mkv", &windows),
+            "D:/Media/movies/a.mkv"
+        );
+        assert_eq!(
+            map_remote_path("C:\\Downloads2\\a.mkv", &windows),
+            "C:\\Downloads2\\a.mkv"
+        );
+
+        let root = vec![mapping("/", "/local")];
+        assert_eq!(
+            map_remote_path("/movies/a.mkv", &root),
+            "/local/movies/a.mkv"
+        );
     }
 }

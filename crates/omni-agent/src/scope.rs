@@ -39,11 +39,17 @@ pub enum McpScope {
     /// 原地影视刮削写入（需超管）。
     #[serde(rename = "scrape:write")]
     ScrapeWrite,
+    /// 媒体库孤儿巡检读取（需超管）。
+    #[serde(rename = "library:read")]
+    LibraryRead,
+    /// 媒体库显式安全删除/清理（需超管）。
+    #[serde(rename = "library:write")]
+    LibraryWrite,
 }
 
 impl McpScope {
     /// 全部 Scope。
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::MediaRead,
         Self::SearchRead,
         Self::DownloadsRead,
@@ -54,6 +60,8 @@ impl McpScope {
         Self::MusicRead,
         Self::MusicWrite,
         Self::ScrapeWrite,
+        Self::LibraryRead,
+        Self::LibraryWrite,
     ];
 
     /// 默认只读 Scope 集合（创建 Key 未显式指定 scopes 时使用）。
@@ -80,6 +88,8 @@ impl McpScope {
             Self::MusicRead => "music:read",
             Self::MusicWrite => "music:write",
             Self::ScrapeWrite => "scrape:write",
+            Self::LibraryRead => "library:read",
+            Self::LibraryWrite => "library:write",
         }
     }
 }
@@ -115,8 +125,8 @@ pub struct ToolSpec {
     pub superuser_only: bool,
 }
 
-/// 内置工具清单（11 个）。
-pub const TOOL_SPECS: [ToolSpec; 12] = [
+/// 内置工具清单（15 个）。
+pub const TOOL_SPECS: [ToolSpec; 15] = [
     ToolSpec {
         name: "recognize_media",
         description: "识别标题或文件路径并返回归一化媒体元数据。",
@@ -187,6 +197,24 @@ pub const TOOL_SPECS: [ToolSpec; 12] = [
         name: "identify_library_item",
         description: "手动识别纠偏媒体库视频条目：绑定 TMDB ID 与季/集号并锁定元数据（仅超级管理员）。",
         scope: McpScope::ScrapeWrite,
+        superuser_only: true,
+    },
+    ToolSpec {
+        name: "delete_library_item",
+        description: "按 PT 级五重护栏显式安全删除媒体库条目（支持演练、整包确认与 H&R force；仅超级管理员）。",
+        scope: McpScope::LibraryWrite,
+        superuser_only: true,
+    },
+    ToolSpec {
+        name: "inspect_library_orphans",
+        description: "只读巡检失联媒体条目与未关联活跃条目的孤立种子（仅超级管理员）。",
+        scope: McpScope::LibraryRead,
+        superuser_only: true,
+    },
+    ToolSpec {
+        name: "clean_library_orphans",
+        description: "显式清理失联条目与孤立种子（支持 dry-run 与 PT H&R force；仅超级管理员）。",
+        scope: McpScope::LibraryWrite,
         superuser_only: true,
     },
 ];
@@ -374,6 +402,45 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "episode_number": {"type": "integer", "minimum": 0},
                 "download_artwork": {"type": "boolean", "default": true},
                 "lock": {"type": "boolean", "default": true}
+            },
+            "additionalProperties": false
+        }),
+        "delete_library_item" => json!({
+            "type": "object",
+            "required": ["item_id", "mode"],
+            "properties": {
+                "item_id": {"type": "integer", "minimum": 1},
+                "mode": {"type": "string", "enum": ["library_only", "with_source"]},
+                "dry_run": {"type": "boolean", "default": false},
+                "confirm_entire_torrent": {"type": "boolean", "default": false},
+                "force": {"type": "boolean", "default": false}
+            },
+            "additionalProperties": false
+        }),
+        "inspect_library_orphans" => json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        "clean_library_orphans" => json!({
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean", "default": false},
+                "force": {"type": "boolean", "default": false},
+                "missing_item_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                "unlinked_torrents": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["downloader_id", "torrent_hash", "delete_files"],
+                        "properties": {
+                            "downloader_id": {"type": "integer", "minimum": 1},
+                            "torrent_hash": {"type": "string"},
+                            "delete_files": {"type": "boolean"}
+                        },
+                        "additionalProperties": false
+                    }
+                }
             },
             "additionalProperties": false
         }),

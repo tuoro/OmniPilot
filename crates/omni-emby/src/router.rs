@@ -793,7 +793,7 @@ async fn resolve_parent(
     }
     let item = state
         .library
-        .get_item(parent_id)
+        .get_visible_item(parent_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     if !enabled.contains(&item.root_id) {
@@ -904,7 +904,7 @@ async fn query_items(
             let season_id = parse_i64_id(season_raw).ok_or(EmbyError::BadRequest)?;
             let season = state
                 .library
-                .get_item(season_id)
+                .get_visible_item(season_id)
                 .await?
                 .ok_or(EmbyError::NotFound)?;
             if !resolved.root_ids.contains(&season.root_id) {
@@ -941,6 +941,7 @@ async fn query_items(
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("Descending")),
         offset: start_index,
         limit: Some(limit),
+        include_missing: false,
     };
     if let Some(season) = requested_season {
         filter.parent_id = Some(season.id);
@@ -998,6 +999,7 @@ async fn user_latest(
         descending: true,
         offset: 0,
         limit: Some(limit),
+        include_missing: false,
     };
     let items = state.library.list_items(&filter).await?;
     let dtos = build_item_dtos(&state, auth.user.id, &items).await?;
@@ -1066,7 +1068,7 @@ async fn user_item(
     let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     ensure_item_root_enabled(&state, &item).await?;
@@ -1330,7 +1332,7 @@ async fn show_seasons(
     let show_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
     let show = state
         .library
-        .get_item(show_id)
+        .get_visible_item(show_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     if show.item_type != LibraryItemType::Series {
@@ -1368,7 +1370,7 @@ async fn show_episodes(
     let show_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
     let show = state
         .library
-        .get_item(show_id)
+        .get_visible_item(show_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     if show.item_type != LibraryItemType::Series {
@@ -1396,7 +1398,7 @@ async fn show_episodes(
         let season_id = parse_i64_id(season_raw).ok_or(EmbyError::BadRequest)?;
         let season = state
             .library
-            .get_item(season_id)
+            .get_visible_item(season_id)
             .await?
             .ok_or(EmbyError::NotFound)?;
         if season.item_type != LibraryItemType::Season
@@ -1763,7 +1765,7 @@ async fn build_playback_info(
     let item_id = parse_i64_id(id_raw).ok_or(EmbyError::NotFound)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     if !matches!(
@@ -1925,7 +1927,7 @@ async fn stream_item(
     let item_id = parse_i64_id(id_raw).ok_or(EmbyError::NotFound)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     if !matches!(
@@ -2044,7 +2046,7 @@ async fn subtitle_stream(
     let index: i64 = index.trim().parse().map_err(|_| EmbyError::BadRequest)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     let root = visible_item_root(&state, &item).await?;
@@ -2369,7 +2371,7 @@ async fn item_image(
     let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     let root = visible_item_root(&state, &item).await?;
@@ -2587,7 +2589,7 @@ async fn report_progress(
         .ok_or(EmbyError::BadRequest)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     if !is_playable_item(&item) {
@@ -2632,7 +2634,7 @@ async fn mark_played(
     let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     if !is_playable_item(&item) {
@@ -2660,7 +2662,7 @@ async fn unmark_played(
     let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(EmbyError::NotFound)?;
     if !is_playable_item(&item) {

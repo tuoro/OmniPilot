@@ -247,7 +247,8 @@ async fn setup_with_interval(
         harness.http.clone(),
         tracker.clone(),
     )
-    .with_check_interval(check_interval);
+    .with_check_interval(check_interval)
+    .with_verification_grace(Duration::from_millis(50));
     Fixture {
         harness,
         mock,
@@ -326,6 +327,7 @@ fn restart_service(fixture: &Fixture) -> PlaybackThrottleService {
         fixture.tracker.clone(),
     )
     .with_check_interval(Duration::from_millis(40))
+    .with_verification_grace(Duration::from_millis(50))
 }
 
 const TARGET_UP: u64 = 8_739_840;
@@ -1335,12 +1337,12 @@ async fn hanging_downloader_does_not_block_other_downloader() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         fast.state().regular_up,
-        TARGET_UP,
+        2_184_192,
         "fast downloader must be limited before slow ones finish"
     );
     task.await.expect("join").expect("tick");
-    assert_eq!(slow_a.state().regular_up, TARGET_UP);
-    assert_eq!(slow_b.state().regular_up, TARGET_UP);
+    assert_eq!(slow_a.state().regular_up, 2_184_192);
+    assert_eq!(slow_b.state().regular_up, 2_184_192);
     assert!(
         started.elapsed() < Duration::from_millis(350),
         "two 200ms downloaders must reconcile concurrently, took {:?}",
@@ -2205,4 +2207,101 @@ async fn rename_does_not_wait_for_throttle_operation_lock() {
         started.elapsed()
     );
     tick.await.expect("join").expect("tick");
+}
+
+#[tokio::test]
+async fn bandwidth_is_split_across_target_downloaders_and_recalculated() {
+    let fixture = setup().await;
+    let second_mock = QbMock::new(0, 0);
+    let (second_id, _) = add_qb_downloader(&fixture.harness, second_mock.clone(), "second").await;
+    fixture
+        .service
+        .update_config(both_config())
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    lan_session(&fixture);
+    fixture.service.tick().await.expect("split apply");
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        4_369_408,
+        "two targeted downloaders share the upload total"
+    );
+    assert_eq!(fixture.mock.state().regular_dl, 256_000);
+    assert_eq!(second_mock.state().regular_up, 4_369_408);
+    assert_eq!(second_mock.state().regular_dl, 256_000);
+
+    assert!(
+        fixture
+            .service
+            .delete_downloader(second_id)
+            .await
+            .expect("delete second")
+    );
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("recalculate after delete");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().regular_dl, 512_000);
+
+    let third_mock = QbMock::new(0, 0);
+    add_qb_downloader(&fixture.harness, third_mock.clone(), "third").await;
+    fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            enabled: Some(true),
+            total_upload_kib: Some(1),
+            min_upload_floor_kib: Some(1),
+            lan_download_limit_kib: Some(1),
+            cooldown_secs: Some(5),
+            downloader_ids: Some(Vec::new()),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("tiny totals");
+    fixture.service.tick().await.expect("minimum apply");
+    assert_eq!(fixture.mock.state().regular_up, 1024);
+    assert_eq!(third_mock.state().regular_up, 1024);
+    assert_eq!(fixture.mock.state().regular_dl, 1024);
+    assert_eq!(third_mock.state().regular_dl, 1024);
+}
+
+#[tokio::test]
+async fn verification_waits_20_seconds_without_resetting_when_target_unchanged() {
+    let fixture = setup_with_interval("verify-grace", Duration::from_millis(10), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture.mock.state().up_speed = TARGET_UP * 2;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fixture.service.tick().await.expect("within grace");
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.observed_bps,
+        Some((TARGET_UP * 2) as i64)
+    );
+    assert_eq!(
+        status.downloaders[0].upload.verification_ok, None,
+        "verification must stay empty inside the post-write grace"
+    );
+    assert_eq!(status.downloaders[0].upload.diagnostic, None);
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fixture.service.tick().await.expect("after grace");
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.verification_ok,
+        Some(false),
+        "unchanged target must not reset the grace timer"
+    );
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("throughput_exceeds_limit")
+    );
 }

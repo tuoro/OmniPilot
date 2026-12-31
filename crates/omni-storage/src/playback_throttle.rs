@@ -27,13 +27,13 @@ pub const MAX_COOLDOWN_SECS: i64 = 600;
 pub struct PlaybackThrottleConfig {
     /// 总开关（默认关闭）。
     pub enabled: bool,
-    /// 线路总上行带宽（KiB/s，0 表示不做 WAN 上行限速）。
+    /// 所有下载器合计的线路总上行带宽（KiB/s，0 表示不做 WAN 上行限速）。
     pub total_upload_kib: i64,
     /// WAN 安全系数（`1.0..=3.0`）。
     pub wan_safety_factor: f64,
     /// 保底上传（KiB/s，防止断种）。
     pub min_upload_floor_kib: i64,
-    /// 仅 LAN 播放时施加的全局下载限速（KiB/s，0 表示不启用）。
+    /// 仅 LAN 播放时施加给所有下载器合计的下载限速（KiB/s，0 表示不启用）。
     pub lan_download_limit_kib: i64,
     /// 播放结束后的防抖冷却秒数（`5..=600`）。
     pub cooldown_secs: i64,

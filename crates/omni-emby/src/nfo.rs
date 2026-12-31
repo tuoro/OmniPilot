@@ -598,12 +598,18 @@ fn assign(metadata: &mut NfoMetadata, field: Field, value: &str) {
         }
         Field::Season => {
             if metadata.season.is_none() {
-                metadata.season = value.parse::<i64>().ok();
+                metadata.season = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|number| (0..=9999).contains(number));
             }
         }
         Field::Episode => {
             if metadata.episode.is_none() {
-                metadata.episode = value.parse::<i64>().ok();
+                metadata.episode = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|number| (0..=9999).contains(number));
             }
         }
     }

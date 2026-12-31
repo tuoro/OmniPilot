@@ -884,7 +884,7 @@ async fn upsert_item_on(
             "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps, artist_display, artist_id, title_lower, artist_lower, genres_lower, metadata_locked, source_dev, source_ino, downloader_id, torrent_hash, missing_since) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(root_id, path) DO UPDATE SET \
-             parent_id = excluded.parent_id, \
+             parent_id = CASE WHEN library_items.metadata_locked = 1 THEN library_items.parent_id ELSE excluded.parent_id END, \
              item_type = CASE WHEN library_items.metadata_locked = 1 THEN library_items.item_type ELSE excluded.item_type END, \
              title = CASE WHEN library_items.metadata_locked = 1 THEN library_items.title ELSE excluded.title END, \
              sort_title = CASE WHEN library_items.metadata_locked = 1 THEN library_items.sort_title ELSE excluded.sort_title END, \

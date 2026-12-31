@@ -178,17 +178,29 @@ fn is_skipped_directory_name(name: &str) -> bool {
 }
 
 /// 文件名主干是否以尾部发布标记 `sample` 结尾（如 `-sample` / `.sample` /
-/// `_sample` / 独立尾部 token）。单 token 的 `Sample.mkv` 与 `The Sample (2019).mkv`
-/// 不算发布标记，避免误伤片名含 Sample 的正常影片。
+/// `_sample`）。空格分隔的 `The Sample.mkv`、单 token 的 `Sample.mkv` 与
+/// `The Sample (2019).mkv` 不算发布标记，避免误伤片名含 Sample 的正常影片。
 fn is_sample_release_marker(stem: &str) -> bool {
-    let tokens: Vec<&str> = stem
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .collect();
-    tokens.len() >= 2
-        && tokens
-            .last()
-            .is_some_and(|token| token.eq_ignore_ascii_case("sample"))
+    let trimmed = stem.trim_end_matches(|character: char| !character.is_ascii_alphanumeric());
+    if trimmed.len() <= "sample".len() {
+        return false;
+    }
+    let split_at = trimmed.len() - "sample".len();
+    if !trimmed.is_char_boundary(split_at) {
+        return false;
+    }
+    let (prefix, suffix) = trimmed.split_at(split_at);
+    if !suffix.eq_ignore_ascii_case("sample") {
+        return false;
+    }
+    let Some(separator) = prefix.chars().last() else {
+        return false;
+    };
+    matches!(separator, '-' | '.' | '_')
+        && prefix
+            .trim_end_matches(|character: char| !character.is_ascii_alphanumeric())
+            .chars()
+            .any(|character| character.is_ascii_alphanumeric())
 }
 
 /// 路径是否为可入库的普通主视频文件（非临时文件、非 sample 发布标记）。
@@ -1201,14 +1213,27 @@ fn parse_video_file(
         let episode_nfo =
             read_optional_nfo(canonical_root, &directory.join(format!("{stem}.nfo")))?;
         let metadata = episode_metadata(episode_nfo.as_ref(), tv);
-        let season_number = episode_nfo
-            .as_ref()
-            .and_then(|nfo| nfo.season)
-            .unwrap_or(tv.season_number);
-        let episode_number = episode_nfo
-            .as_ref()
-            .and_then(|nfo| nfo.episode)
-            .unwrap_or(tv.episode_number);
+        let is_locked = existing.is_some_and(|item| item.metadata_locked);
+        let season_number = if is_locked {
+            existing
+                .and_then(|item| item.season_number)
+                .unwrap_or(tv.season_number)
+        } else {
+            episode_nfo
+                .as_ref()
+                .and_then(|nfo| nfo.season)
+                .unwrap_or(tv.season_number)
+        };
+        let episode_number = if is_locked {
+            existing
+                .and_then(|item| item.episode_number)
+                .unwrap_or(tv.episode_number)
+        } else {
+            episode_nfo
+                .as_ref()
+                .and_then(|nfo| nfo.episode)
+                .unwrap_or(tv.episode_number)
+        };
         let series = match series_meta {
             Some(series) => series.clone(),
             None => series_metadata(&tv.series_dir, canonical_root, tv.series_title.as_deref())?,
@@ -1982,14 +2007,27 @@ fn parse_video_sidecar(
         let episode_nfo =
             read_optional_nfo(canonical_root, &directory.join(format!("{stem}.nfo")))?;
         let metadata = episode_metadata(episode_nfo.as_ref(), tv);
-        let season_number = episode_nfo
-            .as_ref()
-            .and_then(|nfo| nfo.season)
-            .unwrap_or(tv.season_number);
-        let episode_number = episode_nfo
-            .as_ref()
-            .and_then(|nfo| nfo.episode)
-            .unwrap_or(tv.episode_number);
+        let is_locked = existing.is_some_and(|item| item.metadata_locked);
+        let season_number = if is_locked {
+            existing
+                .and_then(|item| item.season_number)
+                .unwrap_or(tv.season_number)
+        } else {
+            episode_nfo
+                .as_ref()
+                .and_then(|nfo| nfo.season)
+                .unwrap_or(tv.season_number)
+        };
+        let episode_number = if is_locked {
+            existing
+                .and_then(|item| item.episode_number)
+                .unwrap_or(tv.episode_number)
+        } else {
+            episode_nfo
+                .as_ref()
+                .and_then(|nfo| nfo.episode)
+                .unwrap_or(tv.episode_number)
+        };
         let series = match series_meta {
             Some(series) => series.clone(),
             None => series_metadata(&tv.series_dir, canonical_root, tv.series_title.as_deref())?,
@@ -2109,8 +2147,16 @@ fn sidecar_is_unchanged(
         let Some(extras) = parsed.tv.as_ref() else {
             return false;
         };
-        let expected_season = parsed.tv_season_number.unwrap_or(tv.season_number);
-        let expected_episode = parsed.tv_episode_number.unwrap_or(tv.episode_number);
+        let expected_season = if existing.metadata_locked {
+            existing.season_number.unwrap_or(tv.season_number)
+        } else {
+            parsed.tv_season_number.unwrap_or(tv.season_number)
+        };
+        let expected_episode = if existing.metadata_locked {
+            existing.episode_number.unwrap_or(tv.episode_number)
+        } else {
+            parsed.tv_episode_number.unwrap_or(tv.episode_number)
+        };
         if existing.season_number != Some(expected_season)
             || existing.episode_number != Some(expected_episode)
         {
@@ -2252,11 +2298,23 @@ async fn persist_video_candidate(
             .as_ref()
             .ok_or_else(|| EmbyError::Internal("missing series metadata for episode".to_owned()))?;
         let mut effective_tv = tv.clone();
-        if let Some(season) = parsed.tv_season_number {
-            effective_tv.season_number = season;
-        }
-        if let Some(episode) = parsed.tv_episode_number {
-            effective_tv.episode_number = episode;
+        if existing_leaf
+            .as_ref()
+            .is_some_and(|item| item.metadata_locked)
+        {
+            if let Some(season) = existing_leaf.as_ref().and_then(|item| item.season_number) {
+                effective_tv.season_number = season;
+            }
+            if let Some(episode) = existing_leaf.as_ref().and_then(|item| item.episode_number) {
+                effective_tv.episode_number = episode;
+            }
+        } else {
+            if let Some(season) = parsed.tv_season_number {
+                effective_tv.season_number = season;
+            }
+            if let Some(episode) = parsed.tv_episode_number {
+                effective_tv.episode_number = episode;
+            }
         }
         let effective_tmdb =
             effective_series_tmdb(context, existing_leaf.as_ref(), &file.path_string, extras);
@@ -7399,6 +7457,8 @@ mod tests {
                 &LibraryIdentityUpdate {
                     poster_path: None,
                     backdrop_path: None,
+                    poster_url: None,
+                    backdrop_url: None,
                     metadata_locked: true,
                     ..LibraryIdentityUpdate {
                         parent_id: None,
@@ -7642,5 +7702,126 @@ mod tests {
             .collect();
         let unique: HashSet<i64> = external_indexes.iter().copied().collect();
         assert_eq!(external_indexes.len(), unique.len());
+    }
+
+    #[tokio::test]
+    async fn scanner_keeps_locked_episode_parent_and_season_despite_conflicting_nfo() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (dir, _database, library, root) =
+            setup("locked-ep-nfo-conflict", LibraryRootKind::Mixed, false, &[]).await;
+        let root_dir = dir.path().join("library");
+        let ep_dir = root_dir.join("Show").join("Season 1");
+        let ep_path = ep_dir.join("Show.S01E02.mkv");
+        let ep_nfo = ep_dir.join("Show.S01E02.nfo");
+        write_file(&ep_path, b"episode bytes");
+        write_file(
+            &ep_nfo,
+            b"<episodedetails><title>NFO Ep</title><season>1</season><episode>2</episode></episodedetails>",
+        );
+
+        scan_library_root(&library, &root)
+            .await
+            .expect("initial scan");
+        let episode = all_items(&library, &root)
+            .await
+            .into_iter()
+            .find(|item| item.item_type == LibraryItemType::Episode)
+            .expect("episode");
+
+        // 模拟手动 identify 锁定到虚拟剧集 TMDB 1396 的 Season 2 / Episode 5。
+        let mut series_draft = NewLibraryItem::new(
+            root.id,
+            LibraryItemType::Series,
+            "Breaking Bad",
+            "virtual://series/tmdb/1396",
+        );
+        series_draft.tmdb_id = Some("1396".to_owned());
+        series_draft.metadata_locked = true;
+        let locked_series = library
+            .upsert_item(&series_draft)
+            .await
+            .expect("upsert locked series");
+        let mut season_draft = NewLibraryItem::new(
+            root.id,
+            LibraryItemType::Season,
+            "Season 2",
+            "virtual://season/tmdb/1396/2",
+        );
+        season_draft.parent_id = Some(locked_series.id);
+        season_draft.season_number = Some(2);
+        season_draft.tmdb_id = Some("1396".to_owned());
+        season_draft.metadata_locked = true;
+        let locked_season = library
+            .upsert_item(&season_draft)
+            .await
+            .expect("upsert locked season");
+        library
+            .update_identity_locked(
+                episode.id,
+                &omni_storage::LibraryIdentityUpdate {
+                    parent_id: Some(locked_season.id),
+                    item_type: LibraryItemType::Episode,
+                    title: "Locked S02E05".to_owned(),
+                    sort_title: "locked s02e05".to_owned(),
+                    original_title: None,
+                    overview: None,
+                    year: Some(2009),
+                    premiere_date: None,
+                    season_number: Some(2),
+                    episode_number: Some(5),
+                    tmdb_id: Some("1396".to_owned()),
+                    imdb_id: None,
+                    poster_path: None,
+                    backdrop_path: None,
+                    poster_url: None,
+                    backdrop_url: None,
+                    metadata_locked: true,
+                },
+            )
+            .await
+            .expect("lock episode");
+
+        // 重扫：同目录冲突的 <season>1</season><episode>2</episode> NFO 绝不能改挂 parent_id 或清理锁定 Season 2。
+        let stats = scan_library_root(&library, &root)
+            .await
+            .expect("rescan with conflicting nfo");
+        assert_eq!(stats.file_errors, 0);
+
+        let items = all_items(&library, &root).await;
+        let refreshed_ep = items
+            .iter()
+            .find(|item| item.id == episode.id)
+            .expect("locked episode must remain");
+        assert_eq!(refreshed_ep.parent_id, Some(locked_season.id));
+        assert_eq!(refreshed_ep.season_number, Some(2));
+        assert_eq!(refreshed_ep.episode_number, Some(5));
+        assert!(refreshed_ep.metadata_locked);
+        assert!(
+            items.iter().any(|item| item.id == locked_season.id),
+            "locked Season 2 must not be pruned"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| item.path == "virtual://season/tmdb/1396/1"),
+            "conflicting NFO must not spawn Season 1 for locked episode"
+        );
+    }
+
+    #[tokio::test]
+    async fn scanner_keeps_space_separated_the_sample_without_year() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (dir, _database, library, root) =
+            setup("space-sample-title", LibraryRootKind::Movies, false, &[]).await;
+        let root_dir = dir.path().join("library");
+        write_file(&root_dir.join("The Sample.mkv"), b"small movie bytes");
+        write_file(&root_dir.join("Movie.2020-sample.mkv"), b"sample clip");
+
+        scan_library_root(&library, &root)
+            .await
+            .expect("scan space-separated sample title");
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 1);
+        assert!(items[0].path.ends_with("The Sample.mkv"));
     }
 }

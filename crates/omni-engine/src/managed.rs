@@ -363,9 +363,10 @@ pub(crate) async fn ensure_virtual_tv_hierarchy(
     Ok((series_item, season_item))
 }
 
-/// 逐级清理已无子条目的孤儿 Series / Season 父节点。
+/// 逐级清理已无子条目的孤儿 Series / Season 父节点，并尽力清理其托管封面/字幕目录。
 pub(crate) async fn cleanup_empty_parents(
     library: &LibraryRepo,
+    managed_media_dir: Option<&Path>,
     mut parent_id: Option<i64>,
 ) -> Result<(), ScrapeError> {
     let mut depth = 0;
@@ -384,6 +385,12 @@ pub(crate) async fn cleanup_empty_parents(
         ) {
             if !library.delete_item_if_childless(id).await? {
                 break;
+            }
+            if let Some(dir) = managed_media_dir.map(Path::to_path_buf) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = omni_emby::remove_managed_item_dirs(&dir, id);
+                })
+                .await;
             }
         } else {
             break;

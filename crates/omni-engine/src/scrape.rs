@@ -1502,8 +1502,12 @@ impl ScrapeService {
                 item.metadata_written = true;
                 if existing.as_ref().and_then(|row| row.parent_id) != updated.parent_id {
                     let old_parent = existing.as_ref().and_then(|row| row.parent_id);
-                    if let Err(error) =
-                        crate::managed::cleanup_empty_parents(&self.library, old_parent).await
+                    if let Err(error) = crate::managed::cleanup_empty_parents(
+                        &self.library,
+                        self.managed_media_dir.as_deref(),
+                        old_parent,
+                    )
+                    .await
                     {
                         errors.push(format!(
                             "清理孤儿父节点失败: {}",
@@ -1958,8 +1962,12 @@ impl ScrapeService {
                     item.metadata_written = true;
                     if existing.as_ref().and_then(|row| row.parent_id) != updated.parent_id {
                         let old_parent = existing.as_ref().and_then(|row| row.parent_id);
-                        if let Err(error) =
-                            crate::managed::cleanup_empty_parents(&self.library, old_parent).await
+                        if let Err(error) = crate::managed::cleanup_empty_parents(
+                            &self.library,
+                            self.managed_media_dir.as_deref(),
+                            old_parent,
+                        )
+                        .await
                         {
                             errors.push(format!(
                                 "清理孤儿父节点失败: {}",
@@ -2224,7 +2232,12 @@ impl ScrapeService {
             .await?
             .ok_or_else(|| ScrapeError::NotFound("媒体条目不存在".to_owned()))?;
         if old_parent != updated.parent_id {
-            crate::managed::cleanup_empty_parents(&self.library, old_parent).await?;
+            crate::managed::cleanup_empty_parents(
+                &self.library,
+                self.managed_media_dir.as_deref(),
+                old_parent,
+            )
+            .await?;
         }
         Ok(updated)
     }

@@ -400,6 +400,13 @@ pub fn is_sensitive_text_key(key: &str) -> bool {
     is_sensitive_key_inner(key, false)
 }
 
+/// 判断路径起点前的字符是否属于允许的边界（开头、空白、引号或左括号）。
+fn is_embedded_path_boundary(previous: Option<char>) -> bool {
+    previous.is_none_or(|character| {
+        character.is_whitespace() || matches!(character, '\'' | '"' | '(' | '[' | '{' | '<')
+    })
+}
+
 /// 判断键名是否包含 `private` 词段（如 `private`、`isPrivate`、`private_data`）。
 ///
 /// 将展示字符串中内嵌的宿主绝对路径、Windows 盘符路径与 `file://` URL 替换为
@@ -408,28 +415,44 @@ pub fn is_sensitive_text_key(key: &str) -> bool {
 /// 用于下载器/种子/根目录等外部可控名称的输出脱敏：无论路径出现在开头还是
 /// 内嵌在名称中间（例如 `x /Users/alice/secret.mkv` 或
 /// `file:///Users/alice/secret.mkv`），都绝不让绝对路径出现在响应中。
+/// 仅把位于开头或空白/引号/左括号之后的 `/`、`\` 与盘符视为路径起点，
+/// 因此 `AC/DC`、`24/7`、`foo/bar` 这类普通名称不会被误脱敏。
 #[must_use]
 pub fn redact_embedded_paths(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut cut = raw.len();
+    let mut previous: Option<char> = None;
     for (index, character) in raw.char_indices() {
-        if character == '/' || character == '\\' {
+        if matches!(character, '/' | '\\') && is_embedded_path_boundary(previous) {
             cut = index;
             break;
         }
         if character.is_ascii_alphabetic()
+            && is_embedded_path_boundary(previous)
             && bytes.get(index + 1) == Some(&b':')
             && matches!(bytes.get(index + 2), Some(b'/' | b'\\'))
         {
             cut = index;
             break;
         }
+        previous = Some(character);
     }
     let lowercase = raw.to_ascii_lowercase();
-    if let Some(position) = lowercase.find("file://") {
-        if position < cut {
-            cut = position;
+    let mut search_from = 0;
+    while let Some(relative) = lowercase[search_from..].find("file://") {
+        let position = search_from + relative;
+        // 避免把 `profile://` 之类的普通单词尾部当成 `file://`。
+        let boundary = raw[..position]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !character.is_alphanumeric());
+        if boundary {
+            if position < cut {
+                cut = position;
+            }
+            break;
         }
+        search_from = position + "file://".len();
     }
     if cut >= raw.len() {
         return raw.to_owned();
@@ -867,5 +890,37 @@ mod tests {
             REDACTED
         );
         assert_eq!(redact_embedded_paths("Show: S01E02"), "Show: S01E02");
+    }
+
+    #[test]
+    fn embedded_path_detection_requires_a_path_boundary() {
+        assert_eq!(redact_embedded_paths("AC/DC"), "AC/DC");
+        assert_eq!(redact_embedded_paths("24/7"), "24/7");
+        assert_eq!(redact_embedded_paths("foo/bar"), "foo/bar");
+        assert_eq!(
+            redact_embedded_paths("profile://avatar"),
+            "profile://avatar"
+        );
+        assert_eq!(redact_embedded_paths("/Users/alice/secret.mkv"), REDACTED);
+        assert_eq!(
+            redact_embedded_paths("\"/Users/a/b\""),
+            format!("\" {REDACTED}")
+        );
+        assert_eq!(
+            redact_embedded_paths("(/Users/a/b)"),
+            format!("( {REDACTED}")
+        );
+        assert_eq!(
+            redact_embedded_paths(r"x C:\Users\alice\secret.mkv"),
+            format!("x {REDACTED}")
+        );
+        assert_eq!(
+            redact_embedded_paths("FILE:///Users/alice/secret.mkv"),
+            REDACTED
+        );
+        assert_eq!(
+            redact_embedded_paths("x file:///Users/alice/secret.mkv"),
+            format!("x {REDACTED}")
+        );
     }
 }

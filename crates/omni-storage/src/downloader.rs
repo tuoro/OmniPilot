@@ -4,6 +4,7 @@
 //! `omnipilot:v1:downloaders:password:{row_id}`。任何未以 `enc:v1:` 开头的
 //! 存量值在读取时一律 fail-closed，绝不当作明文返回。
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -18,9 +19,11 @@ use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
-const DOWNLOADER_COLUMNS: &str = "id, name, kind, base_url, username, password, default_save_path, default_category, default_tags, is_default, is_active, timeout_secs, created_at, updated_at";
+const DOWNLOADER_COLUMNS: &str = "id, name, kind, base_url, username, password, default_save_path, default_category, default_tags, path_mappings_json, is_default, is_active, timeout_secs, created_at, updated_at";
 const MAX_TAGS: usize = 64;
 const MAX_TAG_CHARS: usize = 128;
+const MAX_PATH_MAPPINGS: usize = 64;
+const MAX_PATH_MAPPING_BYTES: usize = 4096;
 
 /// 下载器类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,6 +67,95 @@ impl FromStr for DownloaderKind {
     }
 }
 
+/// 下载器远程路径到本地路径的显式前缀映射。
+///
+/// 仅用于把下载器报告的 `save_path + relative_path` 转换到本机可访问路径；
+/// 不做任何目录后缀/文件名猜测。两个前缀均要求非空、无控制字符、无 `..`
+/// 组件、不超过 4096 字节，末尾多余分隔符会被去除（根 `/` 与 Windows 盘符
+/// 根 `C:/` 除外）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloaderPathMapping {
+    /// 下载器报告的远程路径前缀。
+    pub remote_prefix: String,
+    /// 本机媒体库可访问的本地路径前缀。
+    pub local_prefix: String,
+}
+
+/// 规范化路径映射前缀：统一分隔符为 `/`、拒绝控制字符与 `..` 组件、
+/// 去除末尾多余分隔符，并校验长度上限。
+fn normalize_path_mapping_prefix(raw: &str) -> Result<String, StorageError> {
+    if raw.chars().any(char::is_control) {
+        return Err(StorageError::InvalidData(
+            "path mapping prefix must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::InvalidData(
+            "path mapping prefix must not be empty".to_owned(),
+        ));
+    }
+    let mut normalized = trimmed.replace('\\', "/");
+    if normalized.split('/').any(|part| part == "..") {
+        return Err(StorageError::InvalidData(
+            "path mapping prefix must not contain '..'".to_owned(),
+        ));
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') && !is_windows_drive_root(&normalized) {
+        normalized.pop();
+    }
+    if normalized.len() > MAX_PATH_MAPPING_BYTES {
+        return Err(StorageError::InvalidData(format!(
+            "path mapping prefix exceeds {MAX_PATH_MAPPING_BYTES} bytes"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn is_windows_drive_root(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+}
+
+/// 校验并规范化路径映射集合：最多 64 条，同一规范化 `remote_prefix` 不得重复。
+///
+/// # Errors
+///
+/// 任一映射不满足约束或 `remote_prefix` 重复时返回 [`StorageError::InvalidData`]。
+pub fn validate_path_mappings(
+    mappings: &[DownloaderPathMapping],
+) -> Result<Vec<DownloaderPathMapping>, StorageError> {
+    if mappings.len() > MAX_PATH_MAPPINGS {
+        return Err(StorageError::InvalidData(format!(
+            "too many path mappings: {} exceeds limit of {MAX_PATH_MAPPINGS}",
+            mappings.len()
+        )));
+    }
+    let mut normalized = Vec::with_capacity(mappings.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(mappings.len());
+    for mapping in mappings {
+        let remote_prefix = normalize_path_mapping_prefix(&mapping.remote_prefix)?;
+        let local_prefix = normalize_path_mapping_prefix(&mapping.local_prefix)?;
+        if !seen.insert(remote_prefix.clone()) {
+            return Err(StorageError::InvalidData(format!(
+                "duplicate path mapping remote_prefix: {remote_prefix}"
+            )));
+        }
+        normalized.push(DownloaderPathMapping {
+            remote_prefix,
+            local_prefix,
+        });
+    }
+    Ok(normalized)
+}
+
+fn encode_path_mappings(mappings: &[DownloaderPathMapping]) -> Result<String, StorageError> {
+    let normalized = validate_path_mappings(mappings)?;
+    serde_json::to_string(&normalized)
+        .map_err(|error| StorageError::InvalidData(format!("invalid path_mappings JSON: {error}")))
+}
+
 /// 下载器配置记录。
 ///
 /// `password` 在 `Debug` 与序列化输出中一律脱敏：非空值输出 `"[REDACTED]"`，
@@ -88,6 +180,8 @@ pub struct DownloaderRecord {
     pub default_category: Option<String>,
     /// 添加任务时的默认标签集合。
     pub default_tags: Vec<String>,
+    /// 远程路径到本地路径的显式映射集合（默认空数组）。
+    pub path_mappings: Vec<DownloaderPathMapping>,
     /// 是否为全局默认下载器（全局至多一个）。
     pub is_default: bool,
     /// 是否启用。
@@ -113,6 +207,7 @@ impl fmt::Debug for DownloaderRecord {
             .field("default_save_path", &self.default_save_path)
             .field("default_category", &self.default_category)
             .field("default_tags", &self.default_tags)
+            .field("path_mappings", &self.path_mappings)
             .field("is_default", &self.is_default)
             .field("is_active", &self.is_active)
             .field("timeout_secs", &self.timeout_secs)
@@ -127,7 +222,7 @@ impl Serialize for DownloaderRecord {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("DownloaderRecord", 14)?;
+        let mut state = serializer.serialize_struct("DownloaderRecord", 15)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("name", &self.name)?;
         state.serialize_field("kind", &self.kind)?;
@@ -137,6 +232,7 @@ impl Serialize for DownloaderRecord {
         state.serialize_field("default_save_path", &self.default_save_path)?;
         state.serialize_field("default_category", &self.default_category)?;
         state.serialize_field("default_tags", &self.default_tags)?;
+        state.serialize_field("path_mappings", &self.path_mappings)?;
         state.serialize_field("is_default", &self.is_default)?;
         state.serialize_field("is_active", &self.is_active)?;
         state.serialize_field("timeout_secs", &self.timeout_secs)?;
@@ -165,6 +261,8 @@ pub struct NewDownloader {
     pub default_category: Option<String>,
     /// 添加任务时的默认标签集合。
     pub default_tags: Vec<String>,
+    /// 远程路径到本地路径的显式映射集合。
+    pub path_mappings: Vec<DownloaderPathMapping>,
     /// 是否为全局默认下载器。
     pub is_default: bool,
     /// 是否启用。
@@ -185,6 +283,7 @@ impl fmt::Debug for NewDownloader {
             .field("default_save_path", &self.default_save_path)
             .field("default_category", &self.default_category)
             .field("default_tags", &self.default_tags)
+            .field("path_mappings", &self.path_mappings)
             .field("is_default", &self.is_default)
             .field("is_active", &self.is_active)
             .field("timeout_secs", &self.timeout_secs)
@@ -215,6 +314,8 @@ pub struct DownloaderPatch {
     pub default_category: Option<Option<String>>,
     /// 新默认标签集合。
     pub default_tags: Option<Vec<String>>,
+    /// 新路径映射集合（`Some(vec![])` 表示清空，`None` 表示保持原值）。
+    pub path_mappings: Option<Vec<DownloaderPathMapping>>,
     /// 新默认下载器标记。
     pub is_default: Option<bool>,
     /// 新启用状态。
@@ -235,6 +336,7 @@ impl fmt::Debug for DownloaderPatch {
             .field("default_save_path", &redact_patch(&self.default_save_path))
             .field("default_category", &redact_patch(&self.default_category))
             .field("default_tags", &self.default_tags)
+            .field("path_mappings", &self.path_mappings)
             .field("is_default", &self.is_default)
             .field("is_active", &self.is_active)
             .field("timeout_secs", &self.timeout_secs)
@@ -490,6 +592,7 @@ impl DownloaderRepo {
         validate_downloader_base_url(&downloader.base_url)?;
         let base_url = downloader.base_url.trim();
         let default_tags = encode_tags(&downloader.default_tags)?;
+        let path_mappings = encode_path_mappings(&downloader.path_mappings)?;
         let now = unix_now();
         let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let duplicate: i64 = sqlx::query_scalar(
@@ -509,9 +612,9 @@ impl DownloaderRepo {
         }
         let result = sqlx::query(
             "INSERT INTO downloaders (name, kind, base_url, username, password, \
-             default_save_path, default_category, default_tags, is_default, is_active, \
+             default_save_path, default_category, default_tags, path_mappings_json, is_default, is_active, \
              timeout_secs, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(name)
         .bind(downloader.kind.as_str())
@@ -520,6 +623,7 @@ impl DownloaderRepo {
         .bind(downloader.default_save_path.as_deref())
         .bind(downloader.default_category.as_deref())
         .bind(&default_tags)
+        .bind(&path_mappings)
         .bind(downloader.is_default)
         .bind(downloader.is_active)
         .bind(downloader.timeout_secs)
@@ -582,6 +686,10 @@ impl DownloaderRepo {
             Some(tags) => Some(encode_tags(tags)?),
             None => None,
         };
+        let path_mappings = match &patch.path_mappings {
+            Some(mappings) => Some(encode_path_mappings(mappings)?),
+            None => None,
+        };
         let password_update = password_patch_update(&self.vault, id, &patch.password)?;
         let (password_touch, password_value) = match &password_update {
             PasswordUpdate::Keep => (false, None),
@@ -637,6 +745,7 @@ impl DownloaderRepo {
                 default_save_path = CASE WHEN ? = 1 THEN ? ELSE default_save_path END, \
                 default_category = CASE WHEN ? = 1 THEN ? ELSE default_category END, \
                 default_tags = COALESCE(?, default_tags), \
+                path_mappings_json = COALESCE(?, path_mappings_json), \
                 is_default = COALESCE(?, is_default), \
                 is_active = COALESCE(?, is_active), \
                 timeout_secs = COALESCE(?, timeout_secs), \
@@ -655,6 +764,7 @@ impl DownloaderRepo {
         .bind(patch.default_category.is_some())
         .bind(category_value)
         .bind(default_tags.as_deref())
+        .bind(path_mappings.as_deref())
         .bind(patch.is_default)
         .bind(patch.is_active)
         .bind(patch.timeout_secs)
@@ -757,6 +867,13 @@ fn downloader_from_row(
             ));
         }
     };
+    let path_mappings_raw: String = row.try_get("path_mappings_json")?;
+    let path_mappings = serde_json::from_str::<Vec<DownloaderPathMapping>>(&path_mappings_raw)
+        .map_err(|error| {
+            StorageError::InvalidData(format!(
+                "invalid downloaders.path_mappings_json JSON: {error}"
+            ))
+        })?;
     Ok(DownloaderRecord {
         id,
         name: row.try_get("name")?,
@@ -767,6 +884,7 @@ fn downloader_from_row(
         default_save_path: row.try_get("default_save_path")?,
         default_category: row.try_get("default_category")?,
         default_tags,
+        path_mappings,
         is_default: row.try_get("is_default")?,
         is_active: row.try_get("is_active")?,
         timeout_secs: row.try_get("timeout_secs")?,

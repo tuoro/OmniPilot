@@ -474,7 +474,8 @@ impl TransmissionClient {
             _ => "queued",
         };
         let state = if raw.error != 0 { "failed" } else { state }.to_owned();
-        let is_seeding = is_complete && !is_downloading && raw.error == 0;
+        // status 0 表示已暂停（即使 percentDone 已到 1.0），不能视为正在做种。
+        let is_seeding = is_complete && !is_downloading && raw.status != 0 && raw.error == 0;
         let file_stats = raw.file_stats;
         let raw_file_count = raw.files.len();
         let mut files = Vec::with_capacity(raw_file_count);
@@ -562,13 +563,22 @@ impl TransmissionClient {
         &self,
         ids: &[i64],
         files_by_id: &mut HashMap<i64, TrFilesRaw>,
+        budget: &mut SnapshotBudget,
     ) -> Result<(), ClientError> {
         let mut stack: Vec<Vec<i64>> = ids
             .chunks(Self::FILE_BATCH_SIZE)
             .map(<[i64]>::to_vec)
             .collect();
         stack.reverse();
+        let mut batch_calls = 0_usize;
         while let Some(batch) = stack.pop() {
+            // 二分重试也计入批次上限，防止异常响应导致批次数量无界增长。
+            if batch_calls >= MAX_DOWNLOADER_TORRENTS {
+                return Err(ClientError::SnapshotLimit {
+                    limit: "file batch count",
+                });
+            }
+            batch_calls = batch_calls.saturating_add(1);
             let result = match self
                 .rpc(
                     "torrent-get",
@@ -597,6 +607,22 @@ impl TransmissionClient {
                         "Transmission returned invalid torrent files: {error}"
                     ))
                 })?;
+            // 写入 files_by_id 之前先完成整批校验：任何一条超限都立即失败，
+            // 不插入该批、不拉取后续批次，避免大文件列表在内存中累积。
+            for item in &raw {
+                if item.files.len() > MAX_TORRENT_FILE_ENTRIES {
+                    return Err(ClientError::SnapshotLimit {
+                        limit: "torrent file count",
+                    });
+                }
+                budget.try_add_files(item.files.len().max(item.file_stats.len()))?;
+                let path_bytes = item
+                    .files
+                    .iter()
+                    .map(|file| file.name.len())
+                    .fold(0_usize, usize::saturating_add);
+                budget.try_add_path_bytes(path_bytes)?;
+            }
             for item in raw {
                 files_by_id.insert(item.id, item);
             }
@@ -605,7 +631,8 @@ impl TransmissionClient {
     }
 
     /// `torrent-get`：先拉轻量基础字段，再按 100 个 ID 分批拉取文件列表，
-    /// 每批响应仍受 4 MiB 上限约束（超限自动二分重试），并在合并时执行快照聚合预算。
+    /// 每批响应仍受 4 MiB 上限约束（超限自动二分重试），并在流式接收每批文件时
+    /// 立即执行快照聚合预算（文件条目数/路径字节数），超限立即中止、不插入该批。
     pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
         let result = self
             .rpc("torrent-get", json!({ "fields": Self::BASE_FIELDS }))
@@ -632,13 +659,21 @@ impl TransmissionClient {
             .filter(|id| *id > 0)
             .collect();
         let mut files_by_id: HashMap<i64, TrFilesRaw> = HashMap::new();
-        self.fetch_files_batches(&ids, &mut files_by_id).await?;
+        // 文件条目数/路径字节数已在流式接收每批文件时计入 budget，合并阶段不再重复累计。
+        let mut budget = SnapshotBudget::new();
+        self.fetch_files_batches(&ids, &mut files_by_id, &mut budget)
+            .await?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        let mut budget = SnapshotBudget::new();
         let mut details = Vec::with_capacity(base.len());
         for mut item in base {
-            if let Some(files) = files_by_id.remove(&item.id) {
+            if item.id > 0 {
+                let Some(files) = files_by_id.remove(&item.id) else {
+                    return Err(ClientError::InvalidResponse(format!(
+                        "Transmission snapshot incomplete: missing files batch for torrent {}",
+                        item.id
+                    )));
+                };
                 item.files = files.files;
                 item.file_stats = files.file_stats;
             }
@@ -648,7 +683,6 @@ impl TransmissionClient {
                 });
             }
             if let Some(detail) = Self::detail_from_raw(item, &secrets) {
-                budget.try_add_detail(&detail)?;
                 details.push(detail);
             }
         }
@@ -934,6 +968,36 @@ mod tests {
         let error = TransmissionClient::parse_details(&json!({}), &[])
             .expect_err("missing torrents field must be malformed");
         assert!(matches!(error, ClientError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn completed_paused_torrent_is_complete_but_not_seeding() {
+        let raw = TrDetailRaw {
+            hash_string: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            status: 0,
+            percent_done: 1.0,
+            ..TrDetailRaw::default()
+        };
+        let detail = TransmissionClient::detail_from_raw(raw, &[]).expect("detail");
+        assert!(detail.is_complete);
+        assert!(!detail.is_downloading);
+        assert!(
+            !detail.is_seeding,
+            "status 0 complete torrent must not seed"
+        );
+        assert_eq!(detail.state, "completed");
+
+        for status in [5, 6] {
+            let raw = TrDetailRaw {
+                hash_string: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                status,
+                percent_done: 1.0,
+                ..TrDetailRaw::default()
+            };
+            let detail = TransmissionClient::detail_from_raw(raw, &[]).expect("detail");
+            assert!(detail.is_complete);
+            assert!(detail.is_seeding, "status {status} must still seed");
+        }
     }
 
     #[test]

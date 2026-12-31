@@ -13,9 +13,9 @@ use std::time::UNIX_EPOCH;
 
 use omni_meta::{CustomWordRules, recognize_path};
 use omni_storage::{
-    Chapter, LIBRARY_UPSERT_BATCH_SIZE, LibraryItem, LibraryItemFilter, LibraryItemType,
-    LibraryRepo, LibraryRoot, LibraryRootKind, Markers, MediaStream, MediaStreamType,
-    NewLibraryItem, virtual_season_path, virtual_series_path,
+    Chapter, DownloaderPathMapping, LIBRARY_UPSERT_BATCH_SIZE, LibraryItem, LibraryItemFilter,
+    LibraryItemType, LibraryRepo, LibraryRoot, LibraryRootKind, Markers, MediaStream,
+    MediaStreamType, NewLibraryItem, virtual_season_path, virtual_series_path,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -3537,6 +3537,8 @@ pub struct DownloaderScanState {
     pub online_downloader_ids: Vec<i64>,
     /// 在线下载器的全部种子与文件列表。
     pub torrents: Vec<TorrentScanEntry>,
+    /// 每下载器的显式远程路径到本地路径映射（键为下载器 ID）。
+    pub path_mappings_by_downloader: HashMap<i64, Vec<DownloaderPathMapping>>,
 }
 
 /// 扫描单个媒体库根目录并增量入库。
@@ -3632,6 +3634,92 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+fn normalize_mapping_prefix(raw: &str) -> String {
+    let mut normalized = raw.trim().replace('\\', "/");
+    while normalized.len() > 1
+        && normalized.ends_with('/')
+        && !is_windows_drive_root_prefix(&normalized)
+    {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn is_windows_drive_root_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+}
+
+fn join_remote_path(save_path: &str, relative: &str) -> String {
+    let base = save_path.replace('\\', "/");
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        relative.to_owned()
+    } else {
+        format!("{base}/{relative}")
+    }
+}
+
+/// 按下载器显式 `remote_prefix -> local_prefix` 映射远程完整路径。
+///
+/// 统一分隔符为 `/` 后做**组件边界最长前缀匹配**：`/downloads` 可匹配
+/// `/downloads/movies/a.mkv`，但绝不误匹配 `/downloads2/a.mkv`。命中时返回
+/// `local_prefix + 剩余相对路径`；未命中时原样返回 `remote_full_path`。
+/// 本函数只做显式前缀替换，不做任何目录后缀/文件名猜测。
+#[must_use]
+pub fn map_remote_path(remote_full_path: &str, mappings: &[DownloaderPathMapping]) -> String {
+    let path = remote_full_path.replace('\\', "/");
+    let mut best: Option<(usize, String)> = None;
+    for mapping in mappings {
+        let remote_prefix = normalize_mapping_prefix(&mapping.remote_prefix);
+        if remote_prefix.is_empty() {
+            continue;
+        }
+        let matched = if remote_prefix == "/" || is_windows_drive_root_prefix(&remote_prefix) {
+            path.starts_with(&remote_prefix)
+        } else {
+            path == remote_prefix
+                || (path.starts_with(&remote_prefix)
+                    && path.as_bytes().get(remote_prefix.len()) == Some(&b'/'))
+        };
+        if !matched {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_some_and(|(best_len, _)| *best_len >= remote_prefix.len())
+        {
+            continue;
+        }
+        let remainder = if path.len() == remote_prefix.len() {
+            ""
+        } else {
+            let rest = &path[remote_prefix.len()..];
+            rest.strip_prefix('/').unwrap_or(rest)
+        };
+        let local_prefix = normalize_mapping_prefix(&mapping.local_prefix);
+        let local_prefix = if local_prefix.is_empty() {
+            "/".to_owned()
+        } else {
+            local_prefix
+        };
+        let mapped = if remainder.is_empty() {
+            local_prefix
+        } else if local_prefix == "/" {
+            format!("/{remainder}")
+        } else if local_prefix.ends_with('/') {
+            format!("{local_prefix}{remainder}")
+        } else {
+            format!("{local_prefix}/{remainder}")
+        };
+        best = Some((remote_prefix.len(), mapped));
+    }
+    match best {
+        Some((_, mapped)) => mapped,
+        None => remote_full_path.to_owned(),
+    }
 }
 
 fn subtree_item_ids(existing: &HashMap<String, LibraryItem>, root_id: i64) -> Vec<i64> {
@@ -3865,14 +3953,21 @@ async fn scan_library_root_internal(
             let mut incomplete_paths: HashSet<String> = HashSet::new();
             for torrent in &state.torrents {
                 let hash = torrent.torrent_hash.to_ascii_lowercase();
+                let mappings = state
+                    .path_mappings_by_downloader
+                    .get(&torrent.downloader_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 for file in &torrent.files {
                     let Some(relative) = sanitize_scan_relative_path(&file.relative_path) else {
                         continue;
                     };
-                    // 只做精确规范化路径匹配：save_path + relative_path 规范化后必须
-                    // 精确命中当前 canonical_root 下的真实文件；绝不按文件名/后缀跨目录猜测。
-                    let direct =
-                        normalize_lexical_path(&Path::new(&torrent.save_path).join(&relative));
+                    // 先做每下载器显式远程路径映射，再做精确规范化路径匹配：
+                    // 映射后的完整路径必须精确命中当前 canonical_root 下的真实文件；
+                    // 绝不按文件名/后缀跨目录猜测。
+                    let remote_full = join_remote_path(&torrent.save_path, &relative);
+                    let mapped = map_remote_path(&remote_full, mappings);
+                    let direct = normalize_lexical_path(Path::new(&mapped));
                     let direct = std::fs::canonicalize(&direct).unwrap_or(direct);
                     if !direct.starts_with(&canonical_root) {
                         continue;
@@ -8140,5 +8235,58 @@ mod tests {
         let items = all_items(&library, &root).await;
         assert_eq!(items.len(), 1);
         assert!(items[0].path.ends_with("The Sample.mkv"));
+    }
+}
+
+#[cfg(test)]
+mod path_mapping_tests {
+    use super::map_remote_path;
+    use omni_storage::DownloaderPathMapping;
+
+    fn mapping(remote_prefix: &str, local_prefix: &str) -> DownloaderPathMapping {
+        DownloaderPathMapping {
+            remote_prefix: remote_prefix.to_owned(),
+            local_prefix: local_prefix.to_owned(),
+        }
+    }
+
+    #[test]
+    fn map_remote_path_uses_component_boundary_longest_prefix() {
+        let mappings = vec![
+            mapping("/downloads", "/media"),
+            mapping("/downloads/movies", "/movies"),
+        ];
+        assert_eq!(
+            map_remote_path("/downloads/movies/a.mkv", &mappings),
+            "/movies/a.mkv"
+        );
+        assert_eq!(
+            map_remote_path("/downloads/tv/a.mkv", &mappings),
+            "/media/tv/a.mkv"
+        );
+        assert_eq!(
+            map_remote_path("/downloads2/a.mkv", &mappings),
+            "/downloads2/a.mkv",
+            "/downloads must not match /downloads2"
+        );
+        assert_eq!(map_remote_path("/other/a.mkv", &mappings), "/other/a.mkv");
+        assert_eq!(map_remote_path("/downloads", &mappings), "/media");
+        assert_eq!(map_remote_path("/downloads/", &mappings), "/media");
+
+        let windows = vec![mapping("C:\\Downloads\\", "D:\\Media\\")];
+        assert_eq!(
+            map_remote_path("C:\\Downloads\\movies\\a.mkv", &windows),
+            "D:/Media/movies/a.mkv"
+        );
+        assert_eq!(
+            map_remote_path("C:\\Downloads2\\a.mkv", &windows),
+            "C:\\Downloads2\\a.mkv"
+        );
+
+        let root = vec![mapping("/", "/local")];
+        assert_eq!(
+            map_remote_path("/movies/a.mkv", &root),
+            "/local/movies/a.mkv"
+        );
     }
 }

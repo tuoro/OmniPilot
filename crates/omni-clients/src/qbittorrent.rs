@@ -694,8 +694,12 @@ impl QBittorrentClient {
                 | "checkingUP"
         );
         let is_complete = progress >= 1.0;
-        let is_seeding =
-            is_complete && !is_downloading && state != "error" && state != "missingFiles";
+        // pausedUP/stoppedUP 已完成但处于暂停，不属于正在做种；也不计入 is_downloading。
+        let is_seeding = is_complete
+            && !is_downloading
+            && !matches!(state.as_str(), "pausedUP" | "stoppedUP")
+            && state != "error"
+            && state != "missingFiles";
         TorrentDetail {
             hash,
             name: sanitize_output(&item.name, secrets, 512),
@@ -1336,6 +1340,33 @@ mod tests {
             "evilname.torrent"
         );
         assert_eq!(sanitize_filename("bad"), "upload.torrent");
+    }
+
+    #[test]
+    fn completed_paused_torrents_are_complete_but_not_seeding() {
+        let hash = "0123456789abcdef0123456789abcdef01234567".to_owned();
+        for state in ["pausedUP", "stoppedUP"] {
+            let raw = QbTorrentRaw {
+                state: state.to_owned(),
+                progress: 1.0,
+                ..QbTorrentRaw::default()
+            };
+            let detail = QBittorrentClient::detail_from_raw(raw, hash.clone(), Vec::new(), 0, &[]);
+            assert!(detail.is_complete, "{state} must stay complete");
+            assert!(
+                !detail.is_downloading,
+                "{state} must not count as downloading"
+            );
+            assert!(!detail.is_seeding, "{state} must not count as seeding");
+        }
+        let raw = QbTorrentRaw {
+            state: "uploading".to_owned(),
+            progress: 1.0,
+            ..QbTorrentRaw::default()
+        };
+        let detail = QBittorrentClient::detail_from_raw(raw, hash, Vec::new(), 0, &[]);
+        assert!(detail.is_complete);
+        assert!(detail.is_seeding, "uploading must still count as seeding");
     }
 
     #[test]

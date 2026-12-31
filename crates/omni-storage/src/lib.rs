@@ -43,8 +43,8 @@ pub use download_task::{
     DownloadStatus, DownloadTaskPatch, DownloadTaskRecord, DownloadTaskRepo, NewDownloadTask,
 };
 pub use downloader::{
-    DownloaderKind, DownloaderPatch, DownloaderRecord, DownloaderRepo, NewDownloader,
-    validate_downloader_base_url,
+    DownloaderKind, DownloaderPatch, DownloaderPathMapping, DownloaderRecord, DownloaderRepo,
+    NewDownloader, validate_downloader_base_url, validate_path_mappings,
 };
 pub use error::StorageError;
 pub use library::{

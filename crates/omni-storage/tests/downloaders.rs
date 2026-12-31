@@ -8,8 +8,8 @@ use omni_core::MediaType;
 use omni_storage::vault::CIPHERTEXT_PREFIX;
 use omni_storage::{
     CredentialVault, Database, DownloadStatus, DownloadTaskPatch, DownloadTaskRepo, DownloaderKind,
-    DownloaderPatch, DownloaderRepo, NewDownloadTask, NewDownloader, StorageError,
-    validate_downloader_base_url,
+    DownloaderPatch, DownloaderPathMapping, DownloaderRepo, NewDownloadTask, NewDownloader,
+    StorageError, validate_downloader_base_url,
 };
 
 struct TempDir {
@@ -62,6 +62,7 @@ fn new_downloader(name: &str) -> NewDownloader {
         default_save_path: Some("/downloads".to_owned()),
         default_category: Some("movies".to_owned()),
         default_tags: vec!["4k".to_owned(), "hdr".to_owned()],
+        path_mappings: Vec::new(),
         is_default: false,
         is_active: true,
         timeout_secs: 15,
@@ -167,7 +168,8 @@ async fn migration_0005_creates_downloader_schema_and_records_version() {
             "is_active",
             "timeout_secs",
             "created_at",
-            "updated_at"
+            "updated_at",
+            "path_mappings_json"
         ]
     );
 
@@ -245,7 +247,7 @@ async fn migration_0005_creates_downloader_schema_and_records_version() {
             .fetch_all(database.pool())
             .await
             .expect("migration versions");
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     let applied_0005: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 5")
             .fetch_one(database.pool())
@@ -439,6 +441,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
                 default_save_path: Some(Some("/data".to_owned())),
                 default_category: Some(None),
                 default_tags: Some(vec!["tv".to_owned()]),
+                path_mappings: None,
                 is_default: Some(true),
                 is_active: Some(false),
                 timeout_secs: Some(30),
@@ -2125,4 +2128,169 @@ fn new_downloader_and_patch_debug_redact_password() {
     };
     let rendered = format!("{empty:?}");
     assert!(rendered.contains("password: None"));
+}
+
+#[tokio::test]
+async fn path_mappings_validation_normalization_and_persistence() {
+    let (database, _dir, _db_path) = test_database("path-mappings").await;
+    let repo = DownloaderRepo::new(database.pool().clone(), test_vault(0x51));
+
+    let mut new = new_downloader("Mapped");
+    new.path_mappings = vec![
+        DownloaderPathMapping {
+            remote_prefix: " /downloads/ ".to_owned(),
+            local_prefix: "/media/library/".to_owned(),
+        },
+        DownloaderPathMapping {
+            remote_prefix: "C:\\Downloads\\".to_owned(),
+            local_prefix: "D:\\Media\\".to_owned(),
+        },
+    ];
+    let created = repo.create(&new).await.expect("create mapped downloader");
+    assert_eq!(
+        created.path_mappings,
+        vec![
+            DownloaderPathMapping {
+                remote_prefix: "/downloads".to_owned(),
+                local_prefix: "/media/library".to_owned(),
+            },
+            DownloaderPathMapping {
+                remote_prefix: "C:/Downloads".to_owned(),
+                local_prefix: "D:/Media".to_owned(),
+            },
+        ]
+    );
+    let json = serde_json::to_value(&created).expect("serialize record");
+    assert_eq!(json["path_mappings"][0]["remote_prefix"], "/downloads");
+    assert_eq!(json["password"], "[REDACTED]");
+    assert!(!json.to_string().contains("downloader-password-secret"));
+
+    let replaced = repo
+        .update(
+            created.id,
+            &DownloaderPatch {
+                path_mappings: Some(vec![DownloaderPathMapping {
+                    remote_prefix: "/remote".to_owned(),
+                    local_prefix: "/local".to_owned(),
+                }]),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("replace mappings")
+        .expect("exists");
+    assert_eq!(
+        replaced.path_mappings,
+        vec![DownloaderPathMapping {
+            remote_prefix: "/remote".to_owned(),
+            local_prefix: "/local".to_owned(),
+        }]
+    );
+
+    let kept = repo
+        .update(created.id, &DownloaderPatch::default())
+        .await
+        .expect("keep mappings")
+        .expect("exists");
+    assert_eq!(kept.path_mappings, replaced.path_mappings);
+
+    let cleared = repo
+        .update(
+            created.id,
+            &DownloaderPatch {
+                path_mappings: Some(Vec::new()),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("clear mappings")
+        .expect("exists");
+    assert!(cleared.path_mappings.is_empty());
+
+    assert!(
+        serde_json::from_str::<DownloaderPathMapping>(
+            r#"{"remote_prefix":"/a","local_prefix":"/b","extra":1}"#
+        )
+        .is_err(),
+        "unknown mapping fields must be rejected"
+    );
+
+    let invalid_cases: Vec<Vec<DownloaderPathMapping>> = vec![
+        vec![DownloaderPathMapping {
+            remote_prefix: "../escape".to_owned(),
+            local_prefix: "/local".to_owned(),
+        }],
+        vec![DownloaderPathMapping {
+            remote_prefix: "/remote".to_owned(),
+            local_prefix: "/local/../other".to_owned(),
+        }],
+        vec![DownloaderPathMapping {
+            remote_prefix: "/re\nmote".to_owned(),
+            local_prefix: "/local".to_owned(),
+        }],
+        vec![DownloaderPathMapping {
+            remote_prefix: "/downloads\n".to_owned(),
+            local_prefix: "/local".to_owned(),
+        }],
+        vec![DownloaderPathMapping {
+            remote_prefix: "/remote".to_owned(),
+            local_prefix: "/lo\tcal".to_owned(),
+        }],
+        vec![DownloaderPathMapping {
+            remote_prefix: "   ".to_owned(),
+            local_prefix: "/local".to_owned(),
+        }],
+        vec![DownloaderPathMapping {
+            remote_prefix: "/remote".to_owned(),
+            local_prefix: "   ".to_owned(),
+        }],
+        vec![DownloaderPathMapping {
+            remote_prefix: "x".repeat(4097),
+            local_prefix: "/local".to_owned(),
+        }],
+        vec![
+            DownloaderPathMapping {
+                remote_prefix: "/remote/".to_owned(),
+                local_prefix: "/a".to_owned(),
+            },
+            DownloaderPathMapping {
+                remote_prefix: "/remote".to_owned(),
+                local_prefix: "/b".to_owned(),
+            },
+        ],
+        (0..65)
+            .map(|index| DownloaderPathMapping {
+                remote_prefix: format!("/remote-{index}"),
+                local_prefix: format!("/local-{index}"),
+            })
+            .collect(),
+    ];
+    for (index, mappings) in invalid_cases.into_iter().enumerate() {
+        let mut candidate = new_downloader("BadMapping");
+        candidate.name = format!("BadMapping-{index}");
+        candidate.path_mappings = mappings;
+        let error = repo
+            .create(&candidate)
+            .await
+            .expect_err("invalid path mappings must be rejected");
+        assert!(
+            matches!(error, StorageError::InvalidData(_)),
+            "unexpected error for case {index}: {error:?}"
+        );
+    }
+
+    let mut max_allowed = new_downloader("MaxMappings");
+    max_allowed.path_mappings = (0..64)
+        .map(|index| DownloaderPathMapping {
+            remote_prefix: format!("/remote-{index}"),
+            local_prefix: format!("/local-{index}"),
+        })
+        .collect();
+    let created_max = repo
+        .create(&max_allowed)
+        .await
+        .expect("64 mappings are allowed");
+    assert_eq!(created_max.path_mappings.len(), 64);
+
+    database.close().await;
 }

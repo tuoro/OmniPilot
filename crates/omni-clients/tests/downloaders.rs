@@ -56,6 +56,7 @@ fn record_with_id(
         default_save_path: Some("/downloads".to_owned()),
         default_category: None,
         default_tags: vec![],
+        path_mappings: vec![],
         is_default: false,
         is_active: true,
         timeout_secs: 5,
@@ -1889,6 +1890,202 @@ async fn transmission_list_details_fetches_base_then_files_in_batches() {
     assert_eq!(batch_sizes, vec![50, 100, 100]);
     let total_ids: usize = batch_sizes.iter().sum();
     assert_eq!(total_ids, TORRENT_COUNT);
+}
+
+#[tokio::test]
+async fn transmission_file_batch_budget_aborts_before_later_batches() {
+    const TORRENT_COUNT: usize = 150;
+    const FILES_PER_TORRENT: usize = 10_001;
+    let handler = move |request: &MockRequest| {
+        if request.path != "/transmission/rpc" {
+            return MockResponse::text(404, "Not Found");
+        }
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if body["method"].as_str() != Some("torrent-get") {
+            return MockResponse::json(200, json!({"result": "success", "arguments": {}}));
+        }
+        let fields: Vec<&str> = body["arguments"]["fields"]
+            .as_array()
+            .map(|fields| fields.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let wants_files = fields.contains(&"files") || fields.contains(&"fileStats");
+        if wants_files {
+            let files: Vec<Value> = (0..FILES_PER_TORRENT)
+                .map(|_| json!({"name": "a"}))
+                .collect();
+            return MockResponse::json(
+                200,
+                json!({
+                    "result": "success",
+                    "arguments": {"torrents": [{"id": 1, "files": files, "fileStats": []}]}
+                }),
+            );
+        }
+        let torrents: Vec<Value> = (1..=TORRENT_COUNT as i64)
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "hashString": format!("{id:040x}"),
+                    "name": format!("Torrent {id}"),
+                    "status": 6,
+                    "percentDone": 1.0,
+                    "totalSize": 100,
+                    "uploadRatio": 2.0,
+                    "secondsSeeding": 288_000,
+                    "downloadDir": "/downloads",
+                    "error": 0
+                })
+            })
+            .collect();
+        MockResponse::json(
+            200,
+            json!({"result": "success", "arguments": {"torrents": torrents}}),
+        )
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            TR_PASSWORD,
+        ),
+    )
+    .expect("transmission driver");
+    let error = client
+        .list_torrent_details()
+        .await
+        .expect_err("single torrent file count must exceed snapshot limit");
+    assert!(
+        matches!(
+            error,
+            omni_clients::ClientError::SnapshotLimit {
+                limit: "torrent file count"
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    let mut base_requests = 0usize;
+    let mut batch_requests = 0usize;
+    for request in server.requests() {
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if body["method"].as_str() != Some("torrent-get") {
+            continue;
+        }
+        let fields: Vec<&str> = body["arguments"]["fields"]
+            .as_array()
+            .map(|fields| fields.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if fields.contains(&"files") || fields.contains(&"fileStats") {
+            batch_requests += 1;
+        } else {
+            base_requests += 1;
+        }
+    }
+    assert_eq!(base_requests, 1, "exactly one lightweight base request");
+    assert_eq!(
+        batch_requests, 1,
+        "oversized first file batch must abort without fetching later batches"
+    );
+}
+
+#[tokio::test]
+async fn transmission_missing_files_batch_is_invalid_response() {
+    let handler = |request: &MockRequest| {
+        if request.path != "/transmission/rpc" {
+            return MockResponse::text(404, "Not Found");
+        }
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if body["method"].as_str() != Some("torrent-get") {
+            return MockResponse::json(200, json!({"result": "success", "arguments": {}}));
+        }
+        let fields: Vec<&str> = body["arguments"]["fields"]
+            .as_array()
+            .map(|fields| fields.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let wants_files = fields.contains(&"files") || fields.contains(&"fileStats");
+        if wants_files {
+            // 只返回 id 1 的文件批次，id 2 缺失。
+            return MockResponse::json(
+                200,
+                json!({
+                    "result": "success",
+                    "arguments": {"torrents": [{
+                        "id": 1,
+                        "files": [{"name": "movie.mkv", "length": 100, "bytesCompleted": 100}],
+                        "fileStats": [{"bytesCompleted": 100}]
+                    }]}
+                }),
+            );
+        }
+        let torrents: Vec<Value> = (1..=2_i64)
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "hashString": format!("{id:040x}"),
+                    "name": format!("Torrent {id}"),
+                    "status": 6,
+                    "percentDone": 1.0,
+                    "totalSize": 100,
+                    "uploadRatio": 2.0,
+                    "secondsSeeding": 288_000,
+                    "downloadDir": "/downloads",
+                    "error": 0
+                })
+            })
+            .collect();
+        MockResponse::json(
+            200,
+            json!({"result": "success", "arguments": {"torrents": torrents}}),
+        )
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            TR_PASSWORD,
+        ),
+    )
+    .expect("transmission driver");
+    let error = client
+        .list_torrent_details()
+        .await
+        .expect_err("missing files batch must not be treated as an empty file list");
+    match error {
+        omni_clients::ClientError::InvalidResponse(message) => {
+            assert!(message.contains("snapshot incomplete"), "{message}");
+            assert!(message.contains("missing files batch"), "{message}");
+            assert!(!message.contains(TR_PASSWORD), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let batch_ids: Vec<Vec<i64>> = server
+        .requests()
+        .into_iter()
+        .filter_map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).ok()?;
+            if body["method"].as_str() != Some("torrent-get") {
+                return None;
+            }
+            let fields: Vec<&str> = body["arguments"]["fields"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            if !fields.contains(&"files") && !fields.contains(&"fileStats") {
+                return None;
+            }
+            body["arguments"]["ids"]
+                .as_array()
+                .map(|ids| ids.iter().filter_map(Value::as_i64).collect::<Vec<i64>>())
+        })
+        .collect();
+    assert_eq!(batch_ids, vec![vec![1, 2]]);
 }
 
 #[tokio::test]

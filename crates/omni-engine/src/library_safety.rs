@@ -17,10 +17,11 @@ use omni_clients::{
 };
 use omni_emby::{
     DownloaderScanState, EmbyError, ScanStats, TorrentScanEntry, TorrentScanFile, artwork_path,
+    map_remote_path,
 };
 use omni_storage::{
-    DownloaderRecord, DownloaderRepo, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRepo,
-    LibraryRoot, LibrarySubtitleRepo, StorageError,
+    DownloaderPathMapping, DownloaderRecord, DownloaderRepo, LibraryItem, LibraryItemFilter,
+    LibraryItemType, LibraryRepo, LibraryRoot, LibrarySubtitleRepo, StorageError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -347,6 +348,9 @@ pub async fn collect_downloader_scan_state(
     };
     let mut snapshot_budget = SnapshotBudget::new();
     for record in records {
+        state
+            .path_mappings_by_downloader
+            .insert(record.id, record.path_mappings.clone());
         let driver = match DownloaderDriver::from_record(http.clone(), &record) {
             Ok(driver) => driver,
             Err(_) => {
@@ -542,16 +546,42 @@ impl LibrarySafetyService {
         item_id: i64,
         request: &DeleteItemRequest,
     ) -> Result<DeleteItemResponse, LibrarySafetyError> {
-        let (item, root) = self.load_leaf(item_id).await?;
+        let (mut item, mut root) = self.load_leaf(item_id).await?;
         // 与根扫描共用同一把每根锁：写删除期间持有，避免扫描把已删条目/绑定复活。
-        let _root_guard = if request.dry_run {
-            None
+        // P2-8：绑定种子可能关联多个 root_id 的条目；WithSource 非 dry-run 时预先
+        // 收集全部根并按 root_id 升序加锁（与 clean_orphans 相同顺序，无死锁），
+        // 加锁后复核条目状态，避免并发扫描另一根复活已删条目。
+        let _root_guards = if request.dry_run {
+            Vec::new()
+        } else if request.mode == DeleteMode::WithSource {
+            let mut root_ids: Vec<i64> = self
+                .library
+                .list_roots()
+                .await?
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect();
+            root_ids.sort_unstable();
+            let mut guards = Vec::with_capacity(root_ids.len());
+            for root_id in root_ids {
+                guards.push(
+                    omni_emby::library_root_scan_lock(root_id)
+                        .lock_owned()
+                        .await,
+                );
+            }
+            let (reloaded_item, reloaded_root) = self.load_leaf(item_id).await?;
+            item = reloaded_item;
+            root = reloaded_root;
+            guards
         } else {
-            Some(
-                omni_emby::library_root_scan_lock(root.id)
-                    .lock_owned()
-                    .await,
-            )
+            let guard = omni_emby::library_root_scan_lock(root.id)
+                .lock_owned()
+                .await;
+            let (reloaded_item, reloaded_root) = self.load_leaf(item_id).await?;
+            item = reloaded_item;
+            root = reloaded_root;
+            vec![guard]
         };
         let target_affected = Self::affected_item(&item, &root);
         let mut response = DeleteItemResponse {
@@ -621,7 +651,8 @@ impl LibrarySafetyService {
                 }
             }
             if let Some((bound_record, bound_detail)) = effective.as_ref() {
-                let bound_paths = torrent_owned_file_paths(bound_detail);
+                let bound_paths =
+                    torrent_owned_file_paths(bound_detail, &bound_record.path_mappings);
                 let mut conflicts: Vec<String> = Vec::new();
                 for (record, details) in &live.online {
                     for detail in details {
@@ -630,9 +661,14 @@ impl LibrarySafetyService {
                         {
                             continue;
                         }
-                        let other_paths = torrent_owned_file_paths(detail);
+                        let other_paths = torrent_owned_file_paths(detail, &record.path_mappings);
                         if other_paths.iter().any(|path| bound_paths.contains(path))
-                            || torrent_owns_item_path(detail, &canonical_root, &item.path)
+                            || torrent_owns_item_path(
+                                detail,
+                                &record.path_mappings,
+                                &canonical_root,
+                                &item.path,
+                            )
                         {
                             conflicts.push(format!(
                                 "下载器「{}」中的种子 {}",
@@ -681,7 +717,12 @@ impl LibrarySafetyService {
             let mut matches: Vec<(DownloaderRecord, TorrentDetail)> = Vec::new();
             for (record, details) in &live.online {
                 for detail in details {
-                    if torrent_owns_item_path(detail, &canonical_root, &item.path) {
+                    if torrent_owns_item_path(
+                        detail,
+                        &record.path_mappings,
+                        &canonical_root,
+                        &item.path,
+                    ) {
                         matches.push((record.clone(), detail.clone()));
                     }
                 }
@@ -860,6 +901,67 @@ impl LibrarySafetyService {
             return Ok(response);
         }
 
+        // P1-1：未配置 path_mappings 时远程下载器路径无法映射到本地库根，扫描不会
+        // 绑定；若在线启用下载器中存在同名同大小的做种文件，直接裸删本地文件会
+        // 抹掉做种数据导致 PT H&R。未显式 force 时严格 Fail-Closed 阻断且 0 删除。
+        if let Some(target_canonical) = canonical_item_under_root(&canonical_root, &item.path) {
+            let target_name = Path::new(&item.path).file_name();
+            let mut unmapped_matches: Vec<String> = Vec::new();
+            for (record, details) in &live.online {
+                for detail in details {
+                    let mut matched_here = false;
+                    for file in &detail.files {
+                        let Some(relative) = sanitize_relative_path(&file.relative_path) else {
+                            continue;
+                        };
+                        let remote_full = join_remote_path(&detail.save_path, &relative);
+                        let mapped = map_remote_path(&remote_full, &record.path_mappings);
+                        let mapped_path = normalize_lexical_path(Path::new(&mapped));
+                        let mapped_canonical =
+                            std::fs::canonicalize(&mapped_path).unwrap_or(mapped_path);
+                        if mapped_canonical.to_string_lossy() == target_canonical {
+                            continue;
+                        }
+                        if Path::new(&relative).file_name() != target_name {
+                            continue;
+                        }
+                        let Some(item_size) = item.file_size else {
+                            continue;
+                        };
+                        let Ok(file_size) = i64::try_from(file.size_bytes) else {
+                            continue;
+                        };
+                        if file_size != item_size {
+                            continue;
+                        }
+                        matched_here = true;
+                        break;
+                    }
+                    if matched_here {
+                        unmapped_matches.push(format!(
+                            "下载器「{}」中的种子 {}（文件 {}）",
+                            safe_display_name(&record.name),
+                            detail.hash.to_ascii_lowercase(),
+                            target_name.map_or_else(String::new, |name| {
+                                safe_display_name(&name.to_string_lossy())
+                            }),
+                        ));
+                    }
+                }
+            }
+            if !unmapped_matches.is_empty() {
+                response.hr_warnings.push(format!(
+                    "在线下载器存在未映射路径但同名同大小的做种文件（{}），请先为下载器配置 `path_mappings` 或使用 `force=true` 确认",
+                    unmapped_matches.join("；")
+                ));
+                response.requires_force = true;
+                if !request.force {
+                    response.blocked_reason = Some("unmapped_downloader_match".to_owned());
+                    return Ok(response);
+                }
+            }
+        }
+
         // 纯本地单文件删除。
         if request.dry_run {
             return Ok(response);
@@ -958,7 +1060,12 @@ impl LibrarySafetyService {
                     continue;
                 }
                 if active_bindings.contains(&(record.id, hash.clone()))
-                    || torrent_owns_active_item(detail, &roots_by_id, &active_items)
+                    || torrent_owns_active_item(
+                        detail,
+                        &record.path_mappings,
+                        &roots_by_id,
+                        &active_items,
+                    )
                 {
                     continue;
                 }
@@ -1165,7 +1272,8 @@ impl LibrarySafetyService {
                     message: "仅允许清理已完成/做种中的孤立种子".to_owned(),
                 });
             }
-            if torrent_owns_active_item(&detail, &roots_by_id, &active_items) {
+            if torrent_owns_active_item(&detail, &record.path_mappings, &roots_by_id, &active_items)
+            {
                 return Err(LibrarySafetyError::Conflict {
                     code: "torrent_linked_to_active_item",
                     message: "该种子文件仍关联活跃媒体条目，拒绝按孤立种子清理".to_owned(),
@@ -1173,7 +1281,7 @@ impl LibrarySafetyService {
             }
             // P1-6：枚举全部在线下载器，若其他种子精确占用同一文件（重复做种），
             // 未显式 force 时阻断，防止清理 A 种子连带抹掉 B 下载器正在做种的文件。
-            let owned_paths = torrent_owned_file_paths(&detail);
+            let owned_paths = torrent_owned_file_paths(&detail, &record.path_mappings);
             if !owned_paths.is_empty() {
                 let mut conflicts = Vec::new();
                 for (other_record, other_details) in online_details.values() {
@@ -1183,7 +1291,8 @@ impl LibrarySafetyService {
                         {
                             continue;
                         }
-                        let other_paths = torrent_owned_file_paths(other);
+                        let other_paths =
+                            torrent_owned_file_paths(other, &other_record.path_mappings);
                         if other_paths.iter().any(|path| owned_paths.contains(path)) {
                             conflicts.push(format!(
                                 "下载器「{}」中的种子 {}",
@@ -1316,8 +1425,12 @@ impl LibrarySafetyService {
                         .torrent_hash
                         .as_deref()
                         .is_some_and(|hash| hash.eq_ignore_ascii_case(&refreshed.hash))
-            }) || torrent_owns_active_item(&refreshed, &roots_again, &active_again)
-            {
+            }) || torrent_owns_active_item(
+                &refreshed,
+                &record.path_mappings,
+                &roots_again,
+                &active_again,
+            ) {
                 return Err(LibrarySafetyError::Conflict {
                     code: "torrent_linked_to_active_item",
                     message: "该种子在清理前已关联活跃媒体条目，已中止".to_owned(),
@@ -1387,7 +1500,7 @@ impl LibrarySafetyService {
             })
             .await?;
         let hash = detail.hash.to_ascii_lowercase();
-        let owned_paths = torrent_owned_file_paths(detail);
+        let owned_paths = torrent_owned_file_paths(detail, &record.path_mappings);
         let mut affected: Vec<(LibraryItem, LibraryRoot)> = Vec::new();
         for item in items {
             let Some(root) = roots_by_id.get(&item.root_id) else {
@@ -1555,6 +1668,7 @@ fn normalize_torrent_hash(raw: &str) -> Option<String> {
 
 fn torrent_owns_active_item(
     detail: &TorrentDetail,
+    mappings: &[DownloaderPathMapping],
     roots_by_id: &HashMap<i64, LibraryRoot>,
     active_items: &[LibraryItem],
 ) -> bool {
@@ -1577,7 +1691,7 @@ fn torrent_owns_active_item(
         let Some(canonical_root) = canonical_root else {
             continue;
         };
-        if torrent_owns_item_path(detail, canonical_root, &item.path) {
+        if torrent_owns_item_path(detail, mappings, canonical_root, &item.path) {
             return true;
         }
     }
@@ -1737,21 +1851,44 @@ fn sanitize_relative_path(raw: &str) -> Option<String> {
     }
 }
 
+/// 将下载器保存目录与种子相对路径拼成远程完整路径（统一 `/` 分隔符）。
+fn join_remote_path(save_path: &str, relative_path: &str) -> String {
+    let base = save_path.replace('\\', "/");
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        relative_path.to_owned()
+    } else {
+        format!("{base}/{relative_path}")
+    }
+}
+
 /// 规范化 `save_path + relative_path` 并返回精确文件路径；`..`、绝对路径或盘符路径
-/// 一律拒绝，存在时 canonicalize 以解析父目录符号链接。
-fn canonical_torrent_file_path(save_path: &str, relative_path: &str) -> Option<String> {
+/// 一律拒绝，存在时 canonicalize 以解析父目录符号链接。远程路径先按每下载器
+/// 显式 `remote_prefix -> local_prefix` 映射，再严格按规范化路径匹配。
+fn canonical_torrent_file_path(
+    save_path: &str,
+    relative_path: &str,
+    mappings: &[DownloaderPathMapping],
+) -> Option<String> {
     let relative = sanitize_relative_path(relative_path)?;
-    let direct = normalize_lexical_path(&Path::new(save_path).join(&relative));
+    let remote_full = join_remote_path(save_path, &relative);
+    let mapped = map_remote_path(&remote_full, mappings);
+    let direct = normalize_lexical_path(Path::new(&mapped));
     let canonical = std::fs::canonicalize(&direct).unwrap_or(direct);
     Some(canonical.to_string_lossy().into_owned())
 }
 
 /// 种子真实文件的精确规范化路径集合（O(1) 匹配，供爆炸半径/重复做种检测）。
-fn torrent_owned_file_paths(detail: &TorrentDetail) -> HashSet<String> {
+fn torrent_owned_file_paths(
+    detail: &TorrentDetail,
+    mappings: &[DownloaderPathMapping],
+) -> HashSet<String> {
     detail
         .files
         .iter()
-        .filter_map(|file| canonical_torrent_file_path(&detail.save_path, &file.relative_path))
+        .filter_map(|file| {
+            canonical_torrent_file_path(&detail.save_path, &file.relative_path, mappings)
+        })
         .collect()
 }
 
@@ -1765,12 +1902,17 @@ fn canonical_item_under_root(canonical_root: &Path, item_path: &str) -> Option<S
     Some(canonical.to_string_lossy().into_owned())
 }
 
-/// 只做精确规范化路径匹配：绝不按文件名/相对后缀跨目录猜测。
-fn torrent_owns_item_path(detail: &TorrentDetail, canonical_root: &Path, item_path: &str) -> bool {
+/// 只做显式映射后的精确规范化路径匹配：绝不按文件名/相对后缀跨目录猜测。
+fn torrent_owns_item_path(
+    detail: &TorrentDetail,
+    mappings: &[DownloaderPathMapping],
+    canonical_root: &Path,
+    item_path: &str,
+) -> bool {
     let Some(item_canonical) = canonical_item_under_root(canonical_root, item_path) else {
         return false;
     };
-    torrent_owned_file_paths(detail).contains(&item_canonical)
+    torrent_owned_file_paths(detail, mappings).contains(&item_canonical)
 }
 
 /// 仅删除 canonical_root 下的单个普通文件。

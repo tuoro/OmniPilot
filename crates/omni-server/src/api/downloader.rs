@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use omni_clients::validate_base_url;
 use omni_core::Page;
 use omni_storage::{
-    DownloaderKind, DownloaderPatch, DownloaderRecord, NewDownloader, StorageError,
+    DownloaderKind, DownloaderPatch, DownloaderPathMapping, DownloaderRecord, NewDownloader,
+    StorageError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +57,8 @@ pub(crate) struct DownloaderCreateRequest {
     #[serde(default)]
     default_tags: Option<Vec<String>>,
     #[serde(default)]
+    path_mappings: Vec<DownloaderPathMapping>,
+    #[serde(default)]
     is_default: Option<bool>,
     #[serde(default)]
     is_active: Option<bool>,
@@ -82,6 +85,8 @@ pub(crate) struct DownloaderPatchRequest {
     default_category: Option<Option<String>>,
     #[serde(default)]
     default_tags: Option<Vec<String>>,
+    #[serde(default)]
+    path_mappings: Option<Vec<DownloaderPathMapping>>,
     #[serde(default)]
     is_default: Option<bool>,
     #[serde(default)]
@@ -309,6 +314,7 @@ pub(crate) async fn create_downloader(
         default_save_path,
         default_category,
         default_tags,
+        path_mappings: request.path_mappings,
         is_default: request.is_default.unwrap_or(false),
         is_active: request.is_active.unwrap_or(true),
         timeout_secs,
@@ -396,6 +402,7 @@ pub(crate) async fn patch_downloader(
             .default_tags
             .map(|tags| validate_tags(Some(tags)))
             .transpose()?,
+        path_mappings: request.path_mappings,
         is_default: request.is_default,
         is_active: request.is_active,
         timeout_secs: request

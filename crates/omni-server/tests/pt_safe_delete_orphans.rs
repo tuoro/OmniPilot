@@ -403,6 +403,36 @@ async fn create_downloader(
     response.json()["id"].as_i64().expect("downloader id")
 }
 
+async fn create_mapped_downloader(
+    app: &TestApp,
+    token: &str,
+    name: &str,
+    kind: &str,
+    base_url: &str,
+    path_mappings: Value,
+) -> i64 {
+    let response = app
+        .request(
+            Method::POST,
+            "/api/v1/downloaders",
+            Auth::Bearer(token),
+            Some(&json!({
+                "name": name,
+                "kind": kind,
+                "base_url": base_url,
+                "username": "admin",
+                "password": DOWNLOADER_PASSWORD,
+                "is_default": false,
+                "is_active": true,
+                "timeout_secs": 2,
+                "path_mappings": path_mappings,
+            })),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    response.json()["id"].as_i64().expect("downloader id")
+}
+
 async fn create_root(app: &TestApp, token: &str, name: &str, kind: &str, path: &Path) -> i64 {
     let response = app
         .request(
@@ -3555,5 +3585,176 @@ async fn delete_and_scan_share_per_root_lock() {
             .await
             .iter()
             .any(|entry| entry.id == item.id)
+    );
+}
+
+#[tokio::test]
+async fn docker_path_mapping_binds_and_deletes_torrent_instead_of_bare_local_file() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-path-mapping-docker").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptmapped").await;
+    let dir = common::TempDir::new("path-mapping-docker-root");
+    let root_path = dir.path.join("movies");
+    let local_file = root_path.join("Docker Movie (2020).mkv");
+    write_file(&local_file, &vec![b'x'; 1024]);
+
+    let mock = MockState::new();
+    let torrent_hash = hash(0x61);
+    mock.push(MockTorrent::movie(
+        &torrent_hash,
+        "Docker Movie (2020).mkv",
+        "/downloads/movies",
+    ));
+    let base_url = spawn_qb(mock.clone()).await;
+    let downloader_id = create_mapped_downloader(
+        &app,
+        &admin.access_token,
+        "qb-docker",
+        "qbittorrent",
+        &base_url,
+        json!([{
+            "remote_prefix": "/downloads",
+            "local_prefix": dir.path.to_string_lossy(),
+        }]),
+    )
+    .await;
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Docker Movies",
+        "movies",
+        &root_path,
+    )
+    .await;
+    let response = scan(&app, &admin.access_token, root_id).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+
+    let item = items_in_root(&app, root_id).await.remove(0);
+    assert_eq!(item.downloader_id, Some(downloader_id));
+    assert_eq!(item.torrent_hash.as_deref(), Some(torrent_hash.as_str()));
+
+    let response = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false})),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["deleted_torrent"], true, "{}", response.text());
+    assert_eq!(body["deleted_item_ids"], json!([item.id]));
+    assert_eq!(body["deleted_local_files"], 1);
+    assert_eq!(
+        mock.delete_count(),
+        1,
+        "torrent must be deleted via downloader"
+    );
+    assert!(
+        local_file.exists(),
+        "mock downloader only deletes remote path; local bare delete must not run"
+    );
+    assert!(items_in_root(&app, root_id).await.is_empty());
+    assert!(!mock.has_hash(&torrent_hash));
+}
+
+#[tokio::test]
+async fn unmapped_downloader_same_name_same_size_fails_closed_without_force() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-unmapped-guard").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptunmapped").await;
+    let dir = common::TempDir::new("unmapped-guard-root");
+    let root_path = dir.path.join("movies");
+    let local_file = root_path.join("foo.mkv");
+    write_file(&local_file, &vec![b'y'; 1024]);
+
+    let mock = MockState::new();
+    let torrent_hash = hash(0x62);
+    mock.push(MockTorrent::movie(
+        &torrent_hash,
+        "foo.mkv",
+        "/downloads/movies",
+    ));
+    let base_url = spawn_qb(mock.clone()).await;
+    create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-unmapped",
+        "qbittorrent",
+        &base_url,
+    )
+    .await;
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Unmapped Movies",
+        "movies",
+        &root_path,
+    )
+    .await;
+    let response = scan(&app, &admin.access_token, root_id).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let item = items_in_root(&app, root_id).await.remove(0);
+    assert!(
+        item.downloader_id.is_none(),
+        "remote path without mappings must not bind by suffix/name"
+    );
+    assert_eq!(item.file_size, Some(1024));
+
+    let response = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false, "force": false})),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text());
+    let body = response.json();
+    assert_eq!(body["blocked_reason"], "unmapped_downloader_match");
+    assert_eq!(body["requires_force"], true);
+    assert_eq!(body["executed"], false);
+    assert_eq!(body["deleted_local_files"], 0);
+    assert_eq!(body["deleted_item_ids"], json!([]));
+    assert_eq!(body["deleted_torrent"], false);
+    let warnings = body["hr_warnings"].as_array().expect("hr warnings");
+    assert!(
+        warnings.iter().any(|warning| {
+            warning
+                .as_str()
+                .is_some_and(|text| text.contains("path_mappings") && text.contains("force=true"))
+        }),
+        "warnings must explain path_mappings/force: {warnings:?}"
+    );
+    assert_eq!(mock.delete_count(), 0);
+    assert!(mock.has_hash(&torrent_hash));
+    assert!(local_file.exists(), "0 deletion on fail-closed guard");
+    assert_item_remains(&app, root_id, item.id).await;
+
+    let forced = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false, "force": true})),
+        )
+        .await;
+    assert_eq!(forced.status, StatusCode::OK, "{}", forced.text());
+    let forced_body = forced.json();
+    assert_eq!(forced_body["deleted_local_files"], 1);
+    assert_eq!(forced_body["deleted_item_ids"], json!([item.id]));
+    assert_eq!(mock.delete_count(), 0);
+    assert!(!local_file.exists(), "force=true allows bare local delete");
+    assert!(items_in_root(&app, root_id).await.is_empty());
+}
+
+async fn assert_item_remains(app: &TestApp, root_id: i64, item_id: i64) {
+    assert!(
+        items_in_root(app, root_id)
+            .await
+            .iter()
+            .any(|entry| entry.id == item_id),
+        "item must remain after fail-closed guard"
     );
 }

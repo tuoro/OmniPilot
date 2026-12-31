@@ -7,8 +7,9 @@
 //!
 //! 取舍：刻意不启动独立定时任务，也不做引用计数。若连续 90 秒没有一个字节
 //! 流出，说明播放器已暂停或缓冲已满，此时放开限速是期望行为；数据恢复后下一个
-//! chunk 会重新登记会话，1 秒内重新限上。Stopped、已听完、Subsonic
-//! `submission=true` 由协议端点显式结束会话。
+//! chunk 会重新登记会话，1 秒内重新限上。只有 Emby Stopped 由协议端点显式
+//! 结束会话；其余情况（包括 ABS 听完、进度删除、Emby 手动标记已播放、Subsonic
+//! `submission=true`）一律交给 90 秒 TTL 到期。
 
 use std::net::IpAddr;
 use std::sync::Arc;

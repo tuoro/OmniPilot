@@ -4,7 +4,7 @@
 //! 只读一个 [`TransferSnapshot`]，同一快照用于限速、校验与预检；每下载器只有一个
 //! `next_check_at`：目标变化立即对账，成功 5 秒后再查，失败按 5/10/20/40/60 秒退避。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,12 +15,14 @@ use omni_clients::{
 };
 use omni_core::{PlaybackSessionSnapshot, PlaybackSessionTracker, SpeedLimit};
 use omni_storage::{
-    DownloaderRecord, DownloaderRepo, PlaybackThrottleConfig, PlaybackThrottleConfigPatch,
-    PlaybackThrottleRepo, PlaybackThrottleState, StorageError, ThrottleLedger,
+    DownloaderKind, DownloaderPatch, DownloaderRecord, DownloaderRepo, PlaybackThrottleConfig,
+    PlaybackThrottleConfigPatch, PlaybackThrottleRepo, PlaybackThrottleState, StorageError,
+    ThrottleLedger,
 };
 use serde::Serialize;
 use thiserror::Error;
 use tokio::task::JoinHandle;
+use url::Url;
 
 /// 单路未知码率 WAN 会话的兜底码率（12 Mbps）。
 pub const DEFAULT_WAN_BITRATE_BPS: u64 = 12_000_000;
@@ -161,6 +163,24 @@ impl Target {
 struct DirectionPlan {
     ledger: ThrottleLedger,
     write: Option<SpeedLimit>,
+}
+
+/// 规范化基地址：只利用 URL 解析处理大小写与末尾斜杠等等价写法。
+fn normalize_base_url(raw: &str) -> String {
+    let raw = raw.trim();
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            let path = url.path().trim_end_matches('/').to_owned();
+            url.set_path(if path.is_empty() { "/" } else { &path });
+            url.to_string()
+        }
+        Err(_) => raw.trim_end_matches('/').to_ascii_lowercase(),
+    }
+}
+
+/// 下载器端点去重键：按类型 + 规范化基地址。
+fn endpoint_key(record: &DownloaderRecord) -> (DownloaderKind, String) {
+    (record.kind, normalize_base_url(&record.base_url))
 }
 
 /// 单方向纯函数：给定账本、当前常规限速、期望目标（已量化，None=放手）。
@@ -383,24 +403,52 @@ impl PlaybackThrottleService {
         let _guard = self.inner.operation_lock.lock().await;
         let state = self.inner.repo.get_state(downloader_id).await?;
         let record = self.inner.downloaders.get_by_id(downloader_id).await?;
-        if let (Some(state), Some(record)) = (state.as_ref(), record.as_ref()) {
-            if let Err(error) = self
-                .inner
-                .reconcile_downloader(record, Some(state), Target::default())
-                .await
-            {
-                tracing::warn!(
-                    downloader_id,
-                    baseline_upload = ?state.upload.baseline,
-                    baseline_download = ?state.download.baseline,
-                    "playback throttle release before downloader delete failed: {error}"
-                );
-            }
-        }
+        self.inner
+            .release_downloader_best_effort(record.as_ref(), state.as_ref(), "delete")
+            .await;
         let removed = self.inner.downloaders.delete(downloader_id).await?;
         self.inner.runtime_lock().downloaders.remove(&downloader_id);
         self.inner.refresh_has_states().await?;
         Ok(removed)
+    }
+
+    /// 更新下载器：地址或类型真的变化且存在账本时，同一把锁内先按旧记录尽力放手，
+    /// 再更新数据库并清理运行时状态；放手失败只记 warn，不阻止更新也不删账本。
+    pub async fn update_downloader(
+        &self,
+        downloader_id: i64,
+        patch: &DownloaderPatch,
+    ) -> Result<Option<DownloaderRecord>, PlaybackThrottleError> {
+        let _guard = self.inner.operation_lock.lock().await;
+        let Some(old) = self.inner.downloaders.get_by_id(downloader_id).await? else {
+            return Ok(None);
+        };
+        let next_kind = patch.kind.unwrap_or(old.kind);
+        let next_base_url = patch
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(old.base_url.as_str());
+        let endpoint_changed = next_kind != old.kind
+            || normalize_base_url(next_base_url) != normalize_base_url(&old.base_url);
+        if endpoint_changed {
+            let state = self.inner.repo.get_state(downloader_id).await?;
+            self.inner
+                .release_downloader_best_effort(Some(&old), state.as_ref(), "update")
+                .await;
+        }
+        let updated = self.inner.downloaders.update(downloader_id, patch).await?;
+        if endpoint_changed {
+            self.inner.runtime_lock().downloaders.remove(&downloader_id);
+            if updated.is_some() {
+                if let Err(error) = self.inner.evaluate_locked().await {
+                    tracing::debug!(
+                        "playback throttle immediate evaluate after downloader update failed: {error}"
+                    );
+                }
+            }
+        }
+        Ok(updated)
     }
 
     /// 读取总览状态（不触发下载器网络调用）。
@@ -563,6 +611,28 @@ impl Inner {
         }
     }
 
+    async fn release_downloader_best_effort(
+        &self,
+        record: Option<&DownloaderRecord>,
+        state: Option<&PlaybackThrottleState>,
+        action: &str,
+    ) {
+        let (Some(record), Some(state)) = (record, state) else {
+            return;
+        };
+        if let Err(error) = self
+            .reconcile_downloader(record, Some(state), Target::default())
+            .await
+        {
+            tracing::warn!(
+                downloader_id = record.id,
+                baseline_upload = ?state.upload.baseline,
+                baseline_download = ?state.download.baseline,
+                "playback throttle release before downloader {action} failed: {error}"
+            );
+        }
+    }
+
     async fn refresh_has_states(&self) -> Result<(), PlaybackThrottleError> {
         let has_states = !self.repo.list_states().await?.is_empty();
         self.runtime_lock().has_states = has_states;
@@ -578,8 +648,31 @@ impl Inner {
             .into_iter()
             .map(|state| (state.downloader_id, state))
             .collect();
+        let mut groups: HashMap<(DownloaderKind, String), Vec<usize>> = HashMap::new();
+        for (index, record) in records.iter().enumerate() {
+            groups.entry(endpoint_key(record)).or_default().push(index);
+        }
+        let mut owners: HashSet<i64> = HashSet::new();
+        for indices in groups.values() {
+            let owner = indices
+                .iter()
+                .copied()
+                .find(|index| state_by_id.contains_key(&records[*index].id))
+                .or_else(|| {
+                    indices.iter().copied().find(|index| {
+                        let record = &records[*index];
+                        config.targets(record) && !target.is_release()
+                    })
+                });
+            if let Some(index) = owner {
+                owners.insert(records[index].id);
+            }
+        }
         let mut jobs: Vec<(DownloaderRecord, Option<PlaybackThrottleState>, Target)> = Vec::new();
         for record in records {
+            if !owners.contains(&record.id) {
+                continue;
+            }
             let state = state_by_id.get(&record.id).cloned();
             let desired = if config.targets(&record) {
                 target

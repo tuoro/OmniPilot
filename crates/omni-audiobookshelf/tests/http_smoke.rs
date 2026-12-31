@@ -2247,7 +2247,7 @@ async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
         "progress sync must renew the active playback session past original TTL"
     );
 
-    // isFinished=true 立即结束会话。
+    // isFinished=true 不再结束会话，等 TTL 到期。
     let finish = send_with_peer(
         &h.router,
         Method::PATCH,
@@ -2260,7 +2260,24 @@ async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
     )
     .await;
     assert_eq!(finish.status(), StatusCode::OK);
-    assert!(tracker.is_empty(), "isFinished must end session");
+    assert_eq!(tracker.len(), 1, "isFinished must keep the active session");
+    let deleted = send_with_peer(
+        &h.router,
+        Method::DELETE,
+        &format!("/api/me/progress/{}", h.single_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        tracker.len(),
+        1,
+        "deleting progress must keep the active session"
+    );
 }
 
 #[tokio::test]

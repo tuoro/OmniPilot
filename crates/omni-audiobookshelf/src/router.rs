@@ -1136,12 +1136,12 @@ async fn me_progress_patch(
         now_unix_ms(),
     )?;
     let stored = state.progress.upsert(&computed).await?;
-    if let Some(tracker) = state.playback_sessions.as_ref() {
-        let session_key = abs_playback_session_key(&auth);
-        if stored.is_finished {
-            tracker.end(&session_key);
-        } else if let Some(ip) = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies)
-        {
+    if !stored.is_finished {
+        if let (Some(tracker), Some(ip)) = (
+            state.playback_sessions.as_ref(),
+            resolve_playback_client_ip(peer, &headers, &state.trusted_proxies),
+        ) {
+            let session_key = abs_playback_session_key(&auth);
             tracker.refresh(&session_key, ip, estimate_bitrate_bps(&item));
         }
     }
@@ -1159,8 +1159,5 @@ async fn me_progress_delete(
         .progress
         .delete(auth.authenticated.user.id, item_id)
         .await?;
-    if let Some(tracker) = state.playback_sessions.as_ref() {
-        tracker.end(&abs_playback_session_key(&auth));
-    }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use omni_clients::{ClientError, DoubanConfig, MediaScraper, ScraperConfig, TmdbConfig};
+use omni_storage::{Database, MetadataCacheRepo};
 use serde_json::json;
-use support::{MockResponse, MockServer, test_repo};
+use support::{MockResponse, MockServer, TempDir, test_repo};
 
 const API_KEY: &str = "test-key";
 
@@ -231,4 +232,48 @@ async fn invalidate_all_clears_l1_empty_result_and_refetches() {
         .expect("manual reidentify queries upstream immediately");
     assert_eq!(page.results[0].title, "Fight Club");
     assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn legacy_empty_l2_entry_is_treated_as_miss() {
+    let server = MockServer::start(|_| MockResponse::json(200, search_payload("Fight Club"))).await;
+    let dir = TempDir::new("legacy-empty-l2");
+    let database = Database::init(
+        &format!("sqlite://{}", dir.path().join("cache.db").display()),
+        2,
+    )
+    .await
+    .expect("database initializes");
+    let pool = database.pool().clone();
+    let repo = MetadataCacheRepo::new(pool.clone());
+    let config = tmdb_only(&server);
+    let scraper = MediaScraper::new(config.clone(), repo.clone()).expect("scraper builds");
+    let first = scraper
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("first search succeeds");
+    assert_eq!(first.results[0].title, "Fight Club");
+    assert_eq!(server.request_count(), 1);
+    let key: String = sqlx::query_scalar("SELECT cache_key FROM metadata_cache")
+        .fetch_one(&pool)
+        .await
+        .expect("cache key");
+    sqlx::query("UPDATE metadata_cache SET payload = ?1 WHERE cache_key = ?2")
+        .bind(empty_search().to_string())
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .expect("overwrite with legacy empty payload");
+
+    let restarted = MediaScraper::new(config, repo).expect("scraper rebuilds");
+    let second = restarted
+        .search("Fight Club", None, 1, 8)
+        .await
+        .expect("second search succeeds");
+    assert_eq!(
+        server.request_count(),
+        2,
+        "legacy empty L2 entry must be treated as a miss"
+    );
+    assert_eq!(second.results[0].title, "Fight Club");
 }

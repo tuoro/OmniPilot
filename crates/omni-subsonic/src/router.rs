@@ -633,12 +633,10 @@ async fn scrobble(
             .map_err(|_| ApiError::invalid("Invalid parameter: time"))?;
     }
     let submission_false = params.get("submission") == Some("false");
-    if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
-        let session_key = subsonic_playback_session_key(user_id, params, ip);
-        if submission_false {
+    if submission_false {
+        if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
+            let session_key = subsonic_playback_session_key(user_id, params, ip);
             tracker.refresh(&session_key, ip, estimate_bitrate_bps(&track));
-        } else {
-            tracker.end(&session_key);
         }
     }
     if !submission_false {

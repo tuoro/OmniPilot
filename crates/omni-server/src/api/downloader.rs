@@ -411,10 +411,15 @@ pub(crate) async fn patch_downloader(
             .transpose()?,
     };
     let updated = state
-        .downloaders
-        .update(downloader_id, &patch)
+        .playback_throttle
+        .update_downloader(downloader_id, &patch)
         .await
-        .map_err(map_downloader_storage_error)?
+        .map_err(|error| match error {
+            omni_engine::PlaybackThrottleError::Storage(error) => {
+                map_downloader_storage_error(error)
+            }
+            other => ApiError::internal(other),
+        })?
         .ok_or_else(|| ApiError::not_found("下载器不存在"))?;
     state.http.evict_downloader(downloader_id);
     Ok(Json(updated))

@@ -2698,9 +2698,6 @@ async fn mark_played(
         .set_played(user_id, item_id, true)
         .await
         .map_err(EmbyError::Storage)?;
-    if let Some(tracker) = state.playback_sessions.as_ref() {
-        tracker.end(&playback_session_key(&auth));
-    }
     Ok(Json(user_data_json(Some((
         play.position_ticks,
         play.played,
@@ -4057,7 +4054,11 @@ mod tests {
         );
         let response = router.oneshot(played).await.expect("mark played responds");
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(tracker.is_empty(), "mark played must end playback session");
+        assert_eq!(
+            tracker.len(),
+            1,
+            "mark played must keep the active playback session"
+        );
     }
 
     #[tokio::test]

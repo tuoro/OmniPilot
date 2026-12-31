@@ -2376,13 +2376,13 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
     let _ = body_bytes(renew).await;
     assert_eq!(tracker.len(), 1);
 
-    // submission=true 立即结束会话。
+    // 旧条目的 submission=true 到达时，正在播的会话仍然保留。
     let submitted = send(
         &fixture.router,
         Method::GET,
         &api(&format!(
             "/rest/scrobble?id=tr-{}&submission=true",
-            fixture.track1_id
+            fixture.track2_id
         )),
         None,
         &[],
@@ -2390,7 +2390,12 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
     .await;
     assert_eq!(submitted.status(), StatusCode::OK);
     let _ = body_bytes(submitted).await;
-    assert!(tracker.is_empty(), "submission=true must end session");
+    assert_eq!(
+        tracker.len(),
+        1,
+        "submission=true must keep the active session"
+    );
+    assert_eq!(tracker.snapshot()[0].session_key, snapshot[0].session_key);
 }
 
 #[tokio::test]
@@ -2523,5 +2528,45 @@ async fn subsonic_trusted_proxy_missing_or_invalid_xff_and_head_register_no_sess
                 .ends_with(":TestClient:203.0.113.10"),
         "unexpected session key: {}",
         snapshot[0].session_key
+    );
+}
+
+#[tokio::test]
+async fn subsonic_submission_true_does_not_refresh_session() {
+    let fixture = setup_with_ttl(Duration::from_millis(240)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let stream = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[("Range", "bytes=0-10")],
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = body_bytes(stream).await;
+    assert_eq!(tracker.len(), 1);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let submitted = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=true",
+            fixture.track2_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::OK);
+    let _ = body_bytes(submitted).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        tracker.is_empty(),
+        "submission=true must not refresh the active session"
     );
 }

@@ -893,7 +893,7 @@ impl MediaScraper {
                 let remaining_seconds = expires_at.saturating_sub(unix_now_seconds());
                 if remaining_seconds > 0 {
                     match serde_json::from_str::<T>(&payload) {
-                        Ok(value) => {
+                        Ok(value) if !value.is_empty_result() => {
                             if payload.len() <= max_entry_bytes {
                                 if let Some(entry) = L1Entry::with_remaining(payload, expires_at) {
                                     l1.insert(l1_key.clone(), entry).await;
@@ -901,6 +901,7 @@ impl MediaScraper {
                             }
                             return Ok(value);
                         }
+                        Ok(_) => {}
                         Err(error) => {
                             eprintln!(
                                 "omni-clients: ignoring undecodable L2 cache entry {}: {error}",

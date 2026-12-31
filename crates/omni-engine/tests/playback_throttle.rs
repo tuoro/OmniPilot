@@ -20,8 +20,8 @@ use omni_clients::ScraperConfig;
 use omni_core::{PlaybackSessionTracker, SpeedLimit, is_lan_ip};
 use omni_engine::PlaybackThrottleService;
 use omni_storage::{
-    DownloaderKind, NewDownloader, PlaybackThrottleConfigPatch, PlaybackThrottleRepo,
-    PlaybackThrottleState, ThrottleLedger,
+    DownloaderKind, DownloaderPatch, DownloaderRecord, NewDownloader, PlaybackThrottleConfigPatch,
+    PlaybackThrottleRepo, PlaybackThrottleState, ThrottleLedger,
 };
 use serde_json::{Value, json};
 
@@ -1149,6 +1149,52 @@ async fn add_qb_downloader(harness: &Harness, mock: QbMock, name: &str) -> (i64,
     (id, addr)
 }
 
+async fn add_qb_downloader_at(harness: &Harness, base_url: &str, name: &str) -> i64 {
+    harness
+        .downloaders
+        .create(&NewDownloader {
+            name: name.to_owned(),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: base_url.to_owned(),
+            username: Some("admin".to_owned()),
+            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: false,
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("downloader creates")
+        .id
+}
+
+async fn all_states(harness: &Harness) -> Vec<PlaybackThrottleState> {
+    PlaybackThrottleRepo::new(harness.db.pool().clone())
+        .list_states()
+        .await
+        .expect("states")
+}
+
+async fn update_downloader_address(
+    fixture: &Fixture,
+    base_url: String,
+) -> Option<DownloaderRecord> {
+    fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                base_url: Some(base_url),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+}
+
 #[tokio::test]
 async fn power_loss_after_target_clear_keeps_ownership_and_restores() {
     let fixture = setup().await;
@@ -1672,4 +1718,261 @@ async fn preflight_runs_concurrently() {
         "preflight must run concurrently, took {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn duplicate_address_has_single_owner_and_restores_cleanly() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("first applies");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let base_url = fixture
+        .harness
+        .downloaders
+        .get_by_id(fixture.downloader_id)
+        .await
+        .expect("get")
+        .expect("exists")
+        .base_url;
+
+    // 先后加入：第二条同地址配置在播放开始后加入。
+    let equivalent_url = format!("{}/", base_url.replacen("http://", "HTTP://", 1));
+    let second_id = add_qb_downloader_at(&fixture.harness, &equivalent_url, "qb-duplicate").await;
+    fixture.service.tick().await.expect("duplicate added");
+    let states = all_states(&fixture.harness).await;
+    assert_eq!(states.len(), 1, "one address must keep one ledger row");
+    let owner = states[0].downloader_id;
+    assert_eq!(owner, fixture.downloader_id);
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+
+    // 停用负责的那条：它先放手，下一轮另一条才接管。
+    fixture
+        .harness
+        .downloaders
+        .update(
+            owner,
+            &DownloaderPatch {
+                is_active: Some(false),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("disable owner");
+    fixture.service.tick().await.expect("owner releases");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(all_states(&fixture.harness).await.is_empty());
+    fixture.service.tick().await.expect("second takes over");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let states = all_states(&fixture.harness).await;
+    assert_eq!(states.len(), 1, "one address must keep one ledger row");
+    assert_eq!(states[0].downloader_id, second_id);
+
+    // 全部结束后还原到原始值。
+    fixture.tracker.clear();
+    fixture
+        .service
+        .restore_all()
+        .await
+        .expect("restore after disable");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(all_states(&fixture.harness).await.is_empty());
+
+    // 重新启用第一条，两条同时处于可限速状态后删除负责的那条。
+    fixture
+        .harness
+        .downloaders
+        .update(
+            owner,
+            &DownloaderPatch {
+                is_active: Some(true),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("re-enable first");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("first applies again");
+    let states = all_states(&fixture.harness).await;
+    assert_eq!(states.len(), 1);
+    let current_owner = states[0].downloader_id;
+    assert_eq!(current_owner, owner);
+    assert!(
+        fixture
+            .service
+            .delete_downloader(current_owner)
+            .await
+            .expect("delete owner")
+    );
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(all_states(&fixture.harness).await.is_empty());
+    fixture.service.tick().await.expect("remaining takes over");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let states = all_states(&fixture.harness).await;
+    assert_eq!(states.len(), 1, "one address must keep one ledger row");
+    assert_eq!(states[0].downloader_id, second_id);
+
+    fixture.tracker.clear();
+    fixture.service.restore_all().await.expect("final restore");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn update_address_online_restores_old_and_limits_new() {
+    let fixture = setup().await;
+    let new_mock = QbMock::new(0, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+
+    let updated = update_downloader_address(&fixture, format!("http://{new_addr}")).await;
+    assert!(updated.is_some());
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "old address must be restored"
+    );
+    assert_eq!(
+        new_mock.state().regular_up,
+        TARGET_UP,
+        "new address must be limited"
+    );
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+
+    fixture.tracker.clear();
+    fixture.service.restore_all().await.expect("restore new");
+    assert_eq!(new_mock.state().regular_up, 0);
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn update_address_offline_same_machine_restores_true_baseline() {
+    let fixture = setup().await;
+    let new_mock = QbMock::new(0, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    let target = fixture.mock.state().regular_up;
+    assert_eq!(target, TARGET_UP);
+    // 同一台机器：新地址看到的是旧地址刚写进去的目标值。
+    new_mock.state().regular_up = target;
+    fixture.mock.state().fail_preferences = true;
+
+    let updated = update_downloader_address(&fixture, format!("http://{new_addr}")).await;
+    assert!(
+        updated.is_some(),
+        "offline old address must not block update"
+    );
+    assert_eq!(
+        all_states(&fixture.harness).await.len(),
+        1,
+        "ledger must be kept"
+    );
+    assert_eq!(new_mock.state().regular_up, TARGET_UP);
+
+    fixture.tracker.clear();
+    fixture
+        .service
+        .restore_all()
+        .await
+        .expect("restore same machine");
+    assert_eq!(
+        new_mock.state().regular_up,
+        0,
+        "kept ledger must restore the true original value"
+    );
+    assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn update_address_offline_other_machine_keeps_its_own_limit() {
+    let fixture = setup().await;
+    let new_mock = QbMock::new(2_000_000, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    fixture.mock.state().fail_preferences = true;
+
+    let updated = update_downloader_address(&fixture, format!("http://{new_addr}")).await;
+    assert!(
+        updated.is_some(),
+        "offline old address must not block update"
+    );
+    assert_eq!(new_mock.state().regular_up, 2_000_000);
+    assert_eq!(
+        all_states(&fixture.harness).await.len(),
+        1,
+        "ledger must be kept"
+    );
+
+    fixture.tracker.clear();
+    fixture
+        .service
+        .restore_all()
+        .await
+        .expect("restore other machine");
+    assert_eq!(
+        new_mock.state().regular_up,
+        2_000_000,
+        "other machine's own limit must not be changed"
+    );
+    assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn update_name_or_category_does_not_release_or_clear_ledger() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+
+    let updated = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                name: Some("renamed-downloader".to_owned()),
+                default_category: Some(Some("books".to_owned())),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update metadata");
+    assert!(updated.is_some());
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+
+    fixture.tracker.clear();
+    fixture.service.restore_all().await.expect("restore");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(all_states(&fixture.harness).await.is_empty());
 }

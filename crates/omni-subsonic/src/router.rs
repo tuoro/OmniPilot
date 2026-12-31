@@ -27,7 +27,7 @@ use crate::SubsonicState;
 use crate::auth::authenticate;
 use crate::cover::cover_response;
 use crate::dto::{
-    album_summary, artist_id, artist_summary_node, compare_songs, duration_seconds, index_compare,
+    album_summary, artist_summary_node, compare_songs, duration_seconds, index_compare,
     index_letter, resolve_album, resolve_track, song_node,
 };
 use crate::error::ApiError;
@@ -309,19 +309,14 @@ async fn get_artist(
     }
     let roots = enabled_music_roots(state).await?;
     let root_ids: Vec<i64> = roots.iter().map(|root| root.id).collect();
-    let names = state
+    let Some((name, albums)) = state
         .library
-        .list_music_artist_names(&root_ids)
+        .list_music_artist_albums_by_id(&root_ids, raw_id)
         .await
-        .map_err(|_| ApiError::internal())?;
-    let Some(name) = names.into_iter().find(|name| artist_id(name) == raw_id) else {
+        .map_err(|_| ApiError::internal())?
+    else {
         return Err(ApiError::not_found());
     };
-    let albums = state
-        .library
-        .list_music_artist_albums(&root_ids, &name)
-        .await
-        .map_err(|_| ApiError::internal())?;
     let starred = starred_set(state, user_id).await?;
     let album_nodes: Vec<Node> = albums
         .iter()
@@ -458,6 +453,8 @@ async fn get_album_list2(
         "newest" => MusicAlbumListKind::Newest,
         "alphabeticalByName" => MusicAlbumListKind::AlphabeticalByName,
         "alphabeticalByArtist" => MusicAlbumListKind::AlphabeticalByArtist,
+        // OpenSubsonic `byGenre`：按 `genres_lower` 过滤，结果按名称排序。
+        "byGenre" => MusicAlbumListKind::AlphabeticalByName,
         "recent" => MusicAlbumListKind::Recent { user_id },
         "random" => MusicAlbumListKind::Random,
         "starred" => MusicAlbumListKind::Starred { user_id },

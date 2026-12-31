@@ -1780,10 +1780,10 @@ async fn send_conditional(
     }
 }
 
-/// 封面缓存：首次 GET 填充缓存；条件 GET 在读取许可耗尽、源文件被删除后仍返回 304
-/// （零磁盘、零许可）；非条件 GET 复核来源过期并重新读取（长度变化、symlink 拒绝）。
+/// 封面缓存：首次 GET 填充缓存；缓存命中（含 304 条件请求）必须取得读取许可并复核
+/// 来源元数据；文件未变化返回 304，删除/替换/symlink 化后绝不返回陈旧 304。
 #[tokio::test]
-async fn abs_cover_cache_serves_304_without_permit_and_revalidates_sources() {
+async fn abs_cover_cache_validates_before_304_and_revalidates_sources() {
     let h = harness().await;
     let router = &h.router;
     let login_response = login(router, USERNAME, CORRECT_PASSWORD).await;
@@ -1847,7 +1847,8 @@ async fn abs_cover_cache_serves_304_without_permit_and_revalidates_sources() {
         .expect("multi item");
     let cover_path = PathBuf::from(&item.path).join("cover.jpg");
 
-    // 读取许可耗尽（容量 1）：条件 GET 仍必须 304，且不得获取许可。
+    // 读取许可耗尽（容量 1）：缓存命中同样必须取得许可；许可被占用时条件 GET 返回 429，
+    // 绝不在未复核磁盘新鲜度的情况下返回 304。
     let limited_state = h
         .state
         .clone()
@@ -1860,6 +1861,12 @@ async fn abs_cover_cache_serves_304_without_permit_and_revalidates_sources() {
         .expect("sole read permit");
     assert_eq!(limited_state.file_read_semaphore.available_permits(), 0);
 
+    let busy = send_conditional(&limited_router, &cover_uri, &auth, Some(etag.as_str())).await;
+    assert_eq!(busy.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // 释放许可：文件未变化 → 复核通过 → 304，且许可归还（available_permits == 1）。
+    drop(held);
+    let hits_before = limited_state.cover_cache.hits();
     let conditional =
         send_conditional(&limited_router, &cover_uri, &auth, Some(etag.as_str())).await;
     assert_eq!(conditional.status, StatusCode::NOT_MODIFIED);
@@ -1885,36 +1892,28 @@ async fn abs_cover_cache_serves_304_without_permit_and_revalidates_sources() {
             .and_then(|value| value.to_str().ok()),
         Some("nosniff")
     );
+    assert_eq!(limited_state.cover_cache.hits(), hits_before + 1);
     assert_eq!(
         limited_state.file_read_semaphore.available_permits(),
-        0,
-        "304 must not acquire the read permit"
+        1,
+        "304 must return the read permit after validation"
     );
 
-    // 删除源文件后条件 GET 仍 304：证明没有磁盘 stat/读取。
+    // 删除源文件（数据库 updated_at 未变）：条件 GET 必须重新读取并返回 404，绝不返回陈旧 304。
     std::fs::remove_file(&cover_path).expect("remove cover");
     let after_delete =
         send_conditional(&limited_router, &cover_uri, &auth, Some(etag.as_str())).await;
-    assert_eq!(after_delete.status, StatusCode::NOT_MODIFIED);
-    assert!(after_delete.bytes.is_empty());
     assert_eq!(
-        after_delete
-            .headers
-            .get(header::ETAG)
-            .and_then(|value| value.to_str().ok()),
-        Some(etag.as_str())
+        after_delete.status,
+        StatusCode::NOT_FOUND,
+        "deleted cover must not return stale 304"
     );
-
-    // 释放许可后非条件 GET：来源已删除 → 重新读取失败 → 404，并移除过期缓存条目。
-    drop(held);
-    let stale = send_conditional(&limited_router, &cover_uri, &auth, None).await;
-    assert_eq!(stale.status, StatusCode::NOT_FOUND);
     assert!(h.state.cover_cache.is_empty());
 
-    // 重建 cover.jpg（不同长度/内容）→ 200 新字节 + 新 ETag。
+    // 重建 cover.jpg（不同长度/内容）：旧 ETag 不再匹配 → 200 新字节 + 新 ETag。
     let second: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, 1, 2, 3, 4, 5, 6, 7, 0xFF, 0xD9];
     write_bytes(&cover_path, &second);
-    let reloaded = send_conditional(&limited_router, &cover_uri, &auth, None).await;
+    let reloaded = send_conditional(&limited_router, &cover_uri, &auth, Some(etag.as_str())).await;
     assert_eq!(reloaded.status, StatusCode::OK);
     assert_eq!(reloaded.bytes, second);
     let second_etag = reloaded
@@ -1929,7 +1928,13 @@ async fn abs_cover_cache_serves_304_without_permit_and_revalidates_sources() {
     // 再次修改内容（长度变化）→ 缓存命中后来源复核为过期 → 返回新字节/新 ETag。
     let third: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE2, 9, 9, 9, 0xFF, 0xD9];
     write_bytes(&cover_path, &third);
-    let refreshed = send_conditional(&limited_router, &cover_uri, &auth, None).await;
+    let refreshed = send_conditional(
+        &limited_router,
+        &cover_uri,
+        &auth,
+        Some(second_etag.as_str()),
+    )
+    .await;
     assert_eq!(refreshed.status, StatusCode::OK);
     assert_eq!(refreshed.bytes, third);
     let third_etag = cover_etag(&third);
@@ -1940,7 +1945,17 @@ async fn abs_cover_cache_serves_304_without_permit_and_revalidates_sources() {
             .and_then(|value| value.to_str().ok()),
         Some(third_etag.as_str())
     );
-    assert!(h.state.cover_cache.hits() >= 1);
+    assert!(h.state.cover_cache.hits() >= 2);
+
+    // 新 ETag 与当前文件匹配：下一次条件 GET 返回 304。
+    let fresh = send_conditional(
+        &limited_router,
+        &cover_uri,
+        &auth,
+        Some(third_etag.as_str()),
+    )
+    .await;
+    assert_eq!(fresh.status, StatusCode::NOT_MODIFIED);
 
     // symlink 替换 → 缓存复核失败且重读按 containment 拒绝 → 404。
     #[cfg(unix)]
@@ -1950,8 +1965,87 @@ async fn abs_cover_cache_serves_304_without_permit_and_revalidates_sources() {
         write_bytes(&alternate, &third);
         std::fs::remove_file(&cover_path).expect("remove cover before symlink");
         symlink(&alternate, &cover_path).expect("symlink cover");
-        let rejected = send_conditional(&limited_router, &cover_uri, &auth, None).await;
+        let rejected = send_conditional(
+            &limited_router,
+            &cover_uri,
+            &auth,
+            Some(third_etag.as_str()),
+        )
+        .await;
         assert_eq!(rejected.status, StatusCode::NOT_FOUND);
         assert!(h.state.cover_cache.is_empty());
     }
+}
+
+#[tokio::test]
+async fn abs_cover_cache_revalidates_higher_priority_poster_creation() {
+    let h = harness().await;
+    let login_response = login(&h.router, USERNAME, CORRECT_PASSWORD).await;
+    assert_eq!(login_response.status, StatusCode::OK);
+    let token = login_response.json()["user"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let auth = bearer(&token);
+    let cover_uri = format!("/api/items/{}/cover", h.multi_id);
+
+    let item = h
+        .state
+        .library
+        .get_item(h.multi_id)
+        .await
+        .expect("item query")
+        .expect("multi item");
+    let item_dir = PathBuf::from(&item.path);
+    let poster_path = item_dir.join("poster.jpg");
+    let mut draft = NewLibraryItem::new(
+        h.root_id,
+        LibraryItemType::Audiobook,
+        &item.title,
+        &item.path,
+    );
+    draft.poster_path = Some(poster_path.to_string_lossy().into_owned());
+    h.state
+        .library
+        .upsert_item(&draft)
+        .await
+        .expect("set poster_path");
+
+    // 首次 GET：poster.jpg 尚不存在（缺席），回退到目录 cover.jpg 并缓存。
+    let first = send(&h.router, Method::GET, &cover_uri, Some(&auth), None).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let etag = first
+        .headers
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .expect("etag")
+        .to_owned();
+    let folder_cover = first.bytes.clone();
+
+    // 不更新数据库 updated_at：创建更高优先级 poster.jpg。
+    let poster_cover = vec![
+        0xFF_u8, 0xD8, 0xFF, 0xE0, b'P', b'O', b'S', b'T', b'E', b'R',
+    ];
+    write_bytes(&poster_path, &poster_cover);
+    let hits_before = h.state.cover_cache.hits();
+    let refreshed = send_conditional(&h.router, &cover_uri, &auth, Some(etag.as_str())).await;
+    assert_eq!(
+        refreshed.status,
+        StatusCode::OK,
+        "created poster must invalidate cached folder cover"
+    );
+    assert!(h.state.cover_cache.hits() > hits_before);
+    assert_eq!(refreshed.bytes, poster_cover);
+    assert_ne!(refreshed.bytes, folder_cover);
+    let poster_etag = refreshed
+        .headers
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .expect("poster etag")
+        .to_owned();
+    assert_ne!(poster_etag, etag);
+
+    let conditional =
+        send_conditional(&h.router, &cover_uri, &auth, Some(poster_etag.as_str())).await;
+    assert_eq!(conditional.status, StatusCode::NOT_MODIFIED);
 }

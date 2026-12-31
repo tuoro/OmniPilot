@@ -110,21 +110,67 @@ async fn explain_query_plan_uses_composite_indexes_without_temp_btree_sort() {
         "updated plan must not sort in a temp B-tree: {updated_plan}"
     );
 
+    // 与 `LibraryRepo::list_items` / `LibrarySort::SortName` 生成的 SQL 完全一致：
+    // `ORDER BY sort_title COLLATE NOCASE ASC, id ASC`。
     let sorted = explain(
         &database,
         "SELECT id FROM library_items WHERE root_id = ? AND item_type = ? \
-         ORDER BY sort_title ASC, id ASC",
+         ORDER BY sort_title COLLATE NOCASE ASC, id ASC",
         &[root_id, 1],
     )
     .await;
     let sorted_plan = sorted.join(" | ");
     assert!(
         sorted_plan.contains("ix_library_items_root_type_sort"),
-        "sort plan must use composite index: {sorted_plan}"
+        "sort plan must use COLLATE NOCASE composite index: {sorted_plan}"
     );
     assert!(
         !sorted_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
         "sort plan must not sort in a temp B-tree: {sorted_plan}"
+    );
+
+    // artist_id 等值过滤 + 同序排序必须命中新的 artist_id 复合索引且无临时排序。
+    let artist_id_plan: Vec<String> = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT id FROM library_items \
+         WHERE root_id = ? AND item_type = ? AND artist_id = ? \
+         ORDER BY sort_title COLLATE NOCASE ASC, id ASC",
+    )
+    .bind(root_id)
+    .bind(3_i64)
+    .bind("ar-0123456789abcdef")
+    .fetch_all(database.pool())
+    .await
+    .expect("explain artist_id query plan")
+    .iter()
+    .map(|row| row.get::<String, _>("detail"))
+    .collect();
+    let artist_id_plan = artist_id_plan.join(" | ");
+    assert!(
+        artist_id_plan.contains("ix_library_items_root_type_artist_id"),
+        "artist_id plan must use composite artist_id index: {artist_id_plan}"
+    );
+    assert!(
+        !artist_id_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "artist_id plan must not sort in a temp B-tree: {artist_id_plan}"
+    );
+
+    let artist_display_plan: Vec<String> = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT id FROM library_items \
+         WHERE root_id = ? AND item_type = ? AND artist_display = ?",
+    )
+    .bind(root_id)
+    .bind(3_i64)
+    .bind("Artist")
+    .fetch_all(database.pool())
+    .await
+    .expect("explain artist_display query plan")
+    .iter()
+    .map(|row| row.get::<String, _>("detail"))
+    .collect();
+    let artist_display_plan = artist_display_plan.join(" | ");
+    assert!(
+        artist_display_plan.contains("ix_library_items_root_type_artist_display"),
+        "artist_display plan must use composite display index: {artist_display_plan}"
     );
 
     let ordered = explain(
@@ -313,4 +359,42 @@ async fn batch_upsert_preserves_parent_links_and_locked_markers() {
     for (old, new) in items.iter().zip(&rewritten).skip(1) {
         assert_eq!(old, new, "untouched children stay identical");
     }
+}
+
+#[tokio::test]
+async fn batch_upsert_duplicate_root_path_returns_final_committed_row() {
+    let (database, _dir, library, root_id) =
+        setup("batch-duplicate", LibraryRootKind::Movies).await;
+    let mut first =
+        NewLibraryItem::new(root_id, LibraryItemType::Movie, "A", "/media/duplicate.mkv");
+    first.sort_title = "a".to_owned();
+    let mut second =
+        NewLibraryItem::new(root_id, LibraryItemType::Movie, "B", "/media/duplicate.mkv");
+    second.sort_title = "b".to_owned();
+
+    let upserted = library
+        .upsert_items_batch(&[first, second])
+        .await
+        .expect("duplicate (root_id, path) entries in one chunk must not fail post-commit");
+    assert_eq!(upserted.len(), 2);
+    assert_eq!(upserted[0].title, "B");
+    assert_eq!(upserted[1].title, "B");
+    assert_eq!(upserted[0].id, upserted[1].id);
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM library_items WHERE root_id = ? AND path = ?")
+            .bind(root_id)
+            .bind("/media/duplicate.mkv")
+            .fetch_one(database.pool())
+            .await
+            .expect("count duplicate rows");
+    assert_eq!(count, 1);
+    let title: String =
+        sqlx::query_scalar("SELECT title FROM library_items WHERE root_id = ? AND path = ?")
+            .bind(root_id)
+            .bind("/media/duplicate.mkv")
+            .fetch_one(database.pool())
+            .await
+            .expect("read final title");
+    assert_eq!(title, "B");
 }

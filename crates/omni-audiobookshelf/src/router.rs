@@ -18,9 +18,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use omni_core::TrustedProxies;
 use omni_emby::{
-    CoverCacheEntry, CoverCacheKey, CoverSourceStamp, EmbyError, build_stream_response,
-    cached_bytes_body, if_none_match_matches, open_contained_file, open_contained_handle,
-    read_contained_bounded, sniff_image_mime,
+    CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverEmbeddedRead, CoverImageRead,
+    CoverSourceStamp, EmbyError, build_stream_response, cached_bytes_body, if_none_match_matches,
+    open_contained_file, read_contained_image_candidate, read_embedded_cover_candidate,
+    sniff_image_mime,
 };
 use omni_storage::{
     AudiobookProgress, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
@@ -735,23 +736,59 @@ fn cover_directory(item: &LibraryItem) -> PathBuf {
     }
 }
 
-/// 在阻塞任务中按优先级读取封面字节及其来源文件路径：
+/// 已加载的封面字节、来源快照与更高优先级候选链。
+struct LoadedCover {
+    bytes: Vec<u8>,
+    source: Option<CoverSourceStamp>,
+    skipped: Vec<CoverCandidateStamp>,
+}
+
+fn push_skipped_candidate(
+    skipped: &mut Vec<CoverCandidateStamp>,
+    root: &FsPath,
+    path: &FsPath,
+    stamp: Option<CoverSourceStamp>,
+) {
+    match stamp {
+        Some(stamp) => skipped.push(CoverCandidateStamp::present(root, path, &stamp)),
+        None => skipped.push(CoverCandidateStamp::absent(root, path)),
+    }
+}
+
+/// 在阻塞任务中按优先级读取封面字节及其来源：
 /// 1. `poster_path`（有界读取）；2. 音频文件内嵌封面（多文件取第一条音轨）；
 /// 3. 同目录 `cover.jpg` / `folder.jpg`（有界读取）。全部失败返回 404。
+///
+/// 每个更高优先级候选在跳过时都会记录其状态（缺席或 `(len, mtime)` 快照），
+/// 缓存命中复核时若其出现/变化则触发重新读取。
 fn load_cover_bytes(
     root_path: &str,
     item: &LibraryItem,
     children: &[LibraryItem],
-) -> Result<(Vec<u8>, PathBuf), AbsError> {
+) -> Result<LoadedCover, AbsError> {
     let root = FsPath::new(root_path);
+    let mut skipped = Vec::new();
     if let Some(poster) = item
         .poster_path
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if let Ok(bytes) = read_contained_bounded(root, FsPath::new(poster), MAX_IMAGE_BYTES) {
-            return Ok((bytes, FsPath::new(poster).to_path_buf()));
+        let path = FsPath::new(poster);
+        match read_contained_image_candidate(root, path, MAX_IMAGE_BYTES) {
+            CoverImageRead::OpenFailed(_) => {
+                skipped.push(CoverCandidateStamp::absent(root, path));
+            }
+            CoverImageRead::Unusable { stamp, .. } => {
+                push_skipped_candidate(&mut skipped, root, path, stamp);
+            }
+            CoverImageRead::Loaded { bytes, stamp } => {
+                return Ok(LoadedCover {
+                    bytes,
+                    source: stamp,
+                    skipped,
+                });
+            }
         }
     }
     let embedded_path = children
@@ -759,18 +796,41 @@ fn load_cover_bytes(
         .map(|child| child.path.as_str())
         .unwrap_or(item.path.as_str());
     if !embedded_path.trim().is_empty() {
-        let file = open_contained_handle(root, FsPath::new(embedded_path));
-        if let Ok(file) = file {
-            if let Ok(cover) = omni_music::read_cover_from_file(file, FsPath::new(embedded_path)) {
-                return Ok((cover.bytes, FsPath::new(embedded_path).to_path_buf()));
+        let path = FsPath::new(embedded_path);
+        match read_embedded_cover_candidate(root, path) {
+            CoverEmbeddedRead::OpenFailed(_) => {
+                skipped.push(CoverCandidateStamp::absent(root, path));
+            }
+            CoverEmbeddedRead::Skipped(stamp) => {
+                push_skipped_candidate(&mut skipped, root, path, stamp);
+            }
+            CoverEmbeddedRead::Loaded { bytes, stamp, .. } => {
+                return Ok(LoadedCover {
+                    bytes,
+                    source: stamp,
+                    skipped,
+                });
             }
         }
     }
     let directory = cover_directory(item);
     for name in ["cover.jpg", "folder.jpg"] {
         let candidate = directory.join(name);
-        if let Ok(bytes) = read_contained_bounded(root, &candidate, MAX_IMAGE_BYTES) {
-            return Ok((bytes, candidate));
+        let path = candidate.as_path();
+        match read_contained_image_candidate(root, path, MAX_IMAGE_BYTES) {
+            CoverImageRead::OpenFailed(_) => {
+                skipped.push(CoverCandidateStamp::absent(root, path));
+            }
+            CoverImageRead::Unusable { stamp, .. } => {
+                push_skipped_candidate(&mut skipped, root, path, stamp);
+            }
+            CoverImageRead::Loaded { bytes, stamp } => {
+                return Ok(LoadedCover {
+                    bytes,
+                    source: stamp,
+                    skipped,
+                });
+            }
         }
     }
     Err(AbsError::NotFound)
@@ -870,11 +930,16 @@ async fn load_cover_entry(
     let item = item.clone();
     let children = children.to_vec();
     let (loaded, permit) = run_blocking_with_permit(permit, move || {
-        let (bytes, source_path) = load_cover_bytes(&root_path, &item, &children)?;
-        let mime = sniff_image_mime(&bytes).ok_or(AbsError::NotFound)?;
-        let etag = sha256_etag(&bytes);
-        let stamp = CoverSourceStamp::capture(FsPath::new(&root_path), &source_path);
-        Ok(CoverCacheEntry::new(etag, mime, Bytes::from(bytes), stamp))
+        let loaded = load_cover_bytes(&root_path, &item, &children)?;
+        let mime = sniff_image_mime(&loaded.bytes).ok_or(AbsError::NotFound)?;
+        let etag = sha256_etag(&loaded.bytes);
+        Ok(CoverCacheEntry::with_candidates(
+            etag,
+            mime,
+            Bytes::from(loaded.bytes),
+            loaded.source,
+            loaded.skipped,
+        ))
     })
     .await?;
     Ok((loaded?, permit))
@@ -900,34 +965,34 @@ async fn item_cover(
     );
 
     if let Some(entry) = state.cover_cache.get(&key) {
-        // 304 路径：只依赖缓存，绝不获取读取许可、绝不触碰磁盘。
-        if if_none_match_matches(&headers, &entry.etag) {
-            return cover_not_modified_response(&entry.etag);
-        }
+        // 缓存命中（含 304 条件请求）同样必须取得读取许可并在阻塞任务中复核元数据；
+        // 只有赢家来源与更高优先级候选链全部保持原状时才允许返回 304/200。
         let permit = acquire_file_read_permit(&state)?;
         let candidate = entry.clone();
         let (fresh, permit) =
-            run_blocking_with_permit(permit, move || Ok(candidate.is_source_fresh())).await?;
+            run_blocking_with_permit(permit, move || Ok(candidate.is_fresh())).await?;
         if fresh? {
-            return cover_entry_response(&entry, permit);
+            return cover_entry_outcome(&headers, &entry, permit);
         }
+        state.cover_cache.remove(&key);
         // 来源已过期：沿用已持有的许可重新读取。
         return match load_cover_entry(&root.path, &item, &children, permit).await {
             Ok((entry, permit)) => {
-                state.cover_cache.insert(key, entry.clone());
+                if entry.source.is_some() {
+                    state.cover_cache.insert(key, entry.clone());
+                }
                 cover_entry_outcome(&headers, &entry, permit)
             }
-            Err(error) => {
-                state.cover_cache.remove(&key);
-                Err(error)
-            }
+            Err(error) => Err(error),
         };
     }
 
     let permit = acquire_file_read_permit(&state)?;
     match load_cover_entry(&root.path, &item, &children, permit).await {
         Ok((entry, permit)) => {
-            state.cover_cache.insert(key, entry.clone());
+            if entry.source.is_some() {
+                state.cover_cache.insert(key, entry.clone());
+            }
             cover_entry_outcome(&headers, &entry, permit)
         }
         Err(error) => Err(error),

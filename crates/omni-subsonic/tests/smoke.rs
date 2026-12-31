@@ -1822,9 +1822,23 @@ async fn artist_cover_art_is_sql_resolved_cached_and_auth_gated_before_cache() {
         .to_owned();
     assert_eq!(body_bytes(response).await, cover_bytes);
 
-    // 删除底层文件后：缓存命中 + If-None-Match 必须零磁盘 I/O 返回 304，
-    // 即使 file_read_semaphore 已耗尽也不占用许可。
-    std::fs::remove_file(&cover_path).expect("remove cover");
+    // 文件未变化：缓存命中必须获取读取许可并复核元数据，命中计数递增后返回 304；
+    // 复核只做轻量 metadata 检查，不读取完整文件、不解析音频标签、不重算 ETag。
+    let hits_before = fixture.state.cover_cache.hits();
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[("if-none-match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert!(body_bytes(response).await.is_empty());
+    assert_eq!(fixture.state.cover_cache.hits(), hits_before + 1);
+
+    // 缓存命中同样需要 file_read_semaphore：许可耗尽时即使 If-None-Match 匹配也返回 429，
+    // 绝不在未复核磁盘新鲜度的情况下返回 304。
     let busy_router = fresh_router(
         &fixture
             .state
@@ -1839,32 +1853,34 @@ async fn artist_cover_art_is_sql_resolved_cached_and_auth_gated_before_cache() {
         &[("if-none-match", etag.as_str())],
     )
     .await;
-    assert_eq!(
-        response.status(),
-        StatusCode::NOT_MODIFIED,
-        "cached 304 must not need file_read_semaphore or disk"
-    );
-    assert!(body_bytes(response).await.is_empty());
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    // 非条件请求在许可耗尽时仍返回 429（保持既有繁忙语义）。
+    // 删除底层文件（数据库 updated_at 未变）：条件 GET 必须重新读取并返回 404，绝不返回陈旧 304。
+    std::fs::remove_file(&cover_path).expect("remove cover");
     let response = send(
-        &busy_router,
+        router,
         Method::GET,
         &api(&format!("/rest/getCoverArt?id={artist_id}")),
         None,
-        &[],
+        &[("if-none-match", etag.as_str())],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = body_bytes(response).await;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json error envelope");
+    assert_eq!(
+        json["subsonic-response"]["status"], "failed",
+        "deleted cover must not return stale 304"
+    );
+    assert_eq!(json["subsonic-response"]["error"]["code"], 70);
 
-    // 非条件请求：缓存条目复核来源文件失败（已删除）→ 重新读取失败并清掉陈旧缓存。
+    // 后续非条件请求也返回 404（陈旧缓存已清除）。
     let (_, json) = get_json(router, &api(&format!("/rest/getCoverArt?id={artist_id}"))).await;
     assert_eq!(json["subsonic-response"]["status"], "failed");
     assert_eq!(json["subsonic-response"]["error"]["code"], 70);
-    let (_, json) = get_json(router, &api(&format!("/rest/getCoverArt?id={artist_id}"))).await;
-    assert_eq!(json["subsonic-response"]["status"], "failed");
 
-    // 重新写入新封面：即使数据库 updated_at 未变，200 路径的来源戳复核也会重新读取。
+    // 重新写入新封面：即使数据库 updated_at 未变，条件 GET 也必须重算 ETag；
+    // 旧 ETag 不再匹配 → 返回 200 + 新 ETag（绝不返回陈旧 304）。
     let new_cover_bytes = vec![
         0xff_u8, 0xd8, 0xff, 0xe0, b'N', b'E', b'W', b'C', b'O', b'V', b'E', b'R',
     ];
@@ -1874,10 +1890,14 @@ async fn artist_cover_art_is_sql_resolved_cached_and_auth_gated_before_cache() {
         Method::GET,
         &api(&format!("/rest/getCoverArt?id={artist_id}")),
         None,
-        &[],
+        &[("if-none-match", etag.as_str())],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "replaced cover must return fresh 200"
+    );
     let new_etag = response
         .headers()
         .get("etag")
@@ -1886,6 +1906,17 @@ async fn artist_cover_art_is_sql_resolved_cached_and_auth_gated_before_cache() {
         .to_owned();
     assert_ne!(new_etag, etag);
     assert_eq!(body_bytes(response).await, new_cover_bytes);
+
+    // 新 ETag 与新文件匹配：下一次条件 GET 返回 304。
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[("if-none-match", new_etag.as_str())],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
 
     // 未认证请求即使带匹配的 If-None-Match 也必须在缓存查询之前被拒绝（错误码 40）。
     let response = send(
@@ -1943,4 +1974,284 @@ async fn artist_cover_art_is_sql_resolved_cached_and_auth_gated_before_cache() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_bytes(response).await, new_cover_bytes);
+}
+
+#[tokio::test]
+async fn artist_cover_art_falls_back_across_all_albums_of_that_artist() {
+    let fixture = setup().await;
+    let router = &fixture.router;
+    let library = &fixture.state.library;
+    let root_id = fixture.root_id;
+    let root_path = PathBuf::from(&fixture.root_path);
+
+    // 专辑 A 没有封面，专辑 B 有 cover.jpg；按排序 A 在 B 之前。
+    let (_a_id, a_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "artist-x/a-album",
+        "A Album",
+        Some("Artist X"),
+        Some("Artist X"),
+        Some(2020),
+        Some("Pop"),
+    )
+    .await;
+    assert!(!a_dir.join("cover.jpg").exists());
+    let (_b_id, b_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "artist-x/b-album",
+        "B Album",
+        Some("Artist X"),
+        Some("Artist X"),
+        Some(2021),
+        Some("Pop"),
+    )
+    .await;
+    let b_cover = vec![
+        0xff_u8, 0xd8, 0xff, 0xe0, b'B', b' ', b'C', b'O', b'V', b'E', b'R',
+    ];
+    std::fs::write(b_dir.join("cover.jpg"), &b_cover).expect("write album B cover");
+
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!(
+            "/rest/getCoverArt?id={}",
+            artist_id_for("Artist X")
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "artist cover must fall back from album A to album B"
+    );
+    assert_eq!(body_bytes(response).await, b_cover);
+}
+
+#[tokio::test]
+async fn cover_cache_revalidates_higher_priority_candidates_on_cache_hit() {
+    let fixture = setup().await;
+    let router = &fixture.router;
+    let library = &fixture.state.library;
+    let root_id = fixture.root_id;
+    let root_path = PathBuf::from(&fixture.root_path);
+
+    let (album_id, album_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "priority/poster",
+        "Priority Album",
+        Some("Priority Artist"),
+        Some("Priority Artist"),
+        Some(2022),
+        Some("Pop"),
+    )
+    .await;
+    let folder_cover = vec![
+        0xff_u8, 0xd8, 0xff, 0xe0, b'F', b'O', b'L', b'D', b'E', b'R',
+    ];
+    std::fs::write(album_dir.join("cover.jpg"), &folder_cover).expect("write folder cover");
+    // 数据库 poster_path 指向尚不存在的更高优先级 poster.jpg。
+    let poster_path = album_dir.join("poster.jpg");
+    let album = library
+        .get_item(album_id)
+        .await
+        .expect("get album")
+        .expect("album row");
+    let mut draft = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::MusicAlbum,
+        &album.title,
+        &album.path,
+    );
+    draft.album_artist = album.album_artist.clone();
+    draft.artist = album.artist.clone();
+    draft.genre = album.genre.clone();
+    draft.year = album.year;
+    draft.poster_path = Some(poster_path.to_string_lossy().into_owned());
+    let album = library.upsert_item(&draft).await.expect("set poster_path");
+    let album_id = album.id;
+
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id=al-{album_id}")),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("etag")
+        .to_owned();
+    assert_eq!(body_bytes(response).await, folder_cover);
+
+    // 不更新数据库 updated_at，只创建更高优先级 poster.jpg。
+    let poster_cover = vec![
+        0xff_u8, 0xd8, 0xff, 0xe0, b'P', b'O', b'S', b'T', b'E', b'R',
+    ];
+    std::fs::write(&poster_path, &poster_cover).expect("create poster");
+    let hits_before = fixture.state.cover_cache.hits();
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id=al-{album_id}")),
+        None,
+        &[("if-none-match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "new higher-priority poster must invalidate cached folder cover"
+    );
+    assert!(
+        fixture.state.cover_cache.hits() > hits_before,
+        "cache hit was attempted and revalidated"
+    );
+    let poster_etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("poster etag")
+        .to_owned();
+    assert_ne!(poster_etag, etag);
+    assert_eq!(body_bytes(response).await, poster_cover);
+
+    // 内容改写但保持相同长度与 mtime：缓存复核只看 metadata，必须仍返回 304。
+    // 若命中路径读取了完整图片（或重算 SHA-256），ETag 会变化并返回 200。
+    let metadata = std::fs::metadata(&poster_path).expect("poster metadata");
+    let original_modified = metadata.modified().expect("poster mtime");
+    let mut same_stamp_bytes = poster_cover.clone();
+    same_stamp_bytes[4] = b'X';
+    std::fs::write(&poster_path, &same_stamp_bytes).expect("rewrite same length");
+    std::fs::File::options()
+        .write(true)
+        .open(&poster_path)
+        .expect("open poster")
+        .set_modified(original_modified)
+        .expect("restore mtime");
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id=al-{album_id}")),
+        None,
+        &[("if-none-match", poster_etag.as_str())],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_MODIFIED,
+        "unchanged metadata must return cached 304 without full-file read"
+    );
+}
+
+#[tokio::test]
+async fn unicode_search_genre_and_indexed_artist_id_use_rust_normalized_columns() {
+    let fixture = setup().await;
+    let router = &fixture.router;
+    let library = &fixture.state.library;
+    let root_id = fixture.root_id;
+    let root_path = PathBuf::from(&fixture.root_path);
+
+    // tab-only album_artist 必须回退到 artist = "Real"，并生成 ar-<sha16("Real")>。
+    let (_album_id, album_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "unicode/ete",
+        "ÉTÉ",
+        Some("\t"),
+        Some("Real"),
+        Some(2023),
+        Some("  Électro  "),
+    )
+    .await;
+    let cover = vec![0xFF_u8, 0xD8, 0xFF, 0xE0, b'U', b'N', b'I'];
+    std::fs::write(album_dir.join("cover.jpg"), &cover).expect("write cover");
+    seed_album(
+        library,
+        root_id,
+        &root_path,
+        "unicode/winter",
+        "Winter",
+        Some("Élise"),
+        Some("Élise"),
+        Some(2022),
+        Some("Rock"),
+    )
+    .await;
+
+    // Unicode 大小写折叠：ÉTÉ 可由 été 命中（SQLite LOWER 无法处理）。
+    let (artists, albums, _songs) = search_names(router, "été").await;
+    assert!(
+        albums.iter().any(|name| name == "ÉTÉ"),
+        "unicode album search: artists={artists:?} albums={albums:?}"
+    );
+    let (artists, _albums, _songs) = search_names(router, "élise").await;
+    assert!(
+        artists.iter().any(|name| name == "Élise"),
+        "unicode artist search: {artists:?}"
+    );
+
+    // Unicode genre 过滤：trim + Unicode lowercase 的 genres_lower。
+    assert_eq!(
+        album_list_names(
+            router,
+            &format!("type=alphabeticalByName&genre={}", encode_query("électro"))
+        )
+        .await,
+        ["ÉTÉ"]
+    );
+    assert_eq!(
+        album_list_names(
+            router,
+            &format!("type=byGenre&genre={}", encode_query("électro"))
+        )
+        .await,
+        ["ÉTÉ"]
+    );
+
+    let artist_id = artist_id_for("Real");
+    let (_, json) = get_json(router, &api("/rest/getArtists")).await;
+    let artists = json["subsonic-response"]["artists"]["index"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|index| index["artist"].as_array().cloned().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let real = artists
+        .iter()
+        .find(|artist| artist["name"] == "Real")
+        .expect("tab-only album_artist falls back to artist name");
+    assert_eq!(real["id"], artist_id);
+
+    let (_, json) = get_json(router, &api(&format!("/rest/getArtist?id={artist_id}"))).await;
+    assert_eq!(json["subsonic-response"]["status"], "ok");
+    let artist_albums = json["subsonic-response"]["artist"]["album"]
+        .as_array()
+        .expect("artist albums");
+    assert_eq!(artist_albums.len(), 1);
+    assert_eq!(artist_albums[0]["name"], "ÉTÉ");
+
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_bytes(response).await, cover);
 }

@@ -699,6 +699,94 @@ pub struct LibraryRepo {
 /// 批量 upsert 单个事务内的条目上限。
 pub const LIBRARY_UPSERT_BATCH_SIZE: usize = 250;
 
+/// Subsonic 合成艺术家 ID：`ar-` + SHA-256(展示名) 前 16 位小写十六进制。
+#[must_use]
+pub(crate) fn subsonic_artist_id(name: &str) -> String {
+    let digest = sha256_hex(name.as_bytes());
+    format!("ar-{}", &digest[..16])
+}
+
+/// 展示艺术家：专辑取 `album_artist` → `artist`，音频取 `artist` → `album_artist`，
+/// 均使用完整 Unicode `trim()`，空白视为缺失，最终回退 `"Unknown Artist"`。
+fn normalized_artist_display(
+    item_type: LibraryItemType,
+    album_artist: Option<&str>,
+    artist: Option<&str>,
+) -> String {
+    let (primary, secondary) = if item_type == LibraryItemType::Audio {
+        (artist, album_artist)
+    } else {
+        (album_artist, artist)
+    };
+    primary
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| secondary.map(str::trim).filter(|value| !value.is_empty()))
+        .unwrap_or("Unknown Artist")
+        .to_owned()
+}
+
+/// 写入 `library_items` 的五个 Rust 归一化列（完整 Unicode trim + to_lowercase）。
+struct NormalizedColumns {
+    artist_display: String,
+    artist_id: String,
+    title_lower: String,
+    artist_lower: String,
+    genres_lower: String,
+}
+
+/// 计算五个归一化列（供 upsert 与升级回填共用，保证字节级一致）。
+pub(crate) fn normalized_columns_from_fields(
+    item_type: LibraryItemType,
+    title: &str,
+    album_artist: Option<&str>,
+    artist: Option<&str>,
+    genre: Option<&str>,
+) -> (String, String, String, String, String) {
+    let artist_display = normalized_artist_display(item_type, album_artist, artist);
+    let artist_id = subsonic_artist_id(&artist_display);
+    let title_lower = title.trim().to_lowercase();
+    let artist_lower = artist_display.to_lowercase();
+    let genres_lower = genre.unwrap_or_default().trim().to_lowercase();
+    (
+        artist_display,
+        artist_id,
+        title_lower,
+        artist_lower,
+        genres_lower,
+    )
+}
+
+impl NormalizedColumns {
+    fn from_fields(
+        item_type: LibraryItemType,
+        title: &str,
+        album_artist: Option<&str>,
+        artist: Option<&str>,
+        genre: Option<&str>,
+    ) -> Self {
+        let (artist_display, artist_id, title_lower, artist_lower, genres_lower) =
+            normalized_columns_from_fields(item_type, title, album_artist, artist, genre);
+        Self {
+            artist_display,
+            artist_id,
+            title_lower,
+            artist_lower,
+            genres_lower,
+        }
+    }
+
+    fn from_item(item: &LibraryItem) -> Self {
+        Self::from_fields(
+            item.item_type,
+            &item.title,
+            item.album_artist.as_deref(),
+            item.artist.as_deref(),
+            item.genre.as_deref(),
+        )
+    }
+}
+
 /// 在既有连接/事务上执行单条 upsert（与 `upsert_item` 共享完全相同的 SQL 语义）。
 async fn upsert_item_on(
     conn: &mut sqlx::SqliteConnection,
@@ -711,9 +799,10 @@ async fn upsert_item_on(
         .map_err(|error| StorageError::InvalidData(error.to_string()))?;
     let markers_json = serde_json::to_string(&item.markers)
         .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+    let normalized = NormalizedColumns::from_item(item);
     sqlx::query(
-            "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps, artist_display, artist_id, title_lower, artist_lower, genres_lower) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(root_id, path) DO UPDATE SET \
              parent_id = excluded.parent_id, \
              item_type = excluded.item_type, \
@@ -746,6 +835,11 @@ async fn upsert_item_on(
              narrator = excluded.narrator, \
              genre = excluded.genre, \
              bitrate_kbps = excluded.bitrate_kbps, \
+             artist_display = excluded.artist_display, \
+             artist_id = excluded.artist_id, \
+             title_lower = excluded.title_lower, \
+             artist_lower = excluded.artist_lower, \
+             genres_lower = excluded.genres_lower, \
              updated_at = CASE WHEN \
                  library_items.parent_id IS excluded.parent_id \
                  AND library_items.item_type = excluded.item_type \
@@ -778,6 +872,11 @@ async fn upsert_item_on(
                  AND library_items.narrator IS excluded.narrator \
                  AND library_items.genre IS excluded.genre \
                  AND library_items.bitrate_kbps IS excluded.bitrate_kbps \
+                 AND library_items.artist_display = excluded.artist_display \
+                 AND library_items.artist_id = excluded.artist_id \
+                 AND library_items.title_lower = excluded.title_lower \
+                 AND library_items.artist_lower = excluded.artist_lower \
+                 AND library_items.genres_lower = excluded.genres_lower \
              THEN library_items.updated_at \
              ELSE MAX(excluded.updated_at, library_items.updated_at + 1) END",
         )
@@ -816,6 +915,11 @@ async fn upsert_item_on(
         .bind(&item.narrator)
         .bind(&item.genre)
         .bind(item.bitrate_kbps)
+        .bind(&normalized.artist_display)
+        .bind(&normalized.artist_id)
+        .bind(&normalized.title_lower)
+        .bind(&normalized.artist_lower)
+        .bind(&normalized.genres_lower)
         .execute(&mut *conn)
         .await?;
     Ok(())
@@ -1100,13 +1204,18 @@ impl LibraryRepo {
                 let item = item_from_row(row)?;
                 by_key.insert((item.root_id, item.path.clone()), item);
             }
-            tx.commit().await?;
+            // 在提交前按输入顺序回填结果：同一 chunk 内重复的 (root_id, path) 必须都能
+            // 取到最终行，且 commit 之后不可能再出现 NotFound。
+            let mut chunk_output = Vec::with_capacity(chunk.len());
             for draft in chunk {
                 let item = by_key
-                    .remove(&(draft.root_id, draft.path.clone()))
+                    .get(&(draft.root_id, draft.path.clone()))
+                    .cloned()
                     .ok_or_else(|| StorageError::NotFound("library item".to_owned()))?;
-                output.push(item);
+                chunk_output.push(item);
             }
+            tx.commit().await?;
+            output.extend(chunk_output);
         }
         Ok(output)
     }
@@ -1285,7 +1394,10 @@ impl LibraryRepo {
         Ok(counts)
     }
 
-    /// 列出启用 Music 根目录内的艺术家聚合（按小写名称升序，不加载歌曲）。
+    /// 列出启用 Music 根目录内的艺术家聚合（按 Unicode 小写名称升序，不加载歌曲）。
+    ///
+    /// 直接使用 Rust 写入的 `artist_id` / `artist_display` / `artist_lower` 归一化列，
+    /// 不再在 SQL 里用只支持 ASCII 的 `LOWER()` 或 `SELECT DISTINCT` 扫描整张表。
     pub async fn list_music_artists(
         &self,
         root_ids: &[i64],
@@ -1294,19 +1406,15 @@ impl LibraryRepo {
             return Ok(Vec::new());
         }
         let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "WITH albums AS (SELECT id, \
-             COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') AS artist_name, \
-             CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END AS album_key, \
-             LOWER(title) AS title_key, title AS title_raw \
+            "WITH ranked AS (SELECT artist_display, artist_lower, id, \
+             ROW_NUMBER() OVER (PARTITION BY artist_id ORDER BY sort_title COLLATE NOCASE ASC, id ASC) AS rn, \
+             COUNT(*) OVER (PARTITION BY artist_id) AS album_count \
              FROM library_items WHERE item_type = 'MusicAlbum' AND ",
         );
         push_root_filter(&mut builder, "root_id", root_ids);
         builder.push(
-            "), counts AS (SELECT artist_name, COUNT(*) AS album_count FROM albums GROUP BY artist_name), \
-             ranked AS (SELECT artist_name, id, ROW_NUMBER() OVER (PARTITION BY artist_name ORDER BY album_key ASC, title_key ASC, title_raw ASC, id ASC) AS rn FROM albums) \
-             SELECT c.artist_name, c.album_count, r.id FROM counts c \
-             JOIN ranked r ON r.artist_name = c.artist_name AND r.rn = 1 \
-             ORDER BY LOWER(c.artist_name) ASC, c.artist_name ASC",
+            ") SELECT artist_display, album_count, id FROM ranked WHERE rn = 1 \
+             ORDER BY artist_lower ASC, artist_display ASC",
         );
         let rows: Vec<(String, i64, i64)> = builder
             .build_query_as()
@@ -1322,33 +1430,15 @@ impl LibraryRepo {
             .collect())
     }
 
-    /// 列出启用 Music 根目录内所有不同的艺术家展示名（`getArtist` 反查合成 ID 用）。
-    pub async fn list_music_artist_names(
+    /// 按索引化的 `artist_id` 查询单个艺术家的全部专辑（已按排序键升序）。
+    ///
+    /// 使用 `(root_id, item_type, artist_id, sort_title COLLATE NOCASE, id)` 复合索引，
+    /// 不加载歌曲聚合、也不做全目录 `SELECT DISTINCT`。
+    pub async fn music_artist_albums_by_id(
         &self,
         root_ids: &[i64],
-    ) -> Result<Vec<String>, StorageError> {
-        if root_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT DISTINCT COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') AS artist_name \
-             FROM library_items WHERE item_type = 'MusicAlbum' AND ",
-        );
-        push_root_filter(&mut builder, "root_id", root_ids);
-        builder.push(" ORDER BY artist_name ASC");
-        let rows = builder
-            .build_query_scalar()
-            .fetch_all(self.pools.read())
-            .await?;
-        Ok(rows)
-    }
-
-    /// 查询单个艺术家的专辑（仅该艺术家的行）+ 每张专辑的歌曲聚合。
-    pub async fn list_music_artist_albums(
-        &self,
-        root_ids: &[i64],
-        artist_name: &str,
-    ) -> Result<Vec<MusicAlbumStats>, StorageError> {
+        artist_id: &str,
+    ) -> Result<Vec<LibraryItem>, StorageError> {
         if root_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1356,45 +1446,42 @@ impl LibraryRepo {
             "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'MusicAlbum' AND "
         ));
         push_root_filter(&mut builder, "root_id", root_ids);
-        builder.push(
-            " AND COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') = ",
-        );
-        builder.push_bind(artist_name);
-        builder.push(
-            " ORDER BY CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
-             LOWER(title) ASC, title ASC, id ASC",
-        );
+        builder.push(" AND artist_id = ").push_bind(artist_id);
+        builder.push(" ORDER BY sort_title COLLATE NOCASE ASC, id ASC");
         let rows = builder.build().fetch_all(self.pools.read()).await?;
-        let albums = rows
-            .iter()
-            .map(item_from_row)
-            .collect::<Result<Vec<_>, _>>()?;
-        self.music_album_stats_for_items(root_ids, albums).await
+        rows.iter().map(item_from_row).collect()
     }
 
-    /// 该艺术家的代表封面专辑（按专辑标题排序的 `LIMIT 1`）。
-    pub async fn music_artist_cover_album(
+    /// `getArtist` 用：按 `artist_id` 查询展示名与专辑聚合；无匹配返回 `None`。
+    pub async fn list_music_artist_albums_by_id(
         &self,
         root_ids: &[i64],
-        artist_name: &str,
-    ) -> Result<Option<LibraryItem>, StorageError> {
+        artist_id: &str,
+    ) -> Result<Option<(String, Vec<MusicAlbumStats>)>, StorageError> {
         if root_ids.is_empty() {
             return Ok(None);
         }
-        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
-            "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'MusicAlbum' AND "
-        ));
-        push_root_filter(&mut builder, "root_id", root_ids);
-        builder.push(
-            " AND COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') = ",
+        let albums = self.music_artist_albums_by_id(root_ids, artist_id).await?;
+        if albums.is_empty() {
+            return Ok(None);
+        }
+        let mut name_builder = QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT artist_display FROM library_items WHERE item_type = 'MusicAlbum' AND ",
         );
-        builder.push_bind(artist_name);
-        builder.push(
-            " ORDER BY CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
-             LOWER(title) ASC, title ASC, id ASC LIMIT 1",
-        );
-        let row = builder.build().fetch_optional(self.pools.read()).await?;
-        row.as_ref().map(item_from_row).transpose()
+        push_root_filter(&mut name_builder, "root_id", root_ids);
+        name_builder
+            .push(" AND artist_id = ")
+            .push_bind(artist_id)
+            .push(" LIMIT 1");
+        let Some(name) = name_builder
+            .build_query_scalar::<String>()
+            .fetch_optional(self.pools.read())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let stats = self.music_album_stats_for_items(root_ids, albums).await?;
+        Ok(Some((name, stats)))
     }
 
     /// 专辑的第一首歌曲（`(season_number, episode_number, title, id)` 升序 `LIMIT 1`）。
@@ -1414,7 +1501,7 @@ impl LibraryRepo {
         push_root_filter(&mut builder, "root_id", root_ids);
         builder.push(
             " ORDER BY COALESCE(season_number, 0) ASC, COALESCE(episode_number, 0) ASC, \
-             LOWER(title) ASC, title ASC, id ASC LIMIT 1",
+             title_lower ASC, title ASC, id ASC LIMIT 1",
         );
         let row = builder.build().fetch_optional(self.pools.read()).await?;
         row.as_ref().map(item_from_row).transpose()
@@ -1508,16 +1595,12 @@ impl LibraryRepo {
                         builder.push(" ORDER BY created_at DESC, id DESC");
                     }
                     MusicAlbumListKind::AlphabeticalByName => {
-                        builder.push(
-                            " ORDER BY CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
-                             LOWER(title) ASC, title ASC, id ASC",
-                        );
+                        builder.push(" ORDER BY sort_title COLLATE NOCASE ASC, id ASC");
                     }
                     MusicAlbumListKind::AlphabeticalByArtist => {
                         builder.push(
-                            " ORDER BY LOWER(COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist')) ASC, \
-                             CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
-                             LOWER(title) ASC, title ASC, id ASC",
+                            " ORDER BY artist_lower ASC, artist_display ASC, \
+                             sort_title COLLATE NOCASE ASC, id ASC",
                         );
                     }
                     MusicAlbumListKind::Random => {
@@ -1579,24 +1662,18 @@ impl LibraryRepo {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "WITH albums AS (SELECT id, \
-             COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') AS artist_name, \
-             CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END AS album_key, \
-             LOWER(title) AS title_key, title AS title_raw \
+            "WITH matched AS (SELECT artist_display, artist_lower, id, \
+             ROW_NUMBER() OVER (PARTITION BY artist_id ORDER BY sort_title COLLATE NOCASE ASC, id ASC) AS rn, \
+             COUNT(*) OVER (PARTITION BY artist_id) AS album_count \
              FROM library_items WHERE item_type = 'MusicAlbum' AND ",
         );
         push_root_filter(&mut builder, "root_id", root_ids);
-        builder.push(
-            "), counts AS (SELECT artist_name, COUNT(*) AS album_count FROM albums \
-             WHERE LOWER(artist_name) LIKE ",
-        );
+        builder.push(" AND artist_lower LIKE ");
         builder.push_bind(&pattern);
         builder.push(
-            " ESCAPE '\\' GROUP BY artist_name), \
-             ranked AS (SELECT artist_name, id, ROW_NUMBER() OVER (PARTITION BY artist_name ORDER BY album_key ASC, title_key ASC, title_raw ASC, id ASC) AS rn FROM albums) \
-             SELECT c.artist_name, c.album_count, r.id FROM counts c \
-             JOIN ranked r ON r.artist_name = c.artist_name AND r.rn = 1 \
-             ORDER BY LOWER(c.artist_name) ASC, c.artist_name ASC LIMIT ",
+            " ESCAPE '\\') \
+             SELECT artist_display, album_count, id FROM matched WHERE rn = 1 \
+             ORDER BY artist_lower ASC, artist_display ASC LIMIT ",
         );
         builder.push_bind(limit);
         builder.push(" OFFSET ");
@@ -1633,16 +1710,15 @@ impl LibraryRepo {
             "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'MusicAlbum' AND "
         ));
         push_root_filter(&mut builder, "root_id", root_ids);
-        builder.push(" AND (LOWER(title) LIKE ");
+        builder.push(" AND (title_lower LIKE ");
         builder.push_bind(&pattern);
-        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist')) LIKE ");
+        builder.push(" ESCAPE '\\' OR artist_lower LIKE ");
         builder.push_bind(&pattern);
-        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(artist, '')) LIKE ");
+        builder.push(" ESCAPE '\\' OR COALESCE(artist, '') LIKE ");
         builder.push_bind(&pattern);
         builder.push(
             " ESCAPE '\\') \
-             ORDER BY CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
-             LOWER(title) ASC, title ASC, id ASC LIMIT ",
+             ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT ",
         );
         builder.push_bind(limit);
         builder.push(" OFFSET ");
@@ -1676,17 +1752,19 @@ impl LibraryRepo {
         push_int_list(&mut builder, root_ids);
         builder.push(") WHERE s.item_type = 'Audio' AND s.root_id IN (");
         push_int_list(&mut builder, root_ids);
-        builder.push(") AND (LOWER(s.title) LIKE ");
+        builder.push(") AND (s.title_lower LIKE ");
         builder.push_bind(&pattern);
-        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(a.title, '')) LIKE ");
+        builder.push(" ESCAPE '\\' OR COALESCE(a.title_lower, '') LIKE ");
         builder.push_bind(&pattern);
-        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(NULLIF(TRIM(s.artist), ''), CASE WHEN a.id IS NULL THEN '' ELSE COALESCE(NULLIF(TRIM(a.album_artist), ''), NULLIF(TRIM(a.artist), ''), 'Unknown Artist') END)) LIKE ");
+        builder.push(" ESCAPE '\\' OR s.artist_lower LIKE ");
         builder.push_bind(&pattern);
-        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(CASE WHEN a.id IS NULL THEN '' ELSE COALESCE(NULLIF(TRIM(a.album_artist), ''), NULLIF(TRIM(a.artist), ''), 'Unknown Artist') END, '')) LIKE ");
+        builder.push(" ESCAPE '\\' OR COALESCE(a.artist_lower, '') LIKE ");
+        builder.push_bind(&pattern);
+        builder.push(" ESCAPE '\\' OR COALESCE(s.artist, '') LIKE ");
         builder.push_bind(&pattern);
         builder.push(
             " ESCAPE '\\') \
-             ORDER BY LOWER(s.title) ASC, s.title ASC, s.id ASC LIMIT ",
+             ORDER BY s.title_lower ASC, s.title ASC, s.id ASC LIMIT ",
         );
         builder.push_bind(limit);
         builder.push(" OFFSET ");
@@ -1793,9 +1871,7 @@ fn push_album_filters<'a>(
             .push_bind(to_year);
     }
     if let Some(genre) = query.genre_lowercase {
-        builder
-            .push(" AND genre IS NOT NULL AND LOWER(TRIM(genre)) = ")
-            .push_bind(genre);
+        builder.push(" AND genres_lower = ").push_bind(genre);
     }
 }
 

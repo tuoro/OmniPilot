@@ -1,14 +1,21 @@
 //! 有界的封面字节 + 强 ETag 内存 LRU 缓存。
 //!
 //! 缓存键只由数据库元数据派生（条目 `updated_at`、变体、路径/子条目指纹），不做任何
-//! 磁盘 stat；真正的磁盘新鲜度由 [`CoverSourceStamp`] 在缓存命中后复核（经根目录
-//! containment 的拒绝 symlink 打开 + 长度 + mtime）。元数据变更走新的缓存键，文件内容
-//! 被替换时命中路径识别为过期并重新读取。缓存本身不访问磁盘，也不持有文件读取许可：
-//! 调用方负责在读取/复核期间持有 `file_read_semaphore` 许可，并在 304 路径上完全不
-//! 获取许可。
+//! 磁盘 stat；真正的磁盘新鲜度由 [`CoverSourceStamp`] 与候选链在缓存命中后复核（经
+//! 根目录 containment 的拒绝 symlink 打开 + 长度 + mtime）。元数据变更走新的缓存键，
+//! 文件内容被替换或更高优先级候选出现/变化时命中路径识别为过期并重新读取。
+//!
+//! 缓存本身不访问磁盘，也不持有文件读取许可：调用方负责在读取/复核期间持有
+//! `file_read_semaphore` 许可——包括 `If-None-Match` 的 304 路径（必须先复核新鲜度，
+//! 绝不返回陈旧 304）。
+//!
+//! 所有写入缓存的来源快照都必须通过 [`read_contained_image_candidate`] /
+//! [`read_embedded_cover_candidate`] 在同一打开文件句柄上做读取前后两次 `fstat`
+//! （`(len, mtime)`），杜绝「按路径 stat 与读取句柄不是同一文件」的 TOCTOU。
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -17,6 +24,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::stream::STREAM_BUFFER_BYTES;
+use crate::{EmbyError, open_contained_handle};
 
 /// 封面缓存总字节上限（16 MiB）。
 pub const COVER_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -74,34 +82,37 @@ pub struct CoverSourceStamp {
 }
 
 impl CoverSourceStamp {
-    /// 在安全读取之后捕获来源文件元数据。
+    /// 从**已经打开的受约束文件句柄**捕获 `(len, mtime)`（`fstat`）。
     ///
-    /// 使用 `symlink_metadata`（不跟随符号链接），非普通文件或无法 stat 时返回 `None`。
+    /// 读取字节的路径必须在读取前与读取后都对同一个句柄调用本函数，确认两次快照
+    /// 一致后才允许把字节与快照一起写入缓存；绝不能关闭句柄后再按路径 stat。
     #[must_use]
-    pub fn capture(root: &Path, path: &Path) -> Option<Self> {
-        let stat_path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            root.join(path)
-        };
-        let metadata = std::fs::symlink_metadata(&stat_path).ok()?;
+    pub fn from_file(root: &Path, path: &Path, file: &std::fs::File) -> Option<Self> {
+        let metadata = file.metadata().ok()?;
         if !metadata.is_file() {
             return None;
         }
         Some(Self {
             root: root.to_string_lossy().into_owned(),
-            path: stat_path.to_string_lossy().into_owned(),
+            path: stamped_path(root, path).to_string_lossy().into_owned(),
             len: metadata.len(),
             modified_ns: modified_ns(&metadata)?,
         })
+    }
+
+    /// 通过根目录 containment 打开句柄后捕获快照（仅用于独立测试/非字节读取路径；
+    /// 读取封面字节必须使用 [`read_contained_image_candidate`] 等带前后 `fstat` 的助手）。
+    #[must_use]
+    pub fn capture(root: &Path, path: &Path) -> Option<Self> {
+        let file = open_contained_handle(root, path).ok()?;
+        Self::from_file(root, path, &file)
     }
 
     /// 复核来源文件：通过根目录 containment 的拒绝 symlink 打开、仍为普通文件且
     /// 长度与 mtime 均未变化。任何错误都返回 `false`（fail-closed，调用方重新读取）。
     #[must_use]
     pub fn is_fresh(&self) -> bool {
-        let Ok(file) = crate::open_contained_handle(Path::new(&self.root), Path::new(&self.path))
-        else {
+        let Ok(file) = open_contained_handle(Path::new(&self.root), Path::new(&self.path)) else {
             return false;
         };
         let Ok(metadata) = file.metadata() else {
@@ -111,6 +122,247 @@ impl CoverSourceStamp {
             && metadata.len() == self.len
             && modified_ns(&metadata) == Some(self.modified_ns)
     }
+}
+
+/// 把相对路径按根目录展开后保存，保证快照复核使用与读取时一致的路径。
+fn stamped_path(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+/// 候选文件在被跳过时的存在状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoverCandidateState {
+    /// 无法作为受约束普通文件打开（缺失 / symlink / 目录 / 越界）。
+    Absent,
+    /// 打开过；记录 `(len, mtime ns)`。
+    Present {
+        /// 文件字节数。
+        len: u64,
+        /// 文件 mtime（Unix 纳秒）。
+        modified_ns: i64,
+    },
+}
+
+/// 缓存条目记录的一个更高优先级候选：路径 + 读取时观察到的状态。
+///
+/// 缓存命中复核时，`Absent` 必须仍然无法打开，`Present` 必须仍保持相同的
+/// `(len, mtime)`；否则说明更高优先级候选出现或变化，缓存必须重新加载。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverCandidateStamp {
+    /// 包含该候选的媒体库根目录。
+    pub root: String,
+    /// 候选文件路径。
+    pub path: String,
+    /// 读取缓存条目时观察到的状态。
+    pub state: CoverCandidateState,
+}
+
+impl CoverCandidateStamp {
+    /// 记录一个当时无法打开的候选（缺失 / symlink / 越界）。
+    #[must_use]
+    pub fn absent(root: &Path, path: &Path) -> Self {
+        Self {
+            root: root.to_string_lossy().into_owned(),
+            path: stamped_path(root, path).to_string_lossy().into_owned(),
+            state: CoverCandidateState::Absent,
+        }
+    }
+
+    /// 记录一个当时存在但未产生封面的候选。
+    #[must_use]
+    pub fn present(root: &Path, path: &Path, stamp: &CoverSourceStamp) -> Self {
+        Self {
+            root: root.to_string_lossy().into_owned(),
+            path: stamped_path(root, path).to_string_lossy().into_owned(),
+            state: CoverCandidateState::Present {
+                len: stamp.len,
+                modified_ns: stamp.modified_ns,
+            },
+        }
+    }
+
+    /// 候选是否仍保持读取缓存时的状态（fail-closed：任何打开/stat 失败都视为变化）。
+    #[must_use]
+    pub fn is_unchanged(&self) -> bool {
+        let root = Path::new(&self.root);
+        let path = Path::new(&self.path);
+        match &self.state {
+            CoverCandidateState::Absent => open_contained_handle(root, path).is_err(),
+            CoverCandidateState::Present {
+                len,
+                modified_ns: expected,
+            } => {
+                let Ok(file) = open_contained_handle(root, path) else {
+                    return false;
+                };
+                let Ok(metadata) = file.metadata() else {
+                    return false;
+                };
+                metadata.is_file()
+                    && metadata.len() == *len
+                    && modified_ns(&metadata) == Some(*expected)
+            }
+        }
+    }
+}
+
+/// 图片候选读取结果。
+pub enum CoverImageRead {
+    /// 打开失败（缺失 / symlink / 越界 / 非普通文件等）；保留原始错误。
+    OpenFailed(EmbyError),
+    /// 文件已打开但读取失败 / 超限 / 不稳定；`stamp` 是观察到的最新文件戳。
+    Unusable {
+        /// 读取失败原因。
+        error: EmbyError,
+        /// 文件存在时的快照（无法获取时为 `None`）。
+        stamp: Option<CoverSourceStamp>,
+    },
+    /// 读取成功；`stamp` 为 `None` 表示前后 `fstat` 不一致且重试后仍不稳定
+    /// （调用方可以返回字节，但**禁止**写入缓存）。
+    Loaded {
+        /// 读取到的字节。
+        bytes: Vec<u8>,
+        /// 稳定快照；`None` 表示禁止缓存。
+        stamp: Option<CoverSourceStamp>,
+    },
+}
+
+/// 在受约束句柄上做读取前后两次 `fstat` 的有界读取。
+///
+/// 若读取期间 `(len, mtime)` 变化，最多重试一次；第二次仍不稳定时返回字节但
+/// `stamp: None`，确保不匹配的「字节 + 快照」永远不会进入缓存。
+pub fn read_contained_image_candidate(root: &Path, path: &Path, max_bytes: u64) -> CoverImageRead {
+    read_contained_image_candidate_with(root, path, max_bytes, |_| {})
+}
+
+fn read_contained_image_candidate_with<F>(
+    root: &Path,
+    path: &Path,
+    max_bytes: u64,
+    mut after_read: F,
+) -> CoverImageRead
+where
+    F: FnMut(&Path),
+{
+    for attempt in 0..2 {
+        let file = match open_contained_handle(root, path) {
+            Ok(file) => file,
+            Err(error) => return CoverImageRead::OpenFailed(error),
+        };
+        let Some(pre) = CoverSourceStamp::from_file(root, path, &file) else {
+            return CoverImageRead::OpenFailed(EmbyError::Forbidden);
+        };
+        if pre.len > max_bytes {
+            return CoverImageRead::Unusable {
+                error: EmbyError::BadRequest,
+                stamp: Some(pre),
+            };
+        }
+        let mut bytes = Vec::new();
+        if let Err(error) = (&file)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+        {
+            let post = CoverSourceStamp::from_file(root, path, &file).or(Some(pre));
+            return CoverImageRead::Unusable {
+                error: EmbyError::Io(error),
+                stamp: post,
+            };
+        }
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+            let post = CoverSourceStamp::from_file(root, path, &file).or(Some(pre));
+            return CoverImageRead::Unusable {
+                error: EmbyError::BadRequest,
+                stamp: post,
+            };
+        }
+        after_read(path);
+        let Some(post) = CoverSourceStamp::from_file(root, path, &file) else {
+            return CoverImageRead::Unusable {
+                error: EmbyError::Forbidden,
+                stamp: None,
+            };
+        };
+        if post == pre && post.len == u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
+            return CoverImageRead::Loaded {
+                bytes,
+                stamp: Some(post),
+            };
+        }
+        if attempt == 1 {
+            return CoverImageRead::Loaded { bytes, stamp: None };
+        }
+        // 第一次不一致：重新打开并重读一次。
+    }
+    CoverImageRead::Unusable {
+        error: EmbyError::Io(std::io::Error::other("cover source changed during read")),
+        stamp: None,
+    }
+}
+
+/// 内嵌封面候选读取结果。
+pub enum CoverEmbeddedRead {
+    /// 打开失败（缺失 / symlink / 越界 / 非普通文件等）。
+    OpenFailed(EmbyError),
+    /// 文件已打开但没有可用内嵌封面；`stamp` 是观察到的最新文件戳。
+    Skipped(Option<CoverSourceStamp>),
+    /// 读取成功；`stamp` 为 `None` 表示禁止缓存。
+    Loaded {
+        /// 封面字节。
+        bytes: Vec<u8>,
+        /// 嗅探得到的图片 MIME。
+        mime: &'static str,
+        /// 稳定快照；`None` 表示禁止缓存。
+        stamp: Option<CoverSourceStamp>,
+    },
+}
+
+/// 在受约束句柄上读取内嵌封面，并在读取前后对同一句柄做 `fstat` 一致性校验。
+///
+/// 读取期间文件变化时最多重试一次；第二次仍变化则返回字节但 `stamp: None`（禁止缓存）。
+pub fn read_embedded_cover_candidate(root: &Path, path: &Path) -> CoverEmbeddedRead {
+    for attempt in 0..2 {
+        let file = match open_contained_handle(root, path) {
+            Ok(file) => file,
+            Err(error) => return CoverEmbeddedRead::OpenFailed(error),
+        };
+        let Some(pre) = CoverSourceStamp::from_file(root, path, &file) else {
+            return CoverEmbeddedRead::OpenFailed(EmbyError::Forbidden);
+        };
+        let Ok(probe) = file.try_clone() else {
+            return CoverEmbeddedRead::Skipped(Some(pre));
+        };
+        let cover = match omni_music::read_cover_from_file(file, path) {
+            Ok(cover) if !cover.bytes.is_empty() => cover,
+            _ => {
+                let post = CoverSourceStamp::from_file(root, path, &probe).or(Some(pre));
+                return CoverEmbeddedRead::Skipped(post);
+            }
+        };
+        let Some(post) = CoverSourceStamp::from_file(root, path, &probe) else {
+            return CoverEmbeddedRead::Skipped(None);
+        };
+        if post == pre {
+            return CoverEmbeddedRead::Loaded {
+                bytes: cover.bytes,
+                mime: cover.mime,
+                stamp: Some(post),
+            };
+        }
+        if attempt == 1 {
+            return CoverEmbeddedRead::Loaded {
+                bytes: cover.bytes,
+                mime: cover.mime,
+                stamp: None,
+            };
+        }
+        // 第一次不一致：重新打开并重读一次。
+    }
+    CoverEmbeddedRead::Skipped(None)
 }
 
 /// 文件的 mtime（Unix 纳秒）；时间戳无法表示为 `i64` 时返回 `None`。
@@ -133,12 +385,14 @@ pub struct CoverCacheEntry {
     pub mime: &'static str,
     /// 共享的图片字节（克隆为 O(1) 引用计数递增）。
     pub bytes: Bytes,
-    /// 来源文件快照；`None` 时缓存命中总视为过期（重新读取）。
+    /// 产生缓存字节的来源文件快照；`None` 时缓存命中总视为过期（重新读取）。
     pub source: Option<CoverSourceStamp>,
+    /// 产生缓存字节之前被跳过/缺席的更高优先级候选（按优先级顺序）。
+    pub skipped: Vec<CoverCandidateStamp>,
 }
 
 impl CoverCacheEntry {
-    /// 构造缓存条目。
+    /// 构造缓存条目（无更高优先级候选链）。
     #[must_use]
     pub fn new(
         etag: String,
@@ -146,18 +400,38 @@ impl CoverCacheEntry {
         bytes: Bytes,
         source: Option<CoverSourceStamp>,
     ) -> Self {
+        Self::with_candidates(etag, mime, bytes, source, Vec::new())
+    }
+
+    /// 构造带更高优先级候选链的缓存条目。
+    #[must_use]
+    pub fn with_candidates(
+        etag: String,
+        mime: &'static str,
+        bytes: Bytes,
+        source: Option<CoverSourceStamp>,
+        skipped: Vec<CoverCandidateStamp>,
+    ) -> Self {
         Self {
             etag,
             mime,
             bytes,
             source,
+            skipped,
         }
     }
 
-    /// 来源是否仍新鲜；无来源快照时返回 `false`（调用方随后重新读取）。
+    /// 赢家来源是否仍新鲜；无来源快照时返回 `false`（调用方随后重新读取）。
     #[must_use]
     pub fn is_source_fresh(&self) -> bool {
         self.source.as_ref().is_some_and(CoverSourceStamp::is_fresh)
+    }
+
+    /// 完整新鲜度：赢家来源仍新鲜，且所有更高优先级候选保持读取时的状态
+    /// （缺席的仍然缺席，存在且被跳过的保持相同 `(len, mtime)`）。
+    #[must_use]
+    pub fn is_fresh(&self) -> bool {
+        self.is_source_fresh() && self.skipped.iter().all(CoverCandidateStamp::is_unchanged)
     }
 }
 
@@ -645,6 +919,132 @@ mod tests {
         std::fs::remove_file(&file).expect("remove real file");
         symlink(&target, &file).expect("symlink replacement");
         assert!(!stamp.is_fresh());
+    }
+
+    #[test]
+    fn candidate_chain_invalidates_on_absent_appearing_or_present_changing() {
+        let dir = TempDir::new("chain");
+        let winner = dir.path.join("cover.jpg");
+        let missing = dir.path.join("poster.jpg");
+        let present = dir.path.join("01.mp3");
+        std::fs::write(&winner, b"winner-bytes").expect("winner writes");
+        std::fs::write(&present, b"audio-without-cover").expect("present writes");
+
+        let winner_stamp = CoverSourceStamp::capture(&dir.path, &winner).expect("winner stamp");
+        let present_stamp = CoverSourceStamp::capture(&dir.path, &present).expect("present stamp");
+        let entry = CoverCacheEntry::with_candidates(
+            cover_etag(b"winner-bytes"),
+            "image/jpeg",
+            Bytes::from_static(b"winner-bytes"),
+            Some(winner_stamp.clone()),
+            vec![
+                CoverCandidateStamp::absent(&dir.path, &missing),
+                CoverCandidateStamp::present(&dir.path, &present, &present_stamp),
+            ],
+        );
+        assert!(entry.is_fresh());
+
+        // 更高优先级候选从缺席变为存在 → 立即过期。
+        std::fs::write(&missing, b"new-poster").expect("poster created");
+        assert!(!entry.is_fresh());
+        std::fs::remove_file(&missing).expect("poster removed");
+        assert!(entry.is_fresh());
+
+        // 已存在但被跳过的候选内容变化 → 立即过期。
+        std::fs::write(&present, b"audio-without-cover-changed-length").expect("present changed");
+        assert!(!entry.is_fresh());
+        let refreshed_present = CoverSourceStamp::capture(&dir.path, &present).expect("new stamp");
+        let refreshed_entry = CoverCacheEntry::with_candidates(
+            cover_etag(b"winner-bytes"),
+            "image/jpeg",
+            Bytes::from_static(b"winner-bytes"),
+            Some(winner_stamp.clone()),
+            vec![CoverCandidateStamp::present(
+                &dir.path,
+                &present,
+                &refreshed_present,
+            )],
+        );
+        assert!(refreshed_entry.is_fresh());
+
+        // 赢家被替换为 symlink → 过期。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let alternate = dir.path.join("alternate.jpg");
+            std::fs::write(&alternate, b"winner-bytes").expect("alternate writes");
+            std::fs::remove_file(&winner).expect("winner removed");
+            symlink(&alternate, &winner).expect("winner symlink");
+            assert!(!refreshed_entry.is_fresh());
+            assert!(!winner_stamp.is_fresh());
+        }
+    }
+
+    #[test]
+    fn stamped_read_retries_and_returns_consistent_new_bytes_and_stamp() {
+        let dir = TempDir::new("toctou-retry");
+        let file = dir.path.join("cover.jpg");
+        std::fs::write(&file, b"old").expect("old writes");
+        let mut rewrites = 0_usize;
+        let read =
+            read_contained_image_candidate_with(&dir.path, &file, 16 * 1024 * 1024, |path| {
+                if rewrites == 0 {
+                    std::fs::write(path, b"new-longer-bytes").expect("rewrite in hook");
+                }
+                rewrites += 1;
+            });
+        match read {
+            CoverImageRead::Loaded {
+                bytes,
+                stamp: Some(stamp),
+            } => {
+                assert_eq!(bytes, b"new-longer-bytes");
+                assert!(
+                    stamp.is_fresh(),
+                    "stamp must describe the bytes actually returned"
+                );
+                assert_eq!(stamp.len, bytes.len() as u64);
+            }
+            _ => panic!("expected loaded bytes with stable stamp after one retry"),
+        }
+        assert_eq!(
+            rewrites, 2,
+            "one unstable attempt followed by one stable retry"
+        );
+    }
+
+    #[test]
+    fn stamped_read_never_returns_mismatched_bytes_and_stamp() {
+        let dir = TempDir::new("toctou-unstable");
+        let file = dir.path.join("cover.jpg");
+        std::fs::write(&file, b"v0").expect("initial writes");
+        let mut rewrites = 0_usize;
+        let read =
+            read_contained_image_candidate_with(&dir.path, &file, 16 * 1024 * 1024, |path| {
+                std::fs::write(path, format!("v{}", rewrites + 1)).expect("rewrite in hook");
+                rewrites += 1;
+            });
+        match read {
+            CoverImageRead::Loaded { stamp: None, .. } => {}
+            _ => panic!("continuously changing source must be uncacheable (stamp None)"),
+        }
+        assert_eq!(rewrites, 2, "at most one retry");
+    }
+
+    #[test]
+    fn stamped_read_rejects_symlink_candidate() {
+        let dir = TempDir::new("toctou-symlink");
+        let target = dir.path.join("target.jpg");
+        let link = dir.path.join("cover.jpg");
+        std::fs::write(&target, b"cover").expect("target writes");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(matches!(
+                read_contained_image_candidate(&dir.path, &link, 16 * 1024 * 1024),
+                CoverImageRead::OpenFailed(_)
+            ));
+        }
     }
 
     #[test]

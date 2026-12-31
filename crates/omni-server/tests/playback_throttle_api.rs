@@ -537,6 +537,11 @@ mod startup_recovery {
         drop(state);
 
         let recovered_state = init_state(config).await.expect("second init_state");
+        recovered_state
+            .playback_throttle
+            .tick()
+            .await
+            .expect("first tick releases residual state");
         let requests = mock.requests.lock().expect("mock lock").clone();
         assert!(
             requests.iter().any(|request| {

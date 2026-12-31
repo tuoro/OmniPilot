@@ -526,13 +526,11 @@ pub const DIAG_ALT_SPEED_ENABLED: &str = "alt_speed_enabled";
 pub struct DirectionSnapshot {
     /// 常规限速（qBittorrent preferences / Transmission speed-limit-*）。
     pub regular: SpeedLimit,
-    /// 当前生效限速（备用模式开启时可能不同）。
-    pub effective: SpeedLimit,
     /// 实时速度（字节/秒）。
     pub speed_bps: u64,
 }
 
-/// 一次读取得到的传输快照：常规限速、当前生效限速、实时速度、绕过风险与模式状态。
+/// 一次读取得到的传输快照：常规限速、实时速度、绕过风险与模式状态。
 ///
 /// 对账、速率校验与预检共用同一份快照，避免重复读取与额外 RPC。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

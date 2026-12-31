@@ -30,19 +30,12 @@ const MIN_FLOOR_KIB: i64 = 1;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlaybackThrottlePatchRequest {
-    #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default)]
     total_upload_kib: Option<i64>,
-    #[serde(default)]
     wan_safety_factor: Option<f64>,
-    #[serde(default)]
     min_upload_floor_kib: Option<i64>,
-    #[serde(default)]
     lan_download_limit_kib: Option<i64>,
-    #[serde(default)]
     cooldown_secs: Option<i64>,
-    #[serde(default)]
     downloader_ids: Option<Vec<i64>>,
 }
 
@@ -50,7 +43,6 @@ pub(crate) struct PlaybackThrottlePatchRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlaybackThrottlePreflightRequest {
-    #[serde(default)]
     downloader_ids: Option<Vec<i64>>,
 }
 
@@ -130,9 +122,6 @@ fn parse_optional_body<T: Default + for<'de> Deserialize<'de>>(
 fn map_error(error: PlaybackThrottleError) -> ApiError {
     match error {
         PlaybackThrottleError::NotFound(message) => ApiError::not_found(message),
-        PlaybackThrottleError::InvalidInput { field, message } => {
-            field_error("body", field, message)
-        }
         PlaybackThrottleError::Storage(StorageError::InvalidData(message)) => {
             let field = if message.starts_with("downloader_ids") {
                 "downloader_ids"
@@ -201,17 +190,6 @@ pub(crate) async fn patch_playback_throttle(
         .map(validate_safety_factor)
         .transpose()?;
     let cooldown_secs = request.cooldown_secs.map(validate_cooldown).transpose()?;
-    let current = service(&state).status().await.map_err(map_error)?.config;
-    let merged_enabled = request.enabled.unwrap_or(current.enabled);
-    let merged_total = total_upload_kib.unwrap_or(current.total_upload_kib);
-    let merged_floor = min_upload_floor_kib.unwrap_or(current.min_upload_floor_kib);
-    if merged_enabled && merged_total > 0 && merged_floor > merged_total {
-        return Err(field_error(
-            "body",
-            "min_upload_floor_kib",
-            "min_upload_floor_kib 必须不大于 total_upload_kib",
-        ));
-    }
     let downloader_ids = request
         .downloader_ids
         .as_deref()

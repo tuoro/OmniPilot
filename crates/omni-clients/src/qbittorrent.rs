@@ -1053,18 +1053,10 @@ impl QBittorrentClient {
         Ok(TransferSnapshot {
             upload: DirectionSnapshot {
                 regular: regular_up,
-                effective: SpeedLimit {
-                    bytes: effective_up,
-                    enabled: effective_up > 0,
-                },
                 speed_bps: qb_non_negative(info.up_info_speed),
             },
             download: DirectionSnapshot {
                 regular: regular_down,
-                effective: SpeedLimit {
-                    bytes: effective_down,
-                    enabled: effective_down > 0,
-                },
                 speed_bps: qb_non_negative(info.dl_info_speed),
             },
             bypass_risks,

@@ -112,8 +112,6 @@ async fn qb_snapshot_uses_preferences_regular_limits_and_infers_alt_mode() {
             enabled: false
         }
     );
-    assert_eq!(snapshot.upload.effective.bytes, 2048);
-    assert_eq!(snapshot.download.effective.bytes, 1024);
     assert_eq!(snapshot.alt_speed_enabled, Some(true));
     assert_eq!(snapshot.upload.speed_bps, 111);
     assert_eq!(snapshot.download.speed_bps, 222);
@@ -309,8 +307,6 @@ async fn transmission_snapshot_uses_decimal_kb_and_reports_alt_mode() {
             enabled: false
         }
     );
-    assert_eq!(snapshot.upload.effective.bytes, 100_000);
-    assert_eq!(snapshot.download.effective.bytes, 200_000);
     assert_eq!(snapshot.alt_speed_enabled, Some(true));
     assert_eq!(snapshot.upload.speed_bps, 12345);
     assert_eq!(snapshot.download.speed_bps, 67890);

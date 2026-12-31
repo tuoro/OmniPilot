@@ -15,9 +15,8 @@ use omni_clients::{
 };
 use omni_core::{PlaybackSessionSnapshot, PlaybackSessionTracker, SpeedLimit};
 use omni_storage::{
-    DownloaderKind, DownloaderRecord, DownloaderRepo, PlaybackThrottleConfig,
-    PlaybackThrottleConfigPatch, PlaybackThrottleRepo, PlaybackThrottleState, StorageError,
-    ThrottleLedger,
+    DownloaderRecord, DownloaderRepo, PlaybackThrottleConfig, PlaybackThrottleConfigPatch,
+    PlaybackThrottleRepo, PlaybackThrottleState, StorageError, ThrottleLedger,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -49,14 +48,6 @@ pub enum PlaybackThrottleError {
     /// 下载器不存在。
     #[error("not found: {0}")]
     NotFound(String),
-    /// 输入不合法。
-    #[error("invalid {field}: {message}")]
-    InvalidInput {
-        /// 字段名。
-        field: &'static str,
-        /// 安全摘要。
-        message: String,
-    },
     /// 内部错误。
     #[error("internal error: {0}")]
     Internal(String),
@@ -116,7 +107,7 @@ pub struct PlaybackThrottleStatus {
 }
 
 /// 单个下载器的预检结果。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PlaybackThrottlePreflightEntry {
     /// 下载器主键。
     pub downloader_id: i64,
@@ -179,58 +170,27 @@ fn plan_direction(
     desired: Option<u64>,
 ) -> DirectionPlan {
     let current_eff = current.effective_bytes();
-    let owns = ledger.is_occupied();
-    let is_ours = ledger.target.is_some_and(|value| current_eff == value)
-        || ledger.applied.is_some_and(|value| current_eff == value);
-    match desired {
-        Some(desired) => {
-            let baseline = if ledger.baseline.is_none() || (owns && !is_ours) {
-                current
-            } else {
-                ledger.baseline.unwrap_or(current)
-            };
-            let baseline_eff = baseline.effective_bytes();
-            let target = if baseline_eff > 0 {
-                desired.min(baseline_eff)
-            } else {
-                desired
-            };
-            let write = (current_eff != target).then_some(SpeedLimit {
-                bytes: target,
-                enabled: true,
-            });
-            DirectionPlan {
-                ledger: ThrottleLedger {
-                    baseline: Some(baseline),
-                    target: Some(target),
-                    applied: is_ours.then_some(current_eff),
-                },
-                write,
-            }
-        }
-        None => {
-            if !owns {
-                return DirectionPlan {
-                    ledger,
-                    write: None,
-                };
-            }
-            let write = if is_ours {
-                ledger
-                    .baseline
-                    .filter(|baseline| current_eff != baseline.effective_bytes())
-            } else {
-                None
-            };
-            DirectionPlan {
-                ledger: ThrottleLedger {
-                    baseline: ledger.baseline,
-                    target: None,
-                    applied: is_ours.then_some(current_eff),
-                },
-                write,
-            }
-        }
+    let ours = [ledger.target, ledger.applied].contains(&Some(current_eff));
+    let baseline = ledger.baseline.filter(|_| ours);
+    let target = desired.map(
+        |value| match baseline.unwrap_or(current).effective_bytes() {
+            0 => value,
+            limit => value.min(limit),
+        },
+    );
+    let next = target
+        .map(|bytes| SpeedLimit {
+            bytes,
+            enabled: true,
+        })
+        .or(baseline);
+    DirectionPlan {
+        ledger: ThrottleLedger {
+            baseline: baseline.or_else(|| target.map(|_| current)),
+            target,
+            applied: ours.then_some(current_eff),
+        },
+        write: next.filter(|next| next.effective_bytes() != current_eff),
     }
 }
 
@@ -339,7 +299,7 @@ impl Drop for Inner {
 }
 
 impl PlaybackThrottleService {
-    /// 构造服务（配置由 `recover_stale_throttles` 启动时读入内存，不自动启动 ticker）。
+    /// 构造服务（配置按需读入内存，不自动启动 ticker）。
     #[must_use]
     pub fn new(
         repo: PlaybackThrottleRepo,
@@ -354,7 +314,10 @@ impl PlaybackThrottleService {
                 http,
                 sessions,
                 operation_lock: tokio::sync::Mutex::new(()),
-                runtime: Mutex::new(Runtime::default()),
+                runtime: Mutex::new(Runtime {
+                    has_states: true,
+                    ..Runtime::default()
+                }),
                 check_interval: DEFAULT_CHECK_INTERVAL,
                 tick_interval: DEFAULT_TICK_INTERVAL,
             }),
@@ -405,22 +368,6 @@ impl PlaybackThrottleService {
         self.inner.tick().await
     }
 
-    /// 启动时崩溃恢复：读入配置并立即释放全部残留账本。
-    pub async fn recover_stale_throttles(&self) -> Result<(), PlaybackThrottleError> {
-        let _guard = self.inner.operation_lock.lock().await;
-        let config = self.inner.repo.get_config().await?;
-        {
-            let mut runtime = self.inner.runtime_lock();
-            runtime.config = Some(config);
-            runtime.manual_release = false;
-            runtime.upload_cooldown.clear();
-            runtime.download_cooldown.clear();
-        }
-        self.inner
-            .scan(Target::default(), true, Instant::now())
-            .await
-    }
-
     /// 管理员手动一键解除全部限速；播放尚未结束时锁存到本轮播放全部结束。
     pub async fn restore_all(&self) -> Result<(), PlaybackThrottleError> {
         let _guard = self.inner.operation_lock.lock().await;
@@ -428,12 +375,9 @@ impl PlaybackThrottleService {
         {
             let mut runtime = self.inner.runtime_lock();
             runtime.manual_release = has_sessions;
-            runtime.upload_cooldown.clear();
-            runtime.download_cooldown.clear();
         }
-        self.inner
-            .scan(Target::default(), true, Instant::now())
-            .await
+        self.inner.reset_schedule();
+        self.inner.evaluate_locked().await
     }
 
     /// 删除下载器：同一把锁内先尽力释放再删除；失败只记 warn，不阻止删除。
@@ -459,35 +403,25 @@ impl PlaybackThrottleService {
             }
         }
         let removed = self.inner.downloaders.delete(downloader_id).await?;
+        self.inner.runtime_lock().downloaders.remove(&downloader_id);
         self.inner.refresh_has_states().await?;
         Ok(removed)
     }
 
     /// 读取总览状态（不触发下载器网络调用）。
     pub async fn status(&self) -> Result<PlaybackThrottleStatus, PlaybackThrottleError> {
-        let config = {
-            let current = self.inner.runtime_lock().config.clone();
-            match current {
-                Some(config) => config,
-                None => {
-                    let config = self.inner.repo.get_config().await?;
-                    self.inner.runtime_lock().config = Some(config.clone());
-                    config
-                }
-            }
-        };
+        let config = self.inner.config().await?;
         let (restore_pending_secs, snapshots) = {
             let runtime = self.inner.runtime_lock();
             let cooldown = Duration::from_secs(u64::try_from(config.cooldown_secs).unwrap_or(45));
             let now = Instant::now();
-            let pending = match (
+            let pending = [
                 runtime.upload_cooldown.remaining(now, cooldown),
                 runtime.download_cooldown.remaining(now, cooldown),
-            ) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            };
+            ]
+            .into_iter()
+            .flatten()
+            .max();
             (pending, self.inner.sessions.snapshot())
         };
         let (wan_sessions, lan_sessions, wan_total_bitrate_bps) = summarize_sessions(&snapshots);
@@ -516,21 +450,10 @@ impl PlaybackThrottleService {
             if !updated.enabled {
                 runtime.manual_release = false;
             }
-            runtime.upload_cooldown.clear();
-            runtime.download_cooldown.clear();
-            for downloader in runtime.downloaders.values_mut() {
-                downloader.next_check_at = None;
-                downloader.last_target = None;
-            }
         }
-        if updated.enabled {
-            if let Err(error) = self.inner.evaluate_locked().await {
-                tracing::debug!("playback throttle immediate evaluate failed: {error}");
-            }
-        } else {
-            self.inner
-                .scan(Target::default(), true, Instant::now())
-                .await?;
+        self.inner.reset_schedule();
+        if let Err(error) = self.inner.evaluate_locked().await {
+            tracing::debug!("playback throttle immediate evaluate failed: {error}");
         }
         drop(_guard);
         self.status().await
@@ -542,17 +465,39 @@ impl PlaybackThrottleService {
         downloader_ids: Option<Vec<i64>>,
     ) -> Result<Vec<PlaybackThrottlePreflightEntry>, PlaybackThrottleError> {
         let records = self.inner.preflight_targets(downloader_ids).await?;
-        let mut entries = Vec::with_capacity(records.len());
-        for record in records {
-            entries.push(self.inner.preflight_one(&record).await);
-        }
-        Ok(entries)
+        let futures = records
+            .iter()
+            .map(|record| self.inner.preflight_one(record));
+        Ok(join_all(futures).await)
     }
 }
 
 impl Inner {
     fn runtime_lock(&self) -> MutexGuard<'_, Runtime> {
         self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn config(&self) -> Result<PlaybackThrottleConfig, PlaybackThrottleError> {
+        let cached = {
+            let runtime = self.runtime_lock();
+            runtime.config.clone()
+        };
+        if let Some(config) = cached {
+            return Ok(config);
+        }
+        let config = self.repo.get_config().await?;
+        let mut runtime = self.runtime_lock();
+        Ok(runtime.config.get_or_insert(config).clone())
+    }
+
+    fn reset_schedule(&self) {
+        let mut runtime = self.runtime_lock();
+        runtime.upload_cooldown.clear();
+        runtime.download_cooldown.clear();
+        for downloader in runtime.downloaders.values_mut() {
+            downloader.next_check_at = None;
+            downloader.last_target = None;
+        }
     }
 
     async fn tick(&self) -> Result<(), PlaybackThrottleError> {
@@ -571,16 +516,10 @@ impl Inner {
         self.check_interval.saturating_mul(multiplier)
     }
 
-    fn should_reconcile(
-        &self,
-        downloader_id: i64,
-        target: Target,
-        ignore_next_check: bool,
-        now: Instant,
-    ) -> bool {
+    fn should_reconcile(&self, downloader_id: i64, target: Target, now: Instant) -> bool {
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(downloader_id).or_default();
-        if ignore_next_check || downloader.last_target != Some(target) {
+        if downloader.last_target != Some(target) {
             downloader.last_target = Some(target);
             downloader.next_check_at = None;
             return true;
@@ -635,54 +574,30 @@ impl Inner {
         Ok(())
     }
 
-    /// 唯一扫描入口：遍历“目标下载器 ∪ 有账本的下载器”，并发对账。
-    async fn scan(
-        &self,
-        target: Target,
-        ignore_next_check: bool,
-        now: Instant,
-    ) -> Result<(), PlaybackThrottleError> {
-        let (has_states, config) = {
-            let runtime = self.runtime_lock();
-            (
-                runtime.has_states,
-                runtime.config.clone().unwrap_or_default(),
-            )
-        };
-        if target.is_release() && !has_states && !ignore_next_check {
-            return Ok(());
-        }
+    /// 唯一扫描入口：遍历全部下载器；启用且被配置选中用当前目标，否则放手。
+    async fn scan(&self, target: Target, now: Instant) -> Result<(), PlaybackThrottleError> {
+        let config = self.config().await?;
+        let records = self.downloaders.list_all().await?;
         let states = self.repo.list_states().await?;
-        let target_records = if target.is_release() {
-            Vec::new()
-        } else {
-            self.target_downloaders(&config).await?
-        };
-        let target_ids: Vec<i64> = target_records.iter().map(|record| record.id).collect();
+        let state_by_id: HashMap<i64, PlaybackThrottleState> = states
+            .into_iter()
+            .map(|state| (state.downloader_id, state))
+            .collect();
         let mut jobs: Vec<(DownloaderRecord, Option<PlaybackThrottleState>, Target)> = Vec::new();
-        for record in target_records {
-            if self.should_reconcile(record.id, target, ignore_next_check, now) {
-                let state = states
-                    .iter()
-                    .find(|state| state.downloader_id == record.id)
-                    .cloned();
-                jobs.push((record, state, target));
-            }
-        }
-        for state in states {
-            if target_ids.contains(&state.downloader_id) {
+        for record in records {
+            let state = state_by_id.get(&record.id).cloned();
+            let desired = if config.targets(&record) {
+                target
+            } else {
+                Target::default()
+            };
+            if state.is_none() && desired.is_release() {
                 continue;
             }
-            let record = self.downloaders.get_by_id(state.downloader_id).await?;
-            if let Some(record) = record {
-                if self.should_reconcile(record.id, Target::default(), ignore_next_check, now) {
-                    jobs.push((record, Some(state), Target::default()));
-                }
-            } else {
-                self.repo.delete_state(state.downloader_id).await?;
+            if self.should_reconcile(record.id, desired, now) {
+                jobs.push((record, state, desired));
             }
         }
-        let worked = !jobs.is_empty();
         let futures = jobs.into_iter().map(|(record, state, target)| async move {
             let result = self
                 .reconcile_downloader(&record, state.as_ref(), target)
@@ -691,24 +606,13 @@ impl Inner {
             self.mark_reconcile_result(record.id, finished, &result);
         });
         join_all(futures).await;
-        if worked || target.is_release() {
-            self.refresh_has_states().await?;
-        }
+        self.refresh_has_states().await?;
         Ok(())
     }
 
     async fn evaluate_locked(&self) -> Result<(), PlaybackThrottleError> {
         let now = Instant::now();
-        let config = {
-            let runtime = self.runtime_lock();
-            runtime.config.clone()
-        };
-        let Some(config) = config else {
-            // 启动恢复尚未成功（配置未加载）：下一次 tick 重走恢复流程。
-            let config = self.repo.get_config().await?;
-            self.runtime_lock().config = Some(config);
-            return self.scan(Target::default(), true, now).await;
-        };
+        let config = self.config().await?;
         let (has_states, manual_release) = {
             let runtime = self.runtime_lock();
             (runtime.has_states, runtime.manual_release)
@@ -729,14 +633,9 @@ impl Inner {
             runtime.download_cooldown.clear();
             Target::default()
         } else {
-            let wan: Vec<&PlaybackSessionSnapshot> =
-                snapshots.iter().filter(|session| !session.is_lan).collect();
-            let lan: Vec<&PlaybackSessionSnapshot> =
-                snapshots.iter().filter(|session| session.is_lan).collect();
-            let upload_raw = if !wan.is_empty() && config.total_upload_kib > 0 {
-                let bitrates: Vec<Option<u64>> =
-                    wan.iter().map(|session| session.bitrate_bps).collect();
-                let reserved = wan_reserved_kib(&bitrates, config.wan_safety_factor);
+            let (wan_sessions, lan_sessions, wan_total) = summarize_sessions(&snapshots);
+            let upload_raw = if wan_sessions > 0 && config.total_upload_kib > 0 {
+                let reserved = wan_reserved_kib(wan_total, config.wan_safety_factor);
                 let kib = config
                     .total_upload_kib
                     .saturating_sub(reserved)
@@ -745,7 +644,7 @@ impl Inner {
             } else {
                 None
             };
-            let download_raw = if !lan.is_empty() && config.lan_download_limit_kib > 0 {
+            let download_raw = if lan_sessions > 0 && config.lan_download_limit_kib > 0 {
                 Some(
                     u64::try_from(config.lan_download_limit_kib)
                         .unwrap_or(0)
@@ -765,7 +664,7 @@ impl Inner {
         if target.is_release() && !has_states {
             return Ok(());
         }
-        self.scan(target, false, now).await
+        self.scan(target, now).await
     }
 
     async fn reconcile_downloader(
@@ -791,25 +690,34 @@ impl Inner {
             upload: up_plan.ledger,
             download: dl_plan.ledger,
         };
-        if state != Some(&intent) {
-            self.repo.save_state(&intent).await?;
-            self.runtime_lock().has_states = true;
-        }
         let wrote_upload = up_plan.write.is_some();
         let wrote_download = dl_plan.write.is_some();
-        if wrote_upload || wrote_download {
+        let has_write = wrote_upload || wrote_download;
+        let mut final_state = intent.clone();
+        finalize_ledger(&mut final_state.upload, up_plan.ledger.target);
+        finalize_ledger(&mut final_state.download, dl_plan.ledger.target);
+        if has_write {
+            if state != Some(&intent) {
+                self.repo.save_state(&intent).await?;
+                self.runtime_lock().has_states = true;
+            }
             driver
                 .set_global_transfer_limits(up_plan.write, dl_plan.write)
                 .await
                 .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
-        }
-        let mut final_state = intent.clone();
-        finalize_ledger(&mut final_state.upload, up_plan.ledger.target);
-        finalize_ledger(&mut final_state.download, dl_plan.ledger.target);
-        if final_state != intent {
-            self.repo.save_state(&final_state).await?;
-        }
-        if !final_state.is_occupied() && self.repo.get_state(record.id).await?.is_some() {
+            if final_state.is_occupied() {
+                if final_state != intent {
+                    self.repo.save_state(&final_state).await?;
+                }
+            } else if state.is_some() {
+                self.repo.delete_state(record.id).await?;
+            }
+        } else if final_state.is_occupied() {
+            if state != Some(&final_state) {
+                self.repo.save_state(&final_state).await?;
+                self.runtime_lock().has_states = true;
+            }
+        } else if state.is_some() {
             self.repo.delete_state(record.id).await?;
         }
         let mut runtime = self.runtime_lock();
@@ -838,13 +746,12 @@ impl Inner {
         &self,
         config: &PlaybackThrottleConfig,
     ) -> Result<Vec<DownloaderRecord>, PlaybackThrottleError> {
-        let active = self.downloaders.list_active().await?;
-        if config.downloader_ids.is_empty() {
-            return Ok(active);
-        }
-        Ok(active
+        Ok(self
+            .downloaders
+            .list_all()
+            .await?
             .into_iter()
-            .filter(|record| config.downloader_ids.contains(&record.id))
+            .filter(|record| config.targets(record))
             .collect())
     }
 
@@ -853,19 +760,8 @@ impl Inner {
         downloader_ids: Option<Vec<i64>>,
     ) -> Result<Vec<DownloaderRecord>, PlaybackThrottleError> {
         if let Some(ids) = downloader_ids {
-            if ids.len() > omni_storage::MAX_THROTTLE_DOWNLOADER_IDS {
-                return Err(PlaybackThrottleError::InvalidInput {
-                    field: "downloader_ids",
-                    message: "too many downloader ids".to_owned(),
-                });
-            }
-            let mut records = Vec::new();
-            let mut seen = Vec::new();
+            let mut records = Vec::with_capacity(ids.len());
             for id in ids {
-                if seen.contains(&id) {
-                    continue;
-                }
-                seen.push(id);
                 let record =
                     self.downloaders.get_by_id(id).await?.ok_or_else(|| {
                         PlaybackThrottleError::NotFound(format!("downloader {id}"))
@@ -874,14 +770,7 @@ impl Inner {
             }
             return Ok(records);
         }
-        let cached = {
-            let runtime = self.runtime_lock();
-            runtime.config.clone()
-        };
-        let config = match cached {
-            Some(config) => config,
-            None => self.repo.get_config().await?,
-        };
+        let config = self.config().await?;
         self.target_downloaders(&config).await
     }
 
@@ -889,17 +778,8 @@ impl Inner {
         let mut entry = PlaybackThrottlePreflightEntry {
             downloader_id: record.id,
             name: record.name.clone(),
-            kind: kind_label(record.kind),
-            ok: false,
-            error: None,
-            bypass_risks: Vec::new(),
-            download_limit_bytes: 0,
-            download_limit_enabled: false,
-            upload_limit_bytes: 0,
-            upload_limit_enabled: false,
-            utp_rate_limited: None,
-            tcp_overhead_limited: None,
-            alt_speed_enabled: None,
+            kind: record.kind.as_str(),
+            ..PlaybackThrottlePreflightEntry::default()
         };
         let driver = match DownloaderDriver::from_record(self.http.clone(), record) {
             Ok(driver) => driver,
@@ -943,26 +823,18 @@ impl Inner {
             .cloned()
             .map(|state| (state.downloader_id, state))
             .collect();
-        let mut ids: Vec<i64> = Vec::new();
-        for record in &records {
-            let targeted = record.is_active
-                && (config.downloader_ids.is_empty() || config.downloader_ids.contains(&record.id));
-            if targeted || state_by_id.contains_key(&record.id) {
-                ids.push(record.id);
-            }
-        }
-        let mut result = Vec::with_capacity(ids.len());
         let runtime = self.runtime_lock();
-        for id in ids {
-            let Some(record) = records.iter().find(|record| record.id == id) else {
+        let mut result = Vec::new();
+        for record in records {
+            let state = state_by_id.get(&record.id);
+            if !config.targets(&record) && state.is_none() {
                 continue;
-            };
-            let state = state_by_id.get(&id);
-            let downloader_runtime = runtime.downloaders.get(&id);
+            }
+            let downloader_runtime = runtime.downloaders.get(&record.id);
             result.push(PlaybackThrottleDownloaderStatus {
                 downloader_id: record.id,
                 name: record.name.clone(),
-                kind: kind_label(record.kind),
+                kind: record.kind.as_str(),
                 active: state.is_some(),
                 upload: direction_status(
                     state.map(|state| &state.upload),
@@ -1051,13 +923,6 @@ fn update_direction_runtime(
     };
 }
 
-fn kind_label(kind: DownloaderKind) -> &'static str {
-    match kind {
-        DownloaderKind::Qbittorrent => "qbittorrent",
-        DownloaderKind::Transmission => "transmission",
-    }
-}
-
 fn summarize_sessions(sessions: &[PlaybackSessionSnapshot]) -> (usize, usize, u64) {
     let mut wan = 0usize;
     let mut lan = 0usize;
@@ -1079,13 +944,8 @@ fn effective_bitrate(bitrate_bps: Option<u64>) -> u64 {
         .unwrap_or(DEFAULT_WAN_BITRATE_BPS)
 }
 
-fn wan_reserved_kib(bitrates: &[Option<u64>], safety_factor: f64) -> i64 {
-    let sum: u64 = bitrates
-        .iter()
-        .copied()
-        .map(effective_bitrate)
-        .fold(0u64, u64::saturating_add);
-    (sum as f64 / 8192.0 * safety_factor).ceil() as i64
+fn wan_reserved_kib(total_bps: u64, safety_factor: f64) -> i64 {
+    (total_bps as f64 / 8192.0 * safety_factor).ceil() as i64
 }
 
 #[cfg(test)]
@@ -1208,7 +1068,7 @@ mod tests {
                 },
                 limit(20_000_000, true),
                 None,
-                Some(limit(0, false)),
+                None,
                 None,
                 None,
                 None,
@@ -1275,14 +1135,10 @@ mod tests {
 
     #[test]
     fn reserved_kib_uses_safety_factor_and_fallback() {
-        assert_eq!(wan_reserved_kib(&[Some(12_000_000)], 1.5), 2198);
-        assert_eq!(wan_reserved_kib(&[None], 1.5), 2198);
-        assert_eq!(
-            wan_reserved_kib(&[Some(8_000_000), Some(4_000_000)], 1.5),
-            2198
-        );
-        assert_eq!(wan_reserved_kib(&[Some(1)], 1.0), 1);
-        assert_eq!(wan_reserved_kib(&[], 1.5), 0);
+        assert_eq!(wan_reserved_kib(12_000_000, 1.5), 2198);
+        assert_eq!(wan_reserved_kib(12_000_000, 1.5), 2198);
+        assert_eq!(wan_reserved_kib(1, 1.0), 1);
+        assert_eq!(wan_reserved_kib(0, 1.5), 0);
     }
 
     #[test]

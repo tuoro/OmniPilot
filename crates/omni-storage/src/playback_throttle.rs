@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use sqlx::sqlite::SqliteRow;
 
+use crate::DownloaderRecord;
 use crate::clock::unix_now;
 use crate::database::DbPools;
 use crate::error::StorageError;
@@ -57,6 +58,15 @@ impl Default for PlaybackThrottleConfig {
     }
 }
 
+impl PlaybackThrottleConfig {
+    /// 下载器是否启用且被当前配置选中。
+    #[must_use]
+    pub fn targets(&self, record: &DownloaderRecord) -> bool {
+        record.is_active
+            && (self.downloader_ids.is_empty() || self.downloader_ids.contains(&record.id))
+    }
+}
+
 /// 配置部分更新补丁。
 #[derive(Debug, Clone, Default)]
 pub struct PlaybackThrottleConfigPatch {
@@ -74,6 +84,10 @@ pub struct PlaybackThrottleConfigPatch {
     pub cooldown_secs: Option<i64>,
     /// 作用下载器 ID 列表。
     pub downloader_ids: Option<Vec<i64>>,
+}
+
+fn to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 /// 单方向账本：基线、目标、最后一次确认写入值。
@@ -240,6 +254,15 @@ impl PlaybackThrottleRepo {
                 .unwrap_or(existing.downloader_ids),
             updated_at: existing.updated_at,
         };
+        if merged.enabled
+            && merged.total_upload_kib > 0
+            && merged.min_upload_floor_kib > merged.total_upload_kib
+        {
+            transaction.rollback().await?;
+            return Err(StorageError::InvalidData(
+                "min_upload_floor_kib 必须不大于 total_upload_kib".to_owned(),
+            ));
+        }
         if let Some(ids) = &patch.downloader_ids {
             for id in ids {
                 let exists: i64 =
@@ -331,49 +354,19 @@ impl PlaybackThrottleRepo {
               applied_dl_limit_bytes = excluded.applied_dl_limit_bytes",
         )
         .bind(state.downloader_id)
-        .bind(
-            state
-                .upload
-                .baseline
-                .map(|limit| i64::try_from(limit.bytes).unwrap_or(i64::MAX)),
-        )
+        .bind(state.upload.baseline.map(|limit| to_i64(limit.bytes)))
         .bind(state.upload.baseline.map(|limit| i64::from(limit.enabled)))
-        .bind(
-            state
-                .upload
-                .target
-                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
-        )
-        .bind(
-            state
-                .upload
-                .applied
-                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
-        )
-        .bind(
-            state
-                .download
-                .baseline
-                .map(|limit| i64::try_from(limit.bytes).unwrap_or(i64::MAX)),
-        )
+        .bind(state.upload.target.map(to_i64))
+        .bind(state.upload.applied.map(to_i64))
+        .bind(state.download.baseline.map(|limit| to_i64(limit.bytes)))
         .bind(
             state
                 .download
                 .baseline
                 .map(|limit| i64::from(limit.enabled)),
         )
-        .bind(
-            state
-                .download
-                .target
-                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
-        )
-        .bind(
-            state
-                .download
-                .applied
-                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
-        )
+        .bind(state.download.target.map(to_i64))
+        .bind(state.download.applied.map(to_i64))
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;

@@ -785,20 +785,6 @@ impl TransmissionClient {
         })?;
         let regular = tr_session_limits(&raw);
         let alt_enabled = raw.alt_speed_enabled == Some(true);
-        let effective = if alt_enabled {
-            (
-                SpeedLimit {
-                    bytes: tr_limit_bytes_raw(raw.alt_speed_up),
-                    enabled: tr_limit_bytes_raw(raw.alt_speed_up) > 0,
-                },
-                SpeedLimit {
-                    bytes: tr_limit_bytes_raw(raw.alt_speed_down),
-                    enabled: tr_limit_bytes_raw(raw.alt_speed_down) > 0,
-                },
-            )
-        } else {
-            (regular.0, regular.1)
-        };
         let mut bypass_risks = Vec::new();
         if alt_enabled {
             bypass_risks.push(DIAG_ALT_SPEED_ENABLED.to_owned());
@@ -806,12 +792,10 @@ impl TransmissionClient {
         Ok(TransferSnapshot {
             upload: DirectionSnapshot {
                 regular: regular.0,
-                effective: effective.0,
                 speed_bps: stats.upload_speed.max(0).unsigned_abs(),
             },
             download: DirectionSnapshot {
                 regular: regular.1,
-                effective: effective.1,
                 speed_bps: stats.download_speed.max(0).unsigned_abs(),
             },
             bypass_risks,
@@ -1121,10 +1105,6 @@ struct TrSessionRaw {
     utp_enabled: Option<bool>,
     #[serde(rename = "alt-speed-enabled")]
     alt_speed_enabled: Option<bool>,
-    #[serde(rename = "alt-speed-up")]
-    alt_speed_up: Option<i64>,
-    #[serde(rename = "alt-speed-down")]
-    alt_speed_down: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]

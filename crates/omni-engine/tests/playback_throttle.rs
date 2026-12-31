@@ -489,6 +489,7 @@ async fn disabled_by_default_playback_never_calls_downloader_or_database() {
     assert_eq!(status.wan_sessions, 1);
     assert_eq!(status.lan_sessions, 1);
     assert_eq!(status.wan_total_bitrate_bps, 8_000_000);
+    fixture.service.tick().await.expect("settle empty state");
     sqlx::query("DROP TABLE playback_throttle_state")
         .execute(fixture.harness.db.pool())
         .await
@@ -657,8 +658,9 @@ async fn crash_before_set_cleans_up_without_leaving_limit() {
     assert_eq!(stored.upload.applied, None);
     assert_eq!(fixture.mock.state().regular_up, 0);
 
+    fixture.tracker.clear();
     let restarted = restart_service(&fixture);
-    restarted.recover_stale_throttles().await.expect("recovery");
+    restarted.tick().await.expect("recovery");
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert!(repo_state(&fixture).await.is_none());
 }
@@ -690,8 +692,9 @@ async fn crash_after_set_before_applied_record_restores_baseline() {
         .execute(fixture.harness.db.pool())
         .await
         .expect("drop trigger");
+    fixture.tracker.clear();
     let restarted = restart_service(&fixture);
-    restarted.recover_stale_throttles().await.expect("recovery");
+    restarted.tick().await.expect("recovery");
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert!(repo_state(&fixture).await.is_none());
 }
@@ -720,7 +723,7 @@ async fn crash_release_before_restore_write_retries_on_restart() {
 
     fixture.mock.state().fail_set_preferences = false;
     let restarted = restart_service(&fixture);
-    restarted.recover_stale_throttles().await.expect("recovery");
+    restarted.tick().await.expect("recovery");
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert!(repo_state(&fixture).await.is_none());
 }
@@ -736,9 +739,8 @@ async fn crash_release_after_restore_write_clears_state_on_restart() {
     wan_session(&fixture, 8_000_000);
     fixture.service.tick().await.expect("apply");
     sqlx::query(
-        "CREATE TRIGGER fail_clear_applied BEFORE UPDATE ON playback_throttle_state \
-         WHEN NEW.applied_up_limit_bytes IS NULL AND OLD.applied_up_limit_bytes IS NOT NULL \
-         BEGIN SELECT RAISE(ABORT, 'crash after restore write'); END",
+        "CREATE TRIGGER fail_clear_applied BEFORE DELETE ON playback_throttle_state \
+         BEGIN SELECT RAISE(ABORT, 'crash before state delete'); END",
     )
     .execute(fixture.harness.db.pool())
     .await
@@ -759,7 +761,7 @@ async fn crash_release_after_restore_write_clears_state_on_restart() {
         .await
         .expect("drop trigger");
     let restarted = restart_service(&fixture);
-    restarted.recover_stale_throttles().await.expect("recovery");
+    restarted.tick().await.expect("recovery");
     assert_eq_original(&fixture);
     assert!(repo_state(&fixture).await.is_none());
 }
@@ -1182,7 +1184,7 @@ async fn power_loss_after_target_clear_keeps_ownership_and_restores() {
     );
     fixture.mock.state().fail_set_preferences = false;
     let restarted = restart_service(&fixture);
-    restarted.recover_stale_throttles().await.expect("recovery");
+    restarted.tick().await.expect("recovery");
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert!(repo_state(&fixture).await.is_none());
 }
@@ -1218,8 +1220,9 @@ async fn timeout_after_t2_then_t3_does_not_treat_t2_as_user_value() {
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(stored.upload.applied, Some(t2), "T2 is still ours");
     fixture.mock.state().fail_set_preferences = false;
+    fixture.tracker.clear();
     let restarted = restart_service(&fixture);
-    restarted.recover_stale_throttles().await.expect("recovery");
+    restarted.tick().await.expect("recovery");
     assert_eq!(fixture.mock.state().regular_up, 0);
 }
 
@@ -1468,46 +1471,45 @@ async fn failed_preflight_entry_is_reported() {
 }
 
 #[tokio::test]
-async fn delete_downloader_referenced_by_config_allows_config_update() {
+async fn delete_selected_downloader_does_not_throttle_other_downloader() {
     let fixture = setup().await;
+    let other_mock = QbMock::new(0, 0);
+    let (other_id, _) = add_qb_downloader(&fixture.harness, other_mock.clone(), "other").await;
     fixture
         .service
         .update_config(PlaybackThrottleConfigPatch {
+            enabled: Some(true),
+            total_upload_kib: Some(10_000),
+            min_upload_floor_kib: Some(256),
+            cooldown_secs: Some(5),
             downloader_ids: Some(vec![fixture.downloader_id]),
             ..PlaybackThrottleConfigPatch::default()
         })
         .await
-        .expect("reference downloader");
+        .expect("select only first downloader");
     assert!(
         fixture
             .service
             .delete_downloader(fixture.downloader_id)
             .await
-            .expect("delete")
+            .expect("delete selected")
     );
-    let status = fixture
-        .service
-        .update_config(PlaybackThrottleConfigPatch {
-            enabled: Some(true),
-            ..PlaybackThrottleConfigPatch::default()
-        })
-        .await
-        .expect("config update after delete");
-    assert!(status.config.downloader_ids.is_empty());
-    let error = fixture
-        .service
-        .update_config(PlaybackThrottleConfigPatch {
-            downloader_ids: Some(vec![fixture.downloader_id]),
-            ..PlaybackThrottleConfigPatch::default()
-        })
-        .await
-        .expect_err("deleted downloader cannot be referenced");
-    assert!(matches!(
-        error,
-        omni_engine::PlaybackThrottleError::Storage(omni_storage::StorageError::InvalidData(_))
-    ));
+    wan_session(&fixture, 8_000_000);
+    wait_check().await;
+    fixture.service.tick().await.expect("tick after delete");
+    assert_eq!(other_mock.state().regular_up, 0);
+    let restarted = restart_service(&fixture);
+    wait_check().await;
+    restarted.tick().await.expect("restart tick");
+    assert_eq!(other_mock.state().regular_up, 0);
+    let status = restarted.status().await.expect("status");
+    assert_eq!(
+        status.config.downloader_ids,
+        vec![fixture.downloader_id],
+        "stale id is harmless and must be kept"
+    );
+    let _ = other_id;
 }
-
 #[tokio::test]
 async fn offline_failure_clears_verification_and_sets_check_failed() {
     let fixture = setup().await;
@@ -1609,4 +1611,65 @@ async fn transmission_alt_mode_switch_during_playback_keeps_both_limits() {
         assert_eq!(state.session["alt-speed-down"], json!(200));
         assert_eq!(state.session["alt-speed-enabled"], json!(true));
     }
+}
+
+#[tokio::test]
+async fn status_before_tick_still_releases_residual_limit() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    fixture.tracker.clear();
+    let restarted = restart_service(&fixture);
+    let status = restarted.status().await.expect("status loads config");
+    assert!(status.config.enabled);
+    assert!(repo_state(&fixture).await.is_some());
+    restarted.tick().await.expect("tick releases residual");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn update_config_before_tick_still_releases_residual_limit() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture.tracker.clear();
+    let restarted = restart_service(&fixture);
+    restarted
+        .update_config(enabled_config(12_000, 256))
+        .await
+        .expect("update config releases");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn preflight_runs_concurrently() {
+    let fixture =
+        setup_with_interval("preflight-concurrent", Duration::from_millis(50), 0, 0).await;
+    let slow_a = QbMock::new(0, 0);
+    slow_a.state().delay_transfer_ms = 200;
+    add_qb_downloader(&fixture.harness, slow_a, "preflight-slow-a").await;
+    let slow_b = QbMock::new(0, 0);
+    slow_b.state().delay_transfer_ms = 200;
+    add_qb_downloader(&fixture.harness, slow_b, "preflight-slow-b").await;
+    let started = std::time::Instant::now();
+    let entries = fixture.service.preflight(None).await.expect("preflight");
+    assert_eq!(entries.len(), 3);
+    assert!(
+        started.elapsed() < Duration::from_millis(350),
+        "preflight must run concurrently, took {:?}",
+        started.elapsed()
+    );
 }

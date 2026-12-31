@@ -689,9 +689,6 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         http.clone(),
         PlaybackSessionTracker::new(),
     );
-    if let Err(error) = playback_throttle.recover_stale_throttles().await {
-        tracing::warn!("playback throttle startup recovery failed: {error}");
-    }
     let musicbrainz_base = read_music_base_value(
         &system_settings,
         "music.musicbrainz_base_url",

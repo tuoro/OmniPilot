@@ -36,11 +36,14 @@ pub enum McpScope {
     /// 音乐标签/整理写入。
     #[serde(rename = "music:write")]
     MusicWrite,
+    /// 原地影视刮削写入（需超管）。
+    #[serde(rename = "scrape:write")]
+    ScrapeWrite,
 }
 
 impl McpScope {
     /// 全部 Scope。
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::MediaRead,
         Self::SearchRead,
         Self::DownloadsRead,
@@ -50,6 +53,7 @@ impl McpScope {
         Self::TransfersRead,
         Self::MusicRead,
         Self::MusicWrite,
+        Self::ScrapeWrite,
     ];
 
     /// 默认只读 Scope 集合（创建 Key 未显式指定 scopes 时使用）。
@@ -75,6 +79,7 @@ impl McpScope {
             Self::TransfersRead => "transfers:read",
             Self::MusicRead => "music:read",
             Self::MusicWrite => "music:write",
+            Self::ScrapeWrite => "scrape:write",
         }
     }
 }
@@ -110,8 +115,8 @@ pub struct ToolSpec {
     pub superuser_only: bool,
 }
 
-/// 内置工具清单（9 个）。
-pub const TOOL_SPECS: [ToolSpec; 9] = [
+/// 内置工具清单（11 个）。
+pub const TOOL_SPECS: [ToolSpec; 11] = [
     ToolSpec {
         name: "recognize_media",
         description: "识别标题或文件路径并返回归一化媒体元数据。",
@@ -165,6 +170,18 @@ pub const TOOL_SPECS: [ToolSpec; 9] = [
         description: "通过 MusicBrainz 搜索音乐录音/发行版/艺术家。",
         scope: McpScope::MusicRead,
         superuser_only: false,
+    },
+    ToolSpec {
+        name: "scrape_path",
+        description: "原地刮削允许根目录内指定路径的影视 NFO 与海报/背景图（仅超级管理员）。",
+        scope: McpScope::ScrapeWrite,
+        superuser_only: true,
+    },
+    ToolSpec {
+        name: "scrape_library_root",
+        description: "按媒体库根目录 ID 原地补刮影视条目并可触发增量扫描（仅超级管理员）。",
+        scope: McpScope::ScrapeWrite,
+        superuser_only: true,
     },
 ];
 
@@ -306,6 +323,35 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "query": {"type": "string", "description": "音乐搜索关键词"},
                 "kind": {"type": "string", "enum": ["recording", "release", "artist"], "default": "recording"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+            },
+            "additionalProperties": false
+        }),
+        "scrape_path" => json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "媒体库根目录或监控目标目录内的绝对路径"},
+                "media_type": {"type": "string", "enum": ["movie", "tv"]},
+                "tmdb_id": {"type": "integer", "minimum": 1},
+                "overwrite_nfo": {"type": "boolean", "default": false},
+                "overwrite_artwork": {"type": "boolean", "default": false},
+                "download_artwork": {"type": "boolean", "default": true},
+                "dry_run": {"type": "boolean", "default": false},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200}
+            },
+            "additionalProperties": false
+        }),
+        "scrape_library_root" => json!({
+            "type": "object",
+            "required": ["root_id"],
+            "properties": {
+                "root_id": {"type": "integer", "minimum": 1},
+                "overwrite_nfo": {"type": "boolean", "default": false},
+                "overwrite_artwork": {"type": "boolean", "default": false},
+                "download_artwork": {"type": "boolean", "default": true},
+                "dry_run": {"type": "boolean", "default": false},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
+                "rescan_after": {"type": "boolean", "default": true}
             },
             "additionalProperties": false
         }),

@@ -36,11 +36,11 @@ fn scopes_parse_render_and_tool_specs_are_complete() {
         assert_eq!(scope.to_string(), text);
         assert!(names.insert(text));
     }
-    assert_eq!(McpScope::ALL.len(), 9);
+    assert_eq!(McpScope::ALL.len(), 10);
     assert_eq!(McpScope::DEFAULT_READ_ONLY.len(), 6);
     assert!(McpScope::from_str("root:all").is_err());
 
-    assert_eq!(TOOL_SPECS.len(), 9);
+    assert_eq!(TOOL_SPECS.len(), 11);
     let mut tool_names = HashSet::new();
     for spec in TOOL_SPECS {
         assert!(tool_names.insert(spec.name));

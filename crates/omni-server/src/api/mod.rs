@@ -11,6 +11,7 @@ pub(crate) mod modules;
 pub(crate) mod music;
 pub(crate) mod notification;
 pub(crate) mod priority_profile;
+pub(crate) mod scrape;
 pub(crate) mod search;
 pub(crate) mod site;
 pub(crate) mod subscription;

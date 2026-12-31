@@ -13,6 +13,7 @@ getrandom.workspace = true
 notify = "8"
 quick-xml = "0.37"
 omni-clients = { path = "../omni-clients" }
+omni-emby = { path = "../omni-emby" }
 omni-meta = { path = "../omni-meta" }
 omni-storage = { path = "../omni-storage" }
 regex = "1"

@@ -12,8 +12,8 @@ use omni_clients::{
 use omni_core::{AppConfig, Error as CoreError, EventBus, TrustedProxies};
 use omni_engine::{
     DEFAULT_DEBOUNCE, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY,
-    DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, SearchEngine, SubscriptionScheduler,
-    SubscriptionService, TransferService,
+    DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, ScrapeService, SearchEngine,
+    SubscriptionScheduler, SubscriptionService, TransferService,
 };
 use omni_music::{MusicClients, MusicService};
 use omni_plugin::{ModuleRuntime, PluginContext};
@@ -190,6 +190,8 @@ pub struct AppState {
     pub priority_profiles: PriorityProfileRepo,
     /// 安全原子文件转移服务。
     pub transfers: TransferService,
+    /// 独立原地影视刮削服务（API 与 MCP 共享）。
+    pub scrape: ScrapeService,
     /// 有界去抖目录监控。
     pub watcher: DirectoryWatcher,
     /// 订阅管理服务。
@@ -216,6 +218,8 @@ pub struct AppState {
     pub plugin_context: PluginContext,
     /// 全局 SSE 并发信号量（上限 16）；满载时流式端点返回 429。
     pub sse_semaphore: Arc<Semaphore>,
+    /// 独立刮削请求并发信号量（上限 2）；满载时刮削端点返回 429。
+    pub(crate) scrape_semaphore: Arc<Semaphore>,
     /// SSE 固定墙钟超时（毫秒，默认 120000）；测试可注入较短值验证资源释放。
     pub sse_absolute_timeout_ms: Arc<AtomicU64>,
     /// 串行化 scraper 配置“预构建校验 + 写库 + 失效缓存 + 不可失败安装”。
@@ -640,6 +644,12 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         transfers.clone(),
         DEFAULT_DEBOUNCE,
     );
+    let scrape = ScrapeService::new(
+        library.clone(),
+        watch_directories.clone(),
+        scraper.clone(),
+        http.clone(),
+    );
     let subscription_service = SubscriptionService::new(
         subscriptions.clone(),
         users.clone(),
@@ -718,6 +728,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         transfers: transfer_records.clone(),
         music: music.clone(),
         priority_profiles: priority_profiles.clone(),
+        scrape: scrape.clone(),
     };
     let mcp = McpService::new(
         users.clone(),
@@ -792,6 +803,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         subscriptions,
         priority_profiles,
         transfers,
+        scrape,
         watcher,
         subscription_service,
         subscription_scheduler,
@@ -805,6 +817,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         module_runtime,
         plugin_context: plugin_ctx,
         sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
+        scrape_semaphore: Arc::new(Semaphore::new(2)),
         sse_absolute_timeout_ms: Arc::new(AtomicU64::new(120_000)),
         scraper_config_lock: Arc::new(Mutex::new(())),
         music_config_lock: Arc::new(Mutex::new(())),

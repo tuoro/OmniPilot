@@ -21,6 +21,7 @@
 ### 2. 下载器联动与自动化入库整理
 - **原生下载器集成**：支持 qBittorrent WebUI v2 与 Transmission JSON-RPC，完整解析 BEP 52 v2-only / hybrid 种子；实时速度曲线、限速、批量暂停/恢复与历史记录。
 - **目录监控与安全转移**：支持硬链接、符号链接、复制与移动（跨盘原子落盘），自动模板重命名、写入 NFO 与封面、刷新外部 Emby / Jellyfin / Plex 媒体库，并支持一键回滚（硬链接回滚不影响做种源文件）。
+- **独立原地影视刮削**：不移动文件即可对已整理影片或已入库媒体库补刮 NFO / 海报 / 背景图，支持手动指定 TMDB ID 纠偏与自动触发内置 Emby 增量扫描；可通过超管 REST API 或 MCP 工具调用。
 - **音乐标签与整理**：内置纯 Rust 音频标签解析与封面提取、本地音乐库扫描及 MusicBrainz 匹配写回。
 
 ### 3. 可选内置纯直出媒体服务（默认全部关闭）
@@ -35,6 +36,13 @@
 ### 4. MCP-First AI 助手与插件生态
 - **原生 MCP Server（`/api/v1/mcp`）**：在控制中心一键生成 Claude Desktop / Cursor / Antigravity 配置；支持最小权限 Scoped Key（明文仅签发时显示一次）、限流与完整调用审计。
 - **自动化模块与 Webhook**：内置 5 个可独立开关的自动化模块、多渠道消息通知与带标准契约的外部 Webhook。
+
+### 5. 原地影视刮削 API 与 MCP 工具
+- `POST /api/v1/scrape/path`：对 `library_roots`（`movies` / `tvshows`，需已启用）或 `watch_directories.target_dir` 内的指定路径原地刮削。请求体支持 `path`、`media_type?`、`tmdb_id?`、`overwrite_nfo?`（默认 `false`）、`overwrite_artwork?`（默认 `false`）、`download_artwork?`（默认 `true`）、`dry_run?`（默认 `false`）、`limit?`（默认 `200`，上限 `500`）。
+- `POST /api/v1/library/roots/{id}/scrape`：按媒体库根目录 ID 原地补刮；请求体可省略或为空对象，支持 `overwrite_nfo?`、`overwrite_artwork?`、`download_artwork?`、`dry_run?`、`limit?`、`rescan_after?`（默认 `true`）。仅支持电影库 / 剧集库；音乐库与有声书库返回 422 并提示使用 `/api/v1/music/*` 接口。非预览且实际写入至少 1 份 NFO / 图片时自动触发内置 Emby 增量扫描。
+- 两个端点均要求超级管理员鉴权（Bearer 或 `X-API-Key`，不接受资源 Cookie），并受独立并发信号量限流（满载返回 429）。返回结构化 `ScrapeReport`：`dry_run`、`root_id`、相对 `target_path`、`total_scanned`、`scraped`、`skipped`、`failed`、`nfo_written_count`、`artwork_written_count`、`rescanned`、`truncated` 与逐项 `items`（`relative_path`、`status`、`title`、`year`、`tmdb_id`、`season`、`episode`、各写入标记及脱敏 `error`）。
+- 原生 MCP 工具：`scrape_path`（参数 `path` + 上述刮削选项）与 `scrape_library_root`（参数 `root_id` + 上述刮削选项与 `rescan_after`），需要 `scrape:write` Scope 且仅超级管理员可用，调用纳入 MCP 审计与输出脱敏。
+- 安全边界：严格根目录 containment、拒绝相对路径 / `..` / 控制字符 / UNC 设备路径；逐段符号链接校验（根目录、中间目录、视频文件与 NFO / 图片目标），同目录 `create_new` 临时文件 + `sync_all` + 原子 `rename` 落盘；海报下载沿用公网地址校验与固定 IP 直连，单图上限 16 MiB 并校验 JPEG / PNG / WebP 魔数；`tmdb_id` 仅允许单视频 / 单影片目录 / 单剧集目录。
 
 ---
 

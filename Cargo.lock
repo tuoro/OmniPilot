@@ -1709,6 +1709,7 @@ dependencies = [
  "notify",
  "omni-clients",
  "omni-core",
+ "omni-emby",
  "omni-meta",
  "omni-storage",
  "quick-xml",

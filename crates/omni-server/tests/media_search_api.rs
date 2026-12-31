@@ -1803,3 +1803,103 @@ async fn cookiecloud_sync_dedupes_shared_site_deterministically() {
     assert_eq!(after.updated_at, before);
     assert_eq!(after.cookie.as_deref(), Some("session=A"));
 }
+
+#[derive(Clone)]
+struct DynamicDetailMock {
+    empty: Arc<std::sync::atomic::AtomicBool>,
+    hits: Arc<AtomicUsize>,
+}
+
+async fn mock_dynamic_tmdb_movie(
+    State(mock): State<DynamicDetailMock>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    mock.hits.fetch_add(1, Ordering::SeqCst);
+    if id == "550" && mock.empty.load(Ordering::SeqCst) {
+        Json(json!({"id": 550, "overview": "no title"}))
+    } else if id == "550" {
+        Json(movie_550())
+    } else {
+        Json(json!({"id": 1, "title": "Fight Club", "release_date": "1999-10-15"}))
+    }
+}
+
+fn dynamic_tmdb_router(mock: DynamicDetailMock) -> Router {
+    Router::new()
+        .route("/movie/{id}", get(mock_dynamic_tmdb_movie))
+        .with_state(mock)
+}
+
+fn nobody_site_router() -> Router {
+    Router::new().route(
+        "/api/torrents",
+        get(|| async {
+            Json(json!({
+                "data": [mock_torrent_item("Nobody 2024 1080p WEB-DL", 99)]
+            }))
+        }),
+    )
+}
+
+#[tokio::test]
+async fn reidentify_torrent_refetches_empty_detail_after_manual_reidentify() {
+    let tmdb = DynamicDetailMock {
+        empty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        hits: Arc::new(AtomicUsize::new(0)),
+    };
+    let tmdb_addr = spawn_router(dynamic_tmdb_router(tmdb.clone())).await;
+    let site_addr = spawn_router(nobody_site_router()).await;
+    let app = TestApp::new("search-reidentify-empty").await;
+    let (admin, _) = app.bootstrap_admin("search-reidentify-empty").await;
+    configure_tmdb(&app, &admin, tmdb_addr).await;
+    let domain = "nobody-media.example";
+    create_site(
+        &app,
+        &admin,
+        site_addr,
+        "NobodySite",
+        domain,
+        "/api/torrents?search={keyword}&page={page}",
+    )
+    .await;
+
+    let search = app
+        .request(
+            Method::GET,
+            "/api/v1/search/title?keyword=Nobody&media_type=电影&page=1&page_size=1",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(search.status, StatusCode::OK, "{}", search.text());
+    let cache = app
+        .request(
+            Method::GET,
+            "/api/v1/torrents/cache?page=1&page_size=1",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    let hash = cache["items"][0]["hash"].as_str().expect("hash").to_owned();
+    let path =
+        format!("/api/v1/torrents/cache/{domain}/{hash}/reidentify?media_source=tmdb&media_id=550");
+
+    let first = app
+        .request(Method::POST, &path, Auth::Bearer(&admin.access_token), None)
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(tmdb.hits.load(Ordering::SeqCst), 1);
+
+    tmdb.empty.store(false, Ordering::SeqCst);
+    let second = app
+        .request(Method::POST, &path, Auth::Bearer(&admin.access_token), None)
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(second.json()["media_name"], "Fight Club");
+    assert_eq!(
+        tmdb.hits.load(Ordering::SeqCst),
+        2,
+        "manual reidentify must clear empty L1 and refetch detail"
+    );
+}

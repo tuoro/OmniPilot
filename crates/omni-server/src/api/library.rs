@@ -452,8 +452,8 @@ pub(crate) async fn identify_item(
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| path_rejection())?;
     let Json(request) = payload.map_err(|_| body_rejection())?;
-    // 手动识别纠偏：清空负缓存，保证立刻重新查询上游元数据。
-    state.scraper.clear_negative_cache();
+    // 手动识别纠偏：清空 L1，保证立刻重新查询上游元数据。
+    state.scraper.invalidate_all();
     if !matches!(
         request.media_type,
         omni_core::MediaType::Movie | omni_core::MediaType::Tv

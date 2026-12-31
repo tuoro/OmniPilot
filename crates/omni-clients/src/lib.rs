@@ -22,7 +22,6 @@ mod http;
 mod json;
 mod media_server;
 mod model;
-mod negative_cache;
 mod qbittorrent;
 mod redact;
 pub use redact::redact_secrets_in_text;
@@ -68,10 +67,6 @@ pub use media_server::{
     MediaServerClient, MediaServerControlRegistry, MediaServerControlState, MediaServerIdentity,
 };
 pub use model::{EpisodeInfo, MediaInfo, RecognizeContext, SearchPage, SeasonInfo};
-pub use negative_cache::{
-    DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES, NEGATIVE_CACHE_NOT_FOUND_TTL, NEGATIVE_CACHE_TRANSIENT_TTL,
-    NegativeCache, NegativeCacheKind,
-};
 pub use scraper::{
     DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, MediaScraper, MediaSources,
     PreparedScraperUpdate, ScraperConfig,

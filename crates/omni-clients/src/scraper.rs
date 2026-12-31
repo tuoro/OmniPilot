@@ -12,7 +12,6 @@ use crate::douban::{DoubanClient, DoubanConfig, is_tv_type_hint, validate_douban
 use crate::error::ClientError;
 use crate::http::{DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient};
 use crate::model::{EpisodeInfo, MediaInfo, RecognizeContext, SearchPage, SeasonInfo};
-use crate::negative_cache::{DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES, NegativeCache, NegativeCacheKind};
 use crate::redact::sanitize_for_log;
 use crate::singleflight::{SingleFlight, SingleFlightError};
 use crate::tmdb::{TmdbClient, TmdbConfig};
@@ -29,6 +28,8 @@ const DEFAULT_L2_MAX_ENTRIES: usize = 256;
 /// 每个 L1 条目的固定开销（键/值之外的近似结构体与指针成本）。
 const L1_ENTRY_OVERHEAD_BYTES: usize = 64;
 const RECOGNIZE_SEARCH_COUNT: u32 = 8;
+/// 空结果的 L1 过期时间（秒）；空结果不写 L2。
+const EMPTY_RESULT_TTL: Duration = Duration::from_secs(600);
 
 /// 允许访问的媒体数据源集合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -220,8 +221,6 @@ struct ScraperRuntime {
     state: ScraperState,
     l1: Arc<Cache<String, L1Entry>>,
     generation: u64,
-    /// 与 L1 同代切换：`install_prepared` 清空/替换它，旧代 flight 不得写入。
-    negative: NegativeCache,
 }
 
 struct ScraperInner {
@@ -246,22 +245,6 @@ impl ScraperInner {
             .unwrap_or_else(PoisonError::into_inner)
             .generation
             == generation
-    }
-
-    /// 仅当 generation 仍为当前代时写入负缓存，避免旧代 flight 污染新配置。
-    fn record_negative(&self, cache_key: &str, kind: NegativeCacheKind, generation: u64) {
-        let mut runtime = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
-        if runtime.generation == generation {
-            runtime.negative.insert(cache_key, kind);
-        }
-    }
-
-    /// 仅当 generation 仍为当前代时清除单个负缓存键（成功且非空时调用）。
-    fn clear_negative_if_current(&self, cache_key: &str, generation: u64) {
-        let mut runtime = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
-        if runtime.generation == generation {
-            runtime.negative.remove(cache_key);
-        }
     }
 }
 
@@ -321,7 +304,6 @@ impl MediaScraper {
                     state,
                     l1,
                     generation: 0,
-                    negative: NegativeCache::new(DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES),
                 }),
                 repo,
                 flights: SingleFlight::new(),
@@ -346,10 +328,10 @@ impl MediaScraper {
     /// 第二阶段：不可失败地原子替换为已预构建状态。
     ///
     /// 有效配置与当前完全一致时保留现有 L1 与 generation（不递增 generation、
-    /// 不重建 L1），但负缓存仍会清空；否则在写锁内一次性替换
-    /// `(state, l1, generation, negative)`：TMDB 的 key/token/
-    /// base_url/language、豆瓣的 base_url/enabled 或 L1 字节/TTL 上限变化时重建
-    /// L1，其它变化保留现有 L1；generation 自增使旧在途 flight 无法写入新 L1。
+    /// 不重建 L1）；否则在写锁内一次性替换 `(state, l1, generation)`：
+    /// TMDB 的 key/token/base_url/language、豆瓣的 base_url/enabled 或 L1
+    /// 字节/TTL 上限变化时重建 L1，其它变化保留现有 L1；generation 自增使旧在途
+    /// flight 无法写入新 L1。
     /// 新 `TmdbClient`/`DoubanClient` 自然重置各自熔断器，共享 `HttpClient`
     /// 连接池与站点/下载器/媒体服务器控制状态完全保留。
     pub fn install_prepared(&self, prepared: PreparedScraperUpdate) {
@@ -359,7 +341,6 @@ impl MediaScraper {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if configs_effectively_equal(&runtime.state.config, &prepared.state.config) {
-            runtime.negative.clear();
             return;
         }
         let rebuild = l1_should_rebuild(&runtime.state.config, &prepared.state.config);
@@ -373,7 +354,6 @@ impl MediaScraper {
             state: prepared.state,
             l1,
             generation,
-            negative: NegativeCache::new(DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES),
         };
     }
 
@@ -390,34 +370,20 @@ impl MediaScraper {
         }
     }
 
-    /// 清空负缓存；之后的同一查询会立即重新请求上游（不影响正缓存 L1/L2）。
+    /// 清空 L1 缓存并递增 generation；之后的同一查询会立即重新请求上游。
     ///
-    /// 递增 generation，确保清空前已发起的在途请求失败后不会把旧负结果写回。
-    pub fn clear_negative_cache(&self) {
-        let mut runtime = self
-            .inner
-            .runtime
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        runtime.negative.clear();
-        runtime.generation = runtime.generation.wrapping_add(1);
-    }
-
-    /// 失效单个缓存键对应的负缓存条目（递增 generation 防止在途旧结果回填）。
-    pub fn invalidate_negative_cache(&self, cache_key: &str) {
-        let mut runtime = self
-            .inner
-            .runtime
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        runtime.negative.remove(cache_key);
-        runtime.generation = runtime.generation.wrapping_add(1);
-    }
-
-    /// 当前负缓存条目数（测试/观测用）。
-    #[must_use]
-    pub fn negative_cache_len(&self) -> usize {
-        self.runtime_read().negative.len()
+    /// 不影响 L2 正缓存；空结果只存在于 L1，因此手动重新识别会立刻重新查询。
+    pub fn invalidate_all(&self) {
+        let l1 = {
+            let mut runtime = self
+                .inner
+                .runtime
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            runtime.generation = runtime.generation.wrapping_add(1);
+            Arc::clone(&runtime.l1)
+        };
+        l1.invalidate_all();
     }
 
     /// 共享底层 [`HttpClient`]（站点搜索等子系统复用同一连接池与 TLS 配置）。
@@ -878,13 +844,11 @@ impl MediaScraper {
 
     /// 读取 → 回写 L1/L2 → 仅 leader 写缓存 的统一缓存路径。
     ///
-    /// 所有调用方先查 L1，再查 L2（命中回填 L1）；仍未命中才查负缓存（命中直接
-    /// 返回等价的 `NotFound` / `Status 503`，不进入 SingleFlight 也不访问上游）。
-    /// 只有执行 loader 的 leader 在 loader 内写 L2 与 L1（受 generation 保护），
-    /// 等待者只消费 leader 返回的 `Arc<String>` 负载并反序列化，不写缓存。
+    /// 所有调用方先查 L1，再查 L2（命中回填 L1）；仍未命中才进入 SingleFlight
+    /// 访问上游。只有执行 loader 的 leader 在 loader 内写缓存（受 generation
+    /// 保护），等待者只消费 leader 返回的 `Arc<String>` 负载并反序列化，不写缓存。
     /// 序列化负载超过 `l1_max_entry_bytes` 时不写 L1/L2，但仍返回给调用方。
-    /// loader 成功但结果为空时只写 `NotFound` 负缓存、不写正缓存；loader 失败时
-    /// 仅对 `NotFound` 与暂时性错误写负缓存（`Config`/`Serialization` 不缓存）。
+    /// 空结果只写 L1（600 秒），不写 L2；失败不缓存。
     async fn cached<T, F, Fut>(
         &self,
         cache_key: &str,
@@ -955,19 +919,6 @@ impl MediaScraper {
             }
         }
 
-        // 正缓存 L1/L2 均未命中后才查负缓存；命中时不再进入 SingleFlight 或访问上游。
-        let negative = {
-            let mut runtime = self
-                .inner
-                .runtime
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            runtime.negative.get(cache_key)
-        };
-        if let Some(kind) = negative {
-            return Err(negative_cache_error(kind));
-        }
-
         let repo = self.inner.repo.clone();
         let inner = Arc::clone(&self.inner);
         let flight_key = cache_key.to_owned();
@@ -977,29 +928,15 @@ impl MediaScraper {
             .inner
             .flights
             .run(flight_key, move || async move {
-                let value = match loader().await {
-                    Ok(value) => value,
-                    Err(error) => {
-                        // 仅 leader 执行到这里：负缓存写入后，等待者复用同一错误结果。
-                        if let Some(kind) = negative_kind_for_error(&error) {
-                            inner.record_negative(&loader_key, kind, generation);
-                        }
-                        return Err(error);
-                    }
-                };
+                let value = loader().await?;
                 let empty = value.is_empty_result();
                 let payload = Arc::new(serde_json::to_string(&value).map_err(|error| {
                     ClientError::Serialization(format!(
                         "serialize {provider_name} cache payload: {error}"
                     ))
                 })?);
-                if empty {
-                    // 空结果等价于“未找到”：只写 NotFound 负缓存，绝不写正缓存。
-                    inner.record_negative(&loader_key, NegativeCacheKind::NotFound, generation);
-                } else {
-                    // 成功拿到非空结果：清除可能残留的负缓存键，再写正缓存。
-                    inner.clear_negative_if_current(&loader_key, generation);
-                    if payload.len() <= max_entry_bytes && inner.is_generation_current(generation) {
+                if payload.len() <= max_entry_bytes && inner.is_generation_current(generation) {
+                    if !empty {
                         if let Err(error) = repo
                             .put_with_limit(&loader_key, payload.as_str(), ttl, max_entries)
                             .await
@@ -1009,11 +946,17 @@ impl MediaScraper {
                                 sanitize_for_log(&loader_key)
                             );
                         }
-                        if let Some(target) = inner.l1_for_generation(generation) {
-                            target
-                                .insert(loader_key, L1Entry::new(payload.as_ref().clone(), ttl))
-                                .await;
-                        }
+                    }
+                    if let Some(target) = inner.l1_for_generation(generation) {
+                        target
+                            .insert(
+                                loader_key,
+                                L1Entry::new(
+                                    payload.as_ref().clone(),
+                                    l1_ttl_for_payload(empty, ttl),
+                                ),
+                            )
+                            .await;
                     }
                 }
                 Ok::<Arc<String>, ClientError>(payload)
@@ -1027,7 +970,7 @@ impl MediaScraper {
     }
 }
 
-/// 判断缓存值是否代表“空结果”（空结果只写负缓存，不写正缓存）。
+/// 判断缓存值是否代表“空结果”（空结果只写 L1，不写 L2）。
 trait CacheValue {
     fn is_empty_result(&self) -> bool;
 }
@@ -1050,39 +993,8 @@ impl CacheValue for SeasonInfo {
     }
 }
 
-/// 将 loader 错误归类为可写入的负缓存类别；`None` 表示不缓存。
-///
-/// `NotFound`（含 404）与暂时性错误（超时/网络/限流/熔断/5xx/429/非法响应）
-/// 分别缓存 600s / 90s；配置、序列化、响应超限（既有约定：超限响应不缓存）
-/// 与其它 4xx 不缓存。
-fn negative_kind_for_error(error: &ClientError) -> Option<NegativeCacheKind> {
-    if error.is_not_found() {
-        return Some(NegativeCacheKind::NotFound);
-    }
-    match error {
-        ClientError::Timeout(_)
-        | ClientError::Http(_)
-        | ClientError::RateLimited { .. }
-        | ClientError::CircuitOpen(_)
-        | ClientError::InvalidResponse(_) => Some(NegativeCacheKind::Transient),
-        ClientError::Status { status, .. } if *status >= 500 || *status == 429 => {
-            Some(NegativeCacheKind::Transient)
-        }
-        _ => None,
-    }
-}
-
-/// 负缓存命中时返回的等价错误（不回显键、URL 或上游响应，避免泄漏凭据）。
-fn negative_cache_error(kind: NegativeCacheKind) -> ClientError {
-    match kind {
-        NegativeCacheKind::NotFound => {
-            ClientError::NotFound("cached negative result: provider reported not found".to_owned())
-        }
-        NegativeCacheKind::Transient => ClientError::Status {
-            status: 503,
-            message: "cached negative result: provider temporarily unavailable".to_owned(),
-        },
-    }
+fn l1_ttl_for_payload(empty: bool, ttl: Duration) -> Duration {
+    if empty { EMPTY_RESULT_TTL } else { ttl }
 }
 
 fn build_l1(config: &ScraperConfig) -> Cache<String, L1Entry> {
@@ -1295,8 +1207,9 @@ mod tests {
     use omni_storage::{Database, MetadataCacheRepo};
 
     use super::{
-        DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, L1Entry, MediaScraper, MediaSources,
-        ScraperConfig, build_l1, configs_effectively_equal, l1_should_rebuild,
+        DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, EMPTY_RESULT_TTL, L1Entry, MediaScraper,
+        MediaSources, ScraperConfig, build_l1, configs_effectively_equal, l1_should_rebuild,
+        l1_ttl_for_payload,
     };
     use crate::douban::DoubanConfig;
     use crate::tmdb::TmdbConfig;
@@ -1705,82 +1618,18 @@ mod tests {
     }
 
     #[test]
-    fn negative_cache_classification_matches_contract() {
-        use super::{negative_cache_error, negative_kind_for_error};
-        use crate::error::ClientError;
-        use crate::negative_cache::NegativeCacheKind;
-
+    fn empty_results_use_600s_l1_ttl_and_positive_results_keep_configured_ttl() {
+        assert_eq!(EMPTY_RESULT_TTL, Duration::from_secs(600));
         assert_eq!(
-            negative_kind_for_error(&ClientError::NotFound("missing".to_owned())),
-            Some(NegativeCacheKind::NotFound)
+            l1_ttl_for_payload(true, Duration::from_secs(60)),
+            Duration::from_secs(600)
         );
         assert_eq!(
-            negative_kind_for_error(&ClientError::Status {
-                status: 404,
-                message: "missing".to_owned(),
-            }),
-            Some(NegativeCacheKind::NotFound)
+            l1_ttl_for_payload(false, Duration::from_secs(60)),
+            Duration::from_secs(60)
         );
-
-        for error in [
-            ClientError::Timeout("timed out".to_owned()),
-            ClientError::Http("network".to_owned()),
-            ClientError::RateLimited { retry_after_ms: 10 },
-            ClientError::CircuitOpen("tmdb".to_owned()),
-            ClientError::InvalidResponse("bad payload".to_owned()),
-            ClientError::Status {
-                status: 500,
-                message: "boom".to_owned(),
-            },
-            ClientError::Status {
-                status: 503,
-                message: "boom".to_owned(),
-            },
-            ClientError::Status {
-                status: 429,
-                message: "slow down".to_owned(),
-            },
-        ] {
-            assert_eq!(
-                negative_kind_for_error(&error),
-                Some(NegativeCacheKind::Transient),
-                "unexpected classification for {error:?}"
-            );
-        }
-
-        for error in [
-            ClientError::Config("bad config".to_owned()),
-            ClientError::Serialization("bad payload".to_owned()),
-            ClientError::ResponseTooLarge { limit: 10 },
-            ClientError::Status {
-                status: 400,
-                message: "bad request".to_owned(),
-            },
-            ClientError::Status {
-                status: 401,
-                message: "unauthorized".to_owned(),
-            },
-            ClientError::Status {
-                status: 403,
-                message: "forbidden".to_owned(),
-            },
-            ClientError::Busy("busy".to_owned()),
-            ClientError::NoProvider,
-        ] {
-            assert_eq!(
-                negative_kind_for_error(&error),
-                None,
-                "must not cache {error:?}"
-            );
-        }
-
-        assert!(matches!(
-            negative_cache_error(NegativeCacheKind::NotFound),
-            ClientError::NotFound(_)
-        ));
-        assert!(matches!(
-            negative_cache_error(NegativeCacheKind::Transient),
-            ClientError::Status { status: 503, .. }
-        ));
+        let entry = L1Entry::new("{}".to_owned(), EMPTY_RESULT_TTL);
+        let remaining = entry.expires_at.saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::from_secs(599) && remaining <= Duration::from_secs(600));
     }
 }

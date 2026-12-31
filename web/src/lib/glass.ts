@@ -548,9 +548,9 @@ function paint(element: HTMLElement, entry: GlassEntry, all: GlassSource[], veil
     veilColor[0],
     veilColor[1],
     veilColor[2],
-    veil ? 0.58 : 0,
+    veil ? 0.34 : 0,
   )
-  context.uniform2f(u.vy ?? null, bounds.top - app.getBoundingClientRect().top, 104)
+  context.uniform2f(u.vy ?? null, bounds.top - app.getBoundingClientRect().top, 80)
   context.drawArrays(context.TRIANGLE_STRIP, 0, 4)
 
   const canvas = entry.c

@@ -160,7 +160,7 @@ export function ink(): void {
       (element) => !element.classList.contains('pi'),
     )
     const average = count > 0 ? sum / count : 0
-    const value = veiled && on === '.top' ? (over ? average * 0.6 : average * 0.6 + 0.38) : average
+    const value = veiled && on === '.top' ? (over ? average * 0.7 : average * 0.7 + 0.28) : average
     const wasDark = row[0]?.classList.contains('dk') ?? false
     const dark = count > 0 && (value < 0.46 || (wasDark && value <= 0.54))
     row.forEach((element) => element.classList.toggle('dk', dark))

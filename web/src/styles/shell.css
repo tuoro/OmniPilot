@@ -27,14 +27,6 @@
   background: linear-gradient(180deg, rgba(6, 6, 8, 0.25), rgba(6, 6, 8, 0.74) 78%);
 }
 
-[data-skin="light"] .amb i.on {
-  opacity: calc(var(--ao, 0.5) * 0.85);
-}
-
-[data-skin="light"] .amb::after {
-  background: linear-gradient(180deg, rgba(246, 246, 249, 0.5), rgba(246, 246, 249, 0.8) 70%);
-}
-
 /* ---------- WebGL rim canvas ---------- */
 .gx {
   position: absolute;
@@ -76,22 +68,46 @@
   }
 }
 
+/* 内容滑到导航下面时逐渐变模糊：下层轻、上层重，两层接力，只带一点底色，不压黑。
+   透明度写在两层自己身上，写在父级会让 backdrop-filter 取不到背后的内容。 */
 .edge {
   position: absolute;
   inset: 0 0 auto;
-  height: calc(var(--sat) + 104px);
+  height: calc(var(--sat) + 96px);
   z-index: 9;
   pointer-events: none;
-  opacity: 0;
   --v: var(--bg);
-  transition: opacity var(--b), --v var(--b);
-  background:
-    radial-gradient(300px 70px at 40px 34px, color-mix(in srgb, var(--v) 78%, transparent) 34%, transparent),
-    linear-gradient(color-mix(in srgb, var(--v) 58%, transparent), transparent);
+  transition: --v var(--b);
 }
 
-.edge.on {
+.edge::before,
+.edge::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity var(--b);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  -webkit-mask: linear-gradient(#000 72%, transparent);
+  mask: linear-gradient(#000 72%, transparent);
+}
+
+.edge::after {
+  background: color-mix(in srgb, var(--v) 34%, transparent);
+  -webkit-backdrop-filter: blur(22px);
+  backdrop-filter: blur(22px);
+  -webkit-mask: linear-gradient(#000 30%, transparent 84%);
+  mask: linear-gradient(#000 30%, transparent 84%);
+}
+
+.edge.on::before,
+.edge.on::after {
   opacity: 1;
+}
+
+.noblur .edge::after {
+  background: color-mix(in srgb, var(--v) 62%, transparent);
 }
 
 .onpic .edge,
@@ -129,6 +145,11 @@
   font-weight: var(--w3);
   letter-spacing: -0.01em;
   transition: color var(--b);
+}
+
+/* 顶部只剩淡淡一层底色，标志自己带一圈光晕保证看得清。 */
+.app:has(.edge.on) .brand {
+  text-shadow: 0 0 6px var(--bg), 0 0 16px var(--bg);
 }
 
 .onpic .brand {

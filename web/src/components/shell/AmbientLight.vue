@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import { ambientState, type AmbientLayerState } from '../../lib/ambient'
+import { useTheme } from '../../stores/theme'
+
+// 影片颜色盖白以后会发灰发脏，浅色主题固定用中性底色。
+const { theme } = useTheme()
 
 function layerStyle(layer: AmbientLayerState): Record<string, string> {
   return {
@@ -10,7 +14,7 @@ function layerStyle(layer: AmbientLayerState): Record<string, string> {
 </script>
 
 <template>
-  <div v-if="ambientState.visible" class="amb" aria-hidden="true">
+  <div v-if="ambientState.visible && theme === 'dark'" class="amb" aria-hidden="true">
     <i
       v-for="(layer, index) in ambientState.layers"
       :key="index"

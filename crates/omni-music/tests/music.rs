@@ -280,10 +280,23 @@ async fn file_io_semaphore_full_returns_busy() {
     let second = semaphore.clone().acquire_owned().await.expect("permit2");
     let result = service.read_tags(&path).await;
     assert!(matches!(result, Err(MusicError::Busy)));
-    let result = service.read_cover(&path).await;
-    assert!(matches!(result, Err(MusicError::Busy)));
+
+    // 封面排队等待：专辑墙一次请求许多张，不能因为并发上限就缺图。
+    let covers: Vec<_> = (0..8)
+        .map(|_| {
+            let (service, path) = (service.clone(), path.clone());
+            tokio::spawn(async move { service.read_cover(&path).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(covers.iter().all(|cover| !cover.is_finished()));
+
     drop(first);
     drop(second);
+    for cover in covers {
+        let result = cover.await.expect("cover task");
+        assert!(!matches!(result, Err(MusicError::Busy)));
+    }
     assert!(service.read_tags(&path).await.is_ok());
 }
 

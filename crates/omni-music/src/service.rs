@@ -3,11 +3,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use omni_clients::HttpClient;
 use omni_storage::MetadataCacheRepo;
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::FILE_IO_CONCURRENCY;
 use crate::error::MusicError;
@@ -20,6 +21,9 @@ use crate::scrape::{
 use crate::tag::{
     MusicCover, MusicTag, MusicTagPatch, read_cover_sync, read_tags_sync, write_tags_sync,
 };
+
+/// 专辑墙会同时请求许多封面，排队读取；超过这个时间才返回 [`MusicError::Busy`]。
+const COVER_QUEUE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn global_file_io() -> Arc<Semaphore> {
     static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -34,6 +38,14 @@ where
     let permit = semaphore
         .try_acquire_owned()
         .map_err(|_| MusicError::Busy)?;
+    run_with_permit(permit, work).await
+}
+
+async fn run_with_permit<T, F>(permit: OwnedSemaphorePermit, work: F) -> Result<T, MusicError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, MusicError> + Send + 'static,
+{
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()
@@ -332,7 +344,13 @@ impl MusicService {
     /// 按需读取内嵌专辑封面（不缓存图片字节）。
     pub async fn read_cover(&self, path: &Path) -> Result<MusicCover, MusicError> {
         let path = path.to_path_buf();
-        run_blocking(Arc::clone(&self.file_io), move || read_cover_sync(&path)).await
+        let queued = Arc::clone(&self.file_io).acquire_owned();
+        let permit = tokio::time::timeout(COVER_QUEUE_TIMEOUT, queued)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(MusicError::Busy)?;
+        run_with_permit(permit, move || read_cover_sync(&path)).await
     }
 
     /// 安全写回标签。

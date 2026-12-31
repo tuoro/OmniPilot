@@ -1093,7 +1093,8 @@ fn qb_limit(limit: u64) -> String {
 fn map_state(state: &str, progress: f64) -> DownloadStatus {
     match state {
         "error" | "missingFiles" => DownloadStatus::Failed,
-        "pausedDL" | "pausedUP" => DownloadStatus::Paused,
+        // qBittorrent 5 起把 paused* 改名为 stopped*。
+        "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP" => DownloadStatus::Paused,
         "uploading" | "stalledUP" | "queuedUP" | "checkingUP" | "forcedUP" => {
             DownloadStatus::Seeding
         }
@@ -1332,6 +1333,8 @@ mod tests {
     #[test]
     fn state_mapping_and_filename_sanitization() {
         assert_eq!(map_state("pausedDL", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("stoppedDL", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("stoppedUP", 1.0), DownloadStatus::Paused);
         assert_eq!(map_state("uploading", 1.0), DownloadStatus::Seeding);
         assert_eq!(map_state("error", 0.0), DownloadStatus::Failed);
         assert_eq!(map_state("downloading", 0.3), DownloadStatus::Downloading);

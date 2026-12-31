@@ -12,8 +12,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use omni_storage::{
-    Chapter, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRepo, LibraryRoot,
-    LibraryRootKind, Markers, MediaStream, MediaStreamType, NewLibraryItem,
+    Chapter, LIBRARY_UPSERT_BATCH_SIZE, LibraryItem, LibraryItemFilter, LibraryItemType,
+    LibraryRepo, LibraryRoot, LibraryRootKind, Markers, MediaStream, MediaStreamType,
+    NewLibraryItem,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -931,13 +932,41 @@ struct ScanContext<'a> {
     album_ids: HashMap<String, i64>,
     series_metadata_cache: HashMap<PathBuf, ItemMetadata>,
     stats: ScanStats,
+    /// 叶子条目草稿缓冲：攒满 `LIBRARY_UPSERT_BATCH_SIZE` 或扫描结束时一次性批量 upsert。
+    pending_leaves: Vec<NewLibraryItem>,
 }
 
 impl ScanContext<'_> {
-    /// upsert 一个条目并按「不存在 → added / 内容变化 → updated」计数。
+    /// 立即 upsert 一个条目（父条目：剧集/季/专辑/目录书）并按「不存在 → added /
+    /// 内容变化 → updated」计数，返回其 ID 供子条目引用。
     async fn upsert(&mut self, draft: &NewLibraryItem) -> Result<i64, EmbyError> {
         let previous = self.existing.get(&draft.path).cloned();
         let item = self.library.upsert_item(draft).await?;
+        self.record_upserted(previous, item.clone());
+        Ok(item.id)
+    }
+
+    /// 缓冲一个叶子条目（电影/单集/音频曲目/单文件有声书），由 [`Self::flush_leaves`]
+    /// 批量写入；父条目已在入队前完成 upsert，`parent_id` 有效。
+    fn queue_leaf(&mut self, draft: NewLibraryItem) {
+        self.pending_leaves.push(draft);
+    }
+
+    /// 批量写入缓冲的叶子条目，并按输入顺序更新统计、`seen` 与 `existing`。
+    async fn flush_leaves(&mut self) -> Result<(), EmbyError> {
+        if self.pending_leaves.is_empty() {
+            return Ok(());
+        }
+        let drafts = std::mem::take(&mut self.pending_leaves);
+        let items = self.library.upsert_items_batch(&drafts).await?;
+        for (draft, item) in drafts.iter().zip(items) {
+            let previous = self.existing.get(&draft.path).cloned();
+            self.record_upserted(previous, item);
+        }
+        Ok(())
+    }
+
+    fn record_upserted(&mut self, previous: Option<LibraryItem>, item: LibraryItem) {
         match previous {
             None => self.stats.items_added = self.stats.items_added.saturating_add(1),
             Some(previous) if previous != item => {
@@ -945,10 +974,8 @@ impl ScanContext<'_> {
             }
             Some(_) => {}
         }
-        let id = item.id;
         self.seen.insert(item.path.clone());
         self.existing.insert(item.path.clone(), item);
-        Ok(id)
     }
 }
 
@@ -1255,12 +1282,12 @@ async fn process_video_candidate(
             tv.season_number,
             tv.episode_number,
         );
-        context.upsert(&draft).await?;
+        context.queue_leaf(draft);
         return Ok(());
     }
 
     let draft = build_movie_draft(context.root_id, &file.path_string, &parsed, &file);
-    context.upsert(&draft).await?;
+    context.queue_leaf(draft);
     Ok(())
 }
 
@@ -1396,7 +1423,7 @@ async fn process_music_candidate(
     audio.poster_path = images.poster;
     audio.backdrop_path = images.backdrop;
     audio.etag = Some(compute_etag(&file.path_string, file.size, file.mtime));
-    context.upsert(&audio).await?;
+    context.queue_leaf(audio);
     Ok(())
 }
 
@@ -1876,7 +1903,7 @@ async fn process_single_audiobook(
     };
 
     let draft = build_single_audiobook_draft(context.root_id, &file, &parsed);
-    context.upsert(&draft).await?;
+    context.queue_leaf(draft);
     Ok(())
 }
 
@@ -2021,7 +2048,7 @@ async fn process_folder_audiobook(
         audio.poster_path = parsed.poster_path.clone();
         audio.backdrop_path = parsed.backdrop_path.clone();
         audio.etag = Some(track.etag.clone());
-        context.upsert(&audio).await?;
+        context.queue_leaf(audio);
     }
     Ok(())
 }
@@ -2109,6 +2136,7 @@ pub async fn scan_library_root(
         season_ids: HashMap::new(),
         album_ids: HashMap::new(),
         series_metadata_cache: HashMap::new(),
+        pending_leaves: Vec::new(),
         stats: ScanStats {
             root_id: root.id,
             files_seen: u64::try_from(files.len()).unwrap_or(u64::MAX),
@@ -2143,11 +2171,17 @@ pub async fn scan_library_root(
                         .await?;
                     }
                 }
+                if context.pending_leaves.len() >= LIBRARY_UPSERT_BATCH_SIZE {
+                    context.flush_leaves().await?;
+                }
             }
         }
         LibraryRootKind::Music => {
             for file in files {
                 process_music_candidate(&mut context, &canonical_root, file).await?;
+                if context.pending_leaves.len() >= LIBRARY_UPSERT_BATCH_SIZE {
+                    context.flush_leaves().await?;
+                }
             }
         }
         LibraryRootKind::Movies | LibraryRootKind::TvShows => {
@@ -2172,9 +2206,15 @@ pub async fn scan_library_root(
                 };
                 process_video_candidate(&mut context, &canonical_root, &allowed_hosts, file, tv)
                     .await?;
+                if context.pending_leaves.len() >= LIBRARY_UPSERT_BATCH_SIZE {
+                    context.flush_leaves().await?;
+                }
             }
         }
     }
+
+    // 所有叶子条目必须在清理判定前落库并计入 `seen`（否则新库会被误判为空挂载）。
+    context.flush_leaves().await?;
 
     // 清理保护：截断、目录遍历错误（如无权限子目录/子目录被替换为 symlink）、任何
     // 单文件读取/解析错误或空挂载（root 为空但库里仍有条目，典型于 NFS/SMB 挂载
@@ -2757,6 +2797,67 @@ mod tests {
         assert_eq!(second.items_added, 0);
         assert_eq!(second.items_updated, 0);
         assert_eq!(second.items_removed, 0);
+    }
+
+    #[tokio::test]
+    async fn music_scan_batches_600_leaves_across_chunks_and_rescans_idempotently() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (_dir, _database, library, root) =
+            setup("music-batch", LibraryRootKind::Music, false, &[]).await;
+        let root_dir = PathBuf::from(&root.path);
+        let album_dir = root_dir.join("Batch Artist").join("Batch Album");
+        std::fs::create_dir_all(&album_dir).expect("album dir");
+        let wav = minimal_wav();
+        for index in 0..600 {
+            write_file(&album_dir.join(format!("track-{index:03}.wav")), &wav);
+        }
+
+        let first = scan_library_root(&library, &root)
+            .await
+            .expect("batched music scan succeeds");
+        assert_eq!(first.files_seen, 600);
+        assert_eq!(first.files_scanned, 600);
+        assert_eq!(
+            first.items_added, 601,
+            "1 album parent + 600 leaf audio items across three 250-item flushes"
+        );
+        assert_eq!(first.items_updated, 0);
+        assert_eq!(first.items_removed, 0);
+
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 601);
+        let album = items
+            .iter()
+            .find(|item| item.item_type == LibraryItemType::MusicAlbum)
+            .expect("album parent exists");
+        let audio: Vec<&LibraryItem> = items
+            .iter()
+            .filter(|item| item.item_type == LibraryItemType::Audio)
+            .collect();
+        assert_eq!(audio.len(), 600);
+        assert!(audio.iter().all(|item| item.parent_id == Some(album.id)));
+        let mut ids: Vec<i64> = audio.iter().map(|item| item.id).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids.last().copied().unwrap_or(0) - ids.first().copied().unwrap_or(0) + 1,
+            600,
+            "batched leaf rows must be contiguous in input order"
+        );
+        let mut paths: Vec<&str> = audio.iter().map(|item| item.path.as_str()).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths.len(), 600);
+
+        let second = scan_library_root(&library, &root)
+            .await
+            .expect("music rescan succeeds");
+        assert_eq!(second.files_seen, 600);
+        assert_eq!(second.files_scanned, 0, "unchanged files must skip probing");
+        assert_eq!(second.skipped_unchanged, 600);
+        assert_eq!(second.items_added, 0, "unchanged files must skip upserts");
+        assert_eq!(second.items_updated, 0);
+        assert_eq!(second.items_removed, 0);
+        assert_eq!(all_items(&library, &root).await.len(), 601);
     }
 
     #[tokio::test]

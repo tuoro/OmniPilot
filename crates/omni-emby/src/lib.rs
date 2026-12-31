@@ -4,6 +4,7 @@
 //! `O_NOFOLLOW | O_NONBLOCK` + 根目录 containment 校验并受字节预算约束。
 //! 本 crate 不启动任何后台任务；仅由调用方在显式启用独立 Emby 监听端口时挂载。
 
+mod cover_cache;
 mod etag;
 mod nfo;
 mod probe;
@@ -24,6 +25,12 @@ use omni_storage::{EmbySessionRepo, LibraryRepo, PlayStateRepo, StorageError, Us
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
+pub use cover_cache::{
+    COVER_CACHE_MAX_BYTES, COVER_CACHE_MAX_ENTRIES, COVER_CACHE_MAX_ENTRY_BYTES, CoverCache,
+    CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverCandidateState, CoverEmbeddedRead,
+    CoverImageRead, CoverSourceStamp, MAX_CACHED_SKIPPED_CANDIDATES, cached_bytes_body, cover_etag,
+    read_contained_image_candidate, read_embedded_cover_candidate,
+};
 pub use etag::{IF_NONE_MATCH_MAX_BYTES, if_none_match_matches};
 pub use nfo::{
     MAX_NFO_BYTES, NfoMetadata, parse_nfo_bytes, read_nfo_file, read_nfo_file_contained,
@@ -138,8 +145,10 @@ pub struct EmbyState {
     pub session_ttl_secs: i64,
     /// 约束本地图片与外挂字幕整文件读取并发，防止并发内存放大。
     pub file_read_semaphore: Arc<Semaphore>,
-    /// 约束并发直连流数量（每个流持有打开的文件句柄与 64 KiB 缓冲区直到传输结束）。
+    /// 约束并发直连流数量（每个流持有打开的文件句柄与 256 KiB 缓冲区直到传输结束）。
     pub stream_semaphore: Arc<Semaphore>,
+    /// 有界封面字节 + ETag 缓存（跨克隆共享；命中 304 时不触碰磁盘）。
+    pub cover_cache: Arc<CoverCache>,
 }
 
 impl fmt::Debug for EmbyState {
@@ -179,6 +188,7 @@ impl EmbyState {
             session_ttl_secs: omni_storage::DEFAULT_EMBY_SESSION_TTL_SECS,
             file_read_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_READS)),
             stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS)),
+            cover_cache: Arc::new(CoverCache::new()),
         }
     }
 
@@ -200,6 +210,13 @@ impl EmbyState {
     #[must_use]
     pub fn with_stream_semaphore(mut self, stream_semaphore: Arc<Semaphore>) -> Self {
         self.stream_semaphore = stream_semaphore;
+        self
+    }
+
+    /// 注入封面缓存（主要用于测试与容量调整；克隆状态共享同一实例）。
+    #[must_use]
+    pub fn with_cover_cache(mut self, cover_cache: Arc<CoverCache>) -> Self {
+        self.cover_cache = cover_cache;
         self
     }
 

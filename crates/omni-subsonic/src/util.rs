@@ -94,6 +94,7 @@ pub(crate) fn sanitize_download_filename(path: &str) -> String {
 }
 
 /// 无偏的 CSPRNG 均匀整数（拒绝采样），`bound` 为 0 或 1 时返回 0。
+#[cfg(test)]
 pub(crate) fn random_below(bound: u64) -> Result<u64, getrandom::Error> {
     if bound <= 1 {
         return Ok(0);
@@ -111,6 +112,7 @@ pub(crate) fn random_below(bound: u64) -> Result<u64, getrandom::Error> {
 }
 
 /// Fisher-Yates 洗牌（getrandom CSPRNG）。
+#[cfg(test)]
 pub(crate) fn shuffle<T>(items: &mut [T]) -> Result<(), getrandom::Error> {
     for index in (1..items.len()).rev() {
         let target = random_below(index as u64 + 1)? as usize;

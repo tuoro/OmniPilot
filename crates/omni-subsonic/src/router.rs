@@ -5,7 +5,7 @@
 //! HTTP 200 + `status:"failed"` 信封；登录限流与信号量繁忙返回 HTTP 429 + 相同信封
 //! 与 `Retry-After`。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
@@ -18,19 +18,22 @@ use axum::response::Response;
 use axum::routing::get;
 use omni_core::TrustedProxies;
 use omni_emby::{EmbyError, LocalMediaFile, build_stream_response, open_contained_file};
-use omni_storage::{LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRootKind, LibrarySort};
+use omni_storage::{
+    LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot, LibraryRootKind, LibrarySort,
+    MusicAlbumListKind, MusicAlbumListQuery, MusicAlbumStats,
+};
 
 use crate::SubsonicState;
 use crate::auth::authenticate;
 use crate::cover::cover_response;
 use crate::dto::{
-    MusicView, album_summary, artist_groups, artist_name, artist_summary_node, compare_album_title,
-    compare_songs, index_compare, index_letter, resolve_album, resolve_track, song_node,
+    album_summary, artist_summary_node, compare_songs, duration_seconds, index_compare,
+    index_letter, resolve_album, resolve_track, song_node,
 };
 use crate::error::ApiError;
 use crate::params::{MAX_FORM_BODY_BYTES, Params, parse_pairs, resolve_format};
 use crate::response::{Node, OutputFormat, Scalar, failed_envelope, ok_envelope};
-use crate::util::{non_empty, sanitize_download_filename, shuffle};
+use crate::util::sanitize_download_filename;
 
 /// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不读取 XFF）。
 const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
@@ -254,15 +257,32 @@ async fn get_music_folders(state: &SubsonicState) -> Result<Node, ApiError> {
     Ok(Node::payload().child(Node::new("musicFolders").list("musicFolder", folders)))
 }
 
+async fn enabled_music_roots(state: &SubsonicState) -> Result<Vec<LibraryRoot>, ApiError> {
+    let roots = state
+        .library
+        .list_roots()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(roots
+        .into_iter()
+        .filter(|root| root.enabled && root.kind == LibraryRootKind::Music)
+        .collect())
+}
+
 async fn get_artists(state: &SubsonicState) -> Result<Node, ApiError> {
-    let view = MusicView::load(state).await?;
-    let groups = artist_groups(&view);
+    let roots = enabled_music_roots(state).await?;
+    let root_ids: Vec<i64> = roots.iter().map(|root| root.id).collect();
+    let artists = state
+        .library
+        .list_music_artists(&root_ids)
+        .await
+        .map_err(|_| ApiError::internal())?;
     let mut by_index: BTreeMap<String, Vec<Node>> = BTreeMap::new();
-    for group in &groups {
+    for artist in &artists {
         by_index
-            .entry(index_letter(&group.name))
+            .entry(index_letter(&artist.name))
             .or_default()
-            .push(artist_summary_node(group));
+            .push(artist_summary_node(&artist.name, artist.album_count));
     }
     let mut names: Vec<String> = by_index.keys().cloned().collect();
     names.sort_by(|left, right| index_compare(left, right));
@@ -287,18 +307,29 @@ async fn get_artist(
     if !raw_id.starts_with("ar-") {
         return Err(ApiError::not_found());
     }
-    let view = MusicView::load(state).await?;
-    let groups = artist_groups(&view);
-    let Some(group) = groups.iter().find(|group| group.id == raw_id) else {
+    let roots = enabled_music_roots(state).await?;
+    let root_ids: Vec<i64> = roots.iter().map(|root| root.id).collect();
+    let Some((name, albums)) = state
+        .library
+        .list_music_artist_albums_by_id(&root_ids, raw_id)
+        .await
+        .map_err(|_| ApiError::internal())?
+    else {
         return Err(ApiError::not_found());
     };
     let starred = starred_set(state, user_id).await?;
-    let album_nodes: Vec<Node> = group
-        .albums
+    let album_nodes: Vec<Node> = albums
         .iter()
-        .map(|album| album_summary(album, &view.songs_of(album.id), starred.contains(&album.id)))
+        .map(|stats| {
+            album_summary(
+                &stats.album,
+                stats.song_count,
+                stats.duration_seconds,
+                starred.contains(&stats.album.id),
+            )
+        })
         .collect();
-    let artist = artist_summary_node(group).list("album", album_nodes);
+    let artist = artist_summary_node(&name, albums.len() as i64).list("album", album_nodes);
     Ok(Node::payload().child(artist))
 }
 
@@ -323,8 +354,17 @@ async fn get_album(state: &SubsonicState, user_id: i64, params: &Params) -> Resu
         .iter()
         .map(|song| song_node(song, Some(&album), &root, starred.contains(&song.id)))
         .collect();
-    let node =
-        album_summary(&album, &song_refs, starred.contains(&album.id)).list("song", song_nodes);
+    let duration: i64 = songs
+        .iter()
+        .map(|song| duration_seconds(song.duration_ticks))
+        .sum();
+    let node = album_summary(
+        &album,
+        songs.len() as i64,
+        duration,
+        starred.contains(&album.id),
+    )
+    .list("song", song_nodes);
     Ok(Node::payload().child(node))
 }
 
@@ -386,32 +426,6 @@ impl AlbumFilters {
             genre,
         })
     }
-
-    fn matches(&self, album: &LibraryItem) -> bool {
-        if let Some(from) = self.from_year {
-            if album.year.is_none_or(|year| year < from) {
-                return false;
-            }
-        }
-        if let Some(to) = self.to_year {
-            if album.year.is_none_or(|year| year > to) {
-                return false;
-            }
-        }
-        if let Some(genre) = &self.genre {
-            if !genre_matches(album.genre.as_deref(), genre) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-/// 专辑 `genre` 与已小写化的筛选值做大小写无关比较（两侧都 trim）。
-fn genre_matches(album_genre: Option<&str>, wanted_lowercase: &str) -> bool {
-    album_genre
-        .map(str::trim)
-        .is_some_and(|value| value.to_lowercase() == wanted_lowercase)
 }
 
 fn parse_year(params: &Params, name: &str) -> Result<Option<i64>, ApiError> {
@@ -421,69 +435,6 @@ fn parse_year(params: &Params, name: &str) -> Result<Option<i64>, ApiError> {
             .map(Some)
             .map_err(|_| ApiError::invalid(format!("Invalid parameter: {name}"))),
     }
-}
-
-fn filtered_albums<'a>(view: &'a MusicView, filters: &AlbumFilters) -> Vec<&'a LibraryItem> {
-    view.albums
-        .iter()
-        .filter(|album| filters.matches(album))
-        .collect()
-}
-
-fn sort_newest(albums: &mut [&LibraryItem]) {
-    albums.sort_by(|left, right| {
-        right
-            .created_at
-            .cmp(&left.created_at)
-            .then_with(|| right.id.cmp(&left.id))
-    });
-}
-
-async fn recent_albums<'a>(
-    state: &SubsonicState,
-    user_id: i64,
-    view: &'a MusicView,
-    filters: &AlbumFilters,
-) -> Result<Vec<&'a LibraryItem>, ApiError> {
-    let play_states = state
-        .play_states
-        .list_recent(user_id, 1000)
-        .await
-        .map_err(|_| ApiError::internal())?;
-    let mut seen: HashSet<i64> = HashSet::new();
-    let mut result: Vec<&LibraryItem> = Vec::new();
-    for play_state in play_states {
-        let album = view
-            .album_of_song_id(play_state.item_id)
-            .or_else(|| view.album(play_state.item_id));
-        if let Some(album) = album {
-            if filters.matches(album) && seen.insert(album.id) {
-                result.push(album);
-            }
-        }
-    }
-    // `recent` 严格对应用户自己的播放历史：没有历史时返回空列表，不伪装成 newest。
-    Ok(result)
-}
-
-fn starred_albums<'a>(
-    view: &'a MusicView,
-    starred_order: &[i64],
-    filters: &AlbumFilters,
-) -> Vec<&'a LibraryItem> {
-    let mut seen: HashSet<i64> = HashSet::new();
-    let mut result: Vec<&LibraryItem> = Vec::new();
-    for item_id in starred_order {
-        let album = view
-            .album(*item_id)
-            .or_else(|| view.album_of_song_id(*item_id));
-        if let Some(album) = album {
-            if filters.matches(album) && seen.insert(album.id) {
-                result.push(album);
-            }
-        }
-    }
-    result
 }
 
 async fn get_album_list2(
@@ -498,60 +449,50 @@ async fn get_album_list2(
         .min(MAX_ALBUM_LIST_SIZE);
     let offset = params.parse_u64("offset")?.unwrap_or(0);
     let filters = AlbumFilters::parse(params)?;
-    let view = MusicView::load(state).await?;
-    let starred_order = state
-        .stars
-        .list_for_user(user_id)
-        .await
-        .map_err(|_| ApiError::internal())?;
-    let starred: HashSet<i64> = starred_order.iter().copied().collect();
-
-    let albums: Vec<&LibraryItem> = match list_type {
-        "newest" => {
-            let mut all = filtered_albums(&view, &filters);
-            sort_newest(&mut all);
-            all
-        }
-        "alphabeticalByName" => {
-            let mut all = filtered_albums(&view, &filters);
-            all.sort_by(|left, right| compare_album_title(left, right));
-            all
-        }
-        "alphabeticalByArtist" => {
-            let mut all = filtered_albums(&view, &filters);
-            all.sort_by(|left, right| {
-                artist_name(left)
-                    .to_lowercase()
-                    .cmp(&artist_name(right).to_lowercase())
-                    .then_with(|| compare_album_title(left, right))
-            });
-            all
-        }
-        "recent" => recent_albums(state, user_id, &view, &filters).await?,
-        "random" => {
-            let mut all = filtered_albums(&view, &filters);
-            shuffle(&mut all).map_err(|_| ApiError::internal())?;
-            all
-        }
-        "starred" => starred_albums(&view, &starred_order, &filters),
+    let kind = match list_type {
+        "newest" => MusicAlbumListKind::Newest,
+        "alphabeticalByName" => MusicAlbumListKind::AlphabeticalByName,
+        "alphabeticalByArtist" => MusicAlbumListKind::AlphabeticalByArtist,
+        // OpenSubsonic `byGenre`：按 `genres_lower` 过滤，结果按名称排序。
+        "byGenre" => MusicAlbumListKind::AlphabeticalByName,
+        "recent" => MusicAlbumListKind::Recent { user_id },
+        "random" => MusicAlbumListKind::Random,
+        "starred" => MusicAlbumListKind::Starred { user_id },
         _ => return Err(ApiError::invalid("Invalid parameter: type")),
     };
-
-    let page = page_slice(&albums, offset, size);
-    let nodes: Vec<Node> = page
+    let roots = enabled_music_roots(state).await?;
+    let root_ids: Vec<i64> = roots.iter().map(|root| root.id).collect();
+    let albums = state
+        .library
+        .list_music_album_list(&MusicAlbumListQuery {
+            root_ids: &root_ids,
+            kind,
+            from_year: filters.from_year,
+            to_year: filters.to_year,
+            genre_lowercase: filters.genre.as_deref(),
+            limit: size,
+            offset,
+        })
+        .await
+        .map_err(|_| ApiError::internal())?;
+    // `starred` 类型返回的专辑必然全部已收藏，无需再查一次收藏集合。
+    let starred: HashSet<i64> = if matches!(kind, MusicAlbumListKind::Starred { .. }) {
+        albums.iter().map(|stats| stats.album.id).collect()
+    } else {
+        starred_set(state, user_id).await?
+    };
+    let nodes: Vec<Node> = albums
         .iter()
-        .map(|album| album_summary(album, &view.songs_of(album.id), starred.contains(&album.id)))
+        .map(|stats| {
+            album_summary(
+                &stats.album,
+                stats.song_count,
+                stats.duration_seconds,
+                starred.contains(&stats.album.id),
+            )
+        })
         .collect();
     Ok(Node::payload().child(Node::new("albumList2").list("album", nodes)))
-}
-
-fn page_slice<T>(items: &[T], offset: u64, size: u64) -> &[T] {
-    let length = items.len() as u64;
-    let start = offset.min(length);
-    let end = start.saturating_add(size).min(length);
-    let start = usize::try_from(start).unwrap_or(items.len());
-    let end = usize::try_from(end).unwrap_or(items.len());
-    items.get(start..end).unwrap_or(&[])
 }
 
 async fn search3(state: &SubsonicState, user_id: i64, params: &Params) -> Result<Node, ApiError> {
@@ -582,47 +523,54 @@ async fn search3(state: &SubsonicState, user_id: i64, params: &Params) -> Result
         ));
     }
 
-    let view = MusicView::load(state).await?;
+    let roots = enabled_music_roots(state).await?;
+    let root_ids: Vec<i64> = roots.iter().map(|root| root.id).collect();
+    let root_by_id: HashMap<i64, LibraryRoot> =
+        roots.into_iter().map(|root| (root.id, root)).collect();
     let starred = starred_set(state, user_id).await?;
-    let groups = artist_groups(&view);
-    let artists: Vec<&crate::dto::ArtistGroup<'_>> = groups
+
+    let artists = state
+        .library
+        .search_music_artists(&root_ids, &needle, artist_count, artist_offset)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let artist_nodes: Vec<Node> = artists
         .iter()
-        .filter(|group| group.name.to_lowercase().contains(&needle))
-        .collect();
-    let artist_nodes: Vec<Node> = page_slice(&artists, artist_offset, artist_count)
-        .iter()
-        .map(|group| artist_summary_node(group))
+        .map(|artist| artist_summary_node(&artist.name, artist.album_count))
         .collect();
 
-    let mut albums: Vec<&LibraryItem> = view
-        .albums
+    let albums = state
+        .library
+        .search_music_albums(&root_ids, &needle, album_count, album_offset)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let album_nodes: Vec<Node> = albums
         .iter()
-        .filter(|album| album_matches(album, &needle))
-        .collect();
-    albums.sort_by(|left, right| compare_album_title(left, right));
-    let album_nodes: Vec<Node> = page_slice(&albums, album_offset, album_count)
-        .iter()
-        .map(|album| album_summary(album, &view.songs_of(album.id), starred.contains(&album.id)))
+        .map(|stats| {
+            album_summary(
+                &stats.album,
+                stats.song_count,
+                stats.duration_seconds,
+                starred.contains(&stats.album.id),
+            )
+        })
         .collect();
 
-    let mut songs: Vec<&LibraryItem> = view
-        .songs
+    let songs = state
+        .library
+        .search_music_songs(&root_ids, &needle, song_count, song_offset)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let song_nodes: Vec<Node> = songs
         .iter()
-        .filter(|song| song_matches(song, &view, &needle))
-        .collect();
-    songs.sort_by(|left, right| {
-        left.title
-            .to_lowercase()
-            .cmp(&right.title.to_lowercase())
-            .then_with(|| left.title.cmp(&right.title))
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    let song_nodes: Vec<Node> = page_slice(&songs, song_offset, song_count)
-        .iter()
-        .filter_map(|song| {
-            let root = view.root(song.root_id)?;
-            let album = view.album_of(song);
-            Some(song_node(song, album, root, starred.contains(&song.id)))
+        .filter_map(|entry| {
+            let root = root_by_id.get(&entry.song.root_id)?;
+            Some(song_node(
+                &entry.song,
+                entry.album.as_ref(),
+                root,
+                starred.contains(&entry.song.id),
+            ))
         })
         .collect();
 
@@ -632,30 +580,6 @@ async fn search3(state: &SubsonicState, user_id: i64, params: &Params) -> Result
             .list("album", album_nodes)
             .list("song", song_nodes),
     ))
-}
-
-fn album_matches(album: &LibraryItem, needle: &str) -> bool {
-    album.title.to_lowercase().contains(needle)
-        || artist_name(album).to_lowercase().contains(needle)
-        || non_empty(&album.artist).is_some_and(|artist| artist.to_lowercase().contains(needle))
-}
-
-fn song_matches(song: &LibraryItem, view: &MusicView, needle: &str) -> bool {
-    if song.title.to_lowercase().contains(needle) {
-        return true;
-    }
-    let album = view.album_of(song);
-    if album.is_some_and(|album| album.title.to_lowercase().contains(needle)) {
-        return true;
-    }
-    let artist = non_empty(&song.artist)
-        .map(str::to_owned)
-        .or_else(|| album.map(artist_name))
-        .unwrap_or_default();
-    if artist.to_lowercase().contains(needle) {
-        return true;
-    }
-    album.is_some_and(|album| artist_name(album).to_lowercase().contains(needle))
 }
 
 async fn starred_set(state: &SubsonicState, user_id: i64) -> Result<HashSet<i64>, ApiError> {
@@ -728,21 +652,80 @@ async fn scrobble(state: &SubsonicState, user_id: i64, params: &Params) -> Resul
 }
 
 async fn get_starred2(state: &SubsonicState, user_id: i64) -> Result<Node, ApiError> {
-    let view = MusicView::load(state).await?;
+    let roots = enabled_music_roots(state).await?;
+    let root_ids: Vec<i64> = roots.iter().map(|root| root.id).collect();
+    let root_by_id: HashMap<i64, LibraryRoot> =
+        roots.into_iter().map(|root| (root.id, root)).collect();
     let starred = state
         .stars
         .list_for_user(user_id)
         .await
         .map_err(|_| ApiError::internal())?;
+    let items = state
+        .library
+        .get_items_by_ids(&starred)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let by_id: HashMap<i64, LibraryItem> = items.into_iter().map(|item| (item.id, item)).collect();
+    let album_ids: Vec<i64> = starred
+        .iter()
+        .filter_map(|item_id| by_id.get(item_id))
+        .filter(|item| {
+            item.item_type == LibraryItemType::MusicAlbum && root_by_id.contains_key(&item.root_id)
+        })
+        .map(|item| item.id)
+        .collect();
+    let stats_by_id: HashMap<i64, MusicAlbumStats> = state
+        .library
+        .music_album_stats_for_ids(&root_ids, &album_ids)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .into_iter()
+        .map(|stats| (stats.album.id, stats))
+        .collect();
+    let parent_ids: Vec<i64> = starred
+        .iter()
+        .filter_map(|item_id| by_id.get(item_id))
+        .filter(|item| {
+            item.item_type == LibraryItemType::Audio && root_by_id.contains_key(&item.root_id)
+        })
+        .filter_map(|item| item.parent_id)
+        .collect();
+    let parent_by_id: HashMap<i64, LibraryItem> = state
+        .library
+        .get_items_by_ids(&parent_ids)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .into_iter()
+        .filter(|item| {
+            item.item_type == LibraryItemType::MusicAlbum && root_by_id.contains_key(&item.root_id)
+        })
+        .map(|item| (item.id, item))
+        .collect();
     let mut albums: Vec<Node> = Vec::new();
     let mut songs: Vec<Node> = Vec::new();
     for item_id in starred {
-        if let Some(album) = view.album(item_id) {
-            albums.push(album_summary(album, &view.songs_of(album.id), true));
-        } else if let Some(song) = view.song(item_id) {
-            if let Some(root) = view.root(song.root_id) {
-                let album = view.album_of(song);
-                songs.push(song_node(song, album, root, true));
+        let Some(item) = by_id.get(&item_id) else {
+            continue;
+        };
+        if !root_by_id.contains_key(&item.root_id) {
+            continue;
+        }
+        if item.item_type == LibraryItemType::MusicAlbum {
+            if let Some(stats) = stats_by_id.get(&item_id) {
+                albums.push(album_summary(
+                    &stats.album,
+                    stats.song_count,
+                    stats.duration_seconds,
+                    true,
+                ));
+            }
+        } else if item.item_type == LibraryItemType::Audio {
+            if let Some(root) = root_by_id.get(&item.root_id) {
+                let album = item
+                    .parent_id
+                    .and_then(|parent_id| parent_by_id.get(&parent_id));
+                songs.push(song_node(item, album, root, true));
             }
         }
     }
@@ -848,6 +831,24 @@ fn error_response(state: &SubsonicState, format: OutputFormat, error: &ApiError)
         );
     }
     response
+}
+
+/// 专辑 `genre` 与已小写化的筛选值做大小写无关比较（两侧都 trim）。
+#[cfg(test)]
+fn genre_matches(album_genre: Option<&str>, wanted_lowercase: &str) -> bool {
+    album_genre
+        .map(str::trim)
+        .is_some_and(|value| value.to_lowercase() == wanted_lowercase)
+}
+
+#[cfg(test)]
+fn page_slice<T>(items: &[T], offset: u64, size: u64) -> &[T] {
+    let length = items.len() as u64;
+    let start = offset.min(length);
+    let end = start.saturating_add(size).min(length);
+    let start = usize::try_from(start).unwrap_or(items.len());
+    let end = usize::try_from(end).unwrap_or(items.len());
+    items.get(start..end).unwrap_or(&[])
 }
 
 #[cfg(test)]

@@ -4,11 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use sqlx::Row as _;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
 
 use crate::error::StorageError;
+use crate::library::{LibraryItemType, normalized_columns_from_fields};
 use crate::vault::CredentialVault;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -111,6 +113,7 @@ impl Database {
             credential_backfill_allowance: Arc::new(AtomicBool::new(false)),
         };
         let just_applied_0004 = database.run_migrations().await?;
+        database.backfill_library_normalized_columns().await?;
         database
             .credential_backfill_allowance
             .store(just_applied_0004, Ordering::SeqCst);
@@ -186,6 +189,67 @@ impl Database {
     pub async fn close(&self) {
         self.pools.write().close().await;
         self.pools.read().close().await;
+    }
+
+    /// 0011 → 0012 升级后回填 `library_items` 的五个 Rust 归一化列。
+    ///
+    /// 空库/已回填库只执行一次 `WHERE artist_id = ''` 的索引探测（O(1) 无写入）；
+    /// 存在待回填行时在单个 `BEGIN IMMEDIATE` 事务内分批读取并更新，幂等可重入。
+    async fn backfill_library_normalized_columns(&self) -> Result<(), StorageError> {
+        const BACKFILL_BATCH: i64 = 500;
+        let pending_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM library_items WHERE artist_id = '' LIMIT 1")
+                .fetch_optional(self.pools.write())
+                .await?;
+        if pending_id.is_none() {
+            return Ok(());
+        }
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        loop {
+            let rows = sqlx::query(
+                "SELECT id, item_type, title, artist, album_artist, genre \
+                 FROM library_items WHERE artist_id = '' ORDER BY id LIMIT ?",
+            )
+            .bind(BACKFILL_BATCH)
+            .fetch_all(&mut *tx)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let id: i64 = row.try_get("id")?;
+                let item_type_raw: String = row.try_get("item_type")?;
+                let item_type = LibraryItemType::parse(&item_type_raw).ok_or_else(|| {
+                    StorageError::InvalidData(format!("invalid library item type: {item_type_raw}"))
+                })?;
+                let title: String = row.try_get("title")?;
+                let artist: Option<String> = row.try_get("artist")?;
+                let album_artist: Option<String> = row.try_get("album_artist")?;
+                let genre: Option<String> = row.try_get("genre")?;
+                let (artist_display, artist_id, title_lower, artist_lower, genres_lower) =
+                    normalized_columns_from_fields(
+                        item_type,
+                        &title,
+                        album_artist.as_deref(),
+                        artist.as_deref(),
+                        genre.as_deref(),
+                    );
+                sqlx::query(
+                    "UPDATE library_items SET artist_display = ?, artist_id = ?, \
+                     title_lower = ?, artist_lower = ?, genres_lower = ? WHERE id = ?",
+                )
+                .bind(&artist_display)
+                .bind(&artist_id)
+                .bind(&title_lower)
+                .bind(&artist_lower)
+                .bind(&genres_lower)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn run_migrations(&self) -> Result<bool, StorageError> {
@@ -629,7 +693,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
         let user_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('users') ORDER BY cid")
@@ -958,7 +1022,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
         let user_row: (String, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name, email, otp_secret FROM users WHERE name = 'legacy-user'")
@@ -1757,7 +1821,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
         // 既有行与自增 ID 保留，新元数据列默认 NULL。
         let root_kind: String = sqlx::query_scalar("SELECT kind FROM library_roots WHERE id = 7")

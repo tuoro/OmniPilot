@@ -1116,3 +1116,1142 @@ async fn cover_art_rejects_malformed_and_oversized_if_none_match() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+fn artist_id_for(name: &str) -> String {
+    format!("ar-{}", &sha256_hex(name.as_bytes())[..16])
+}
+
+fn encode_query(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_album(
+    library: &LibraryRepo,
+    root_id: i64,
+    root_path: &Path,
+    dir_name: &str,
+    title: &str,
+    album_artist: Option<&str>,
+    artist: Option<&str>,
+    year: Option<i64>,
+    genre: Option<&str>,
+) -> (i64, PathBuf) {
+    let dir = root_path.join(dir_name);
+    std::fs::create_dir_all(&dir).expect("album dir");
+    let mut draft = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::MusicAlbum,
+        title,
+        dir.to_string_lossy().into_owned(),
+    );
+    draft.album_artist = album_artist.map(str::to_owned);
+    draft.artist = artist.map(str::to_owned);
+    draft.year = year;
+    draft.genre = genre.map(str::to_owned);
+    let album = library.upsert_item(&draft).await.expect("seed album");
+    (album.id, dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_song(
+    library: &LibraryRepo,
+    root_id: i64,
+    album_id: i64,
+    dir: &Path,
+    file_name: &str,
+    title: &str,
+    artist: Option<&str>,
+    duration_seconds: i64,
+) -> i64 {
+    let mut draft = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Audio,
+        title,
+        dir.join(file_name).to_string_lossy().into_owned(),
+    );
+    draft.parent_id = Some(album_id);
+    draft.artist = artist.map(str::to_owned);
+    draft.duration_ticks = Some(duration_seconds * 10_000_000);
+    library.upsert_item(&draft).await.expect("seed song").id
+}
+
+async fn album_list_names(router: &Router, query: &str) -> Vec<String> {
+    let (_, json) = get_json(router, &api(&format!("/rest/getAlbumList2?{query}"))).await;
+    assert_eq!(
+        json["subsonic-response"]["status"], "ok",
+        "getAlbumList2?{query}: {json}"
+    );
+    json["subsonic-response"]["albumList2"]["album"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|album| album["name"].as_str().expect("album name").to_owned())
+        .collect()
+}
+
+async fn search_names(router: &Router, query: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let encoded = encode_query(query);
+    let (_, json) = get_json(router, &api(&format!("/rest/search3?query={encoded}"))).await;
+    assert_eq!(
+        json["subsonic-response"]["status"], "ok",
+        "search3?query={query}: {json}"
+    );
+    let result = &json["subsonic-response"]["searchResult3"];
+    let names = |field: &str, key: &str| -> Vec<String> {
+        result[field]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|node| node[key].as_str().expect(key).to_owned())
+            .collect()
+    };
+    (
+        names("artist", "name"),
+        names("album", "name"),
+        names("song", "title"),
+    )
+}
+
+#[tokio::test]
+async fn sql_backed_artists_albums_and_search_match_open_subsonic_semantics() {
+    let fixture = setup().await;
+    let router = &fixture.router;
+    let library = &fixture.state.library;
+    let alice_id = fixture
+        .state
+        .users
+        .get_by_name("alice")
+        .await
+        .expect("users")
+        .expect("alice")
+        .id;
+    let root_id = fixture.root_id;
+    let root_path = PathBuf::from(&fixture.root_path);
+
+    let (beta_id, beta_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "beta",
+        "Beta Album",
+        Some("Album Artist"),
+        Some("Album Artist"),
+        Some(2022),
+        Some("Rock"),
+    )
+    .await;
+    seed_song(
+        library,
+        root_id,
+        beta_id,
+        &beta_dir,
+        "01.mp3",
+        "Beta One",
+        Some("Track Artist"),
+        60,
+    )
+    .await;
+    seed_song(
+        library,
+        root_id,
+        beta_id,
+        &beta_dir,
+        "02.mp3",
+        "Beta Two",
+        Some("Track Artist"),
+        30,
+    )
+    .await;
+
+    let (zulu_id, zulu_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "zed/zulu",
+        "Zulu Album",
+        Some("Zed Artist"),
+        Some("Zed Artist"),
+        Some(2018),
+        Some("Jazz"),
+    )
+    .await;
+    let zulu_song_id = seed_song(
+        library,
+        root_id,
+        zulu_id,
+        &zulu_dir,
+        "01.mp3",
+        "Zulu Song",
+        Some("Zulu Singer"),
+        60,
+    )
+    .await;
+
+    let (cjk_id, cjk_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "cjk",
+        "中文专辑",
+        Some("中文歌手"),
+        Some("中文歌手"),
+        Some(2021),
+        Some("民谣"),
+    )
+    .await;
+    seed_song(
+        library,
+        root_id,
+        cjk_id,
+        &cjk_dir,
+        "01.mp3",
+        "中文歌曲",
+        Some("中文歌手"),
+        90,
+    )
+    .await;
+
+    let (unknown_id, unknown_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "unknown",
+        "Unknown Album",
+        None,
+        None,
+        Some(2019),
+        None,
+    )
+    .await;
+    seed_song(
+        library,
+        root_id,
+        unknown_id,
+        &unknown_dir,
+        "01.mp3",
+        "Mystery",
+        None,
+        10,
+    )
+    .await;
+
+    let (percent_id, percent_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "percent",
+        "100% Pure",
+        Some("Weird_Artist"),
+        Some("Weird_Artist"),
+        Some(2023),
+        Some("Pop"),
+    )
+    .await;
+    seed_song(
+        library,
+        root_id,
+        percent_id,
+        &percent_dir,
+        "01.mp3",
+        "100% Song",
+        Some("Weird_Artist"),
+        20,
+    )
+    .await;
+
+    // ---- getArtists: SQL GROUP BY 分组、计数、排序、禁用根隔离 ----
+    let (_, json) = get_json(router, &api("/rest/getArtists")).await;
+    let indexes = json["subsonic-response"]["artists"]["index"]
+        .as_array()
+        .expect("indexes");
+    let index_names: Vec<&str> = indexes
+        .iter()
+        .map(|index| index["name"].as_str().expect("index name"))
+        .collect();
+    assert_eq!(index_names, ["A", "U", "W", "Z", "#"]);
+    let flattened: Vec<(String, i64)> = indexes
+        .iter()
+        .flat_map(|index| {
+            index["artist"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|artist| {
+                    (
+                        artist["name"].as_str().expect("artist name").to_owned(),
+                        artist["albumCount"].as_i64().expect("albumCount"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        flattened,
+        vec![
+            ("Album Artist".to_owned(), 2),
+            ("Unknown Artist".to_owned(), 1),
+            ("Weird_Artist".to_owned(), 1),
+            ("Zed Artist".to_owned(), 1),
+            ("中文歌手".to_owned(), 1),
+        ]
+    );
+    assert!(!json.to_string().contains("Disabled Artist"));
+    assert!(!json.to_string().contains("Hidden Album"));
+    let album_artist_node = indexes
+        .iter()
+        .flat_map(|index| index["artist"].as_array().cloned().unwrap_or_default())
+        .find(|artist| artist["name"] == "Album Artist")
+        .expect("album artist node");
+    assert_eq!(
+        album_artist_node["id"],
+        artist_id_for("Album Artist"),
+        "artist id stays ar- + 16 hex"
+    );
+
+    // ---- getArtist: 仅查询该艺术家的专辑 + SQL 聚合 songCount/duration ----
+    let (_, json) = get_json(
+        router,
+        &api(&format!(
+            "/rest/getArtist?id={}",
+            artist_id_for("Album Artist")
+        )),
+    )
+    .await;
+    let artist = &json["subsonic-response"]["artist"];
+    assert_eq!(artist["name"], "Album Artist");
+    assert_eq!(artist["albumCount"], 2);
+    let artist_albums = artist["album"].as_array().expect("artist albums");
+    let artist_album_names: Vec<&str> = artist_albums
+        .iter()
+        .map(|album| album["name"].as_str().expect("album name"))
+        .collect();
+    assert_eq!(artist_album_names, ["Beta Album", "Test Album"]);
+    assert_eq!(artist_albums[0]["songCount"], 2);
+    assert_eq!(artist_albums[0]["duration"], 90);
+    assert_eq!(artist_albums[0]["artist"], "Album Artist");
+    assert_eq!(artist_albums[0]["coverArt"], format!("al-{beta_id}"));
+    assert_eq!(artist_albums[1]["songCount"], 2);
+    assert_eq!(artist_albums[1]["duration"], 300);
+    assert_eq!(artist_albums[1]["id"], format!("al-{}", fixture.album_id));
+
+    let (_, json) = get_json(
+        router,
+        &api(&format!(
+            "/rest/getArtist?id={}",
+            artist_id_for("Unknown Artist")
+        )),
+    )
+    .await;
+    assert_eq!(
+        json["subsonic-response"]["artist"]["name"],
+        "Unknown Artist"
+    );
+    assert_eq!(
+        json["subsonic-response"]["artist"]["album"][0]["name"],
+        "Unknown Album"
+    );
+    assert_eq!(
+        json["subsonic-response"]["artist"]["album"][0]["artist"],
+        "Unknown Artist"
+    );
+
+    for hidden_artist in ["Disabled Artist", "Nobody At All"] {
+        let (_, json) = get_json(
+            router,
+            &api(&format!(
+                "/rest/getArtist?id={}",
+                artist_id_for(hidden_artist)
+            )),
+        )
+        .await;
+        assert_eq!(json["subsonic-response"]["status"], "failed");
+        assert_eq!(json["subsonic-response"]["error"]["code"], 70);
+    }
+    let (_, json) = get_json(router, &api("/rest/getArtist?id=al-1")).await;
+    assert_eq!(json["subsonic-response"]["status"], "failed");
+    assert_eq!(json["subsonic-response"]["error"]["code"], 70);
+
+    // ---- getAlbumList2: 所有支持类型的 SQL 排序/过滤/分页 ----
+    let all_names = vec![
+        "100% Pure",
+        "Beta Album",
+        "Test Album",
+        "Unknown Album",
+        "Zulu Album",
+        "中文专辑",
+    ];
+    assert_eq!(
+        album_list_names(router, "type=alphabeticalByName&size=500").await,
+        all_names
+    );
+    assert_eq!(
+        album_list_names(router, "type=alphabeticalByName&size=3&offset=1").await,
+        ["Beta Album", "Test Album", "Unknown Album"]
+    );
+    assert!(
+        album_list_names(router, "type=alphabeticalByName&size=3&offset=99")
+            .await
+            .is_empty()
+    );
+    assert!(
+        album_list_names(router, "type=alphabeticalByName&size=0")
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        album_list_names(router, "type=alphabeticalByArtist&size=500").await,
+        [
+            "Beta Album",
+            "Test Album",
+            "Unknown Album",
+            "100% Pure",
+            "Zulu Album",
+            "中文专辑"
+        ]
+    );
+    assert_eq!(
+        album_list_names(router, "type=newest&size=500").await,
+        [
+            "100% Pure",
+            "Unknown Album",
+            "中文专辑",
+            "Zulu Album",
+            "Beta Album",
+            "Test Album"
+        ]
+    );
+    assert_eq!(
+        album_list_names(router, "type=newest&size=2").await,
+        ["100% Pure", "Unknown Album"]
+    );
+    assert_eq!(
+        album_list_names(
+            router,
+            "type=alphabeticalByName&fromYear=2021&toYear=2022&size=500"
+        )
+        .await,
+        ["Beta Album", "中文专辑"]
+    );
+    assert_eq!(
+        album_list_names(router, "type=alphabeticalByName&fromYear=2019&toYear=2020").await,
+        ["Test Album", "Unknown Album"]
+    );
+    assert_eq!(
+        album_list_names(router, "type=alphabeticalByName&toYear=2018").await,
+        ["Zulu Album"]
+    );
+    assert_eq!(
+        album_list_names(router, "type=alphabeticalByName&genre=rock").await,
+        ["Beta Album", "Test Album"]
+    );
+    assert_eq!(
+        album_list_names(router, "type=alphabeticalByName&genre=jazz").await,
+        ["Zulu Album"]
+    );
+    assert_eq!(
+        album_list_names(
+            router,
+            &format!("type=alphabeticalByName&genre={}", encode_query("民谣"))
+        )
+        .await,
+        ["中文专辑"]
+    );
+    assert!(
+        album_list_names(router, "type=alphabeticalByName&genre=metal")
+            .await
+            .is_empty()
+    );
+
+    // random: SQL ORDER BY RANDOM()，分页大小/去重/禁用根隔离。
+    let random_names = album_list_names(router, "type=random&size=3").await;
+    assert_eq!(random_names.len(), 3);
+    let mut unique_random = random_names.clone();
+    unique_random.sort();
+    unique_random.dedup();
+    assert_eq!(unique_random.len(), 3, "random page has distinct albums");
+    assert!(
+        random_names
+            .iter()
+            .all(|name| all_names.contains(&name.as_str())),
+        "random page only contains enabled music albums: {random_names:?}"
+    );
+
+    // recent: 播放历史去重（歌曲 → 专辑），按最近播放时间倒序。
+    fixture
+        .state
+        .play_states
+        .set_played(alice_id, fixture.track2_id, true)
+        .await
+        .expect("play track2");
+    fixture
+        .state
+        .play_states
+        .set_played(alice_id, zulu_song_id, true)
+        .await
+        .expect("play zulu");
+    fixture
+        .state
+        .play_states
+        .set_played(alice_id, fixture.track1_id, true)
+        .await
+        .expect("play track1");
+    assert_eq!(
+        album_list_names(router, "type=recent&size=500").await,
+        ["Test Album", "Zulu Album"]
+    );
+    assert_eq!(
+        album_list_names(router, "type=recent&size=1&offset=1").await,
+        ["Zulu Album"]
+    );
+    assert_eq!(
+        album_list_names(router, "type=recent&genre=rock").await,
+        ["Test Album"]
+    );
+
+    // starred: 收藏顺序去重（专辑 + 歌曲 → 专辑），分页。
+    fixture
+        .state
+        .stars
+        .star(alice_id, fixture.track1_id)
+        .await
+        .expect("star track1");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    fixture
+        .state
+        .stars
+        .star(alice_id, zulu_id)
+        .await
+        .expect("star zulu album");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    fixture
+        .state
+        .stars
+        .star(alice_id, zulu_song_id)
+        .await
+        .expect("star zulu song");
+    assert_eq!(
+        album_list_names(router, "type=starred&size=500").await,
+        ["Zulu Album", "Test Album"]
+    );
+    assert_eq!(
+        album_list_names(router, "type=starred&size=1&offset=1").await,
+        ["Test Album"]
+    );
+
+    let (_, json) = get_json(router, &api("/rest/getAlbumList2?type=byYear")).await;
+    assert_eq!(json["subsonic-response"]["status"], "failed");
+    assert_eq!(json["subsonic-response"]["error"]["code"], 10);
+
+    // ---- search3: SQL LIKE + ESCAPE + LIMIT/OFFSET，CJK 与大小写 ----
+    assert_eq!(
+        search_names(router, "中文").await,
+        (
+            vec!["中文歌手".to_owned()],
+            vec!["中文专辑".to_owned()],
+            vec!["中文歌曲".to_owned()]
+        )
+    );
+    assert_eq!(
+        search_names(router, "album artist").await,
+        (
+            vec!["Album Artist".to_owned()],
+            vec!["Beta Album".to_owned(), "Test Album".to_owned()],
+            vec![
+                "Beta One".to_owned(),
+                "Beta Two".to_owned(),
+                "First Track".to_owned(),
+                "Second Track".to_owned()
+            ]
+        )
+    );
+    let (_, json) = get_json(
+        router,
+        &api("/rest/search3?query=album%20artist&artistCount=1&albumCount=1&albumOffset=1&songCount=2&songOffset=1"),
+    )
+    .await;
+    let result = &json["subsonic-response"]["searchResult3"];
+    assert_eq!(result["artist"][0]["name"], "Album Artist");
+    assert_eq!(result["album"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["album"][0]["name"], "Test Album");
+    let paged_songs: Vec<&str> = result["song"]
+        .as_array()
+        .expect("songs")
+        .iter()
+        .map(|song| song["title"].as_str().expect("song title"))
+        .collect();
+    assert_eq!(paged_songs, ["Beta Two", "First Track"]);
+
+    assert_eq!(
+        search_names(router, "zulu").await,
+        (
+            Vec::new(),
+            vec!["Zulu Album".to_owned()],
+            vec!["Zulu Song".to_owned()]
+        )
+    );
+    assert_eq!(
+        search_names(router, "ZULU").await,
+        (
+            Vec::new(),
+            vec!["Zulu Album".to_owned()],
+            vec!["Zulu Song".to_owned()]
+        )
+    );
+    // LIKE 通配符必须被转义为字面量：`%` / `_` / `\` 不得匹配全部条目。
+    assert_eq!(
+        search_names(router, "%").await,
+        (
+            Vec::new(),
+            vec!["100% Pure".to_owned()],
+            vec!["100% Song".to_owned()]
+        )
+    );
+    assert_eq!(
+        search_names(router, "_").await,
+        (
+            vec!["Weird_Artist".to_owned()],
+            vec!["100% Pure".to_owned()],
+            vec!["100% Song".to_owned()]
+        )
+    );
+    assert_eq!(
+        search_names(router, "\\").await,
+        (Vec::new(), Vec::new(), Vec::new())
+    );
+    assert_eq!(
+        search_names(router, "hidden").await,
+        (Vec::new(), Vec::new(), Vec::new())
+    );
+    assert_eq!(
+        search_names(router, "disabled").await,
+        (Vec::new(), Vec::new(), Vec::new())
+    );
+    assert_eq!(
+        search_names(router, "chapter").await,
+        (Vec::new(), Vec::new(), Vec::new())
+    );
+
+    // 歌曲搜索结果保留所属专辑与艺术家语义（SQL JOIN 回填）。
+    let (_, json) = get_json(router, &api("/rest/search3?query=first%20track")).await;
+    let song = &json["subsonic-response"]["searchResult3"]["song"][0];
+    assert_eq!(song["title"], "First Track");
+    assert_eq!(song["album"], "Test Album");
+    assert_eq!(song["parent"], format!("al-{}", fixture.album_id));
+    assert_eq!(song["artist"], "Track Artist");
+    assert_eq!(song["path"], "Artist/Album/01.mp3");
+}
+
+#[tokio::test]
+async fn artist_cover_art_is_sql_resolved_cached_and_auth_gated_before_cache() {
+    let fixture = setup().await;
+    let router = &fixture.router;
+    let library = &fixture.state.library;
+    let root_id = fixture.root_id;
+    let root_path = PathBuf::from(&fixture.root_path);
+
+    let (zulu_id, zulu_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "zed/zulu",
+        "Zulu Album",
+        Some("Zed Artist"),
+        Some("Zed Artist"),
+        Some(2018),
+        Some("Jazz"),
+    )
+    .await;
+    seed_song(
+        library,
+        root_id,
+        zulu_id,
+        &zulu_dir,
+        "01.mp3",
+        "Zulu Song",
+        Some("Zulu Singer"),
+        60,
+    )
+    .await;
+    let cover_path = zulu_dir.join("cover.jpg");
+    let cover_bytes = vec![
+        0xff_u8, 0xd8, 0xff, 0xe0, b'A', b'R', b'C', b'O', b'V', b'E', b'R',
+    ];
+    std::fs::write(&cover_path, &cover_bytes).expect("write zulu cover");
+    let artist_id = artist_id_for("Zed Artist");
+
+    // 首次请求：SQL LIMIT 1 选中代表专辑，读取目录 cover.jpg 并写入缓存。
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("sandbox")
+    );
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("etag")
+        .to_owned();
+    assert_eq!(body_bytes(response).await, cover_bytes);
+
+    // 文件未变化：缓存命中必须获取读取许可并复核元数据，命中计数递增后返回 304；
+    // 复核只做轻量 metadata 检查，不读取完整文件、不解析音频标签、不重算 ETag。
+    let hits_before = fixture.state.cover_cache.hits();
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[("if-none-match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert!(body_bytes(response).await.is_empty());
+    assert_eq!(fixture.state.cover_cache.hits(), hits_before + 1);
+
+    // 缓存命中同样需要 file_read_semaphore：许可耗尽时即使 If-None-Match 匹配也返回 429，
+    // 绝不在未复核磁盘新鲜度的情况下返回 304。
+    let busy_router = fresh_router(
+        &fixture
+            .state
+            .clone()
+            .with_file_read_semaphore(Arc::new(Semaphore::new(0))),
+    );
+    let response = send(
+        &busy_router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[("if-none-match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 删除底层文件（数据库 updated_at 未变）：条件 GET 必须重新读取并返回 404，绝不返回陈旧 304。
+    std::fs::remove_file(&cover_path).expect("remove cover");
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[("if-none-match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = body_bytes(response).await;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json error envelope");
+    assert_eq!(
+        json["subsonic-response"]["status"], "failed",
+        "deleted cover must not return stale 304"
+    );
+    assert_eq!(json["subsonic-response"]["error"]["code"], 70);
+
+    // 后续非条件请求也返回 404（陈旧缓存已清除）。
+    let (_, json) = get_json(router, &api(&format!("/rest/getCoverArt?id={artist_id}"))).await;
+    assert_eq!(json["subsonic-response"]["status"], "failed");
+    assert_eq!(json["subsonic-response"]["error"]["code"], 70);
+
+    // 重新写入新封面：即使数据库 updated_at 未变，条件 GET 也必须重算 ETag；
+    // 旧 ETag 不再匹配 → 返回 200 + 新 ETag（绝不返回陈旧 304）。
+    let new_cover_bytes = vec![
+        0xff_u8, 0xd8, 0xff, 0xe0, b'N', b'E', b'W', b'C', b'O', b'V', b'E', b'R',
+    ];
+    std::fs::write(&cover_path, &new_cover_bytes).expect("rewrite cover");
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[("if-none-match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "replaced cover must return fresh 200"
+    );
+    let new_etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("new etag")
+        .to_owned();
+    assert_ne!(new_etag, etag);
+    assert_eq!(body_bytes(response).await, new_cover_bytes);
+
+    // 新 ETag 与新文件匹配：下一次条件 GET 返回 304。
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[("if-none-match", new_etag.as_str())],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+    // 未认证请求即使带匹配的 If-None-Match 也必须在缓存查询之前被拒绝（错误码 40）。
+    let response = send(
+        router,
+        Method::GET,
+        &format!("/rest/getCoverArt?id={artist_id}&f=json"),
+        None,
+        &[("if-none-match", new_etag.as_str())],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = body_bytes(response).await;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json envelope");
+    assert_eq!(json["subsonic-response"]["status"], "failed");
+    assert_eq!(json["subsonic-response"]["error"]["code"], 40);
+
+    // 禁用根中的艺术家在可见性校验阶段即被拒绝，绝不进入缓存/磁盘路径。
+    let (_, json) = get_json(
+        router,
+        &api(&format!(
+            "/rest/getCoverArt?id={}",
+            artist_id_for("Disabled Artist")
+        )),
+    )
+    .await;
+    assert_eq!(json["subsonic-response"]["status"], "failed");
+    assert_eq!(json["subsonic-response"]["error"]["code"], 70);
+
+    // 更新数据库条目（updated_at 变化）后缓存键失效：重新读取磁盘。
+    let mut album = library
+        .get_item(zulu_id)
+        .await
+        .expect("item")
+        .expect("album");
+    album.title = "Zulu Album Renamed".to_owned();
+    let mut draft = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::MusicAlbum,
+        &album.title,
+        &album.path,
+    );
+    draft.artist = album.artist.clone();
+    draft.album_artist = album.album_artist.clone();
+    draft.genre = album.genre.clone();
+    draft.year = album.year;
+    let updated = library.upsert_item(&draft).await.expect("update album");
+    assert!(updated.updated_at > album.updated_at);
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_bytes(response).await, new_cover_bytes);
+}
+
+#[tokio::test]
+async fn artist_cover_art_falls_back_across_all_albums_of_that_artist() {
+    let fixture = setup().await;
+    let router = &fixture.router;
+    let library = &fixture.state.library;
+    let root_id = fixture.root_id;
+    let root_path = PathBuf::from(&fixture.root_path);
+
+    // 专辑 A 没有封面，专辑 B 有 cover.jpg；按排序 A 在 B 之前。
+    let (_a_id, a_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "artist-x/a-album",
+        "A Album",
+        Some("Artist X"),
+        Some("Artist X"),
+        Some(2020),
+        Some("Pop"),
+    )
+    .await;
+    assert!(!a_dir.join("cover.jpg").exists());
+    let (_b_id, b_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "artist-x/b-album",
+        "B Album",
+        Some("Artist X"),
+        Some("Artist X"),
+        Some(2021),
+        Some("Pop"),
+    )
+    .await;
+    let b_cover = vec![
+        0xff_u8, 0xd8, 0xff, 0xe0, b'B', b' ', b'C', b'O', b'V', b'E', b'R',
+    ];
+    std::fs::write(b_dir.join("cover.jpg"), &b_cover).expect("write album B cover");
+
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!(
+            "/rest/getCoverArt?id={}",
+            artist_id_for("Artist X")
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "artist cover must fall back from album A to album B"
+    );
+    assert_eq!(body_bytes(response).await, b_cover);
+}
+
+#[tokio::test]
+async fn cover_cache_revalidates_higher_priority_candidates_on_cache_hit() {
+    let fixture = setup().await;
+    let router = &fixture.router;
+    let library = &fixture.state.library;
+    let root_id = fixture.root_id;
+    let root_path = PathBuf::from(&fixture.root_path);
+
+    let (album_id, album_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "priority/poster",
+        "Priority Album",
+        Some("Priority Artist"),
+        Some("Priority Artist"),
+        Some(2022),
+        Some("Pop"),
+    )
+    .await;
+    let folder_cover = vec![
+        0xff_u8, 0xd8, 0xff, 0xe0, b'F', b'O', b'L', b'D', b'E', b'R',
+    ];
+    std::fs::write(album_dir.join("cover.jpg"), &folder_cover).expect("write folder cover");
+    // 数据库 poster_path 指向尚不存在的更高优先级 poster.jpg。
+    let poster_path = album_dir.join("poster.jpg");
+    let album = library
+        .get_item(album_id)
+        .await
+        .expect("get album")
+        .expect("album row");
+    let mut draft = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::MusicAlbum,
+        &album.title,
+        &album.path,
+    );
+    draft.album_artist = album.album_artist.clone();
+    draft.artist = album.artist.clone();
+    draft.genre = album.genre.clone();
+    draft.year = album.year;
+    draft.poster_path = Some(poster_path.to_string_lossy().into_owned());
+    let album = library.upsert_item(&draft).await.expect("set poster_path");
+    let album_id = album.id;
+
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id=al-{album_id}")),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("etag")
+        .to_owned();
+    assert_eq!(body_bytes(response).await, folder_cover);
+
+    // 不更新数据库 updated_at，只创建更高优先级 poster.jpg。
+    let poster_cover = vec![
+        0xff_u8, 0xd8, 0xff, 0xe0, b'P', b'O', b'S', b'T', b'E', b'R',
+    ];
+    std::fs::write(&poster_path, &poster_cover).expect("create poster");
+    let hits_before = fixture.state.cover_cache.hits();
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id=al-{album_id}")),
+        None,
+        &[("if-none-match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "new higher-priority poster must invalidate cached folder cover"
+    );
+    assert!(
+        fixture.state.cover_cache.hits() > hits_before,
+        "cache hit was attempted and revalidated"
+    );
+    let poster_etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("poster etag")
+        .to_owned();
+    assert_ne!(poster_etag, etag);
+    assert_eq!(body_bytes(response).await, poster_cover);
+
+    // 内容改写但保持相同长度与 mtime：缓存复核只看 metadata，必须仍返回 304。
+    // 若命中路径读取了完整图片（或重算 SHA-256），ETag 会变化并返回 200。
+    let metadata = std::fs::metadata(&poster_path).expect("poster metadata");
+    let original_modified = metadata.modified().expect("poster mtime");
+    let mut same_stamp_bytes = poster_cover.clone();
+    same_stamp_bytes[4] = b'X';
+    std::fs::write(&poster_path, &same_stamp_bytes).expect("rewrite same length");
+    std::fs::File::options()
+        .write(true)
+        .open(&poster_path)
+        .expect("open poster")
+        .set_modified(original_modified)
+        .expect("restore mtime");
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id=al-{album_id}")),
+        None,
+        &[("if-none-match", poster_etag.as_str())],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_MODIFIED,
+        "unchanged metadata must return cached 304 without full-file read"
+    );
+}
+
+#[tokio::test]
+async fn unicode_search_genre_and_indexed_artist_id_use_rust_normalized_columns() {
+    let fixture = setup().await;
+    let router = &fixture.router;
+    let library = &fixture.state.library;
+    let root_id = fixture.root_id;
+    let root_path = PathBuf::from(&fixture.root_path);
+
+    // tab-only album_artist 必须回退到 artist = "Real"，并生成 ar-<sha16("Real")>。
+    let (_album_id, album_dir) = seed_album(
+        library,
+        root_id,
+        &root_path,
+        "unicode/ete",
+        "ÉTÉ",
+        Some("\t"),
+        Some("Real"),
+        Some(2023),
+        Some("  Électro  "),
+    )
+    .await;
+    let cover = vec![0xFF_u8, 0xD8, 0xFF, 0xE0, b'U', b'N', b'I'];
+    std::fs::write(album_dir.join("cover.jpg"), &cover).expect("write cover");
+    seed_album(
+        library,
+        root_id,
+        &root_path,
+        "unicode/winter",
+        "Winter",
+        Some("Élise"),
+        Some("Élise"),
+        Some(2022),
+        Some("Rock"),
+    )
+    .await;
+
+    // Unicode 大小写折叠：ÉTÉ 可由 été 命中（SQLite LOWER 无法处理）。
+    let (artists, albums, _songs) = search_names(router, "été").await;
+    assert!(
+        albums.iter().any(|name| name == "ÉTÉ"),
+        "unicode album search: artists={artists:?} albums={albums:?}"
+    );
+    let (artists, _albums, _songs) = search_names(router, "élise").await;
+    assert!(
+        artists.iter().any(|name| name == "Élise"),
+        "unicode artist search: {artists:?}"
+    );
+
+    // Unicode genre 过滤：trim + Unicode lowercase 的 genres_lower。
+    assert_eq!(
+        album_list_names(
+            router,
+            &format!("type=alphabeticalByName&genre={}", encode_query("électro"))
+        )
+        .await,
+        ["ÉTÉ"]
+    );
+    assert_eq!(
+        album_list_names(
+            router,
+            &format!("type=byGenre&genre={}", encode_query("électro"))
+        )
+        .await,
+        ["ÉTÉ"]
+    );
+
+    let artist_id = artist_id_for("Real");
+    let (_, json) = get_json(router, &api("/rest/getArtists")).await;
+    let artists = json["subsonic-response"]["artists"]["index"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|index| index["artist"].as_array().cloned().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let real = artists
+        .iter()
+        .find(|artist| artist["name"] == "Real")
+        .expect("tab-only album_artist falls back to artist name");
+    assert_eq!(real["id"], artist_id);
+
+    let (_, json) = get_json(router, &api(&format!("/rest/getArtist?id={artist_id}"))).await;
+    assert_eq!(json["subsonic-response"]["status"], "ok");
+    let artist_albums = json["subsonic-response"]["artist"]["album"]
+        .as_array()
+        .expect("artist albums");
+    assert_eq!(artist_albums.len(), 1);
+    assert_eq!(artist_albums[0]["name"], "ÉTÉ");
+
+    let response = send(
+        router,
+        Method::GET,
+        &api(&format!("/rest/getCoverArt?id={artist_id}")),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_bytes(response).await, cover);
+}

@@ -245,7 +245,7 @@ async fn migration_0005_creates_downloader_schema_and_records_version() {
             .fetch_all(database.pool())
             .await
             .expect("migration versions");
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     let applied_0005: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 5")
             .fetch_one(database.pool())

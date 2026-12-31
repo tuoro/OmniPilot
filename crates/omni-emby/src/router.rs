@@ -12,7 +12,7 @@ use std::path::{Component, Path as FsPath};
 
 use axum::Json;
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path as AxumPath, Query, State};
 use axum::http::header;
@@ -30,10 +30,15 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::stream::{
-    build_stream_response, open_contained_file, open_contained_handle, permit_bytes_body,
-    read_contained_bounded, resolve_strm_target, sniff_image_mime,
+    build_stream_response, open_contained_file, permit_bytes_body, read_contained_bounded,
+    resolve_strm_target, sniff_image_mime,
 };
-use crate::{EmbyError, EmbyState, subtitle_content_type, subtitle_format_from_extension};
+use crate::{
+    CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverEmbeddedRead, CoverImageRead,
+    CoverSourceStamp, EmbyError, EmbyState, cached_bytes_body, cover_etag, if_none_match_matches,
+    read_contained_image_candidate, read_embedded_cover_candidate, subtitle_content_type,
+    subtitle_format_from_extension,
+};
 
 /// 单个外挂字幕文件读取上限（8 MiB）。
 const MAX_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
@@ -1823,7 +1828,7 @@ fn acquire_stream_permit(
 ///
 /// 即使客户端断开导致 handler future 被取消/丢弃，`JoinHandle` 被丢弃也不会取消
 /// 正在执行的阻塞任务；许可只在闭包真正返回后才随返回值/析构释放，因此并发文件
-/// 句柄与 64 KiB 缓冲区始终受信号量额度约束。
+/// 句柄与 256 KiB 缓冲区始终受信号量额度约束。
 async fn run_blocking_with_permit<T, F>(
     permit: tokio::sync::OwnedSemaphorePermit,
     work: F,
@@ -1901,15 +1906,44 @@ async fn subtitle_stream(
     Ok(response)
 }
 
-fn image_bytes_response(
-    bytes: Vec<u8>,
-    mime: &'static str,
+fn image_etag_value(etag: &str) -> Result<HeaderValue, EmbyError> {
+    HeaderValue::from_str(etag).map_err(|_| EmbyError::Internal("etag".to_owned()))
+}
+
+/// 304 响应：空 body、强 ETag、私有缓存与 nosniff；不获取也不持有读取许可。
+fn image_not_modified_response(etag: &str) -> Result<Response, EmbyError> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    let response_headers = response.headers_mut();
+    response_headers.insert(header::ETAG, image_etag_value(etag)?);
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    response_headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
+}
+
+/// 200 响应：共享 `Bytes` 零拷贝惰性响应体（许可移入响应体直到消费/丢弃）。
+fn image_entry_response(
+    entry: &CoverCacheEntry,
     permit: tokio::sync::OwnedSemaphorePermit,
-) -> Response {
-    let mut response = Response::new(permit_bytes_body(bytes, permit));
+) -> Result<Response, EmbyError> {
+    let content_length = HeaderValue::from_str(&entry.bytes.len().to_string())
+        .map_err(|_| EmbyError::Internal("content length".to_owned()))?;
+    let mut response = Response::new(cached_bytes_body(entry.bytes.clone(), permit));
     *response.status_mut() = StatusCode::OK;
     let response_headers = response.headers_mut();
-    response_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    response_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(entry.mime));
+    response_headers.insert(header::ETAG, image_etag_value(&entry.etag)?);
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    response_headers.insert(header::CONTENT_LENGTH, content_length);
     response_headers.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
@@ -1918,19 +1952,203 @@ fn image_bytes_response(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox"),
     );
-    response_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
-    );
-    response
+    Ok(response)
 }
 
-fn image_response(
-    bytes: Vec<u8>,
+/// 用刚加载（或命中后已复核）的条目生成最终响应：`If-None-Match` 命中时丢弃许可
+/// 并返回 304，否则把许可移入 200 响应体。
+fn image_entry_outcome(
+    headers: &HeaderMap,
+    entry: &CoverCacheEntry,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, EmbyError> {
-    let mime = sniff_image_mime(&bytes).ok_or(EmbyError::NotFound)?;
-    Ok(image_bytes_response(bytes, mime, permit))
+    if if_none_match_matches(headers, &entry.etag) {
+        drop(permit);
+        return image_not_modified_response(&entry.etag);
+    }
+    image_entry_response(entry, permit)
+}
+
+/// 本地图片的可缓存来源（由 DB 元数据决定，不含磁盘 stat）。
+enum ImageCacheSource {
+    /// `poster_path` / `backdrop_path` 指向的本地图片文件。
+    LocalFile { path: String },
+    /// Audio 条目自身的内嵌封面。
+    AudioEmbedded { path: String },
+    /// MusicAlbum 前 4 个非 strm 子 Audio 条目的内嵌封面（按顺序尝试）。
+    AlbumEmbedded { children: Vec<LibraryItem> },
+}
+
+impl ImageCacheSource {
+    /// DB 派生来源指纹（缓存键的 `source` 字段）。
+    fn fingerprint(&self) -> String {
+        match self {
+            Self::LocalFile { path } | Self::AudioEmbedded { path } => path.clone(),
+            Self::AlbumEmbedded { children } => album_children_fingerprint(children),
+        }
+    }
+
+    /// DB 派生 mtime（缓存键的 `mtime` 字段）。
+    fn db_mtime(&self, item: &LibraryItem) -> Option<i64> {
+        match self {
+            Self::LocalFile { .. } | Self::AudioEmbedded { .. } => item.file_mtime,
+            Self::AlbumEmbedded { children } => children.first().and_then(|child| child.file_mtime),
+        }
+    }
+}
+
+/// MusicAlbum 内嵌封面来源指纹：每个子条目 `id|updated_at|path`，换行连接。
+fn album_children_fingerprint(children: &[LibraryItem]) -> String {
+    let mut fingerprint = String::new();
+    for child in children {
+        fingerprint.push_str(&child.id.to_string());
+        fingerprint.push('|');
+        fingerprint.push_str(&child.updated_at.to_string());
+        fingerprint.push('|');
+        fingerprint.push_str(&child.path);
+        fingerprint.push('\n');
+    }
+    fingerprint
+}
+
+/// 在阻塞任务中按来源读取图片并构建缓存条目（保持原有的安全读取/嗅探语义）。
+///
+/// 返回 `Ok(None)` 表示该来源没有可用封面（调用方继续走受信任的远程 302 / 404）；
+/// 本地文件读取/嗅探失败按原有行为作为错误返回。
+enum AlbumCandidateOutcome {
+    Skipped(CoverCandidateStamp),
+    Loaded {
+        bytes: Vec<u8>,
+        mime: &'static str,
+        stamp: Option<CoverSourceStamp>,
+    },
+}
+
+async fn load_image_entry(
+    root: &LibraryRoot,
+    source: &ImageCacheSource,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(Option<CoverCacheEntry>, tokio::sync::OwnedSemaphorePermit), EmbyError> {
+    let root_path = root.path.clone();
+    match source {
+        ImageCacheSource::LocalFile { path } => {
+            let path = path.clone();
+            let (loaded, permit) = run_blocking_with_permit(permit, move || {
+                match read_contained_image_candidate(
+                    FsPath::new(&root_path),
+                    FsPath::new(&path),
+                    MAX_IMAGE_BYTES,
+                ) {
+                    CoverImageRead::OpenFailed(error) | CoverImageRead::Unusable { error, .. } => {
+                        Err(error)
+                    }
+                    CoverImageRead::Loaded { bytes, stamp } => {
+                        let mime = sniff_image_mime(&bytes).ok_or(EmbyError::NotFound)?;
+                        let etag = cover_etag(&bytes);
+                        Ok(CoverCacheEntry::new(etag, mime, Bytes::from(bytes), stamp))
+                    }
+                }
+            })
+            .await?;
+            Ok((Some(loaded?), permit))
+        }
+        ImageCacheSource::AudioEmbedded { path } => {
+            let path = path.clone();
+            let (loaded, permit) = run_blocking_with_permit(permit, move || {
+                match read_embedded_cover_candidate(FsPath::new(&root_path), FsPath::new(&path)) {
+                    // 打开失败/没有内嵌封面：返回 Ok(None) 以回退到受信任的远程 poster_url。
+                    CoverEmbeddedRead::OpenFailed(_) | CoverEmbeddedRead::Skipped(_) => Ok(None),
+                    CoverEmbeddedRead::Loaded { bytes, stamp, .. } => {
+                        let mime = sniff_image_mime(&bytes).ok_or(EmbyError::NotFound)?;
+                        let etag = cover_etag(&bytes);
+                        Ok(Some(CoverCacheEntry::new(
+                            etag,
+                            mime,
+                            Bytes::from(bytes),
+                            stamp,
+                        )))
+                    }
+                }
+            })
+            .await?;
+            Ok((loaded?, permit))
+        }
+        ImageCacheSource::AlbumEmbedded { children } => {
+            let mut permit = permit;
+            let mut skipped: Vec<CoverCandidateStamp> = Vec::new();
+            for child in children {
+                let root_path = root.path.clone();
+                let child_path = child.path.clone();
+                let (outcome, returned) = run_blocking_with_permit(permit, move || {
+                    let root_fs = FsPath::new(&root_path);
+                    let path_fs = FsPath::new(&child_path);
+                    let skipped_candidate = |stamp: Option<CoverSourceStamp>| match stamp {
+                        Some(stamp) => CoverCandidateStamp::present(root_fs, path_fs, &stamp),
+                        None => CoverCandidateStamp::absent(root_fs, path_fs),
+                    };
+                    match read_embedded_cover_candidate(root_fs, path_fs) {
+                        CoverEmbeddedRead::OpenFailed(_) => Ok(AlbumCandidateOutcome::Skipped(
+                            CoverCandidateStamp::absent(root_fs, path_fs),
+                        )),
+                        CoverEmbeddedRead::Skipped(stamp) => {
+                            Ok(AlbumCandidateOutcome::Skipped(skipped_candidate(stamp)))
+                        }
+                        CoverEmbeddedRead::Loaded { bytes, mime, stamp } => {
+                            if sniff_image_mime(&bytes).is_none() {
+                                Ok(AlbumCandidateOutcome::Skipped(skipped_candidate(stamp)))
+                            } else {
+                                Ok(AlbumCandidateOutcome::Loaded { bytes, mime, stamp })
+                            }
+                        }
+                    }
+                })
+                .await?;
+                permit = returned;
+                match outcome? {
+                    AlbumCandidateOutcome::Skipped(stamp) => skipped.push(stamp),
+                    AlbumCandidateOutcome::Loaded { bytes, mime, stamp } => {
+                        let etag = cover_etag(&bytes);
+                        return Ok((
+                            Some(CoverCacheEntry::with_candidates(
+                                etag,
+                                mime,
+                                Bytes::from(bytes),
+                                stamp,
+                                skipped,
+                            )),
+                            permit,
+                        ));
+                    }
+                }
+            }
+            Ok((None, permit))
+        }
+    }
+}
+
+/// 无本地封面时的远程 302 / 404 行为（不缓存）。
+fn remote_image_or_not_found(item: &LibraryItem, kind: &str) -> Result<Response, EmbyError> {
+    let remote = match kind {
+        "primary" => item.poster_url.as_deref(),
+        "backdrop" | "art" => item.backdrop_url.as_deref(),
+        _ => None,
+    };
+    if let Some(url) = remote {
+        if is_trusted_tmdb_image_url(url) {
+            let location = HeaderValue::from_str(url).map_err(|_| EmbyError::BadRequest)?;
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::FOUND;
+            let response_headers = response.headers_mut();
+            response_headers.insert(header::LOCATION, location);
+            response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response_headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            return Ok(response);
+        }
+    }
+    Err(EmbyError::NotFound)
 }
 
 fn is_trusted_tmdb_image_url(raw: &str) -> bool {
@@ -1956,6 +2174,7 @@ async fn item_image(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
     AxumPath((id, image_type)): AxumPath<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, EmbyError> {
     let _ = &auth;
     let item_id = parse_i64_id(&id).ok_or(EmbyError::NotFound)?;
@@ -1974,31 +2193,16 @@ async fn item_image(
             .or_else(|| item.poster_path.clone()),
         _ => None,
     };
-    if let Some(path) = local_path {
-        let permit = acquire_file_read_permit(&state)?;
-        let root_path = root.path.clone();
-        let (bytes, permit) = run_blocking_with_permit(permit, move || {
-            read_contained_bounded(FsPath::new(&root_path), FsPath::new(&path), MAX_IMAGE_BYTES)
+
+    // 认证与可见性检查已通过；缓存键完全由 DB 元数据派生，且必须在任何缓存查询前
+    // 完成（MusicAlbum 的子条目查询也属于键派生的一部分）。
+    let source = if let Some(path) = local_path {
+        Some(ImageCacheSource::LocalFile { path })
+    } else if kind == "primary" && item.item_type == LibraryItemType::Audio && !item.is_strm {
+        Some(ImageCacheSource::AudioEmbedded {
+            path: item.path.clone(),
         })
-        .await?;
-        let bytes = bytes?;
-        return image_response(bytes, permit);
-    }
-    if kind == "primary" && item.item_type == LibraryItemType::Audio && !item.is_strm {
-        let path = item.path.clone();
-        let root_path = root.path.clone();
-        let permit = acquire_file_read_permit(&state)?;
-        let (cover, permit) = run_blocking_with_permit(permit, move || {
-            let file = open_contained_handle(FsPath::new(&root_path), FsPath::new(&path))?;
-            omni_music::read_cover_from_file(file, FsPath::new(&path))
-                .map_err(|_| EmbyError::NotFound)
-        })
-        .await?;
-        if let Ok(cover) = cover {
-            return image_response(cover.bytes, permit);
-        }
-    }
-    if kind == "primary" && item.item_type == LibraryItemType::MusicAlbum {
+    } else if kind == "primary" && item.item_type == LibraryItemType::MusicAlbum {
         let filter = LibraryItemFilter {
             root_ids: Some(vec![item.root_id]),
             parent_id: Some(item.id),
@@ -2006,45 +2210,84 @@ async fn item_image(
             limit: Some(4),
             ..LibraryItemFilter::default()
         };
-        if let Ok(children) = state.library.list_items(&filter).await {
-            for child in children.into_iter().filter(|child| !child.is_strm) {
-                let root_path = root.path.clone();
-                let child_path = child.path.clone();
-                let permit = acquire_file_read_permit(&state)?;
-                let (cover, permit) = run_blocking_with_permit(permit, move || {
-                    let file =
-                        open_contained_handle(FsPath::new(&root_path), FsPath::new(&child_path))?;
-                    omni_music::read_cover_from_file(file, FsPath::new(&child_path))
-                        .map_err(|_| EmbyError::NotFound)
-                })
-                .await?;
-                if let Ok(cover) = cover {
-                    return image_response(cover.bytes, permit);
+        match state.library.list_items(&filter).await {
+            Ok(children) => {
+                let children: Vec<LibraryItem> = children
+                    .into_iter()
+                    .filter(|child| !child.is_strm)
+                    .collect();
+                if children.is_empty() {
+                    None
+                } else {
+                    Some(ImageCacheSource::AlbumEmbedded { children })
                 }
             }
+            // 保持原有行为：子条目查询失败时继续尝试受信任的远程 URL。
+            Err(_) => None,
         }
-    }
-    let remote = match kind.as_str() {
-        "primary" => item.poster_url.as_deref(),
-        "backdrop" | "art" => item.backdrop_url.as_deref(),
-        _ => None,
+    } else {
+        None
     };
-    if let Some(url) = remote {
-        if is_trusted_tmdb_image_url(url) {
-            let location = HeaderValue::from_str(url).map_err(|_| EmbyError::BadRequest)?;
-            let mut response = Response::new(Body::empty());
-            *response.status_mut() = StatusCode::FOUND;
-            let response_headers = response.headers_mut();
-            response_headers.insert(header::LOCATION, location);
-            response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response_headers.insert(
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            );
-            return Ok(response);
+
+    let Some(source) = source else {
+        return remote_image_or_not_found(&item, &kind);
+    };
+    let variant = if kind == "primary" {
+        "primary"
+    } else {
+        "backdrop"
+    };
+    let key = CoverCacheKey::new(
+        item.id.to_string(),
+        item.updated_at,
+        variant,
+        source.fingerprint(),
+        source.db_mtime(&item),
+    );
+
+    if let Some(entry) = state.cover_cache.get(&key) {
+        // 缓存命中（含 304 条件请求）同样必须取得读取许可并在阻塞任务中复核元数据；
+        // 只有赢家来源与更高优先级候选链全部保持原状时才允许返回 304/200。
+        let permit = acquire_file_read_permit(&state)?;
+        let candidate = entry.clone();
+        let (fresh, permit) =
+            run_blocking_with_permit(permit, move || Ok(candidate.is_fresh())).await?;
+        if fresh? {
+            return image_entry_outcome(&headers, &entry, permit);
         }
+        state.cover_cache.remove(&key);
+        // 来源已过期：沿用已持有的许可重新读取。
+        let reloaded = load_image_entry(&root, &source, permit).await;
+        return match reloaded {
+            Ok((Some(entry), permit)) => {
+                if entry.source.is_some() {
+                    state.cover_cache.insert(key, entry.clone());
+                }
+                image_entry_outcome(&headers, &entry, permit)
+            }
+            Ok((None, permit)) => {
+                drop(permit);
+                remote_image_or_not_found(&item, &kind)
+            }
+            Err(error) => Err(error),
+        };
     }
-    Err(EmbyError::NotFound)
+
+    let permit = acquire_file_read_permit(&state)?;
+    match load_image_entry(&root, &source, permit).await {
+        Ok((Some(entry), permit)) => {
+            if entry.source.is_some() {
+                state.cover_cache.insert(key, entry.clone());
+            }
+            image_entry_outcome(&headers, &entry, permit)
+        }
+        // 没有本地封面（内嵌读取失败）：保持原有行为，继续尝试受信任的远程 URL。
+        Ok((None, permit)) => {
+            drop(permit);
+            remote_image_or_not_found(&item, &kind)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2455,5 +2698,743 @@ mod tests {
             unique_query_param("api_key=a%2Fb", "api_key").expect("encoded"),
             Some("a/b".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn image_cache_validates_before_304_and_revalidates_sources() {
+        use std::sync::Arc;
+
+        use omni_storage::vault::CredentialVault;
+        use omni_storage::{
+            Database, EmbySessionRepo, LibraryRepo, NewEmbySession, NewLibraryItem, NewLibraryRoot,
+            NewUser, PlayStateRepo, UserRepo,
+        };
+        use tokio::sync::Semaphore;
+        use tower::ServiceExt as _;
+
+        use axum::http::Request;
+
+        struct AcceptAllAuth;
+        impl crate::EmbyAuth for AcceptAllAuth {
+            fn verify_password<'a>(
+                &'a self,
+                password: String,
+                encoded_hash: String,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<bool, EmbyError>> + Send + 'a>,
+            > {
+                Box::pin(async move { Ok(password == encoded_hash) })
+            }
+
+            fn dummy_verify<'a>(
+                &'a self,
+                _password: String,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), EmbyError>> + Send + 'a>,
+            > {
+                Box::pin(async move { Ok(()) })
+            }
+        }
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "omni-emby-image-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).expect("temp dir creates");
+        let _cleanup = Cleanup(base.clone());
+        let database = Database::init(&format!("sqlite://{}", base.join("test.db").display()), 1)
+            .await
+            .expect("database initializes");
+        let pool = database.pool().clone();
+        let vault = CredentialVault::from_master_key(&[7_u8; 32]).expect("vault key");
+        let users = UserRepo::new(pool.clone(), vault);
+        let library = LibraryRepo::new(pool.clone());
+        let play_states = PlayStateRepo::new(pool.clone());
+        let sessions = EmbySessionRepo::new(pool.clone());
+        let user = users
+            .create(&NewUser {
+                name: "alice".to_owned(),
+                email: None,
+                hashed_password: Some("stored-hash".to_owned()),
+                is_active: true,
+                is_superuser: false,
+                avatar: None,
+                is_otp: false,
+                otp_secret: None,
+            })
+            .await
+            .expect("user creates");
+        let issued = sessions
+            .issue(&NewEmbySession {
+                user_id: user.id,
+                token_version: user.token_version,
+                client_name: Some("test".to_owned()),
+                device_id: Some("device".to_owned()),
+                device_name: Some("device".to_owned()),
+                ttl_secs: 3600,
+            })
+            .await
+            .expect("session issues");
+
+        let root_dir = base.join("library");
+        std::fs::create_dir_all(&root_dir).expect("root dir creates");
+        let root = library
+            .create_root(&NewLibraryRoot {
+                name: "Movies".to_owned(),
+                kind: LibraryRootKind::Movies,
+                path: root_dir.to_string_lossy().into_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root creates");
+        let movie_path = root_dir.join("movie.mkv");
+        std::fs::write(&movie_path, b"not-a-real-video").expect("movie writes");
+        let poster_path = root_dir.join("poster.jpg");
+        let poster_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
+        ];
+        std::fs::write(&poster_path, &poster_jpeg).expect("poster writes");
+        let mut draft = NewLibraryItem::new(
+            root.id,
+            LibraryItemType::Movie,
+            "Cached Movie",
+            movie_path.to_string_lossy().into_owned(),
+        );
+        draft.poster_path = Some(poster_path.to_string_lossy().into_owned());
+        draft.file_mtime = Some(1);
+        let item = library.upsert_item(&draft).await.expect("item upserts");
+
+        let state = EmbyState::new(
+            users,
+            library,
+            play_states,
+            sessions,
+            Arc::new(AcceptAllAuth),
+        )
+        .with_file_read_semaphore(Arc::new(Semaphore::new(1)));
+        let router = crate::build_emby_router(state.clone());
+        let image_uri = format!("/Items/{}/Images/Primary", item.id);
+        let request = |if_none_match: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(Method::GET)
+                .uri(&image_uri)
+                .header("x-emby-token", issued.token.as_str());
+            if let Some(etag) = if_none_match {
+                builder = builder.header(header::IF_NONE_MATCH, etag);
+            }
+            builder.body(Body::empty()).expect("request builds")
+        };
+
+        // 首次 GET：本地 poster_path 读取并填充缓存。
+        let first = router
+            .clone()
+            .oneshot(request(None))
+            .await
+            .expect("first response");
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(
+            first
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            first
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("private, max-age=3600")
+        );
+        assert_eq!(
+            first
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            first
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|value| value.to_str().ok()),
+            Some("sandbox")
+        );
+        let first_len = poster_jpeg.len().to_string();
+        assert_eq!(
+            first
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(first_len.as_str())
+        );
+        let first_etag = first
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("etag")
+            .to_owned();
+        assert_eq!(first_etag, cover_etag(&poster_jpeg));
+        assert_eq!(
+            axum::body::to_bytes(first.into_body(), usize::MAX)
+                .await
+                .expect("first body")
+                .as_ref(),
+            poster_jpeg.as_slice()
+        );
+        assert_eq!(state.cover_cache.len(), 1);
+        assert_eq!(state.cover_cache.total_bytes(), poster_jpeg.len());
+
+        // 读取许可耗尽：缓存命中同样必须取得许可；条件 GET 返回 429，绝不未复核就返回 304。
+        let held = state
+            .file_read_semaphore
+            .clone()
+            .try_acquire_owned()
+            .expect("sole read permit");
+        let busy = router
+            .clone()
+            .oneshot(request(Some(first_etag.as_str())))
+            .await
+            .expect("busy response");
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            state.file_read_semaphore.available_permits(),
+            0,
+            "busy conditional GET must not leak permits"
+        );
+
+        // 释放许可：文件未变化 → 复核通过 → 304，且许可归还。
+        drop(held);
+        let hits_before = state.cover_cache.hits();
+        let conditional = router
+            .clone()
+            .oneshot(request(Some(first_etag.as_str())))
+            .await
+            .expect("conditional response");
+        assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            conditional
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(first_etag.as_str())
+        );
+        assert_eq!(
+            conditional
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("private, max-age=3600")
+        );
+        assert!(
+            axum::body::to_bytes(conditional.into_body(), usize::MAX)
+                .await
+                .expect("304 body")
+                .is_empty()
+        );
+        assert_eq!(state.cover_cache.hits(), hits_before + 1);
+        assert_eq!(
+            state.file_read_semaphore.available_permits(),
+            1,
+            "304 must return the read permit after validation"
+        );
+
+        // 删除源文件（数据库 updated_at 未变）：条件 GET 必须重新读取并返回 404，绝不返回陈旧 304。
+        std::fs::remove_file(&poster_path).expect("remove poster");
+        let after_delete = router
+            .clone()
+            .oneshot(request(Some(first_etag.as_str())))
+            .await
+            .expect("conditional after delete");
+        assert_eq!(
+            after_delete.status(),
+            StatusCode::NOT_FOUND,
+            "deleted poster must not return stale 304"
+        );
+        assert!(state.cover_cache.is_empty());
+
+        // 重建 poster（不同长度/内容）：旧 ETag 不再匹配 → 200 新字节 + 新 ETag。
+        let second_jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, 1, 2, 3, 4, 5, 6, 7, 0xFF, 0xD9];
+        std::fs::write(&poster_path, &second_jpeg).expect("rewrite poster");
+        let reloaded = router
+            .clone()
+            .oneshot(request(Some(first_etag.as_str())))
+            .await
+            .expect("reloaded response");
+        assert_eq!(reloaded.status(), StatusCode::OK);
+        let second_etag = cover_etag(&second_jpeg);
+        assert_eq!(
+            reloaded
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(second_etag.as_str())
+        );
+        assert_eq!(
+            axum::body::to_bytes(reloaded.into_body(), usize::MAX)
+                .await
+                .expect("reloaded body")
+                .as_ref(),
+            second_jpeg.as_slice()
+        );
+
+        // 再次修改内容（长度变化）→ 缓存命中后来源复核为过期 → 返回新字节/新 ETag。
+        let third_jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE2, 9, 9, 9, 0xFF, 0xD9];
+        std::fs::write(&poster_path, &third_jpeg).expect("rewrite poster again");
+        let refreshed = router
+            .clone()
+            .oneshot(request(Some(second_etag.as_str())))
+            .await
+            .expect("refreshed response");
+        assert_eq!(refreshed.status(), StatusCode::OK);
+        let third_etag = cover_etag(&third_jpeg);
+        assert_eq!(
+            refreshed
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(third_etag.as_str())
+        );
+        assert_eq!(
+            axum::body::to_bytes(refreshed.into_body(), usize::MAX)
+                .await
+                .expect("refreshed body")
+                .as_ref(),
+            third_jpeg.as_slice()
+        );
+        assert!(state.cover_cache.hits() >= 2);
+
+        // 新 ETag 与当前文件匹配：下一次条件 GET 返回 304。
+        let fresh = router
+            .clone()
+            .oneshot(request(Some(third_etag.as_str())))
+            .await
+            .expect("fresh conditional response");
+        assert_eq!(fresh.status(), StatusCode::NOT_MODIFIED);
+
+        // symlink 替换 → 缓存复核失败，重读按 containment 拒绝（403 Forbidden，与未缓存前一致）。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let alternate = root_dir.join("alternate.jpg");
+            std::fs::write(&alternate, &third_jpeg).expect("alternate writes");
+            std::fs::remove_file(&poster_path).expect("remove poster before symlink");
+            symlink(&alternate, &poster_path).expect("symlink poster");
+            let rejected = router
+                .clone()
+                .oneshot(request(Some(third_etag.as_str())))
+                .await
+                .expect("symlink response");
+            assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+            assert!(state.cover_cache.is_empty());
+        }
+    }
+
+    fn syncsafe_size(value: usize) -> [u8; 4] {
+        let value = value as u32;
+        [
+            ((value >> 21) & 0x7f) as u8,
+            ((value >> 14) & 0x7f) as u8,
+            ((value >> 7) & 0x7f) as u8,
+            (value & 0x7f) as u8,
+        ]
+    }
+
+    fn apic_frame(mime: &str, picture_type: u8, data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0);
+        body.extend_from_slice(mime.as_bytes());
+        body.push(0);
+        body.push(picture_type);
+        body.push(0);
+        body.extend_from_slice(data);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"APIC");
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    fn tit2_frame(title: &str) -> Vec<u8> {
+        let mut body = vec![0_u8];
+        body.extend_from_slice(title.as_bytes());
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"TIT2");
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    fn id3v2_tag(frames: &[Vec<u8>]) -> Vec<u8> {
+        let frames_len: usize = frames.iter().map(Vec::len).sum();
+        let mut tag = Vec::with_capacity(10 + frames_len);
+        tag.extend_from_slice(b"ID3");
+        tag.extend_from_slice(&[3, 0, 0]);
+        tag.extend_from_slice(&syncsafe_size(frames_len));
+        for frame in frames {
+            tag.extend_from_slice(frame);
+        }
+        tag
+    }
+
+    fn mpeg_frames() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..2 {
+            let mut frame = vec![0_u8; 417];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            bytes.extend_from_slice(&frame);
+        }
+        bytes
+    }
+
+    fn write_mp3_with_cover(path: &std::path::Path, image: &[u8], title: &str) {
+        let tag = id3v2_tag(&[apic_frame("image/jpeg", 3, image), tit2_frame(title)]);
+        let mut bytes = tag;
+        bytes.extend_from_slice(&mpeg_frames());
+        std::fs::write(path, bytes).expect("write mp3");
+    }
+
+    struct AcceptAllAuth;
+    impl crate::EmbyAuth for AcceptAllAuth {
+        fn verify_password<'a>(
+            &'a self,
+            password: String,
+            encoded_hash: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, EmbyError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(password == encoded_hash) })
+        }
+
+        fn dummy_verify<'a>(
+            &'a self,
+            _password: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), EmbyError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn image_test_setup(
+        label: &str,
+        root_kind: LibraryRootKind,
+    ) -> (
+        EmbyState,
+        axum::Router,
+        String,
+        std::path::PathBuf,
+        i64,
+        i64,
+        Cleanup,
+    ) {
+        use std::sync::Arc;
+
+        use omni_storage::vault::CredentialVault;
+        use omni_storage::{
+            Database, EmbySessionRepo, LibraryRepo, NewEmbySession, NewLibraryRoot, NewUser,
+            PlayStateRepo, UserRepo,
+        };
+        use tokio::sync::Semaphore;
+
+        let base = std::env::temp_dir().join(format!(
+            "omni-emby-image-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).expect("temp dir creates");
+        let cleanup = Cleanup(base.clone());
+        let database = Database::init(&format!("sqlite://{}", base.join("test.db").display()), 1)
+            .await
+            .expect("database initializes");
+        let pool = database.pool().clone();
+        let vault = CredentialVault::from_master_key(&[7_u8; 32]).expect("vault key");
+        let users = UserRepo::new(pool.clone(), vault);
+        let library = LibraryRepo::new(pool.clone());
+        let play_states = PlayStateRepo::new(pool.clone());
+        let sessions = EmbySessionRepo::new(pool.clone());
+        let user = users
+            .create(&NewUser {
+                name: "alice".to_owned(),
+                email: None,
+                hashed_password: Some("stored-hash".to_owned()),
+                is_active: true,
+                is_superuser: false,
+                avatar: None,
+                is_otp: false,
+                otp_secret: None,
+            })
+            .await
+            .expect("user creates");
+        let issued = sessions
+            .issue(&NewEmbySession {
+                user_id: user.id,
+                token_version: user.token_version,
+                client_name: Some("test".to_owned()),
+                device_id: Some("device".to_owned()),
+                device_name: Some("device".to_owned()),
+                ttl_secs: 3600,
+            })
+            .await
+            .expect("session issues");
+        let root_dir = base.join("library");
+        std::fs::create_dir_all(&root_dir).expect("root dir creates");
+        let root = library
+            .create_root(&NewLibraryRoot {
+                name: "Library".to_owned(),
+                kind: root_kind,
+                path: root_dir.to_string_lossy().into_owned(),
+                strm_enabled: false,
+                strm_allowed_hosts: Vec::new(),
+                enabled: true,
+            })
+            .await
+            .expect("root creates");
+        let state = EmbyState::new(
+            users,
+            library,
+            play_states,
+            sessions,
+            Arc::new(AcceptAllAuth),
+        )
+        .with_file_read_semaphore(Arc::new(Semaphore::new(1)));
+        let router = crate::build_emby_router(state.clone());
+        (
+            state,
+            router,
+            issued.token,
+            root_dir,
+            root.id,
+            user.id,
+            cleanup,
+        )
+    }
+
+    #[tokio::test]
+    async fn audio_embedded_open_failure_falls_back_to_trusted_poster_url() {
+        use omni_storage::NewLibraryItem;
+
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let (state, router, token, root_dir, root_id, _user_id, _cleanup) =
+            image_test_setup("audio-fallback", LibraryRootKind::Music).await;
+        let missing_audio = root_dir.join("missing.mp3");
+        let mut draft = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::Audio,
+            "Missing Audio",
+            missing_audio.to_string_lossy().into_owned(),
+        );
+        draft.poster_url = Some("https://image.tmdb.org/t/p/w500/poster.jpg".to_owned());
+        let item = state.library.upsert_item(&draft).await.expect("audio item");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/Items/{}/Images/Primary", item.id))
+                    .header("x-emby-token", token.as_str())
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("image response");
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://image.tmdb.org/t/p/w500/poster.jpg")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(state.cover_cache.is_empty());
+
+        // 非受信任 URL 仍然 404（绝不重定向到任意外部主机）。
+        let mut untrusted = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::Audio,
+            "Untrusted Audio",
+            root_dir
+                .join("missing-2.mp3")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        untrusted.poster_url = Some("https://evil.example/poster.jpg".to_owned());
+        let untrusted = state
+            .library
+            .upsert_item(&untrusted)
+            .await
+            .expect("untrusted audio item");
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/Items/{}/Images/Primary", untrusted.id))
+                    .header("x-emby-token", token.as_str())
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("untrusted image response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn album_embedded_cache_revalidates_higher_priority_child_changes() {
+        use omni_storage::NewLibraryItem;
+
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let (state, router, token, root_dir, root_id, _user_id, _cleanup) =
+            image_test_setup("album-priority", LibraryRootKind::Music).await;
+        let album_dir = root_dir.join("album");
+        std::fs::create_dir_all(&album_dir).expect("album dir");
+        let mut album = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::MusicAlbum,
+            "Album",
+            album_dir.to_string_lossy().into_owned(),
+        );
+        album.album_artist = Some("Artist".to_owned());
+        let album = state.library.upsert_item(&album).await.expect("album item");
+        let first_path = album_dir.join("01.mp3");
+        let second_path = album_dir.join("02.mp3");
+        // 第一首暂为无效音频（被跳过并记录存在戳）；第二首含封面 B。
+        std::fs::write(&first_path, b"not-an-audio-file").expect("write invalid first");
+        let cover_b = vec![
+            0xFF_u8, 0xD8, 0xFF, 0xE0, b'C', b'O', b'V', b'E', b'R', b'B',
+        ];
+        write_mp3_with_cover(&second_path, &cover_b, "Second");
+        for (index, path) in [(1_i64, &first_path), (2_i64, &second_path)] {
+            let mut child = NewLibraryItem::new(
+                root_id,
+                LibraryItemType::Audio,
+                format!("Track {index}"),
+                path.to_string_lossy().into_owned(),
+            );
+            child.parent_id = Some(album.id);
+            child.artist = Some("Artist".to_owned());
+            state.library.upsert_item(&child).await.expect("child item");
+        }
+
+        let uri = format!("/Items/{}/Images/Primary", album.id);
+        let request = |if_none_match: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .header("x-emby-token", token.as_str());
+            if let Some(etag) = if_none_match {
+                builder = builder.header(header::IF_NONE_MATCH, etag);
+            }
+            builder.body(Body::empty()).expect("request builds")
+        };
+        let first = router
+            .clone()
+            .oneshot(request(None))
+            .await
+            .expect("first response");
+        assert_eq!(first.status(), StatusCode::OK);
+        let first_etag = first
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("etag")
+            .to_owned();
+        assert_eq!(
+            axum::body::to_bytes(first.into_body(), usize::MAX)
+                .await
+                .expect("first body")
+                .as_ref(),
+            cover_b.as_slice()
+        );
+
+        // 不更新数据库 updated_at：把更高优先级的 01.mp3 换成含封面 A 的有效音频。
+        let cover_a = vec![
+            0xFF_u8, 0xD8, 0xFF, 0xE0, b'C', b'O', b'V', b'E', b'R', b'A',
+        ];
+        write_mp3_with_cover(&first_path, &cover_a, "First");
+        let hits_before = state.cover_cache.hits();
+        let refreshed = router
+            .clone()
+            .oneshot(request(Some(first_etag.as_str())))
+            .await
+            .expect("refreshed response");
+        assert_eq!(
+            refreshed.status(),
+            StatusCode::OK,
+            "changed higher-priority child must invalidate cached cover"
+        );
+        assert!(state.cover_cache.hits() > hits_before);
+        let new_etag = refreshed
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("new etag")
+            .to_owned();
+        assert_ne!(new_etag, first_etag);
+        assert_eq!(
+            axum::body::to_bytes(refreshed.into_body(), usize::MAX)
+                .await
+                .expect("refreshed body")
+                .as_ref(),
+            cover_a.as_slice()
+        );
+
+        // 内容改写但保持相同长度与 mtime：缓存命中只做 metadata 复核，必须返回 304。
+        // 若命中路径解析了音频标签，01.mp3 已损坏会失败并回退到 02.mp3（ETag 不同）。
+        let metadata = std::fs::metadata(&first_path).expect("first metadata");
+        let original_modified = metadata.modified().expect("first mtime");
+        let same_stamp_bytes = vec![0_u8; usize::try_from(metadata.len()).expect("len fits")];
+        std::fs::write(&first_path, &same_stamp_bytes).expect("overwrite same length");
+        std::fs::File::options()
+            .write(true)
+            .open(&first_path)
+            .expect("open first")
+            .set_modified(original_modified)
+            .expect("restore mtime");
+        let hits_before = state.cover_cache.hits();
+        let conditional = router
+            .oneshot(request(Some(new_etag.as_str())))
+            .await
+            .expect("conditional response");
+        assert_eq!(
+            conditional.status(),
+            StatusCode::NOT_MODIFIED,
+            "unchanged metadata must return cached 304 without audio tag parsing"
+        );
+        assert_eq!(state.cover_cache.hits(), hits_before + 1);
     }
 }

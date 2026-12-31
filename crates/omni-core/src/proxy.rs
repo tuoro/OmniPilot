@@ -86,32 +86,51 @@ impl TrustedProxies {
     /// 出的不可信客户端 IP 会立即返回，不再查看左侧脏头。
     #[must_use]
     pub fn resolve_client_ip_bytes(&self, peer: IpAddr, xff_headers: &[&[u8]]) -> IpAddr {
+        self.walk_trusted_chain(peer, xff_headers).0
+    }
+
+    /// 统计 `peer` 一侧连续可信代理的跳数：`peer` 本身计为第 1 跳，随后按
+    /// `X-Forwarded-For` 从右向左累加连续的受信 IP，遇到第一个不可信、畸形或
+    /// 非 UTF-8 的 token 立即停止。`peer` 不可信时返回 0（调用方必须 fail-closed）。
+    ///
+    /// 与 [`Self::resolve_client_ip_bytes`] 共享同一套遍历逻辑，供
+    /// `X-Forwarded-Proto` 按可信跳深度选取协议 token，避免两套解析边界漂移。
+    #[must_use]
+    pub fn trusted_proxy_hops(&self, peer: IpAddr, xff_headers: &[&[u8]]) -> usize {
+        self.walk_trusted_chain(peer, xff_headers).1
+    }
+
+    /// 右起遍历 XFF：返回解析出的客户端 IP（与 `resolve_client_ip_bytes` 一致）
+    /// 以及连续可信代理跳数（含 `peer`）。
+    fn walk_trusted_chain(&self, peer: IpAddr, xff_headers: &[&[u8]]) -> (IpAddr, usize) {
         let mut current = peer.to_canonical();
         if !self.is_trusted(current) {
-            return current;
+            return (current, 0);
         }
-        let mut hops = 0_usize;
+        let mut trusted_hops = 1_usize;
+        let mut parsed_hops = 0_usize;
         'headers: for header in xff_headers.iter().rev() {
             let Ok(header) = std::str::from_utf8(header) else {
                 break 'headers;
             };
             for token in header.rsplit(',') {
-                if hops >= MAX_FORWARDED_HOPS {
+                if parsed_hops >= MAX_FORWARDED_HOPS {
                     break 'headers;
                 }
-                hops += 1;
+                parsed_hops += 1;
                 let Some(hop) = parse_forwarded_ip(token.trim()) else {
                     break 'headers;
                 };
                 let hop = hop.to_canonical();
                 if self.is_trusted(hop) {
                     current = hop;
+                    trusted_hops += 1;
                 } else {
-                    return hop;
+                    return (hop, trusted_hops);
                 }
             }
         }
-        current
+        (current, trusted_hops)
     }
 }
 
@@ -393,6 +412,44 @@ mod tests {
                 "{header:?}"
             );
         }
+    }
+
+    #[test]
+    fn counts_trusted_proxy_hops_from_right() {
+        let proxies = TrustedProxies::parse("10.0.0.0/8").expect("valid");
+        let peer = ip("10.0.0.2");
+        assert_eq!(proxies.trusted_proxy_hops(peer, &[]), 1);
+        assert_eq!(proxies.trusted_proxy_hops(peer, &[b"198.51.100.7"]), 1);
+        assert_eq!(
+            proxies.trusted_proxy_hops(peer, &[b"198.51.100.7, 10.0.0.1"]),
+            2
+        );
+        assert_eq!(
+            proxies.trusted_proxy_hops(peer, &[b"198.51.100.7", b"10.0.0.1"]),
+            2
+        );
+        // 最右跳不可信：它本身就是客户端，不计入可信跳。
+        assert_eq!(
+            proxies.trusted_proxy_hops(peer, &[b"10.0.0.1, 198.51.100.7"]),
+            1
+        );
+        // 畸形 / 非 UTF-8 token 立即停止，只保留右侧已确认的可信跳。
+        assert_eq!(proxies.trusted_proxy_hops(peer, &[b"unknown, 10.0.0.1"]), 2);
+        let dirty: &[u8] = &[0xff, 0xfe];
+        assert_eq!(proxies.trusted_proxy_hops(peer, &[dirty, b"10.0.0.1"]), 2);
+        assert_eq!(proxies.trusted_proxy_hops(peer, &[b"10.0.0.1, unknown"]), 1);
+        // 不可信 peer 不计任何可信跳。
+        assert_eq!(
+            proxies.trusted_proxy_hops(ip("203.0.113.9"), &[b"10.0.0.1"]),
+            0
+        );
+        // 最多解析 64 个 XFF token：1 个 peer + 64 个可信 XFF 跳。
+        let mut tokens = vec!["198.51.100.7".to_owned()];
+        for _ in 0..100 {
+            tokens.push("10.0.0.1".to_owned());
+        }
+        let header = tokens.join(", ");
+        assert_eq!(proxies.trusted_proxy_hops(peer, &[header.as_bytes()]), 65);
     }
 
     #[test]

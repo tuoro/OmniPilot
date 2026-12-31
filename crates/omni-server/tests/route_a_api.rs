@@ -173,17 +173,23 @@ async fn initialization_login_logout_and_no_query_credentials() {
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
     assert_eq!(wrong.json()["code"], "unauthorized");
 
-    for auth in [
-        Auth::Bearer(&token),
-        Auth::ApiKey(api_key),
-        Auth::Cookie(&cookie),
-    ] {
+    for auth in [Auth::Bearer(&token), Auth::ApiKey(api_key)] {
         let me = app
             .request(Method::GET, "/api/v1/users/me", auth, None)
             .await;
         assert_eq!(me.status, StatusCode::OK, "{}", me.text());
         assert_eq!(me.json()["name"], "admin");
     }
+
+    // 资源 Cookie 只能用于只读资源 / SSE，不得认证普通 JSON API。
+    let cookie_me = app
+        .request(Method::GET, "/api/v1/users/me", Auth::Cookie(&cookie), None)
+        .await;
+    assert_eq!(
+        cookie_me.status,
+        StatusCode::UNAUTHORIZED,
+        "resource cookie must not authenticate AuthUser endpoints"
+    );
 
     for path in [
         format!("/api/v1/users/me?token={token}"),

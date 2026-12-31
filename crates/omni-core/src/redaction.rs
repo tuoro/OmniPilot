@@ -9,9 +9,10 @@ pub const REDACTED: &str = "[REDACTED]";
 /// 按词段匹配的敏感段（snake_case 形式）。
 ///
 /// 包含全部凭据词段以及仅用于结构化键（JSON 对象键、工具输出、插件配置）
-/// 的 `headers` / `body` 段；自由文本判定通过 [`is_sensitive_text_key`]
-/// 排除后者，避免把 `body=hello`、`headers: 2` 这类普通日志误脱敏。
-const SENSITIVE_SEGMENTS: [&[u8]; 22] = [
+/// 的 `headers` / `header` / `body` / `bodies` 段；自由文本判定通过
+/// [`is_sensitive_text_key`] 排除后者，避免把 `body=hello`、`headers: 2`、
+/// `header: 2`、`bodies=2` 这类普通日志误脱敏。
+const SENSITIVE_SEGMENTS: [&[u8]; 24] = [
     b"secret",
     b"token",
     b"password",
@@ -33,12 +34,14 @@ const SENSITIVE_SEGMENTS: [&[u8]; 22] = [
     b"signature",
     b"privatekey",
     b"headers",
+    b"header",
     b"body",
+    b"bodies",
 ];
 
 /// 仅对结构化键敏感的段：JSON 对象键、Agent 工具输出与插件配置整体脱敏，
 /// 自由文本 `key=value` / `header: value` 中保持原样。
-const STRUCTURED_ONLY_SEGMENTS: [&[u8]; 2] = [b"headers", b"body"];
+const STRUCTURED_ONLY_SEGMENTS: [&[u8]; 4] = [b"headers", b"header", b"body", b"bodies"];
 
 /// 无歧义长凭据词根：除词段匹配外也支持作为复合键名子串命中
 /// （如 `mytoken`、`clientsecret`、`dbpassword`、`csrftoken`、`cookiecloud`）。
@@ -84,10 +87,12 @@ const PLAIN_WORD_SEGMENTS: [&[u8]; 18] = [
 ];
 
 /// 精确匹配的敏感键名（归一化后）。
-const EXACT_SENSITIVE_KEYS: [&[u8]; 17] = [
+const EXACT_SENSITIVE_KEYS: [&[u8]; 19] = [
     b"key",
     b"headers",
+    b"header",
     b"body",
+    b"bodies",
     b"passkey",
     b"device_key",
     b"access_key",
@@ -123,7 +128,7 @@ const fn marker_mask(marker: &[u8]) -> u64 {
 /// 每一个 `SENSITIVE_SEGMENTS` / `EXACT_SENSITIVE_KEYS` 都至少命中一项，
 /// 单元测试 `marker_masks_cover_every_sensitive_segment_and_exact_key`
 /// 会遍历断言，防止新增敏感词时遗漏掩码导致假阴性。
-const SENSITIVE_MARKER_MASKS: [u64; 17] = [
+const SENSITIVE_MARKER_MASKS: [u64; 19] = [
     marker_mask(b"key"),
     marker_mask(b"token"),
     marker_mask(b"secret"),
@@ -133,7 +138,9 @@ const SENSITIVE_MARKER_MASKS: [u64; 17] = [
     marker_mask(b"credential"),
     marker_mask(b"private"),
     marker_mask(b"headers"),
+    marker_mask(b"header"),
     marker_mask(b"body"),
+    marker_mask(b"bodies"),
     marker_mask(b"sig"),
     marker_mask(b"pin"),
     marker_mask(b"otp"),
@@ -257,15 +264,52 @@ fn form_is_count(form: &[u8], all_caps: bool) -> bool {
 }
 
 fn form_ends_with_sensitive_root(form: &[u8]) -> bool {
+    let singular = if form.ends_with(b"s") {
+        singular_segment(form)
+    } else {
+        None
+    };
     SENSITIVE_SEGMENTS
         .iter()
         .chain(SUBSTRING_SENSITIVE_ROOTS.iter())
-        .any(|root| form.ends_with(root))
+        .any(|root| form.ends_with(root) || singular.is_some_and(|stem| stem.ends_with(root)))
+}
+
+/// 对长度 >= 4、以单个 `s` 结尾（排除 `ss`）且不属于普通英文词的词段，返回
+/// 去掉复数后缀的候选词段。
+///
+/// 仅用于把 `keys` / `tokens` / `api_keys` 等复数形态归一为已登记的单数敏感
+/// 形式；`monkeys`、`authors`、`bypasses` 等良性词即使去后缀也不会命中敏感表。
+fn singular_segment(segment: &[u8]) -> Option<&[u8]> {
+    if segment.len() >= 4
+        && segment.ends_with(b"s")
+        && !segment.ends_with(b"ss")
+        && !PLAIN_WORD_SEGMENTS.contains(&segment)
+    {
+        segment.strip_suffix(b"s")
+    } else {
+        None
+    }
+}
+
+fn exact_key_is_sensitive(form: &[u8], include_structured: bool) -> bool {
+    let matches = |candidate: &[u8]| {
+        EXACT_SENSITIVE_KEYS.contains(&candidate)
+            && (include_structured || !STRUCTURED_ONLY_SEGMENTS.contains(&candidate))
+    };
+    matches(form) || (form.ends_with(b"s") && singular_segment(form).is_some_and(matches))
+}
+
+fn segment_is_sensitive(segment: &[u8], include_structured: bool) -> bool {
+    let matches = |candidate: &[u8]| {
+        SENSITIVE_SEGMENTS.contains(&candidate)
+            && (include_structured || !STRUCTURED_ONLY_SEGMENTS.contains(&candidate))
+    };
+    matches(segment) || (segment.ends_with(b"s") && singular_segment(segment).is_some_and(matches))
 }
 
 fn form_is_sensitive(form: &[u8], include_structured: bool) -> bool {
-    let structured_only = STRUCTURED_ONLY_SEGMENTS.contains(&form);
-    if EXACT_SENSITIVE_KEYS.contains(&form) && (include_structured || !structured_only) {
+    if exact_key_is_sensitive(form, include_structured) {
         return true;
     }
     let mut has_sensitive = false;
@@ -274,9 +318,7 @@ fn form_is_sensitive(form: &[u8], include_structured: bool) -> bool {
         if segment.is_empty() {
             continue;
         }
-        if SENSITIVE_SEGMENTS.contains(&segment)
-            && (include_structured || !STRUCTURED_ONLY_SEGMENTS.contains(&segment))
-        {
+        if segment_is_sensitive(segment, include_structured) {
             has_sensitive = true;
         }
         last = segment;
@@ -337,8 +379,9 @@ fn is_sensitive_key_inner(key: &str, include_structured: bool) -> bool {
 ///
 /// 支持 snake_case / kebab-case / camelCase / PascalCase，并同时检查归一化
 /// 形式与仅小写化的简单形式，覆盖 `APIkey`、`tokeN`、`用户Token`、`用户token`
-/// 等非常规大小写形态；`headers` / `body` 及其复合键（`requestHeaders`、
-/// `responseBody`）也按结构化敏感键处理；保留 `token_count` / `secret_count` /
+/// 等非常规大小写形态；`headers` / `header` / `body` / `bodies` 及其复合键
+/// （`requestHeaders`、`responseBody`、`request_header`、`responseBodies`）也按
+/// 结构化敏感键处理；保留 `token_count` / `secret_count` /
 /// `key_count` 计数白名单，避免误脱敏普通业务字段。
 #[must_use]
 pub fn is_sensitive_key(key: &str) -> bool {
@@ -348,9 +391,10 @@ pub fn is_sensitive_key(key: &str) -> bool {
 /// 判断自由文本中的非引号键名是否属于敏感字段（`key=value` / `header: value`）。
 ///
 /// 覆盖全部凭据词段（含 `pin`、`otp`、`jwt`、`pwd`、`pass`、`auth`、`sig`、
-/// `signature`、`cookie`、`authorization` 等），但排除裸 `body` / `headers`
-/// 及 `requestHeaders` / `responseBody` 等结构化键段，避免把日志中的
-/// `body=hello`、`headers: 2` 过度脱敏。
+/// `signature`、`cookie`、`authorization` 等），但排除裸 `body` / `bodies` /
+/// `header` / `headers` 及 `requestHeaders` / `responseBody` /
+/// `request_header` / `responseBodies` 等结构化键段，避免把日志中的
+/// `body=hello`、`headers: 2`、`header: 2`、`bodies=2` 过度脱敏。
 #[must_use]
 pub fn is_sensitive_text_key(key: &str) -> bool {
     is_sensitive_key_inner(key, false)
@@ -481,8 +525,12 @@ mod tests {
             "token_count",
             "secret_count",
             "key_count",
-            "pass_count",
+            "keys_count",
+            "tokens_count",
             "credential_count",
+            "keysCount",
+            "tokensCount",
+            "pass_count",
             "mytoken_count",
             "headers_count",
             "tokenCount",
@@ -490,6 +538,8 @@ mod tests {
             "keyCount",
             "TOKENCOUNT",
             "SECRETCOUNT",
+            "KEYSCOUNT",
+            "TOKENSCOUNT",
             "MYTOKENCOUNT",
             "KEYCOUNT",
             "secretary",
@@ -505,12 +555,21 @@ mod tests {
             "tokenization",
             "cookiecutter",
             "monkey",
+            "monkeys",
+            "turkey",
+            "turkeys",
             "keyboard",
+            "keyboards",
             "author",
+            "authors",
             "bypass",
+            "bypasses",
             "design",
+            "designs",
             "assign",
+            "assigns",
             "opinion",
+            "opinions",
             "somebody",
             "displayName",
             "title",
@@ -522,6 +581,10 @@ mod tests {
             "private_network",
         ] {
             assert!(!is_sensitive_key(key), "{key} must stay visible");
+            assert!(
+                !is_sensitive_text_key(key),
+                "{key} must stay visible in free text"
+            );
         }
         assert!(is_sensitive_key("safeKeyName"));
         assert!(is_sensitive_key("privateKey"));
@@ -531,12 +594,81 @@ mod tests {
     }
 
     #[test]
+    fn plural_sensitive_keys_redact_and_benign_plurals_stay_visible() {
+        for key in [
+            "keys",
+            "tokens",
+            "secrets",
+            "passwords",
+            "credentials",
+            "api_keys",
+            "apiKeys",
+            "APIKeys",
+            "x_api_keys",
+            "private_keys",
+            "privateKeys",
+            "access_keys",
+            "accessKeys",
+            "signing_keys",
+            "signingKeys",
+            "device_keys",
+            "deviceKeys",
+            "accessTokens",
+            "refreshTokens",
+            "clientSecrets",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must be sensitive");
+            assert!(is_sensitive_text_key(key), "{key} must be text-sensitive");
+        }
+
+        for key in [
+            "monkey",
+            "monkeys",
+            "turkey",
+            "turkeys",
+            "keyboard",
+            "keyboards",
+            "author",
+            "authors",
+            "bypass",
+            "bypasses",
+            "secretary",
+            "secretaries",
+            "tokenizer",
+            "tokenizers",
+            "somebody",
+            "opinion",
+            "opinions",
+            "design",
+            "designs",
+            "assign",
+            "assigns",
+        ] {
+            assert!(!is_sensitive_key(key), "{key} must stay visible");
+            assert!(
+                !is_sensitive_text_key(key),
+                "{key} must stay visible in free text"
+            );
+        }
+
+        // 结构化专属词段的复数形态仍只在结构化键中敏感。
+        assert!(is_sensitive_key("bodys"));
+        assert!(!is_sensitive_text_key("bodys"));
+        assert!(is_sensitive_key("request_bodys"));
+        assert!(!is_sensitive_text_key("request_bodys"));
+    }
+
+    #[test]
     fn separates_structured_keys_from_free_text_keys() {
         for key in [
             "headers",
+            "header",
             "body",
+            "bodies",
             "requestHeaders",
+            "request_header",
             "responseBody",
+            "responseBodies",
             "request_headers",
             "response_body",
         ] {
@@ -567,7 +699,38 @@ mod tests {
             assert!(is_sensitive_text_key(key), "{key} must be text-sensitive");
         }
         assert!(!is_sensitive_text_key("body"));
+        assert!(!is_sensitive_text_key("bodies"));
+        assert!(!is_sensitive_text_key("header"));
         assert!(!is_sensitive_text_key("headers"));
+    }
+
+    #[test]
+    fn header_and_bodies_are_structured_only_sensitive_keys() {
+        // 结构化键（含复数 bodies 与单数 header 及其 camelCase/snake_case 复合形态）
+        // 必须整体按敏感处理。
+        for key in [
+            "bodies",
+            "request_bodies",
+            "responseBodies",
+            "header",
+            "request_header",
+            "requestHeader",
+            "responseHeaders",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must be sensitive");
+            assert!(
+                !is_sensitive_text_key(key),
+                "{key} must stay visible in free text"
+            );
+        }
+        // 自由文本判定绝不能被这些结构化词段放大，避免 `body=hello`、
+        // `header: 2` 之类普通日志被误脱敏。
+        for key in ["bodies", "header", "body", "headers"] {
+            assert!(
+                !is_sensitive_text_key(key),
+                "{key} must stay visible in free text"
+            );
+        }
     }
 
     #[test]

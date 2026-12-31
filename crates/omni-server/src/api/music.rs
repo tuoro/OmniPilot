@@ -138,15 +138,6 @@ const fn has_windows_unc_or_device_prefix(_path: &str) -> bool {
     false
 }
 
-fn is_cross_site_fetch(headers: &HeaderMap) -> bool {
-    headers.get_all("sec-fetch-site").iter().any(|value| {
-        value.to_str().is_ok_and(|raw| {
-            raw.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("cross-site"))
-        })
-    })
-}
-
 /// `GET /api/v1/music/search`（登录用户）。
 pub(crate) async fn search_music(
     State(state): State<AppState>,
@@ -187,6 +178,8 @@ pub(crate) async fn get_release(
 }
 
 /// `GET /api/v1/music/cover?path=...`（超管；Bearer 或资源 Cookie）。
+///
+/// 资源 Cookie 的同源 / `Sec-Fetch-Site` 校验统一由 `ResourceAuth` 完成。
 pub(crate) async fn music_cover(
     State(state): State<AppState>,
     auth: ResourceAuth,
@@ -195,9 +188,6 @@ pub(crate) async fn music_cover(
 ) -> Result<Response, ApiError> {
     if !auth.user.is_superuser {
         return Err(ApiError::forbidden("仅管理员可访问音乐库封面"));
-    }
-    if is_cross_site_fetch(&headers) {
-        return Err(ApiError::forbidden("跨站请求禁止访问音乐库封面"));
     }
     let Query(query) = query.map_err(|_| query_rejection())?;
     let path = validate_path_text("query", "path", &query.path)?;

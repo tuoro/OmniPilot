@@ -153,9 +153,27 @@ fn is_secure_origin(
     {
         return false;
     }
-    tokens
-        .first()
-        .is_some_and(|token| token.eq_ignore_ascii_case("https"))
+    // `X-Forwarded-For` 与 `X-Forwarded-Proto` 必须按同一套可信代理边界解析：
+    // 右起可信跳数包含直连 `peer` 本身以及连续的受信 XFF 跳。
+    // - 单个 XFP token：按覆盖模式处理（标准反向代理会覆盖为单值，多级
+    //   CDN→Nginx 链中内层代理也会转发外层单一值），直接采用该 token；
+    // - 多个 XFP token：取 `tokens[len - trusted_hops]`，忽略客户端在左侧
+    //   伪造的 token；若 `trusted_hops > tokens.len()`（追加链短于可信 XFF
+    //   跳链），无法定位可信 token，fail-closed 返回 false，绝不回退到最左端。
+    let xff_values: Vec<&[u8]> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    let trusted_hops = trusted.trusted_proxy_hops(peer, &xff_values);
+    let selected = if tokens.len() == 1 {
+        tokens.first()
+    } else if trusted_hops > tokens.len() {
+        return false;
+    } else {
+        tokens.get(tokens.len() - trusted_hops)
+    };
+    selected.is_some_and(|token| token.eq_ignore_ascii_case("https"))
 }
 
 /// 已签发的 JWT 载荷（Route A 精简字段）。
@@ -180,8 +198,9 @@ pub(crate) struct TokenClaims {
 
 /// 普通 JSON API 的已认证用户 Extractor。
 ///
-/// 认证优先级严格为：`Authorization: Bearer` JWT，其次 `X-API-Key` 请求头，
-/// 最后 `omnipilot_resource` HttpOnly Cookie。绝不接受 URL 查询串凭据。
+/// 认证优先级严格为：`Authorization: Bearer` JWT，其次 `X-API-Key` 请求头。
+/// 绝不接受 `omnipilot_resource` 资源 Cookie 或 URL 查询串凭据（资源 Cookie
+/// 仅供 [`ResourceAuth`] / [`ResourceCookieAuth`] 的只读资源与 SSE 端点使用）。
 /// 任一显式凭据存在但无效时立即返回 401，不回退到其它凭据。
 #[derive(Debug, Clone)]
 pub struct AuthUser {
@@ -199,6 +218,8 @@ pub struct Superuser {
 /// 资源访问 Extractor：支持 `Authorization: Bearer` 访问令牌与 `omnipilot_resource`
 /// 资源 Cookie（显式 Bearer 无效时 fail-closed，不回退 Cookie；本端点不接受 `X-API-Key`，
 /// 出现任意 `X-API-Key`（含重复/非 UTF-8/无效）一律 401，不回退 Cookie），供封面等资源端点使用。
+/// 经 Cookie 认证时还要求 `Sec-Fetch-Site` 缺失或为 `same-origin` / `none`，
+/// `cross-site` 与 `same-site` 一律 403。
 #[derive(Debug, Clone)]
 pub struct ResourceAuth {
     /// 令牌对应的激活用户。
@@ -206,6 +227,8 @@ pub struct ResourceAuth {
 }
 
 /// 仅接受 `omnipilot_resource` 资源 Cookie 的 Extractor，供 SSE/流端点使用。
+/// 经 Cookie 认证时要求 `Sec-Fetch-Site` 缺失或为 `same-origin` / `none`，
+/// `cross-site` 与 `same-site` 一律 403。
 #[derive(Debug, Clone)]
 pub struct ResourceCookieAuth {
     /// 资源令牌对应的激活用户。
@@ -288,6 +311,9 @@ impl FromRequestParts<AppState> for ResourceCookieAuth {
 async fn resource_cookie_user(headers: &HeaderMap, state: &AppState) -> Result<User, ApiError> {
     let token = cookie_value(headers, RESOURCE_COOKIE_NAME)
         .ok_or_else(|| ApiError::unauthorized("资源令牌无效或已过期"))?;
+    if !resource_cookie_fetch_site_allowed(headers) {
+        return Err(ApiError::forbidden("跨站请求禁止使用资源 Cookie"));
+    }
     let now = current_timestamp()?;
     let claims = decode_and_verify(
         &token,
@@ -297,6 +323,20 @@ async fn resource_cookie_user(headers: &HeaderMap, state: &AppState) -> Result<U
     )
     .ok_or_else(|| ApiError::unauthorized("资源令牌无效或已过期"))?;
     load_user_from_claims(&claims, state).await
+}
+
+/// 资源 Cookie 只允许同源（`same-origin`）或无来源（`none`）的浏览器请求，
+/// 以及不带 `Sec-Fetch-Site` 的非浏览器客户端；`cross-site`、`same-site`、
+/// 重复头、非 UTF-8 值与未知值一律拒绝，避免兄弟子域滥用资源 Cookie。
+fn resource_cookie_fetch_site_allowed(headers: &HeaderMap) -> bool {
+    match single_header(headers, "sec-fetch-site") {
+        SingleHeader::Absent => true,
+        SingleHeader::Single(value) => {
+            let value = value.trim();
+            value.eq_ignore_ascii_case("same-origin") || value.eq_ignore_ascii_case("none")
+        }
+        SingleHeader::Invalid => false,
+    }
 }
 
 async fn authenticate_request(parts: &Parts, state: &AppState) -> Result<User, ApiError> {
@@ -311,7 +351,7 @@ async fn authenticate_request(parts: &Parts, state: &AppState) -> Result<User, A
     match (bearer_header, api_key_header) {
         (SingleHeader::Single(value), SingleHeader::Single(candidate)) => {
             // 同时携带 Bearer 与 X-API-Key 时两种显式凭据都必须有效；
-            // 任一无效立即拒绝，绝不静默忽略 X-API-Key 或回退到 Cookie。
+            // 任一无效立即拒绝，绝不静默忽略 X-API-Key 或回退到其它凭据。
             authenticate_api_token(candidate, state).await?;
             return authenticate_bearer(value, state).await;
         }
@@ -325,18 +365,7 @@ async fn authenticate_request(parts: &Parts, state: &AppState) -> Result<User, A
         _ => return Err(ApiError::unauthorized("令牌无效或已过期")),
     }
 
-    if let Some(token) = cookie_value(&parts.headers, RESOURCE_COOKIE_NAME) {
-        let now = current_timestamp()?;
-        let claims = decode_and_verify(
-            &token,
-            &state.security.resource_secret_key,
-            PURPOSE_RESOURCE,
-            now,
-        )
-        .ok_or_else(|| ApiError::unauthorized("资源令牌无效或已过期"))?;
-        return load_user_from_claims(&claims, state).await;
-    }
-
+    // 资源 Cookie 仅用于只读资源 / SSE 端点，绝不能认证普通 JSON API。
     Err(ApiError::unauthorized("未认证"))
 }
 
@@ -949,7 +978,8 @@ mod tests {
         );
         assert!(origin.is_secure);
 
-        // 多 XFF 头逆序解析；多 XFP 头合并后仍取最左且所有 token 必须合法。
+        // 多 XFF 头逆序解析；多 XFP 头合并后按可信跳数选择对应 token，
+        // 且所有 token 仍必须合法。
         let mut headers = HeaderMap::new();
         headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
         headers.append("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
@@ -1023,5 +1053,104 @@ mod tests {
             origin.client_ip,
             Some("203.0.113.7".parse::<IpAddr>().expect("ip"))
         );
+    }
+
+    #[test]
+    fn xfp_selects_token_at_trusted_hop_depth() {
+        let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted");
+        let uri: Uri = "/api/v1/users/me".parse().expect("uri");
+        let secure = |peer: &str, xff: &[&str], xfp: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in xff {
+                headers.append(
+                    "x-forwarded-for",
+                    HeaderValue::from_str(value).expect("xff"),
+                );
+            }
+            for value in xfp {
+                headers.append(
+                    "x-forwarded-proto",
+                    HeaderValue::from_str(value).expect("xfp"),
+                );
+            }
+            let peer = SocketAddr::new(peer.parse::<IpAddr>().expect("peer ip"), 40_000);
+            RequestOrigin::resolve_with_peer(peer, &uri, &headers, &trusted).is_secure
+        };
+
+        // 1) 单个可信代理 + 单个 https token。
+        assert!(secure("10.0.0.2", &["198.51.100.7"], &["https"]));
+        // 2) 客户端伪造左端 https：1 个可信跳只能取到右端 http。
+        assert!(!secure("10.0.0.2", &["198.51.100.7"], &["https, http"]));
+        // 3) 客户端伪造左端 http 不能把 https 降级。
+        assert!(secure("10.0.0.2", &["198.51.100.7"], &["http, https"]));
+        // 4) CDN(https) -> Nginx(http) -> OmniPilot：两个可信跳取左端 https。
+        assert!(secure(
+            "10.0.0.2",
+            &["198.51.100.7, 10.0.0.1"],
+            &["https, http"]
+        ));
+        // 5) 两个可信跳下客户端伪造 http 不能降级。
+        assert!(secure(
+            "10.0.0.2",
+            &["198.51.100.7, 10.0.0.1"],
+            &["http, https, http"]
+        ));
+        // 6) 两个可信跳下客户端伪造 https 被右端 http 击败。
+        assert!(!secure(
+            "10.0.0.2",
+            &["198.51.100.7, 10.0.0.1"],
+            &["https, http, http"]
+        ));
+        // 7) 不可信 peer 完全忽略 XFP。
+        assert!(!secure("203.0.113.9", &["198.51.100.7"], &["https"]));
+
+        // 多 XFP 头合并后按可信跳数选择，所有 token 仍须合法。
+        assert!(secure(
+            "10.0.0.2",
+            &["198.51.100.7", "10.0.0.1"],
+            &["HTTPS", "http"]
+        ));
+        assert!(!secure(
+            "10.0.0.2",
+            &["198.51.100.7", "10.0.0.1"],
+            &["https", "http, unknown"]
+        ));
+        // 右侧 XFF 不可信时只有 peer 一跳：只能取最右 token。
+        assert!(!secure("10.0.0.2", &["198.51.100.7"], &["https, http"]));
+    }
+
+    #[test]
+    fn xfp_single_token_supports_overwrite_proxy_and_short_chain_fails_closed() {
+        let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted");
+        let uri: Uri = "/api/v1/users/me".parse().expect("uri");
+        let secure = |peer: &str, xff: &[&str], xfp: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in xff {
+                headers.append(
+                    "x-forwarded-for",
+                    HeaderValue::from_str(value).expect("xff"),
+                );
+            }
+            for value in xfp {
+                headers.append(
+                    "x-forwarded-proto",
+                    HeaderValue::from_str(value).expect("xfp"),
+                );
+            }
+            let peer = SocketAddr::new(peer.parse::<IpAddr>().expect("peer ip"), 40_000);
+            RequestOrigin::resolve_with_peer(peer, &uri, &headers, &trusted).is_secure
+        };
+
+        // 两级可信跳（CDN -> Nginx -> OmniPilot）但内层代理以覆盖模式写入单个
+        // `https` token：单 token 直接采用，仍判定为安全来源。
+        assert!(secure("10.0.0.2", &["198.51.100.7, 10.0.0.1"], &["https"]));
+        // 三级可信跳（peer + 两个受信 XFF 跳）而 XFP 追加链只有两个 token：
+        // trusted_hops(3) > tokens.len()(2)，无法定位可信 token，必须 fail-closed，
+        // 绝不能回退到最左端被客户端伪造的 `https`。
+        assert!(!secure(
+            "10.0.0.2",
+            &["198.51.100.7, 10.0.0.1, 10.0.0.3"],
+            &["https, http"]
+        ));
     }
 }

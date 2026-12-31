@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use omni_core::TrustedProxies;
-use omni_emby::{EmbyAuth, LoginThrottle};
+use omni_emby::{CoverCache, EmbyAuth, LoginThrottle};
 use omni_storage::{AbsSessionRepo, AudiobookProgressRepo, LibraryRepo, UserRepo};
 use tokio::sync::Semaphore;
 
@@ -37,10 +37,12 @@ pub struct AbsState {
     pub trusted_proxies: TrustedProxies,
     /// 展示的服务器版本。
     pub server_version: String,
-    /// 约束并发直连流数量（每个流持有打开的文件句柄与 64 KiB 缓冲区直到传输结束）。
+    /// 约束并发直连流数量（每个流持有打开的文件句柄与 256 KiB 缓冲区直到传输结束）。
     pub stream_semaphore: Arc<Semaphore>,
     /// 约束封面整文件读取并发，防止并发内存放大。
     pub file_read_semaphore: Arc<Semaphore>,
+    /// 有界封面字节 + ETag 缓存（跨克隆共享；命中 304 时不触碰磁盘）。
+    pub cover_cache: Arc<CoverCache>,
     /// 会话有效期（秒）。
     pub session_ttl_secs: i64,
 }
@@ -66,6 +68,7 @@ impl AbsState {
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             stream_semaphore: Arc::new(Semaphore::new(32)),
             file_read_semaphore: Arc::new(Semaphore::new(4)),
+            cover_cache: Arc::new(CoverCache::new()),
             session_ttl_secs: 30 * 24 * 60 * 60,
         }
     }
@@ -102,6 +105,13 @@ impl AbsState {
     #[must_use]
     pub fn with_file_read_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
         self.file_read_semaphore = semaphore;
+        self
+    }
+
+    /// 注入封面缓存（主要用于测试与容量调整；克隆状态共享同一实例）。
+    #[must_use]
+    pub fn with_cover_cache(mut self, cover_cache: Arc<CoverCache>) -> Self {
+        self.cover_cache = cover_cache;
         self
     }
 

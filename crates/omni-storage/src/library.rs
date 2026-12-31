@@ -24,6 +24,7 @@ pub const DEFAULT_EMBY_SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 const ROOT_COLUMNS: &str =
     "id, name, kind, path, strm_enabled, strm_allowed_hosts_json, enabled, created_at, updated_at";
 const ITEM_COLUMNS: &str = "id, root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, markers_locked, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps";
+const ITEM_COLUMNS_S: &str = "s.id, s.root_id, s.parent_id, s.item_type, s.title, s.sort_title, s.original_title, s.overview, s.year, s.premiere_date, s.season_number, s.episode_number, s.tmdb_id, s.douban_id, s.imdb_id, s.path, s.is_strm, s.container, s.file_size, s.file_mtime, s.duration_ticks, s.media_streams_json, s.chapters_json, s.markers_json, s.markers_locked, s.poster_path, s.backdrop_path, s.poster_url, s.backdrop_url, s.etag, s.created_at, s.updated_at, s.artist, s.album_artist, s.narrator, s.genre, s.bitrate_kbps";
 const SESSION_COLUMNS: &str = "id, user_id, token_hash, token_version, client_name, device_id, device_name, created_at, last_active_at, expires_at";
 
 /// 媒体库根目录类型。
@@ -616,10 +617,208 @@ pub struct LibraryCounts {
     pub total: u64,
 }
 
+/// 音乐艺术家聚合（启用 Music 根目录内 `MusicAlbum` 按展示名分组）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicArtistSummary {
+    /// 展示名：`album_artist` → `artist` → `"Unknown Artist"`（均 trim，空白视为缺失）。
+    pub name: String,
+    /// 该艺术家名下的专辑数量。
+    pub album_count: i64,
+    /// 代表封面专辑 ID（按专辑标题排序的第一张专辑）。
+    pub cover_album_id: Option<i64>,
+}
+
+/// 音乐专辑条目 + 歌曲数量与总时长（SQL 聚合，不加载歌曲行）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MusicAlbumStats {
+    /// 专辑条目。
+    pub album: LibraryItem,
+    /// 子歌曲数量（启用 Music 根目录内的 `Audio`）。
+    pub song_count: i64,
+    /// 子歌曲时长合计（秒；逐曲截断后求和，与 DTO 语义一致）。
+    pub duration_seconds: i64,
+}
+
+/// 音乐歌曲条目 + 所属专辑（仅当父条目为启用 Music 根目录内的 `MusicAlbum`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MusicSongEntry {
+    /// 歌曲条目。
+    pub song: LibraryItem,
+    /// 所属专辑。
+    pub album: Option<LibraryItem>,
+}
+
+/// `getAlbumList2` 的排序/来源类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MusicAlbumListKind {
+    /// `created_at DESC, id DESC`。
+    Newest,
+    /// 按专辑排序键、标题、ID 升序。
+    AlphabeticalByName,
+    /// 先按艺术家小写名，再按专辑排序键升序。
+    AlphabeticalByArtist,
+    /// 按用户最近播放历史（最多 1000 条）去重后的首次出现顺序。
+    Recent {
+        /// 用户 ID。
+        user_id: i64,
+    },
+    /// SQL `ORDER BY RANDOM()`。
+    Random,
+    /// 按用户收藏顺序（`starred_at DESC, item_id ASC`）去重后的首次出现顺序。
+    Starred {
+        /// 用户 ID。
+        user_id: i64,
+    },
+}
+
+/// 专辑列表查询（过滤、排序与分页均在 SQL 内完成）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicAlbumListQuery<'a> {
+    /// 启用 Music 根目录 ID 集合；空集合返回空结果。
+    pub root_ids: &'a [i64],
+    /// 排序/来源类型。
+    pub kind: MusicAlbumListKind,
+    /// `fromYear`（含）。
+    pub from_year: Option<i64>,
+    /// `toYear`（含）。
+    pub to_year: Option<i64>,
+    /// 已小写化的 `genre` 精确匹配值。
+    pub genre_lowercase: Option<&'a str>,
+    /// 页大小（`LIMIT`）。
+    pub limit: u64,
+    /// 页偏移（`OFFSET`）。
+    pub offset: u64,
+}
+
 /// 媒体库仓储。
 #[derive(Debug, Clone)]
 pub struct LibraryRepo {
     pools: DbPools,
+}
+
+/// 批量 upsert 单个事务内的条目上限。
+pub const LIBRARY_UPSERT_BATCH_SIZE: usize = 250;
+
+/// 在既有连接/事务上执行单条 upsert（与 `upsert_item` 共享完全相同的 SQL 语义）。
+async fn upsert_item_on(
+    conn: &mut sqlx::SqliteConnection,
+    item: &LibraryItem,
+    now: i64,
+) -> Result<(), StorageError> {
+    let streams_json = serde_json::to_string(&item.media_streams)
+        .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+    let chapters_json = serde_json::to_string(&item.chapters)
+        .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+    let markers_json = serde_json::to_string(&item.markers)
+        .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+    sqlx::query(
+            "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(root_id, path) DO UPDATE SET \
+             parent_id = excluded.parent_id, \
+             item_type = excluded.item_type, \
+             title = excluded.title, \
+             sort_title = excluded.sort_title, \
+             original_title = excluded.original_title, \
+             overview = excluded.overview, \
+             year = excluded.year, \
+             premiere_date = excluded.premiere_date, \
+             season_number = excluded.season_number, \
+             episode_number = excluded.episode_number, \
+             tmdb_id = excluded.tmdb_id, \
+             douban_id = excluded.douban_id, \
+             imdb_id = excluded.imdb_id, \
+             is_strm = excluded.is_strm, \
+             container = excluded.container, \
+             file_size = excluded.file_size, \
+             file_mtime = excluded.file_mtime, \
+             duration_ticks = excluded.duration_ticks, \
+             media_streams_json = excluded.media_streams_json, \
+             chapters_json = excluded.chapters_json, \
+             markers_json = CASE WHEN library_items.markers_locked = 1 THEN library_items.markers_json ELSE excluded.markers_json END, \
+             poster_path = excluded.poster_path, \
+             backdrop_path = excluded.backdrop_path, \
+             poster_url = excluded.poster_url, \
+             backdrop_url = excluded.backdrop_url, \
+             etag = excluded.etag, \
+             artist = excluded.artist, \
+             album_artist = excluded.album_artist, \
+             narrator = excluded.narrator, \
+             genre = excluded.genre, \
+             bitrate_kbps = excluded.bitrate_kbps, \
+             updated_at = CASE WHEN \
+                 library_items.parent_id IS excluded.parent_id \
+                 AND library_items.item_type = excluded.item_type \
+                 AND library_items.title = excluded.title \
+                 AND library_items.sort_title = excluded.sort_title \
+                 AND library_items.original_title IS excluded.original_title \
+                 AND library_items.overview IS excluded.overview \
+                 AND library_items.year IS excluded.year \
+                 AND library_items.premiere_date IS excluded.premiere_date \
+                 AND library_items.season_number IS excluded.season_number \
+                 AND library_items.episode_number IS excluded.episode_number \
+                 AND library_items.tmdb_id IS excluded.tmdb_id \
+                 AND library_items.douban_id IS excluded.douban_id \
+                 AND library_items.imdb_id IS excluded.imdb_id \
+                 AND library_items.is_strm = excluded.is_strm \
+                 AND library_items.container IS excluded.container \
+                 AND library_items.file_size IS excluded.file_size \
+                 AND library_items.file_mtime IS excluded.file_mtime \
+                 AND library_items.duration_ticks IS excluded.duration_ticks \
+                 AND library_items.media_streams_json = excluded.media_streams_json \
+                 AND library_items.chapters_json = excluded.chapters_json \
+                 AND (library_items.markers_locked = 1 OR library_items.markers_json = excluded.markers_json) \
+                 AND library_items.poster_path IS excluded.poster_path \
+                 AND library_items.backdrop_path IS excluded.backdrop_path \
+                 AND library_items.poster_url IS excluded.poster_url \
+                 AND library_items.backdrop_url IS excluded.backdrop_url \
+                 AND library_items.etag IS excluded.etag \
+                 AND library_items.artist IS excluded.artist \
+                 AND library_items.album_artist IS excluded.album_artist \
+                 AND library_items.narrator IS excluded.narrator \
+                 AND library_items.genre IS excluded.genre \
+                 AND library_items.bitrate_kbps IS excluded.bitrate_kbps \
+             THEN library_items.updated_at \
+             ELSE MAX(excluded.updated_at, library_items.updated_at + 1) END",
+        )
+        .bind(item.root_id)
+        .bind(item.parent_id)
+        .bind(item.item_type.as_str())
+        .bind(&item.title)
+        .bind(&item.sort_title)
+        .bind(&item.original_title)
+        .bind(&item.overview)
+        .bind(item.year)
+        .bind(&item.premiere_date)
+        .bind(item.season_number)
+        .bind(item.episode_number)
+        .bind(&item.tmdb_id)
+        .bind(&item.douban_id)
+        .bind(&item.imdb_id)
+        .bind(&item.path)
+        .bind(item.is_strm)
+        .bind(&item.container)
+        .bind(item.file_size)
+        .bind(item.file_mtime)
+        .bind(item.duration_ticks)
+        .bind(&streams_json)
+        .bind(&chapters_json)
+        .bind(&markers_json)
+        .bind(&item.poster_path)
+        .bind(&item.backdrop_path)
+        .bind(&item.poster_url)
+        .bind(&item.backdrop_url)
+        .bind(&item.etag)
+        .bind(now)
+        .bind(now)
+        .bind(&item.artist)
+        .bind(&item.album_artist)
+        .bind(&item.narrator)
+        .bind(&item.genre)
+        .bind(item.bitrate_kbps)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 impl LibraryRepo {
@@ -844,125 +1043,72 @@ impl LibraryRepo {
     /// 使用单条 `INSERT ... ON CONFLICT(root_id, path) DO UPDATE`，并发扫描/写入不会
     /// 产生先查后写的竞态。`markers_locked = 1` 的条目保留管理员标记，扫描器草稿中的
     /// `markers` 永不覆盖它。
+    /// 按 `root_id + path` 原子新增或更新条目；内容未变化时不推进 `updated_at`。
+    ///
+    /// 使用单条 `INSERT ... ON CONFLICT(root_id, path) DO UPDATE`，并发扫描/写入不会
+    /// 产生先查后写的竞态。`markers_locked = 1` 的条目保留管理员标记，扫描器草稿中的
+    /// `markers` 永不覆盖它。
     pub async fn upsert_item(&self, draft: &NewLibraryItem) -> Result<LibraryItem, StorageError> {
         let now = unix_now();
         let item = draft.to_item(0, now, now);
-        let streams_json = serde_json::to_string(&item.media_streams)
-            .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-        let chapters_json = serde_json::to_string(&item.chapters)
-            .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-        let markers_json = serde_json::to_string(&item.markers)
-            .map_err(|error| StorageError::InvalidData(error.to_string()))?;
-        sqlx::query(
-            "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(root_id, path) DO UPDATE SET \
-             parent_id = excluded.parent_id, \
-             item_type = excluded.item_type, \
-             title = excluded.title, \
-             sort_title = excluded.sort_title, \
-             original_title = excluded.original_title, \
-             overview = excluded.overview, \
-             year = excluded.year, \
-             premiere_date = excluded.premiere_date, \
-             season_number = excluded.season_number, \
-             episode_number = excluded.episode_number, \
-             tmdb_id = excluded.tmdb_id, \
-             douban_id = excluded.douban_id, \
-             imdb_id = excluded.imdb_id, \
-             is_strm = excluded.is_strm, \
-             container = excluded.container, \
-             file_size = excluded.file_size, \
-             file_mtime = excluded.file_mtime, \
-             duration_ticks = excluded.duration_ticks, \
-             media_streams_json = excluded.media_streams_json, \
-             chapters_json = excluded.chapters_json, \
-             markers_json = CASE WHEN library_items.markers_locked = 1 THEN library_items.markers_json ELSE excluded.markers_json END, \
-             poster_path = excluded.poster_path, \
-             backdrop_path = excluded.backdrop_path, \
-             poster_url = excluded.poster_url, \
-             backdrop_url = excluded.backdrop_url, \
-             etag = excluded.etag, \
-             artist = excluded.artist, \
-             album_artist = excluded.album_artist, \
-             narrator = excluded.narrator, \
-             genre = excluded.genre, \
-             bitrate_kbps = excluded.bitrate_kbps, \
-             updated_at = CASE WHEN \
-                 library_items.parent_id IS excluded.parent_id \
-                 AND library_items.item_type = excluded.item_type \
-                 AND library_items.title = excluded.title \
-                 AND library_items.sort_title = excluded.sort_title \
-                 AND library_items.original_title IS excluded.original_title \
-                 AND library_items.overview IS excluded.overview \
-                 AND library_items.year IS excluded.year \
-                 AND library_items.premiere_date IS excluded.premiere_date \
-                 AND library_items.season_number IS excluded.season_number \
-                 AND library_items.episode_number IS excluded.episode_number \
-                 AND library_items.tmdb_id IS excluded.tmdb_id \
-                 AND library_items.douban_id IS excluded.douban_id \
-                 AND library_items.imdb_id IS excluded.imdb_id \
-                 AND library_items.is_strm = excluded.is_strm \
-                 AND library_items.container IS excluded.container \
-                 AND library_items.file_size IS excluded.file_size \
-                 AND library_items.file_mtime IS excluded.file_mtime \
-                 AND library_items.duration_ticks IS excluded.duration_ticks \
-                 AND library_items.media_streams_json = excluded.media_streams_json \
-                 AND library_items.chapters_json = excluded.chapters_json \
-                 AND (library_items.markers_locked = 1 OR library_items.markers_json = excluded.markers_json) \
-                 AND library_items.poster_path IS excluded.poster_path \
-                 AND library_items.backdrop_path IS excluded.backdrop_path \
-                 AND library_items.poster_url IS excluded.poster_url \
-                 AND library_items.backdrop_url IS excluded.backdrop_url \
-                 AND library_items.etag IS excluded.etag \
-                 AND library_items.artist IS excluded.artist \
-                 AND library_items.album_artist IS excluded.album_artist \
-                 AND library_items.narrator IS excluded.narrator \
-                 AND library_items.genre IS excluded.genre \
-                 AND library_items.bitrate_kbps IS excluded.bitrate_kbps \
-             THEN library_items.updated_at \
-             ELSE MAX(excluded.updated_at, library_items.updated_at + 1) END",
-        )
-        .bind(item.root_id)
-        .bind(item.parent_id)
-        .bind(item.item_type.as_str())
-        .bind(&item.title)
-        .bind(&item.sort_title)
-        .bind(&item.original_title)
-        .bind(&item.overview)
-        .bind(item.year)
-        .bind(&item.premiere_date)
-        .bind(item.season_number)
-        .bind(item.episode_number)
-        .bind(&item.tmdb_id)
-        .bind(&item.douban_id)
-        .bind(&item.imdb_id)
-        .bind(&item.path)
-        .bind(item.is_strm)
-        .bind(&item.container)
-        .bind(item.file_size)
-        .bind(item.file_mtime)
-        .bind(item.duration_ticks)
-        .bind(&streams_json)
-        .bind(&chapters_json)
-        .bind(&markers_json)
-        .bind(&item.poster_path)
-        .bind(&item.backdrop_path)
-        .bind(&item.poster_url)
-        .bind(&item.backdrop_url)
-        .bind(&item.etag)
-        .bind(now)
-        .bind(now)
-        .bind(&item.artist)
-        .bind(&item.album_artist)
-        .bind(&item.narrator)
-        .bind(&item.genre)
-        .bind(item.bitrate_kbps)
-        .execute(self.pools.write())
-        .await?;
+        let mut conn = self.pools.write().acquire().await?;
+        upsert_item_on(&mut conn, &item, now).await?;
+        drop(conn);
         self.find_item_by_path(draft.root_id, &draft.path)
             .await?
             .ok_or_else(|| StorageError::NotFound("library item".to_owned()))
+    }
+
+    /// 批量原子新增或更新条目：每 250 条一个 `BEGIN IMMEDIATE` 事务，按输入顺序返回。
+    ///
+    /// 每个事务内逐条复用 [`upsert_item`] 的冲突更新语义（含 `markers_locked` 保护与
+    /// 内容未变化时不推进 `updated_at`），提交前在事务内回读全部行。
+    pub async fn upsert_items_batch(
+        &self,
+        drafts: &[NewLibraryItem],
+    ) -> Result<Vec<LibraryItem>, StorageError> {
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = unix_now();
+        let mut output = Vec::with_capacity(drafts.len());
+        for chunk in drafts.chunks(LIBRARY_UPSERT_BATCH_SIZE) {
+            let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+            for draft in chunk {
+                let item = draft.to_item(0, now, now);
+                upsert_item_on(&mut tx, &item, now).await?;
+            }
+            let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+                "SELECT {ITEM_COLUMNS} FROM library_items WHERE (root_id, path) IN ("
+            ));
+            for (index, draft) in chunk.iter().enumerate() {
+                if index > 0 {
+                    builder.push(", ");
+                }
+                builder
+                    .push("(")
+                    .push_bind(draft.root_id)
+                    .push(", ")
+                    .push_bind(&draft.path)
+                    .push(")");
+            }
+            builder.push(")");
+            let rows = builder.build().fetch_all(&mut *tx).await?;
+            let mut by_key: HashMap<(i64, String), LibraryItem> =
+                HashMap::with_capacity(rows.len());
+            for row in &rows {
+                let item = item_from_row(row)?;
+                by_key.insert((item.root_id, item.path.clone()), item);
+            }
+            tx.commit().await?;
+            for draft in chunk {
+                let item = by_key
+                    .remove(&(draft.root_id, draft.path.clone()))
+                    .ok_or_else(|| StorageError::NotFound("library item".to_owned()))?;
+                output.push(item);
+            }
+        }
+        Ok(output)
     }
 
     /// 按 ID 删除媒体条目（级联删除子条目与播放状态）。
@@ -1138,6 +1284,532 @@ impl LibraryRepo {
         }
         Ok(counts)
     }
+
+    /// 列出启用 Music 根目录内的艺术家聚合（按小写名称升序，不加载歌曲）。
+    pub async fn list_music_artists(
+        &self,
+        root_ids: &[i64],
+    ) -> Result<Vec<MusicArtistSummary>, StorageError> {
+        if root_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
+            "WITH albums AS (SELECT id, \
+             COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') AS artist_name, \
+             CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END AS album_key, \
+             LOWER(title) AS title_key, title AS title_raw \
+             FROM library_items WHERE item_type = 'MusicAlbum' AND ",
+        );
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(
+            "), counts AS (SELECT artist_name, COUNT(*) AS album_count FROM albums GROUP BY artist_name), \
+             ranked AS (SELECT artist_name, id, ROW_NUMBER() OVER (PARTITION BY artist_name ORDER BY album_key ASC, title_key ASC, title_raw ASC, id ASC) AS rn FROM albums) \
+             SELECT c.artist_name, c.album_count, r.id FROM counts c \
+             JOIN ranked r ON r.artist_name = c.artist_name AND r.rn = 1 \
+             ORDER BY LOWER(c.artist_name) ASC, c.artist_name ASC",
+        );
+        let rows: Vec<(String, i64, i64)> = builder
+            .build_query_as()
+            .fetch_all(self.pools.read())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, album_count, cover_album_id)| MusicArtistSummary {
+                name,
+                album_count,
+                cover_album_id: Some(cover_album_id),
+            })
+            .collect())
+    }
+
+    /// 列出启用 Music 根目录内所有不同的艺术家展示名（`getArtist` 反查合成 ID 用）。
+    pub async fn list_music_artist_names(
+        &self,
+        root_ids: &[i64],
+    ) -> Result<Vec<String>, StorageError> {
+        if root_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT DISTINCT COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') AS artist_name \
+             FROM library_items WHERE item_type = 'MusicAlbum' AND ",
+        );
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(" ORDER BY artist_name ASC");
+        let rows = builder
+            .build_query_scalar()
+            .fetch_all(self.pools.read())
+            .await?;
+        Ok(rows)
+    }
+
+    /// 查询单个艺术家的专辑（仅该艺术家的行）+ 每张专辑的歌曲聚合。
+    pub async fn list_music_artist_albums(
+        &self,
+        root_ids: &[i64],
+        artist_name: &str,
+    ) -> Result<Vec<MusicAlbumStats>, StorageError> {
+        if root_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'MusicAlbum' AND "
+        ));
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(
+            " AND COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') = ",
+        );
+        builder.push_bind(artist_name);
+        builder.push(
+            " ORDER BY CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
+             LOWER(title) ASC, title ASC, id ASC",
+        );
+        let rows = builder.build().fetch_all(self.pools.read()).await?;
+        let albums = rows
+            .iter()
+            .map(item_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.music_album_stats_for_items(root_ids, albums).await
+    }
+
+    /// 该艺术家的代表封面专辑（按专辑标题排序的 `LIMIT 1`）。
+    pub async fn music_artist_cover_album(
+        &self,
+        root_ids: &[i64],
+        artist_name: &str,
+    ) -> Result<Option<LibraryItem>, StorageError> {
+        if root_ids.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'MusicAlbum' AND "
+        ));
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(
+            " AND COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') = ",
+        );
+        builder.push_bind(artist_name);
+        builder.push(
+            " ORDER BY CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
+             LOWER(title) ASC, title ASC, id ASC LIMIT 1",
+        );
+        let row = builder.build().fetch_optional(self.pools.read()).await?;
+        row.as_ref().map(item_from_row).transpose()
+    }
+
+    /// 专辑的第一首歌曲（`(season_number, episode_number, title, id)` 升序 `LIMIT 1`）。
+    pub async fn first_music_album_song(
+        &self,
+        root_ids: &[i64],
+        album_id: i64,
+    ) -> Result<Option<LibraryItem>, StorageError> {
+        if root_ids.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'Audio' AND parent_id = "
+        ));
+        builder.push_bind(album_id);
+        builder.push(" AND ");
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(
+            " ORDER BY COALESCE(season_number, 0) ASC, COALESCE(episode_number, 0) ASC, \
+             LOWER(title) ASC, title ASC, id ASC LIMIT 1",
+        );
+        let row = builder.build().fetch_optional(self.pools.read()).await?;
+        row.as_ref().map(item_from_row).transpose()
+    }
+
+    /// SQL 排序 + 过滤 + `LIMIT`/`OFFSET` 的专辑列表（启用 Music 根目录内）。
+    pub async fn list_music_album_list(
+        &self,
+        query: &MusicAlbumListQuery<'_>,
+    ) -> Result<Vec<MusicAlbumStats>, StorageError> {
+        if query.root_ids.is_empty() || query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new("");
+        match query.kind {
+            MusicAlbumListKind::Recent { user_id } => {
+                builder.push(
+                    "WITH recent AS (SELECT ps.item_id, ROW_NUMBER() OVER (ORDER BY ps.last_played_at DESC, ps.item_id ASC) AS play_order \
+                     FROM user_play_states ps WHERE ps.user_id = ",
+                );
+                builder.push_bind(user_id);
+                builder.push(
+                    " AND ps.last_played_at IS NOT NULL \
+                     ORDER BY ps.last_played_at DESC, ps.item_id ASC LIMIT 1000), \
+                     resolved AS (SELECT CASE WHEN it.item_type = 'MusicAlbum' THEN it.id \
+                     WHEN it.item_type = 'Audio' AND p.item_type = 'MusicAlbum' THEN p.id END AS album_id, r.play_order \
+                     FROM recent r JOIN library_items it ON it.id = r.item_id LEFT JOIN library_items p ON p.id = it.parent_id \
+                     WHERE it.root_id IN (",
+                );
+                push_int_list(&mut builder, query.root_ids);
+                builder.push(
+                    ") AND (it.item_type = 'MusicAlbum' OR (it.item_type = 'Audio' AND p.item_type = 'MusicAlbum' AND p.root_id IN (",
+                );
+                push_int_list(&mut builder, query.root_ids);
+                builder.push(
+                    ")))), dedup AS (SELECT album_id, MIN(play_order) AS first_order FROM resolved WHERE album_id IS NOT NULL GROUP BY album_id) ",
+                );
+                builder.push(format!(
+                    "SELECT {ITEM_COLUMNS} FROM library_items JOIN dedup ON dedup.album_id = library_items.id \
+                     WHERE item_type = 'MusicAlbum' AND "
+                ));
+                push_root_filter(&mut builder, "root_id", query.root_ids);
+                push_album_filters(&mut builder, query);
+                builder.push(" ORDER BY dedup.first_order ASC, library_items.id ASC LIMIT ");
+                builder.push_bind(limit);
+                builder.push(" OFFSET ");
+                builder.push_bind(offset);
+            }
+            MusicAlbumListKind::Starred { user_id } => {
+                builder.push(
+                    "WITH starred AS (SELECT s.item_id, ROW_NUMBER() OVER (ORDER BY s.starred_at DESC, s.item_id ASC) AS star_order \
+                     FROM subsonic_stars s WHERE s.user_id = ",
+                );
+                builder.push_bind(user_id);
+                builder.push(
+                    "), \
+                     resolved AS (SELECT CASE WHEN it.item_type = 'MusicAlbum' THEN it.id \
+                     WHEN it.item_type = 'Audio' AND p.item_type = 'MusicAlbum' THEN p.id END AS album_id, st.star_order \
+                     FROM starred st JOIN library_items it ON it.id = st.item_id LEFT JOIN library_items p ON p.id = it.parent_id \
+                     WHERE it.root_id IN (",
+                );
+                push_int_list(&mut builder, query.root_ids);
+                builder.push(
+                    ") AND (it.item_type = 'MusicAlbum' OR (it.item_type = 'Audio' AND p.item_type = 'MusicAlbum' AND p.root_id IN (",
+                );
+                push_int_list(&mut builder, query.root_ids);
+                builder.push(
+                    ")))), dedup AS (SELECT album_id, MIN(star_order) AS first_order FROM resolved WHERE album_id IS NOT NULL GROUP BY album_id) ",
+                );
+                builder.push(format!(
+                    "SELECT {ITEM_COLUMNS} FROM library_items JOIN dedup ON dedup.album_id = library_items.id \
+                     WHERE item_type = 'MusicAlbum' AND "
+                ));
+                push_root_filter(&mut builder, "root_id", query.root_ids);
+                push_album_filters(&mut builder, query);
+                builder.push(" ORDER BY dedup.first_order ASC, library_items.id ASC LIMIT ");
+                builder.push_bind(limit);
+                builder.push(" OFFSET ");
+                builder.push_bind(offset);
+            }
+            other => {
+                builder.push(format!(
+                    "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'MusicAlbum' AND "
+                ));
+                push_root_filter(&mut builder, "root_id", query.root_ids);
+                push_album_filters(&mut builder, query);
+                match other {
+                    MusicAlbumListKind::Newest => {
+                        builder.push(" ORDER BY created_at DESC, id DESC");
+                    }
+                    MusicAlbumListKind::AlphabeticalByName => {
+                        builder.push(
+                            " ORDER BY CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
+                             LOWER(title) ASC, title ASC, id ASC",
+                        );
+                    }
+                    MusicAlbumListKind::AlphabeticalByArtist => {
+                        builder.push(
+                            " ORDER BY LOWER(COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist')) ASC, \
+                             CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
+                             LOWER(title) ASC, title ASC, id ASC",
+                        );
+                    }
+                    MusicAlbumListKind::Random => {
+                        builder.push(" ORDER BY RANDOM()");
+                    }
+                    MusicAlbumListKind::Recent { .. } | MusicAlbumListKind::Starred { .. } => {}
+                }
+                builder.push(" LIMIT ");
+                builder.push_bind(limit);
+                builder.push(" OFFSET ");
+                builder.push_bind(offset);
+            }
+        }
+        let rows = builder.build().fetch_all(self.pools.read()).await?;
+        let albums = rows
+            .iter()
+            .map(item_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.music_album_stats_for_items(query.root_ids, albums)
+            .await
+    }
+
+    /// 按 ID 集合查询启用 Music 根目录内专辑的歌曲聚合。
+    pub async fn music_album_stats_for_ids(
+        &self,
+        root_ids: &[i64],
+        album_ids: &[i64],
+    ) -> Result<Vec<MusicAlbumStats>, StorageError> {
+        if root_ids.is_empty() || album_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'MusicAlbum' AND "
+        ));
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(" AND id IN (");
+        push_int_list(&mut builder, album_ids);
+        builder.push(")");
+        let rows = builder.build().fetch_all(self.pools.read()).await?;
+        let albums = rows
+            .iter()
+            .map(item_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.music_album_stats_for_items(root_ids, albums).await
+    }
+
+    /// SQL 有界艺术家搜索（`LIKE ... ESCAPE '\'` + `LIMIT`/`OFFSET`）。
+    pub async fn search_music_artists(
+        &self,
+        root_ids: &[i64],
+        needle_lowercase: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<MusicArtistSummary>, StorageError> {
+        if root_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = music_like_pattern(needle_lowercase);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
+            "WITH albums AS (SELECT id, \
+             COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist') AS artist_name, \
+             CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END AS album_key, \
+             LOWER(title) AS title_key, title AS title_raw \
+             FROM library_items WHERE item_type = 'MusicAlbum' AND ",
+        );
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(
+            "), counts AS (SELECT artist_name, COUNT(*) AS album_count FROM albums \
+             WHERE LOWER(artist_name) LIKE ",
+        );
+        builder.push_bind(&pattern);
+        builder.push(
+            " ESCAPE '\\' GROUP BY artist_name), \
+             ranked AS (SELECT artist_name, id, ROW_NUMBER() OVER (PARTITION BY artist_name ORDER BY album_key ASC, title_key ASC, title_raw ASC, id ASC) AS rn FROM albums) \
+             SELECT c.artist_name, c.album_count, r.id FROM counts c \
+             JOIN ranked r ON r.artist_name = c.artist_name AND r.rn = 1 \
+             ORDER BY LOWER(c.artist_name) ASC, c.artist_name ASC LIMIT ",
+        );
+        builder.push_bind(limit);
+        builder.push(" OFFSET ");
+        builder.push_bind(offset);
+        let rows: Vec<(String, i64, i64)> = builder
+            .build_query_as()
+            .fetch_all(self.pools.read())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, album_count, cover_album_id)| MusicArtistSummary {
+                name,
+                album_count,
+                cover_album_id: Some(cover_album_id),
+            })
+            .collect())
+    }
+
+    /// SQL 有界专辑搜索（标题 / 展示艺术家 / `artist`，大小写不敏感）。
+    pub async fn search_music_albums(
+        &self,
+        root_ids: &[i64],
+        needle_lowercase: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<MusicAlbumStats>, StorageError> {
+        if root_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = music_like_pattern(needle_lowercase);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE item_type = 'MusicAlbum' AND "
+        ));
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(" AND (LOWER(title) LIKE ");
+        builder.push_bind(&pattern);
+        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), 'Unknown Artist')) LIKE ");
+        builder.push_bind(&pattern);
+        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(artist, '')) LIKE ");
+        builder.push_bind(&pattern);
+        builder.push(
+            " ESCAPE '\\') \
+             ORDER BY CASE WHEN TRIM(sort_title) <> '' THEN LOWER(TRIM(sort_title)) ELSE LOWER(title) END ASC, \
+             LOWER(title) ASC, title ASC, id ASC LIMIT ",
+        );
+        builder.push_bind(limit);
+        builder.push(" OFFSET ");
+        builder.push_bind(offset);
+        let rows = builder.build().fetch_all(self.pools.read()).await?;
+        let albums = rows
+            .iter()
+            .map(item_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.music_album_stats_for_items(root_ids, albums).await
+    }
+
+    /// SQL 有界歌曲搜索（歌曲标题 / 专辑标题 / 歌曲艺术家 / 专辑展示艺术家）。
+    pub async fn search_music_songs(
+        &self,
+        root_ids: &[i64],
+        needle_lowercase: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<MusicSongEntry>, StorageError> {
+        if root_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = music_like_pattern(needle_lowercase);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+            "SELECT {ITEM_COLUMNS_S} FROM library_items s \
+             LEFT JOIN library_items a ON a.id = s.parent_id AND a.item_type = 'MusicAlbum' AND a.root_id IN ("
+        ));
+        push_int_list(&mut builder, root_ids);
+        builder.push(") WHERE s.item_type = 'Audio' AND s.root_id IN (");
+        push_int_list(&mut builder, root_ids);
+        builder.push(") AND (LOWER(s.title) LIKE ");
+        builder.push_bind(&pattern);
+        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(a.title, '')) LIKE ");
+        builder.push_bind(&pattern);
+        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(NULLIF(TRIM(s.artist), ''), CASE WHEN a.id IS NULL THEN '' ELSE COALESCE(NULLIF(TRIM(a.album_artist), ''), NULLIF(TRIM(a.artist), ''), 'Unknown Artist') END)) LIKE ");
+        builder.push_bind(&pattern);
+        builder.push(" ESCAPE '\\' OR LOWER(COALESCE(CASE WHEN a.id IS NULL THEN '' ELSE COALESCE(NULLIF(TRIM(a.album_artist), ''), NULLIF(TRIM(a.artist), ''), 'Unknown Artist') END, '')) LIKE ");
+        builder.push_bind(&pattern);
+        builder.push(
+            " ESCAPE '\\') \
+             ORDER BY LOWER(s.title) ASC, s.title ASC, s.id ASC LIMIT ",
+        );
+        builder.push_bind(limit);
+        builder.push(" OFFSET ");
+        builder.push_bind(offset);
+        let rows = builder.build().fetch_all(self.pools.read()).await?;
+        let songs = rows
+            .iter()
+            .map(item_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let parent_ids: Vec<i64> = songs
+            .iter()
+            .filter_map(|song| song.parent_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let albums = self.get_items_by_ids(&parent_ids).await?;
+        let album_by_id: HashMap<i64, LibraryItem> = albums
+            .into_iter()
+            .filter(|album| {
+                album.item_type == LibraryItemType::MusicAlbum && root_ids.contains(&album.root_id)
+            })
+            .map(|album| (album.id, album))
+            .collect();
+        Ok(songs
+            .into_iter()
+            .map(|song| {
+                let album = song
+                    .parent_id
+                    .and_then(|parent_id| album_by_id.get(&parent_id).cloned());
+                MusicSongEntry { song, album }
+            })
+            .collect())
+    }
+
+    /// 为已加载的专辑补齐歌曲数量/时长聚合（一次 SQL，仅限启用 Music 根目录内的 `Audio`）。
+    async fn music_album_stats_for_items(
+        &self,
+        root_ids: &[i64],
+        albums: Vec<LibraryItem>,
+    ) -> Result<Vec<MusicAlbumStats>, StorageError> {
+        if albums.is_empty() {
+            return Ok(Vec::new());
+        }
+        let album_ids: Vec<i64> = albums.iter().map(|album| album.id).collect();
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT parent_id, COUNT(*), COALESCE(SUM(MAX(COALESCE(duration_ticks, 0), 0) / 10000000), 0) \
+             FROM library_items WHERE item_type = 'Audio' AND ",
+        );
+        push_root_filter(&mut builder, "root_id", root_ids);
+        builder.push(" AND parent_id IN (");
+        push_int_list(&mut builder, &album_ids);
+        builder.push(") GROUP BY parent_id");
+        let rows: Vec<(i64, i64, i64)> = builder
+            .build_query_as()
+            .fetch_all(self.pools.read())
+            .await?;
+        let mut stats: HashMap<i64, (i64, i64)> = rows
+            .into_iter()
+            .map(|(album_id, song_count, duration_seconds)| {
+                (album_id, (song_count, duration_seconds))
+            })
+            .collect();
+        Ok(albums
+            .into_iter()
+            .map(|album| {
+                let (song_count, duration_seconds) = stats.remove(&album.id).unwrap_or((0, 0));
+                MusicAlbumStats {
+                    album,
+                    song_count,
+                    duration_seconds,
+                }
+            })
+            .collect())
+    }
+}
+
+fn push_int_list(builder: &mut QueryBuilder<'_, sqlx::Sqlite>, ids: &[i64]) {
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            builder.push(", ");
+        }
+        builder.push_bind(*id);
+    }
+}
+
+fn push_root_filter(builder: &mut QueryBuilder<'_, sqlx::Sqlite>, column: &str, root_ids: &[i64]) {
+    builder.push(column).push(" IN (");
+    push_int_list(builder, root_ids);
+    builder.push(")");
+}
+
+fn push_album_filters<'a>(
+    builder: &mut QueryBuilder<'a, sqlx::Sqlite>,
+    query: &MusicAlbumListQuery<'a>,
+) {
+    if let Some(from_year) = query.from_year {
+        builder
+            .push(" AND year IS NOT NULL AND year >= ")
+            .push_bind(from_year);
+    }
+    if let Some(to_year) = query.to_year {
+        builder
+            .push(" AND year IS NOT NULL AND year <= ")
+            .push_bind(to_year);
+    }
+    if let Some(genre) = query.genre_lowercase {
+        builder
+            .push(" AND genre IS NOT NULL AND LOWER(TRIM(genre)) = ")
+            .push_bind(genre);
+    }
+}
+
+fn music_like_pattern(needle_lowercase: &str) -> String {
+    let mut escaped = String::with_capacity(needle_lowercase.len() + 2);
+    escaped.push('%');
+    for character in needle_lowercase.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped.push('%');
+    escaped
 }
 
 fn push_recursive_prefix(

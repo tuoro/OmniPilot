@@ -1,7 +1,7 @@
 //! HTTP `Range` 206 零拷贝异步流、受约束的本地文件读取与 `.strm` 302 辅助。
 //!
 //! 所有本地文件打开都重新校验逐级组件无 symlink、`O_NOFOLLOW | O_NONBLOCK`、
-//! canonical 根目录 containment 与常规文件；流式响应使用恒定 64 KiB 缓冲区，
+//! canonical 根目录 containment 与常规文件；流式响应使用恒定 256 KiB 缓冲区，
 //! 不整文件入内存。
 
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use axum::body::{Body, Bytes};
 use axum::http::header;
 use axum::http::{HeaderValue, Response, StatusCode};
+use bytes::BytesMut;
 use omni_storage::LibraryRoot;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -17,8 +18,8 @@ use crate::StrmTarget;
 
 use crate::{EmbyError, read_strm_file_contained};
 
-/// 流式读取使用的固定缓冲区大小（64 KiB）。
-pub(crate) const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+/// 流式读取使用的固定缓冲区大小（256 KiB）。
+pub(crate) const STREAM_BUFFER_BYTES: usize = 256 * 1024;
 
 /// 已通过安全校验并打开的本地媒体文件。
 pub struct LocalMediaFile {
@@ -700,7 +701,7 @@ fn header_value(raw: &str) -> Option<HeaderValue> {
 /// 构造 200/206/416 响应；`head_only` 时不发送响应体。
 ///
 /// `permit`（若提供）会被移入流式响应体：在文件传输完成、客户端断开或响应体被
-/// 丢弃之前一直持有，从而把并发文件句柄/64 KiB 缓冲区严格限制在信号量额度内。
+/// 丢弃之前一直持有，从而把并发文件句柄/256 KiB 缓冲区严格限制在信号量额度内。
 pub fn build_stream_response(
     mut file: std::fs::File,
     len: u64,
@@ -773,15 +774,20 @@ pub fn build_stream_response(
 }
 
 /// 将整段字节响应体与信号量许可绑定：许可在响应体被完整消费或丢弃前一直持有。
+///
+/// 入参 `Vec` 只做一次 `Bytes::from` 所有权转移（不复制），随后按
+/// `STREAM_BUFFER_BYTES` 惰性 `split_to` 切片，不在构造时预切分或拷贝。
 pub fn permit_bytes_body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Body {
-    let chunks: Vec<Bytes> = bytes
-        .chunks(STREAM_BUFFER_BYTES)
-        .map(Bytes::copy_from_slice)
-        .collect();
-    let stream = futures_util::StreamExt::map(futures_util::stream::iter(chunks), move |chunk| {
-        let _hold = &permit;
-        Ok::<Bytes, std::io::Error>(chunk)
-    });
+    let stream = futures_util::stream::unfold(
+        (Bytes::from(bytes), permit),
+        |(mut remaining, permit)| async move {
+            if remaining.is_empty() {
+                return None;
+            }
+            let chunk = remaining.split_to(remaining.len().min(STREAM_BUFFER_BYTES));
+            Some((Ok::<_, std::io::Error>(chunk), (remaining, permit)))
+        },
+    );
     Body::from_stream(stream)
 }
 
@@ -791,24 +797,35 @@ fn stream_body(
     permit: Option<OwnedSemaphorePermit>,
 ) -> Body {
     let stream = futures_util::stream::unfold(
-        (file, vec![0_u8; STREAM_BUFFER_BYTES], remaining, permit),
-        |(mut file, mut buffer, remaining, permit)| async move {
+        (
+            file,
+            remaining,
+            BytesMut::with_capacity(STREAM_BUFFER_BYTES),
+            permit,
+        ),
+        |(mut file, remaining, mut buffer, permit)| async move {
             if remaining == 0 {
                 return None;
             }
-            let max_read = usize::try_from(remaining.min(buffer.len() as u64))
-                .unwrap_or(buffer.len())
-                .max(1);
-            match tokio::io::AsyncReadExt::read(&mut file, &mut buffer[..max_read]).await {
+            let max_read = usize::try_from(remaining.min(STREAM_BUFFER_BYTES as u64))
+                .unwrap_or(STREAM_BUFFER_BYTES);
+            // 复用同一块 `BytesMut`：容量不足时按整块 256 KiB 预留；尾块用 `take`
+            // 把本轮读取限制在 `remaining` 内。`read_buf` 直接写入空闲容量，
+            // `split().freeze()` 把已填充区间零拷贝转为共享 `Bytes`。
+            if buffer.capacity() < max_read {
+                buffer.reserve(STREAM_BUFFER_BYTES);
+            }
+            let mut limited = tokio::io::AsyncReadExt::take(&mut file, max_read as u64);
+            match tokio::io::AsyncReadExt::read_buf(&mut limited, &mut buffer).await {
                 Ok(0) => None,
                 Ok(read) => {
-                    let chunk = Bytes::copy_from_slice(&buffer[..read]);
+                    let chunk = buffer.split().freeze();
                     Some((
                         Ok::<_, std::io::Error>(chunk),
-                        (file, buffer, remaining.saturating_sub(read as u64), permit),
+                        (file, remaining.saturating_sub(read as u64), buffer, permit),
                     ))
                 }
-                Err(error) => Some((Err(error), (file, buffer, 0, permit))),
+                Err(error) => Some((Err(error), (file, 0, buffer, permit))),
             }
         },
     );
@@ -818,6 +835,7 @@ fn stream_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt as _;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -830,6 +848,32 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir is created");
         dir
+    }
+
+    /// 确定性伪随机载荷，避免整段重复字节掩盖偏移/切片错误。
+    fn pseudo_random_payload(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut payload = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            payload.push((state >> 33) as u8);
+        }
+        payload
+    }
+
+    /// 写入临时根目录内的媒体文件，返回 `(临时目录, 根目录, 文件路径)`。
+    fn write_media_file(
+        tag: &str,
+        payload: &[u8],
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = temp_dir(tag);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("root");
+        let path = root.join("movie.mkv");
+        std::fs::write(&path, payload).expect("write media");
+        (dir, root, path)
     }
 
     #[test]
@@ -1138,6 +1182,260 @@ mod tests {
             "consumed body must release permit"
         );
         std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn stream_response_full_body_yields_256_kib_chunks() {
+        let payload = pseudo_random_payload(600 * 1024);
+        let (dir, root, path) = write_media_file("full-256k", &payload);
+        let opened = open_contained_file(&root, &path).expect("open");
+        let response = build_stream_response(
+            opened.file,
+            opened.len,
+            opened.content_type,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some("614400")
+        );
+        let mut frames = response.into_body().into_data_stream();
+        let mut chunk_sizes = Vec::new();
+        let mut collected = Vec::new();
+        while let Some(frame) = frames.next().await {
+            let chunk = frame.expect("frame");
+            chunk_sizes.push(chunk.len());
+            collected.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            chunk_sizes,
+            vec![
+                STREAM_BUFFER_BYTES,
+                STREAM_BUFFER_BYTES,
+                600 * 1024 - 2 * STREAM_BUFFER_BYTES
+            ]
+        );
+        assert_eq!(chunk_sizes.iter().copied().max(), Some(STREAM_BUFFER_BYTES));
+        assert_eq!(collected, payload);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn stream_response_range_206_over_large_payload() {
+        let payload = pseudo_random_payload(600 * 1024);
+        let (dir, root, path) = write_media_file("range-large", &payload);
+        let opened = open_contained_file(&root, &path).expect("open");
+        let response = build_stream_response(
+            opened.file,
+            opened.len,
+            opened.content_type,
+            Some("bytes=1000-600000"),
+            false,
+            None,
+        );
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 1000-600000/614400")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some("599001")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body.as_ref(), &payload[1000..=600_000]);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn permit_bytes_body_streams_256_kib_chunks_and_holds_permit() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let payload = pseudo_random_payload(600 * 1024);
+
+        let permit = semaphore.clone().try_acquire_owned().expect("permit");
+        let body = permit_bytes_body(payload.clone(), permit);
+        assert_eq_permits(&semaphore, 0);
+        let mut frames = body.into_data_stream();
+        let first = frames.next().await.expect("first frame").expect("frame ok");
+        assert_eq!(first.len(), STREAM_BUFFER_BYTES);
+        assert_eq_permits(&semaphore, 0);
+        let second = frames
+            .next()
+            .await
+            .expect("second frame")
+            .expect("frame ok");
+        assert_eq!(second.len(), STREAM_BUFFER_BYTES);
+        assert_eq_permits(&semaphore, 0);
+        let third = frames.next().await.expect("third frame").expect("frame ok");
+        assert_eq!(third.len(), 600 * 1024 - 2 * STREAM_BUFFER_BYTES);
+        assert_eq_permits(&semaphore, 0);
+        assert!(frames.next().await.is_none());
+        assert_eq_permits(&semaphore, 1);
+        let mut collected = Vec::new();
+        collected.extend_from_slice(&first);
+        collected.extend_from_slice(&second);
+        collected.extend_from_slice(&third);
+        assert_eq!(collected, payload);
+
+        // 部分消费后丢弃响应体：许可立即释放。
+        let permit = semaphore.clone().try_acquire_owned().expect("permit");
+        let body = permit_bytes_body(payload.clone(), permit);
+        let mut frames = body.into_data_stream();
+        let first = frames.next().await.expect("first frame").expect("frame ok");
+        assert_eq!(first.len(), STREAM_BUFFER_BYTES);
+        assert_eq_permits(&semaphore, 0);
+        drop(frames);
+        assert_eq_permits(&semaphore, 1);
+
+        // 空 Vec：未消费即释放许可；轮询直接结束且不产生任何帧。
+        let permit = semaphore.clone().try_acquire_owned().expect("permit");
+        let body = permit_bytes_body(Vec::new(), permit);
+        assert_eq_permits(&semaphore, 0);
+        drop(body);
+        assert_eq_permits(&semaphore, 1);
+
+        let permit = semaphore.clone().try_acquire_owned().expect("permit");
+        let body = permit_bytes_body(Vec::new(), permit);
+        let mut frames = body.into_data_stream();
+        assert!(frames.next().await.is_none());
+        assert_eq_permits(&semaphore, 1);
+    }
+
+    #[tokio::test]
+    async fn stream_body_holds_permit_until_consumed_or_dropped() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let payload = pseudo_random_payload(600 * 1024);
+        let (dir, root, path) = write_media_file("permit-stream-timing", &payload);
+
+        // 完整消费：首帧后仍持有，读完后释放。
+        let opened = open_contained_file(&root, &path).expect("open");
+        let permit = semaphore.clone().try_acquire_owned().expect("permit");
+        let response = build_stream_response(
+            opened.file,
+            opened.len,
+            opened.content_type,
+            None,
+            false,
+            Some(permit),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq_permits(&semaphore, 0);
+        let mut frames = response.into_body().into_data_stream();
+        let first = frames.next().await.expect("first frame").expect("frame ok");
+        assert_eq!(first.len(), STREAM_BUFFER_BYTES);
+        assert_eq_permits(&semaphore, 0);
+        let mut collected = first.to_vec();
+        while let Some(frame) = frames.next().await {
+            assert_eq_permits(&semaphore, 0);
+            collected.extend_from_slice(&frame.expect("frame ok"));
+        }
+        assert_eq!(collected, payload);
+        assert_eq_permits(&semaphore, 1);
+
+        // 部分消费后丢弃：许可立即释放。
+        let opened = open_contained_file(&root, &path).expect("open again");
+        let permit = semaphore.clone().try_acquire_owned().expect("permit");
+        let response = build_stream_response(
+            opened.file,
+            opened.len,
+            opened.content_type,
+            None,
+            false,
+            Some(permit),
+        );
+        assert_eq_permits(&semaphore, 0);
+        let mut frames = response.into_body().into_data_stream();
+        let first = frames.next().await.expect("first frame").expect("frame ok");
+        assert_eq!(first.len(), STREAM_BUFFER_BYTES);
+        assert_eq_permits(&semaphore, 0);
+        drop(frames);
+        assert_eq_permits(&semaphore, 1);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn stream_body_respects_remaining_bound_and_stops_at_eof() {
+        let payload = pseudo_random_payload(600 * 1024);
+        let (dir, root, path) = write_media_file("remaining-bound", &payload);
+
+        // len 小于实际文件：只发送 len 字节前缀，绝不多读。
+        let opened = open_contained_file(&root, &path).expect("open");
+        let advertised_len = 300_000_u64;
+        let response = build_stream_response(
+            opened.file,
+            advertised_len,
+            opened.content_type,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some("300000")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body.len() as u64, advertised_len);
+        assert_eq!(body.as_ref(), &payload[..advertised_len as usize]);
+
+        // Range 也受同一 len 上界约束：bytes=200000- 只到 299999。
+        let opened = open_contained_file(&root, &path).expect("open again");
+        let response = build_stream_response(
+            opened.file,
+            advertised_len,
+            opened.content_type,
+            Some("bytes=200000-"),
+            false,
+            None,
+        );
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 200000-299999/300000")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("range body");
+        assert_eq!(body.as_ref(), &payload[200_000..300_000]);
+
+        // len 大于实际文件：提前 EOF 时立即结束，不产生多余帧。
+        let opened = open_contained_file(&root, &path).expect("open third time");
+        let response = build_stream_response(
+            opened.file,
+            payload.len() as u64 + 100_000,
+            opened.content_type,
+            None,
+            false,
+            None,
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("short eof body");
+        assert_eq!(body.as_ref(), payload.as_slice());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     fn assert_eq_permits(semaphore: &tokio::sync::Semaphore, expected: usize) {

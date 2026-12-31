@@ -5,13 +5,10 @@
 //! 相对根目录的路径（正斜杠），绝不输出宿主绝对路径。
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path};
 
 use omni_emby::media_content_type;
-use omni_storage::{
-    LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot, LibraryRootKind, LibrarySort,
-};
+use omni_storage::{LibraryItem, LibraryItemType, LibraryRoot, LibraryRootKind};
 
 use crate::SubsonicState;
 use crate::error::ApiError;
@@ -20,129 +17,6 @@ use crate::util::{iso8601_utc, non_empty, sha256_hex};
 
 /// 100ns ticks 每秒。
 const TICKS_PER_SECOND: i64 = 10_000_000;
-
-/// 单次请求使用的只读音乐视图（启用 Music 根目录内的全部专辑与音频）。
-pub(crate) struct MusicView {
-    /// 根目录 ID → 根目录。
-    pub(crate) root_by_id: HashMap<i64, LibraryRoot>,
-    /// 启用 Music 根目录内的全部 `MusicAlbum`。
-    pub(crate) albums: Vec<LibraryItem>,
-    /// 启用 Music 根目录内的全部 `Audio`。
-    pub(crate) songs: Vec<LibraryItem>,
-    songs_by_album: HashMap<i64, Vec<usize>>,
-    album_index: HashMap<i64, usize>,
-    song_index: HashMap<i64, usize>,
-}
-
-impl MusicView {
-    /// 从仓储加载视图；仓储错误映射为通用内部错误。
-    pub(crate) async fn load(state: &SubsonicState) -> Result<Self, ApiError> {
-        let all_roots = state
-            .library
-            .list_roots()
-            .await
-            .map_err(|_| ApiError::internal())?;
-        let roots: Vec<LibraryRoot> = all_roots
-            .into_iter()
-            .filter(|root| root.enabled && root.kind == LibraryRootKind::Music)
-            .collect();
-        let root_ids: Vec<i64> = roots.iter().map(|root| root.id).collect();
-        let mut view = Self {
-            root_by_id: roots.iter().map(|root| (root.id, root.clone())).collect(),
-            albums: Vec::new(),
-            songs: Vec::new(),
-            songs_by_album: HashMap::new(),
-            album_index: HashMap::new(),
-            song_index: HashMap::new(),
-        };
-        if root_ids.is_empty() {
-            return Ok(view);
-        }
-        view.albums = state
-            .library
-            .list_items(&LibraryItemFilter {
-                root_ids: Some(root_ids.clone()),
-                item_types: vec![LibraryItemType::MusicAlbum],
-                sort_by: LibrarySort::SortName,
-                ..LibraryItemFilter::default()
-            })
-            .await
-            .map_err(|_| ApiError::internal())?;
-        view.songs = state
-            .library
-            .list_items(&LibraryItemFilter {
-                root_ids: Some(root_ids),
-                item_types: vec![LibraryItemType::Audio],
-                sort_by: LibrarySort::IndexNumber,
-                ..LibraryItemFilter::default()
-            })
-            .await
-            .map_err(|_| ApiError::internal())?;
-        for (index, album) in view.albums.iter().enumerate() {
-            view.album_index.insert(album.id, index);
-        }
-        for (index, song) in view.songs.iter().enumerate() {
-            view.song_index.insert(song.id, index);
-            if let Some(parent_id) = song.parent_id {
-                view.songs_by_album
-                    .entry(parent_id)
-                    .or_default()
-                    .push(index);
-            }
-        }
-        for indices in view.songs_by_album.values_mut() {
-            indices.sort_by(
-                |left, right| match (view.songs.get(*left), view.songs.get(*right)) {
-                    (Some(left), Some(right)) => compare_songs(left, right),
-                    _ => Ordering::Equal,
-                },
-            );
-        }
-        Ok(view)
-    }
-
-    /// 按 ID 取启用 Music 根目录内的专辑。
-    pub(crate) fn album(&self, id: i64) -> Option<&LibraryItem> {
-        self.album_index
-            .get(&id)
-            .and_then(|index| self.albums.get(*index))
-    }
-
-    /// 按 ID 取启用 Music 根目录内的音频。
-    pub(crate) fn song(&self, id: i64) -> Option<&LibraryItem> {
-        self.song_index
-            .get(&id)
-            .and_then(|index| self.songs.get(*index))
-    }
-
-    /// 按 ID 取启用的 Music 根目录。
-    pub(crate) fn root(&self, id: i64) -> Option<&LibraryRoot> {
-        self.root_by_id.get(&id)
-    }
-
-    /// 歌曲所属的专辑（父条目必须是视图内的 `MusicAlbum`）。
-    pub(crate) fn album_of(&self, song: &LibraryItem) -> Option<&LibraryItem> {
-        song.parent_id.and_then(|parent_id| self.album(parent_id))
-    }
-
-    /// 按歌曲 ID 查其所属专辑。
-    pub(crate) fn album_of_song_id(&self, song_id: i64) -> Option<&LibraryItem> {
-        self.song(song_id).and_then(|song| self.album_of(song))
-    }
-
-    /// 专辑的子歌曲，按 `(season_number, episode_number, title, id)` 升序。
-    pub(crate) fn songs_of(&self, album_id: i64) -> Vec<&LibraryItem> {
-        self.songs_by_album
-            .get(&album_id)
-            .map(|indices| {
-                indices
-                    .iter()
-                    .filter_map(|index| self.songs.get(*index))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-}
 
 /// 专辑展示艺术家：`album_artist` → `artist` → `"Unknown Artist"`（空白视为缺失）。
 pub(crate) fn artist_name(album: &LibraryItem) -> String {
@@ -159,46 +33,12 @@ pub(crate) fn artist_id(name: &str) -> String {
     format!("ar-{prefix}")
 }
 
-/// 艺术家分组（按展示名聚合其专辑）。
-pub(crate) struct ArtistGroup<'a> {
-    /// 展示名。
-    pub(crate) name: String,
-    /// 合成 ID。
-    pub(crate) id: String,
-    /// 该艺术家的专辑（按标题升序）。
-    pub(crate) albums: Vec<&'a LibraryItem>,
-}
-
-/// 对启用 Music 根目录内的专辑按艺术家名分组并排序。
-pub(crate) fn artist_groups(view: &MusicView) -> Vec<ArtistGroup<'_>> {
-    let mut grouped: BTreeMap<String, Vec<&LibraryItem>> = BTreeMap::new();
-    for album in &view.albums {
-        grouped.entry(artist_name(album)).or_default().push(album);
-    }
-    let mut groups: Vec<ArtistGroup<'_>> = grouped
-        .into_iter()
-        .map(|(name, mut albums)| {
-            albums.sort_by(|left, right| compare_album_title(left, right));
-            let id = artist_id(&name);
-            ArtistGroup { name, id, albums }
-        })
-        .collect();
-    groups.sort_by(|left, right| {
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    groups
-}
-
 /// 艺术家摘要节点：`{id, name, albumCount}`。
-pub(crate) fn artist_summary_node(group: &ArtistGroup<'_>) -> Node {
+pub(crate) fn artist_summary_node(name: &str, album_count: i64) -> Node {
     Node::new("artist")
-        .attr("id", group.id.clone())
-        .attr("name", group.name.clone())
-        .attr("albumCount", group.albums.len() as i64)
+        .attr("id", artist_id(name))
+        .attr("name", name.to_owned())
+        .attr("albumCount", album_count)
 }
 
 /// 索引首字符：ASCII 字母大写；其余（含非 ASCII 与数字）归入 `#`。
@@ -219,25 +59,6 @@ pub(crate) fn index_compare(left: &str, right: &str) -> Ordering {
         (false, true) => Ordering::Less,
         (false, false) => left.cmp(right),
     }
-}
-
-/// 专辑标题排序键：`sort_title`（为空时回退 `title`）的小写形式。
-fn album_sort_key(album: &LibraryItem) -> String {
-    let sort_title = album.sort_title.trim();
-    if sort_title.is_empty() {
-        album.title.to_lowercase()
-    } else {
-        sort_title.to_lowercase()
-    }
-}
-
-/// 专辑按名称升序（稳定次序键为标题、ID）。
-pub(crate) fn compare_album_title(left: &LibraryItem, right: &LibraryItem) -> Ordering {
-    album_sort_key(left)
-        .cmp(&album_sort_key(right))
-        .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
-        .then_with(|| left.title.cmp(&right.title))
-        .then_with(|| left.id.cmp(&right.id))
 }
 
 /// 歌曲排序：`(season_number, episode_number, title, id)` 升序，缺失序号按 0。
@@ -305,20 +126,22 @@ pub(crate) fn relative_media_path(root_path: &str, item_path: &str) -> Option<St
 /// 专辑摘要节点（不含 `song` 列表）。
 ///
 /// 字段：`id, name, artist, artistId, coverArt, songCount, duration, created`，
-/// 可选 `year, genre, starred`。
-pub(crate) fn album_summary(album: &LibraryItem, songs: &[&LibraryItem], starred: bool) -> Node {
+/// 可选 `year, genre, starred`。`song_count` 与 `duration` 由 SQL 聚合得到，
+/// 语义与逐曲 `duration_seconds` 求和一致。
+pub(crate) fn album_summary(
+    album: &LibraryItem,
+    song_count: i64,
+    duration: i64,
+    starred: bool,
+) -> Node {
     let artist = artist_name(album);
-    let duration: i64 = songs
-        .iter()
-        .map(|song| duration_seconds(song.duration_ticks))
-        .sum();
     let mut node = Node::new("album")
         .attr("id", format!("al-{}", album.id))
         .attr("name", album.title.clone())
         .attr("artist", artist.clone())
         .attr("artistId", artist_id(&artist))
         .attr("coverArt", format!("al-{}", album.id))
-        .attr("songCount", songs.len() as i64)
+        .attr("songCount", song_count)
         .attr("duration", duration)
         .attr("created", iso8601_utc(album.created_at));
     if let Some(year) = album.year {

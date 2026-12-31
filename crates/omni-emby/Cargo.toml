@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 axum = { workspace = true, features = ["form", "http1", "json", "query", "tokio"] }
 base64.workspace = true
+bytes = "1"
 futures-util = "0.3"
 getrandom.workspace = true
 omni-core = { path = "../omni-core" }

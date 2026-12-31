@@ -1,0 +1,316 @@
+//! 媒体协议性能优化的存储层测试：
+//! - 0012 复合索引的 `EXPLAIN QUERY PLAN`（无 `USE TEMP B-TREE FOR ORDER BY`）；
+//! - `upsert_items_batch` 的 250/事务分块、输入顺序、幂等性与 `markers_locked` 保护。
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use omni_storage::{
+    Database, LIBRARY_UPSERT_BATCH_SIZE, LibraryItemType, LibraryRepo, LibraryRootKind, Markers,
+    NewLibraryItem, NewLibraryRoot,
+};
+use sqlx::Row as _;
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "omnipilot-storage-perf-{}-{label}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("temp dir creates");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn setup(label: &str, kind: LibraryRootKind) -> (Database, TempDir, LibraryRepo, i64) {
+    let dir = TempDir::new(label);
+    let database = Database::init(
+        &format!("sqlite://{}", dir.path.join("perf.sqlite").display()),
+        1,
+    )
+    .await
+    .expect("database initializes");
+    let library = LibraryRepo::new(database.pool().clone());
+    let root = library
+        .create_root(&NewLibraryRoot {
+            name: "Perf".to_owned(),
+            kind,
+            path: dir.path.join("media").to_string_lossy().into_owned(),
+            strm_enabled: false,
+            strm_allowed_hosts: Vec::new(),
+            enabled: true,
+        })
+        .await
+        .expect("root");
+    (database, dir, library, root.id)
+}
+
+async fn explain(database: &Database, sql: &str, binds: &[i64]) -> Vec<String> {
+    let statement = format!("EXPLAIN QUERY PLAN {sql}");
+    let mut query = sqlx::query(&statement);
+    for bind in binds {
+        query = query.bind(*bind);
+    }
+    query
+        .fetch_all(database.pool())
+        .await
+        .expect("explain query plan")
+        .iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect()
+}
+
+#[tokio::test]
+async fn explain_query_plan_uses_composite_indexes_without_temp_btree_sort() {
+    let (database, _dir, library, root_id) = setup("explain", LibraryRootKind::Movies).await;
+    let mut drafts = Vec::new();
+    for index in 0..40_i64 {
+        let mut draft = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::Movie,
+            format!("Movie {index:03}"),
+            format!("/media/movie-{index:03}.mkv"),
+        );
+        draft.file_size = Some(index);
+        draft.file_mtime = Some(1_700_000_000 + index);
+        drafts.push(draft);
+    }
+    library
+        .upsert_items_batch(&drafts)
+        .await
+        .expect("seed items");
+
+    let updated = explain(
+        &database,
+        "SELECT id FROM library_items WHERE root_id = ? AND item_type = ? \
+         ORDER BY updated_at DESC, id ASC",
+        &[root_id, 1],
+    )
+    .await;
+    let updated_plan = updated.join(" | ");
+    assert!(
+        updated_plan.contains("ix_library_items_root_type_updated"),
+        "updated plan must use composite index: {updated_plan}"
+    );
+    assert!(
+        !updated_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "updated plan must not sort in a temp B-tree: {updated_plan}"
+    );
+
+    let sorted = explain(
+        &database,
+        "SELECT id FROM library_items WHERE root_id = ? AND item_type = ? \
+         ORDER BY sort_title ASC, id ASC",
+        &[root_id, 1],
+    )
+    .await;
+    let sorted_plan = sorted.join(" | ");
+    assert!(
+        sorted_plan.contains("ix_library_items_root_type_sort"),
+        "sort plan must use composite index: {sorted_plan}"
+    );
+    assert!(
+        !sorted_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "sort plan must not sort in a temp B-tree: {sorted_plan}"
+    );
+
+    let ordered = explain(
+        &database,
+        "SELECT id FROM library_items WHERE parent_id = ? AND item_type = ? \
+         ORDER BY season_number ASC, episode_number ASC, id ASC",
+        &[1, 2],
+    )
+    .await;
+    let ordered_plan = ordered.join(" | ");
+    assert!(
+        ordered_plan.contains("ix_library_items_parent_type_order"),
+        "child order plan must use composite index: {ordered_plan}"
+    );
+    assert!(
+        !ordered_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "child order plan must not sort in a temp B-tree: {ordered_plan}"
+    );
+
+    let artist = explain(
+        &database,
+        "SELECT album_artist, artist FROM library_items WHERE root_id = ? AND item_type = ? \
+         GROUP BY album_artist, artist",
+        &[root_id, 3],
+    )
+    .await;
+    let artist_plan = artist.join(" | ");
+    assert!(
+        artist_plan.contains("ix_library_items_root_type_artist"),
+        "artist aggregation plan must use composite index: {artist_plan}"
+    );
+}
+
+#[tokio::test]
+async fn batch_upsert_600_items_spans_chunks_preserves_order_and_is_idempotent() {
+    assert_eq!(LIBRARY_UPSERT_BATCH_SIZE, 250);
+    let (_database, _dir, library, root_id) = setup("batch-600", LibraryRootKind::Movies).await;
+    let mut drafts = Vec::with_capacity(600);
+    for index in 0..600_i64 {
+        let mut draft = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::Movie,
+            format!("Movie {index:03}"),
+            format!("/media/movie-{index:03}.mkv"),
+        );
+        draft.file_size = Some(index * 3 + 1);
+        draft.file_mtime = Some(1_700_000_000 + index);
+        draft.year = Some(2000 + index % 25);
+        drafts.push(draft);
+    }
+
+    let first = library
+        .upsert_items_batch(&drafts)
+        .await
+        .expect("batch upsert 600");
+    assert_eq!(first.len(), 600);
+    for (draft, item) in drafts.iter().zip(&first) {
+        assert_eq!(item.path, draft.path);
+        assert_eq!(item.title, draft.title);
+        assert_eq!(item.root_id, root_id);
+        assert_eq!(item.item_type, LibraryItemType::Movie);
+        assert_eq!(item.file_size, draft.file_size);
+    }
+    assert!(
+        first.windows(2).all(|pair| pair[0].id < pair[1].id),
+        "ids must follow input order across chunks"
+    );
+    let count = library
+        .count_items(&omni_storage::LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..omni_storage::LibraryItemFilter::default()
+        })
+        .await
+        .expect("count");
+    assert_eq!(count, 600);
+
+    // 相同草稿重扫：完全幂等（同一 ID、同一 updated_at、零新增）。
+    let second = library
+        .upsert_items_batch(&drafts)
+        .await
+        .expect("idempotent rescan");
+    assert_eq!(
+        second, first,
+        "rescan with unchanged drafts must be a no-op"
+    );
+
+    // 跨分块边界修改若干条目：只推进被修改条目的 updated_at。
+    let mut changed_indices = vec![0_usize, 1, 249, 250, 499, 500, 599];
+    for index in &changed_indices {
+        drafts[*index].title = format!("Renamed {index:03}");
+        drafts[*index].sort_title = drafts[*index].title.trim().to_lowercase();
+    }
+    let third = library
+        .upsert_items_batch(&drafts)
+        .await
+        .expect("update across chunks");
+    assert_eq!(third.len(), 600);
+    for (index, (old, new)) in first.iter().zip(&third).enumerate() {
+        assert_eq!(old.id, new.id, "ids stable at {index}");
+        if changed_indices.contains(&index) {
+            assert_eq!(new.title, drafts[index].title);
+            assert!(
+                new.updated_at > old.updated_at,
+                "changed item {index} must bump updated_at"
+            );
+        } else {
+            assert_eq!(old, new, "unchanged item {index} must be untouched");
+        }
+    }
+    changed_indices.clear();
+    let count = library
+        .count_items(&omni_storage::LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..omni_storage::LibraryItemFilter::default()
+        })
+        .await
+        .expect("count after update");
+    assert_eq!(count, 600, "updates must not create duplicate rows");
+
+    assert!(
+        library
+            .upsert_items_batch(&[])
+            .await
+            .expect("empty batch")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn batch_upsert_preserves_parent_links_and_locked_markers() {
+    let (_database, _dir, library, root_id) = setup("batch-markers", LibraryRootKind::Music).await;
+    let album = library
+        .upsert_item(&NewLibraryItem::new(
+            root_id,
+            LibraryItemType::MusicAlbum,
+            "Album",
+            "/media/album",
+        ))
+        .await
+        .expect("album parent");
+    let mut drafts = Vec::new();
+    for index in 0..260_i64 {
+        let mut draft = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::Audio,
+            format!("Track {index:03}"),
+            format!("/media/album/{index:03}.flac"),
+        );
+        draft.parent_id = Some(album.id);
+        draft.episode_number = Some(index + 1);
+        draft.duration_ticks = Some((index + 1) * 10_000_000);
+        drafts.push(draft);
+    }
+    let items = library
+        .upsert_items_batch(&drafts)
+        .await
+        .expect("batch children");
+    assert_eq!(items.len(), 260);
+    assert!(items.iter().all(|item| item.parent_id == Some(album.id)));
+
+    let markers = Markers {
+        intro_start_ms: Some(1_000),
+        intro_end_ms: Some(5_000),
+        credits_start_ms: Some(9_000),
+    };
+    let locked = library
+        .update_markers(items[0].id, &markers)
+        .await
+        .expect("lock markers")
+        .expect("updated");
+    assert!(locked.markers_locked);
+    assert_eq!(locked.markers, markers);
+
+    // 扫描器草稿试图覆盖已锁定标记：必须保留管理员标记，但其它字段正常更新。
+    let mut rewrite = drafts.clone();
+    rewrite[0].markers = Markers::default();
+    rewrite[0].title = "Track 000 renamed".to_owned();
+    rewrite[0].sort_title = "track 000 renamed".to_owned();
+    let rewritten = library
+        .upsert_items_batch(&rewrite)
+        .await
+        .expect("batch rewrite");
+    assert_eq!(rewritten[0].title, "Track 000 renamed");
+    assert_eq!(rewritten[0].markers, markers, "locked markers preserved");
+    assert!(rewritten[0].markers_locked);
+    for (old, new) in items.iter().zip(&rewritten).skip(1) {
+        assert_eq!(old, new, "untouched children stay identical");
+    }
+}

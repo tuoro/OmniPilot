@@ -50,11 +50,13 @@ pub use error::StorageError;
 pub use library::{
     AbsSession, AbsSessionRepo, AudiobookProgress, AudiobookProgressRepo, AuthenticatedAbsSession,
     AuthenticatedEmbySession, Chapter, DEFAULT_ABS_SESSION_TTL_SECS, DEFAULT_EMBY_SESSION_TTL_SECS,
-    EmbySession, EmbySessionRepo, EmbyUser, IssuedAbsSession, IssuedEmbySession, LibraryCounts,
-    LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRepo, LibraryRoot, LibraryRootKind,
-    LibraryRootPatch, LibrarySort, MAX_ABS_SESSIONS_PER_USER, Markers, MediaStream,
-    MediaStreamType, NewAbsSession, NewEmbySession, NewLibraryItem, NewLibraryRoot, PlayStateRepo,
-    ResumeEntry, SubsonicCredential, SubsonicCredentialRepo, SubsonicStarRepo, UserPlayState,
+    EmbySession, EmbySessionRepo, EmbyUser, IssuedAbsSession, IssuedEmbySession,
+    LIBRARY_UPSERT_BATCH_SIZE, LibraryCounts, LibraryItem, LibraryItemFilter, LibraryItemType,
+    LibraryRepo, LibraryRoot, LibraryRootKind, LibraryRootPatch, LibrarySort,
+    MAX_ABS_SESSIONS_PER_USER, Markers, MediaStream, MediaStreamType, MusicAlbumListKind,
+    MusicAlbumListQuery, MusicAlbumStats, MusicArtistSummary, MusicSongEntry, NewAbsSession,
+    NewEmbySession, NewLibraryItem, NewLibraryRoot, PlayStateRepo, ResumeEntry, SubsonicCredential,
+    SubsonicCredentialRepo, SubsonicStarRepo, UserPlayState,
 };
 pub use mcp::{
     MCP_AUDIT_ANON_MAX_ROWS, MCP_AUDIT_AUTH_MAX_ROWS, MCP_AUDIT_MAX_ROWS, McpApiKeyRecord,

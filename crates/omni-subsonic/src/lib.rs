@@ -20,7 +20,7 @@ mod util;
 use std::sync::Arc;
 
 use omni_core::TrustedProxies;
-use omni_emby::{EmbyAuth, LoginThrottle};
+use omni_emby::{CoverCache, EmbyAuth, LoginThrottle};
 use omni_storage::{
     LibraryRepo, PlayStateRepo, SubsonicCredentialRepo, SubsonicStarRepo, UserRepo,
 };
@@ -53,6 +53,8 @@ pub struct SubsonicState {
     pub stream_semaphore: Arc<Semaphore>,
     /// 并发本地图片读取上限。
     pub file_read_semaphore: Arc<Semaphore>,
+    /// 有界封面/ETag LRU 缓存（鉴权与可见性校验之后才查询）。
+    pub cover_cache: Arc<CoverCache>,
 }
 
 impl SubsonicState {
@@ -77,6 +79,7 @@ impl SubsonicState {
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             stream_semaphore: Arc::new(Semaphore::new(32)),
             file_read_semaphore: Arc::new(Semaphore::new(4)),
+            cover_cache: Arc::new(CoverCache::new()),
         }
     }
 
@@ -112,6 +115,13 @@ impl SubsonicState {
     #[must_use]
     pub fn with_file_read_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
         self.file_read_semaphore = semaphore;
+        self
+    }
+
+    /// 注入有界封面/ETag LRU 缓存（共享实例由宿主注入）。
+    #[must_use]
+    pub fn with_cover_cache(mut self, cover_cache: Arc<CoverCache>) -> Self {
+        self.cover_cache = cover_cache;
         self
     }
 }

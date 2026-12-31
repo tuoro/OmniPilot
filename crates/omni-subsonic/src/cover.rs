@@ -1,25 +1,27 @@
 //! `getCoverArt`：海报 → 内嵌封面 → 目录 `cover.jpg`/`folder.jpg` 的回退链。
 //!
-//! 所有本地图片读取都持有 `file_read_semaphore` 许可：许可被移入 `spawn_blocking`，
-//! 成功时再随字节移入响应体（`permit_bytes_body`），直到响应体被消费/丢弃才释放。
-//! 强 ETag 由响应字节的 SHA-256 计算，命中 `If-None-Match` 时返回 304 空响应体。
+//! 认证与启用根/条目可见性校验在查询 [`CoverCache`] 之前完成。缓存键由数据库元数据
+//! 派生（条目 ID、`updated_at`、变体、来源指纹），`If-None-Match` 命中缓存时直接返回
+//! 304，不触碰磁盘也不占用 `file_read_semaphore`；200 路径在持有许可的阻塞任务中复核
+//! 来源文件戳（symlink 替换/文件变更会触发重新读取）。强 ETag 由响应字节的 SHA-256
+//! 计算。
 
 use std::path::{Path, PathBuf};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::header::{self, HeaderName};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use omni_emby::{
-    if_none_match_matches, open_contained_handle, permit_bytes_body, read_contained_bounded,
-    sniff_image_mime,
+    CoverCacheEntry, CoverCacheKey, CoverSourceStamp, cached_bytes_body, if_none_match_matches,
+    open_contained_handle, read_contained_bounded, sniff_image_mime,
 };
 use omni_music::read_cover_from_file;
-use omni_storage::{LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot, LibrarySort};
+use omni_storage::{LibraryItem, LibraryRoot, LibraryRootKind};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::SubsonicState;
-use crate::dto::{MusicView, artist_groups, compare_songs, resolve_album, resolve_track};
+use crate::dto::{artist_id, resolve_album, resolve_track};
 use crate::error::ApiError;
 use crate::params::Params;
 use crate::util::etag_for_bytes;
@@ -31,10 +33,11 @@ const CACHE_CONTROL_VALUE: &str = "private, max-age=3600";
 /// 目录回退封面文件名（按顺序尝试）。
 const FOLDER_COVERS: [&str; 2] = ["cover.jpg", "folder.jpg"];
 
-/// 已加载的封面字节与魔数嗅探出的 MIME。
+/// 已加载的封面字节、魔数嗅探出的 MIME 与来源文件快照。
 struct CoverBytes {
     bytes: Vec<u8>,
     mime: &'static str,
+    source: Option<CoverSourceStamp>,
 }
 
 /// 单个封面候选（宿主路径只用于受约束的本地读取，绝不进入 DTO/日志/错误）。
@@ -45,58 +48,128 @@ struct CoverCandidate {
     folder_dir: Option<PathBuf>,
 }
 
-/// 处理 `getCoverArt`：鉴权由调用方完成。
+/// 封面请求的解析结果：候选链 + 数据库派生的缓存键。
+struct ResolvedCover {
+    candidates: Vec<CoverCandidate>,
+    key: CoverCacheKey,
+}
+
+/// 阻塞任务返回的封面来源：缓存命中（已复核新鲜）或磁盘重新读取。
+enum CoverOutcome {
+    Cached(CoverCacheEntry),
+    Loaded(CoverBytes),
+}
+
+/// 处理 `getCoverArt`：鉴权与可见性校验由调用方/解析阶段完成。
 pub(crate) async fn cover_response(
     state: &SubsonicState,
     params: &Params,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let raw_id = params.required("id")?;
+    let resolved = build_resolved(state, raw_id).await?;
+    let key = resolved.key;
+    let cached = state.cover_cache.get(&key);
+    if let Some(entry) = &cached {
+        if if_none_match_matches(headers, &entry.etag) {
+            return Ok(not_modified_response(&entry.etag));
+        }
+    }
     let permit = state
         .file_read_semaphore
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::busy())?;
-    let candidates = build_candidates(state, raw_id).await?;
+    let candidates = resolved.candidates;
+    let cached_for_task = cached;
     let joined = tokio::task::spawn_blocking(move || {
-        let found = load_first_cover(&candidates);
+        if let Some(entry) = cached_for_task {
+            if entry.is_source_fresh() {
+                return (Some(CoverOutcome::Cached(entry)), permit);
+            }
+        }
+        let found = load_first_cover(&candidates).map(CoverOutcome::Loaded);
         (found, permit)
     })
     .await;
-    let (found, permit): (Option<CoverBytes>, OwnedSemaphorePermit) =
-        joined.map_err(|_| ApiError::internal())?;
-    let Some(cover) = found else {
+    let (outcome, permit) = joined.map_err(|_| ApiError::internal())?;
+    let Some(outcome) = outcome else {
+        // 重新读取失败（文件被删除/替换为 symlink 等）时清掉陈旧缓存，避免后续
+        // 条件请求继续命中已不存在的来源。
+        state.cover_cache.remove(&key);
         drop(permit);
         return Err(ApiError::not_found());
     };
-    let etag = etag_for_bytes(&cover.bytes);
-    if if_none_match_matches(headers, &etag) {
-        drop(permit);
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = StatusCode::NOT_MODIFIED;
-        let response_headers = response.headers_mut();
-        set_header(response_headers, header::ETAG, &etag);
-        response_headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(CACHE_CONTROL_VALUE),
-        );
-        return Ok(response);
+    match outcome {
+        CoverOutcome::Cached(entry) => Ok(cover_ok_response(
+            entry.bytes.clone(),
+            entry.mime,
+            &entry.etag,
+            permit,
+        )),
+        CoverOutcome::Loaded(cover) => {
+            let etag = etag_for_bytes(&cover.bytes);
+            let bytes = Bytes::from(cover.bytes);
+            let entry = CoverCacheEntry::new(etag.clone(), cover.mime, bytes.clone(), cover.source);
+            state.cover_cache.insert(key, entry);
+            if if_none_match_matches(headers, &etag) {
+                drop(permit);
+                return Ok(not_modified_response(&etag));
+            }
+            Ok(cover_ok_response(bytes, cover.mime, &etag, permit))
+        }
     }
-    let length = cover.bytes.len();
-    let mut response = Response::new(permit_bytes_body(cover.bytes, permit));
+}
+
+fn cover_ok_response(
+    bytes: Bytes,
+    mime: &'static str,
+    etag: &str,
+    permit: OwnedSemaphorePermit,
+) -> Response {
+    let length = bytes.len();
+    let mut response = Response::new(cached_bytes_body(bytes, permit));
     let response_headers = response.headers_mut();
-    response_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(cover.mime));
+    response_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     response_headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(CACHE_CONTROL_VALUE),
     );
-    set_header(response_headers, header::ETAG, &etag);
+    set_header(response_headers, header::ETAG, etag);
     set_header(
         response_headers,
         header::CONTENT_LENGTH,
         &length.to_string(),
     );
-    Ok(response)
+    response_headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response_headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
+    response
+}
+
+fn not_modified_response(etag: &str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    let response_headers = response.headers_mut();
+    set_header(response_headers, header::ETAG, etag);
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(CACHE_CONTROL_VALUE),
+    );
+    response_headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response_headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
+    response
 }
 
 fn set_header(headers: &mut HeaderMap, name: HeaderName, value: &str) {
@@ -105,56 +178,121 @@ fn set_header(headers: &mut HeaderMap, name: HeaderName, value: &str) {
     }
 }
 
-/// 解析 `al-` / `tr-` / `ar-` 并构造按优先级排列的封面候选。
-async fn build_candidates(
-    state: &SubsonicState,
-    raw_id: &str,
-) -> Result<Vec<CoverCandidate>, ApiError> {
+async fn enabled_music_roots(state: &SubsonicState) -> Result<Vec<LibraryRoot>, ApiError> {
+    let roots = state
+        .library
+        .list_roots()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(roots
+        .into_iter()
+        .filter(|root| root.enabled && root.kind == LibraryRootKind::Music)
+        .collect())
+}
+
+/// 解析 `al-` / `tr-` / `ar-`，校验可见性后构造候选链与缓存键。
+async fn build_resolved(state: &SubsonicState, raw_id: &str) -> Result<ResolvedCover, ApiError> {
     if raw_id.starts_with("al-") {
         let (album, root) = resolve_album(state, raw_id).await?;
-        let mut children = state
+        let song = state
             .library
-            .list_items(&LibraryItemFilter {
-                root_ids: Some(vec![root.id]),
-                parent_id: Some(album.id),
-                item_types: vec![LibraryItemType::Audio],
-                sort_by: LibrarySort::IndexNumber,
-                ..LibraryItemFilter::default()
-            })
+            .first_music_album_song(&[root.id], album.id)
             .await
             .map_err(|_| ApiError::internal())?;
-        children.sort_by(compare_songs);
-        let audio_path = children.first().map(|song| PathBuf::from(&song.path));
-        return Ok(vec![candidate_for_item(&album, &root, audio_path)]);
+        let audio_path = song.as_ref().map(|song| PathBuf::from(&song.path));
+        let key = album_cache_key(raw_id, &album, song.as_ref(), "album");
+        return Ok(ResolvedCover {
+            candidates: vec![candidate_for_item(&album, &root, audio_path)],
+            key,
+        });
     }
     if raw_id.starts_with("tr-") {
         let (track, root) = resolve_track(state, raw_id).await?;
         let audio_path = Some(PathBuf::from(&track.path));
-        return Ok(vec![candidate_for_item(&track, &root, audio_path)]);
+        let key = CoverCacheKey::new(
+            raw_id,
+            track.updated_at,
+            "track",
+            format!(
+                "{}|{}",
+                track.poster_path.as_deref().unwrap_or(""),
+                track.path
+            ),
+            track.file_mtime,
+        );
+        return Ok(ResolvedCover {
+            candidates: vec![candidate_for_item(&track, &root, audio_path)],
+            key,
+        });
     }
     if raw_id.starts_with("ar-") {
-        let view = MusicView::load(state).await?;
-        let groups = artist_groups(&view);
-        let Some(group) = groups.iter().find(|group| group.id == raw_id) else {
+        let roots = enabled_music_roots(state).await?;
+        let root_ids: Vec<i64> = roots.iter().map(|root| root.id).collect();
+        let names = state
+            .library
+            .list_music_artist_names(&root_ids)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let Some(name) = names.into_iter().find(|name| artist_id(name) == raw_id) else {
             return Err(ApiError::not_found());
         };
-        let mut candidates = Vec::new();
-        for album in &group.albums {
-            let Some(root) = view.root(album.root_id) else {
-                continue;
-            };
-            let audio_path = view
-                .songs_of(album.id)
-                .first()
-                .map(|song| PathBuf::from(&song.path));
-            candidates.push(candidate_for_item(album, root, audio_path));
-        }
-        if candidates.is_empty() {
-            return Err(ApiError::not_found());
-        }
-        return Ok(candidates);
+        let album = state
+            .library
+            .music_artist_cover_album(&root_ids, &name)
+            .await
+            .map_err(|_| ApiError::internal())?
+            .ok_or_else(ApiError::not_found)?;
+        let root = roots
+            .into_iter()
+            .find(|root| root.id == album.root_id)
+            .ok_or_else(ApiError::not_found)?;
+        let song = state
+            .library
+            .first_music_album_song(&root_ids, album.id)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        let audio_path = song.as_ref().map(|song| PathBuf::from(&song.path));
+        let key = album_cache_key(raw_id, &album, song.as_ref(), "artist");
+        return Ok(ResolvedCover {
+            candidates: vec![candidate_for_item(&album, &root, audio_path)],
+            key,
+        });
     }
     Err(ApiError::not_found())
+}
+
+/// 专辑（含艺术家代表专辑）的缓存键：海报/目录路径 + 第一首歌的 ID/路径/更新时间。
+fn album_cache_key(
+    item_id: &str,
+    album: &LibraryItem,
+    first_song: Option<&LibraryItem>,
+    variant: &'static str,
+) -> CoverCacheKey {
+    let song_fingerprint = first_song
+        .map(|song| {
+            format!(
+                "{}:{}:{}:{}",
+                song.id,
+                song.updated_at,
+                song.path,
+                song.file_mtime.unwrap_or(0)
+            )
+        })
+        .unwrap_or_default();
+    CoverCacheKey::new(
+        item_id,
+        album.updated_at,
+        variant,
+        format!(
+            "{}|{}|{}",
+            album.poster_path.as_deref().unwrap_or(""),
+            album.path,
+            song_fingerprint
+        ),
+        first_song
+            .and_then(|song| song.file_mtime)
+            .or(album.file_mtime),
+    )
 }
 
 fn candidate_for_item(
@@ -169,7 +307,7 @@ fn candidate_for_item(
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     // 专辑条目的 path 是专辑目录本身；音频条目的 path 是文件，目录取其父目录。
-    let folder_dir = if item.item_type == LibraryItemType::MusicAlbum {
+    let folder_dir = if item.item_type == omni_storage::LibraryItemType::MusicAlbum {
         let directory = Path::new(&item.path);
         if directory.as_os_str().is_empty() {
             None
@@ -199,7 +337,11 @@ fn load_cover_candidate(candidate: &CoverCandidate) -> Option<CoverBytes> {
     if let Some(poster) = &candidate.poster_path {
         if let Ok(bytes) = read_contained_bounded(root, poster, MAX_IMAGE_BYTES) {
             if let Some(mime) = sniff_image_mime(&bytes) {
-                return Some(CoverBytes { bytes, mime });
+                return Some(CoverBytes {
+                    bytes,
+                    mime,
+                    source: CoverSourceStamp::capture(root, poster),
+                });
             }
         }
     }
@@ -210,6 +352,7 @@ fn load_cover_candidate(candidate: &CoverCandidate) -> Option<CoverBytes> {
                     return Some(CoverBytes {
                         bytes: cover.bytes,
                         mime: cover.mime,
+                        source: CoverSourceStamp::capture(root, audio),
                     });
                 }
             }
@@ -220,7 +363,11 @@ fn load_cover_candidate(candidate: &CoverCandidate) -> Option<CoverBytes> {
             let path = directory.join(name);
             if let Ok(bytes) = read_contained_bounded(root, &path, MAX_IMAGE_BYTES) {
                 if let Some(mime) = sniff_image_mime(&bytes) {
-                    return Some(CoverBytes { bytes, mime });
+                    return Some(CoverBytes {
+                        bytes,
+                        mime,
+                        source: CoverSourceStamp::capture(root, &path),
+                    });
                 }
             }
         }
@@ -230,11 +377,10 @@ fn load_cover_candidate(candidate: &CoverCandidate) -> Option<CoverBytes> {
 
 #[cfg(test)]
 mod tests {
-    use super::CoverCandidate;
-    use super::load_cover_candidate;
+    use super::{CoverCandidate, load_cover_candidate};
 
     #[test]
-    fn missing_files_produce_no_cover() {
+    fn missing_files_return_none() {
         let candidate = CoverCandidate {
             root_path: "/nonexistent-root-for-subsonic-tests".into(),
             poster_path: Some("/nonexistent-root-for-subsonic-tests/poster.jpg".into()),

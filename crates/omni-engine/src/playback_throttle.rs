@@ -165,17 +165,20 @@ struct DirectionPlan {
     write: Option<SpeedLimit>,
 }
 
-/// 规范化基地址：只利用 URL 解析处理大小写与末尾斜杠等等价写法。
+/// 规范化基地址：解析成功用解析后的字符串，失败用原文，最后统一去掉末尾斜杠。
 fn normalize_base_url(raw: &str) -> String {
-    let raw = raw.trim();
-    match Url::parse(raw) {
-        Ok(mut url) => {
-            let path = url.path().trim_end_matches('/').to_owned();
-            url.set_path(if path.is_empty() { "/" } else { &path });
-            url.to_string()
-        }
-        Err(_) => raw.trim_end_matches('/').to_ascii_lowercase(),
-    }
+    let parsed = Url::parse(raw).map_or_else(|_| raw.to_owned(), |url| url.to_string());
+    parsed.trim_end_matches('/').to_owned()
+}
+
+fn is_endpoint_changed(old: &DownloaderRecord, patch: &DownloaderPatch) -> bool {
+    let next_kind = patch.kind.unwrap_or(old.kind);
+    let next_base_url = patch
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(old.base_url.as_str());
+    next_kind != old.kind || normalize_base_url(next_base_url) != normalize_base_url(&old.base_url)
 }
 
 /// 下载器端点去重键：按类型 + 规范化基地址。
@@ -407,30 +410,37 @@ impl PlaybackThrottleService {
             .release_downloader_best_effort(record.as_ref(), state.as_ref(), "delete")
             .await;
         let removed = self.inner.downloaders.delete(downloader_id).await?;
+        self.inner.http.evict_downloader(downloader_id);
         self.inner.runtime_lock().downloaders.remove(&downloader_id);
         self.inner.refresh_has_states().await?;
         Ok(removed)
     }
 
-    /// 更新下载器：地址或类型真的变化且存在账本时，同一把锁内先按旧记录尽力放手，
-    /// 再更新数据库并清理运行时状态；放手失败只记 warn，不阻止更新也不删账本。
+    /// 更新下载器：先无锁读旧记录判断地址/类型是否变化；只有变化时才取操作锁，
+    /// 在同一把锁内按旧记录尽力放手、更新数据库、淘汰 HTTP 控制状态并清理运行时
+    /// 状态。任何字段更新都会淘汰 HTTP 控制状态；不在这里立即对账，交给后台 tick。
     pub async fn update_downloader(
         &self,
         downloader_id: i64,
         patch: &DownloaderPatch,
     ) -> Result<Option<DownloaderRecord>, PlaybackThrottleError> {
+        let Some(old) = self.inner.downloaders.get_by_id(downloader_id).await? else {
+            return Ok(None);
+        };
+        let endpoint_changed = is_endpoint_changed(&old, patch);
+        if !endpoint_changed {
+            let updated = self.inner.downloaders.update(downloader_id, patch).await?;
+            if updated.is_some() {
+                self.inner.http.evict_downloader(downloader_id);
+            }
+            return Ok(updated);
+        }
+
         let _guard = self.inner.operation_lock.lock().await;
         let Some(old) = self.inner.downloaders.get_by_id(downloader_id).await? else {
             return Ok(None);
         };
-        let next_kind = patch.kind.unwrap_or(old.kind);
-        let next_base_url = patch
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or(old.base_url.as_str());
-        let endpoint_changed = next_kind != old.kind
-            || normalize_base_url(next_base_url) != normalize_base_url(&old.base_url);
+        let endpoint_changed = is_endpoint_changed(&old, patch);
         if endpoint_changed {
             let state = self.inner.repo.get_state(downloader_id).await?;
             self.inner
@@ -438,15 +448,11 @@ impl PlaybackThrottleService {
                 .await;
         }
         let updated = self.inner.downloaders.update(downloader_id, patch).await?;
+        if updated.is_some() {
+            self.inner.http.evict_downloader(downloader_id);
+        }
         if endpoint_changed {
             self.inner.runtime_lock().downloaders.remove(&downloader_id);
-            if updated.is_some() {
-                if let Err(error) = self.inner.evaluate_locked().await {
-                    tracing::debug!(
-                        "playback throttle immediate evaluate after downloader update failed: {error}"
-                    );
-                }
-            }
         }
         Ok(updated)
     }
@@ -642,37 +648,16 @@ impl Inner {
     /// 唯一扫描入口：遍历全部下载器；启用且被配置选中用当前目标，否则放手。
     async fn scan(&self, target: Target, now: Instant) -> Result<(), PlaybackThrottleError> {
         let config = self.config().await?;
-        let records = self.downloaders.list_all().await?;
+        let mut records = self.downloaders.list_all().await?;
         let states = self.repo.list_states().await?;
         let state_by_id: HashMap<i64, PlaybackThrottleState> = states
             .into_iter()
             .map(|state| (state.downloader_id, state))
             .collect();
-        let mut groups: HashMap<(DownloaderKind, String), Vec<usize>> = HashMap::new();
-        for (index, record) in records.iter().enumerate() {
-            groups.entry(endpoint_key(record)).or_default().push(index);
-        }
-        let mut owners: HashSet<i64> = HashSet::new();
-        for indices in groups.values() {
-            let owner = indices
-                .iter()
-                .copied()
-                .find(|index| state_by_id.contains_key(&records[*index].id))
-                .or_else(|| {
-                    indices.iter().copied().find(|index| {
-                        let record = &records[*index];
-                        config.targets(record) && !target.is_release()
-                    })
-                });
-            if let Some(index) = owner {
-                owners.insert(records[index].id);
-            }
-        }
+        records.sort_by_key(|record| !state_by_id.contains_key(&record.id));
+        let mut claimed: HashSet<(DownloaderKind, String)> = HashSet::new();
         let mut jobs: Vec<(DownloaderRecord, Option<PlaybackThrottleState>, Target)> = Vec::new();
         for record in records {
-            if !owners.contains(&record.id) {
-                continue;
-            }
             let state = state_by_id.get(&record.id).cloned();
             let desired = if config.targets(&record) {
                 target
@@ -680,6 +665,9 @@ impl Inner {
                 Target::default()
             };
             if state.is_none() && desired.is_release() {
+                continue;
+            }
+            if !claimed.insert(endpoint_key(&record)) {
                 continue;
             }
             if self.should_reconcile(record.id, desired, now) {

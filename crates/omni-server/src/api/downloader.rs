@@ -421,7 +421,6 @@ pub(crate) async fn patch_downloader(
             other => ApiError::internal(other),
         })?
         .ok_or_else(|| ApiError::not_found("下载器不存在"))?;
-    state.http.evict_downloader(downloader_id);
     Ok(Json(updated))
 }
 
@@ -439,7 +438,6 @@ pub(crate) async fn delete_downloader(
         .delete_downloader(downloader_id)
         .await
         .map_err(ApiError::internal)?;
-    state.http.evict_downloader(downloader_id);
     if !removed {
         return Err(ApiError::not_found("下载器不存在"));
     }

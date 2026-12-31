@@ -5,18 +5,18 @@ mod common;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::SET_COOKIE;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use common::{Harness, spawn_router};
-use omni_clients::ScraperConfig;
+use omni_clients::{CircuitState, ScraperConfig};
 use omni_core::{PlaybackSessionTracker, SpeedLimit, is_lan_ip};
 use omni_engine::PlaybackThrottleService;
 use omni_storage::{
@@ -58,6 +58,8 @@ struct QbState {
     fail_preferences: bool,
     fail_set_preferences: bool,
     delay_transfer_ms: u64,
+    cookie: String,
+    cookies: Vec<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -73,6 +75,7 @@ impl QbMock {
                 alt_up,
                 limit_utp_rate: true,
                 limit_tcp_overhead: true,
+                cookie: "throttle-sid".to_owned(),
                 ..QbState::default()
             })),
         }
@@ -98,23 +101,30 @@ async fn spawn_qb_mock(mock: QbMock) -> SocketAddr {
     spawn_router(router).await
 }
 
-async fn qb_login() -> Response {
+async fn qb_login(State(mock): State<QbMock>) -> Response {
+    let cookie = format!("SID={}; HttpOnly; Path=/", mock.state().cookie);
     (
         StatusCode::OK,
         [(
             SET_COOKIE,
-            HeaderValue::from_static("SID=throttle-sid; HttpOnly; Path=/"),
+            HeaderValue::from_str(&cookie).expect("cookie header"),
         )],
         "Ok.",
     )
         .into_response()
 }
 
-async fn qb_preferences(State(mock): State<QbMock>) -> Response {
+async fn qb_preferences(State(mock): State<QbMock>, headers: HeaderMap) -> Response {
     let mut state = mock.state();
     state
         .requests
         .push("GET /api/v2/app/preferences".to_owned());
+    state.cookies.push(
+        headers
+            .get("cookie")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    );
     if state.fail_preferences {
         return (StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
     }
@@ -1182,7 +1192,7 @@ async fn update_downloader_address(
     fixture: &Fixture,
     base_url: String,
 ) -> Option<DownloaderRecord> {
-    fixture
+    let updated = fixture
         .service
         .update_downloader(
             fixture.downloader_id,
@@ -1192,7 +1202,9 @@ async fn update_downloader_address(
             },
         )
         .await
-        .expect("update")
+        .expect("update");
+    fixture.service.tick().await.expect("tick after update");
+    updated
 }
 
 #[tokio::test]
@@ -1782,6 +1794,39 @@ async fn duplicate_address_has_single_owner_and_restores_cleanly() {
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert!(all_states(&fixture.harness).await.is_empty());
 
+    // 历史版本可能给同一地址留下两条账本行：每轮只处理优先的一条，最终都清掉。
+    let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
+    for downloader_id in [owner, second_id] {
+        repo.save_state(&PlaybackThrottleState {
+            downloader_id,
+            upload: ThrottleLedger {
+                baseline: Some(SpeedLimit {
+                    bytes: 0,
+                    enabled: false,
+                }),
+                target: Some(TARGET_UP),
+                applied: Some(TARGET_UP),
+            },
+            download: ThrottleLedger::default(),
+        })
+        .await
+        .expect("seed historical ledger");
+    }
+    fixture.mock.state().regular_up = TARGET_UP;
+    let restarted = restart_service(&fixture);
+    restarted
+        .restore_all()
+        .await
+        .expect("release first historical ledger");
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    restarted
+        .tick()
+        .await
+        .expect("drain second historical ledger");
+    assert!(all_states(&fixture.harness).await.is_empty());
+    assert_eq!(fixture.mock.state().regular_up, 0);
+
     // 重新启用第一条，两条同时处于可限速状态后删除负责的那条。
     fixture
         .harness
@@ -1854,6 +1899,36 @@ async fn update_address_online_restores_old_and_limits_new() {
     fixture.service.restore_all().await.expect("restore new");
     assert_eq!(new_mock.state().regular_up, 0);
     assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(all_states(&fixture.harness).await.is_empty());
+
+    // kind 变化同样触发按旧记录放手。
+    wan_session(&fixture, 8_000_000);
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("apply before kind change");
+    assert_eq!(new_mock.state().regular_up, TARGET_UP);
+    let changed_kind = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                kind: Some(DownloaderKind::Transmission),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("kind update");
+    assert_eq!(
+        changed_kind.expect("updated").kind,
+        DownloaderKind::Transmission
+    );
+    assert_eq!(
+        new_mock.state().regular_up,
+        0,
+        "kind change must release the old record"
+    );
     assert!(all_states(&fixture.harness).await.is_empty());
 }
 
@@ -1971,8 +2046,163 @@ async fn update_name_or_category_does_not_release_or_clear_ledger() {
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
     assert_eq!(all_states(&fixture.harness).await.len(), 1);
 
+    // 等价写法（大小写、末尾斜杠）不算地址变化，不得触发放手。
+    let base_url = fixture
+        .harness
+        .downloaders
+        .get_by_id(fixture.downloader_id)
+        .await
+        .expect("get")
+        .expect("exists")
+        .base_url;
+    let equivalent_url = format!("{}/", base_url.replacen("http://", "HTTP://", 1));
+    let equivalent = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                base_url: Some(equivalent_url),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("equivalent update");
+    assert!(equivalent.is_some());
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+
     fixture.tracker.clear();
     fixture.service.restore_all().await.expect("restore");
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn update_address_clears_open_circuit_for_next_reconcile() {
+    let fixture = setup().await;
+    let new_mock = QbMock::new(0, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.mock.state().fail_preferences = true;
+    for _ in 0..5 {
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("failing reconcile");
+    }
+    assert_eq!(
+        fixture
+            .harness
+            .http
+            .downloader_controls()
+            .state(fixture.downloader_id)
+            .breaker
+            .state(),
+        CircuitState::Open,
+        "old address circuit must be open before update"
+    );
+
+    let updated = update_downloader_address(&fixture, format!("http://{new_addr}")).await;
+    assert!(updated.is_some());
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("next reconcile must succeed");
+    assert_eq!(
+        new_mock.state().regular_up,
+        TARGET_UP,
+        "new address must not be blocked by old address circuit"
+    );
+}
+
+#[tokio::test]
+async fn update_address_evicts_old_session_before_next_reconcile() {
+    let fixture = setup().await;
+    let new_mock = QbMock::new(0, 0);
+    new_mock.state().cookie = "new-session".to_owned();
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    assert_eq!(
+        fixture
+            .mock
+            .state()
+            .cookies
+            .last()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("SID=throttle-sid")
+    );
+
+    let updated = update_downloader_address(&fixture, format!("http://{new_addr}")).await;
+    assert!(updated.is_some());
+    fixture.service.tick().await.expect("next reconcile");
+    let cookies = new_mock.state().cookies.clone();
+    assert!(!cookies.is_empty(), "new address must be contacted");
+    assert!(
+        cookies
+            .iter()
+            .all(|cookie| cookie.as_deref() != Some("SID=throttle-sid")),
+        "old session cookie must not be sent to new address: {cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|cookie| cookie.as_deref() == Some("SID=new-session")),
+        "new address must establish its own session: {cookies:?}"
+    );
+}
+
+#[tokio::test]
+async fn rename_does_not_wait_for_throttle_operation_lock() {
+    let fixture = setup_with_interval("rename-no-lock", Duration::from_millis(40), 0, 0).await;
+    let service = Arc::new(
+        PlaybackThrottleService::new(
+            PlaybackThrottleRepo::new(fixture.harness.db.pool().clone()),
+            fixture.harness.downloaders.clone(),
+            fixture.harness.http.clone(),
+            fixture.tracker.clone(),
+        )
+        .with_check_interval(Duration::from_millis(40)),
+    );
+    service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.mock.state().delay_transfer_ms = 300;
+    let tick_service = Arc::clone(&service);
+    let tick = tokio::spawn(async move { tick_service.tick().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let started = Instant::now();
+    let updated = service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                name: Some("renamed-while-busy".to_owned()),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("rename");
+    assert!(updated.is_some());
+    assert!(
+        started.elapsed() < Duration::from_millis(120),
+        "name-only update waited for throttle lock: {:?}",
+        started.elapsed()
+    );
+    tick.await.expect("join").expect("tick");
 }

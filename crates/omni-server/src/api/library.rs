@@ -324,6 +324,7 @@ pub(crate) async fn delete_root(
         .library
         .list_items(&LibraryItemFilter {
             root_ids: Some(vec![id]),
+            include_missing: true,
             ..LibraryItemFilter::default()
         })
         .await
@@ -367,10 +368,12 @@ pub(crate) async fn scan_root(
         .await
         .map_err(map_library_error)?
         .ok_or_else(|| ApiError::not_found("媒体库根目录不存在"))?;
-    let stats = omni_emby::scan_library_root_with_managed_media(
+    let stats = omni_engine::scan_library_root_with_downloaders(
+        &state.http,
+        &state.downloaders,
         &state.library,
         &root,
-        &state.managed_media_dir,
+        Some(&state.managed_media_dir),
     )
     .await
     .map_err(map_emby_error)?;

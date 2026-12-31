@@ -235,6 +235,18 @@ pub fn build_app(state: AppState) -> Router {
             patch(api::library::identify_item),
         )
         .route(
+            &path("/library/items/{id}/delete"),
+            post(api::library_safety::delete_item),
+        )
+        .route(
+            &path("/library/health/orphans"),
+            get(api::library_safety::inspect_orphans),
+        )
+        .route(
+            &path("/library/health/orphans/clean"),
+            post(api::library_safety::clean_orphans),
+        )
+        .route(
             &path("/library/items/{id}/subtitles"),
             get(api::subtitles::list_subtitles)
                 .post(api::subtitles::create_subtitle)

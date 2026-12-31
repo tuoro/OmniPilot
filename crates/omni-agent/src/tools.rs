@@ -5,10 +5,11 @@ use std::str::FromStr;
 use omni_clients::{MediaScraper, MediaSources};
 use omni_core::{MediaType, has_private_segment, is_sensitive_key, normalize_key};
 use omni_engine::{
-    DownloadService, IdentifyRequest, LiveDownloadQuery, MAX_SCRAPE_TASKS, MediaSearchQuery,
-    PriorityProfileRules, ResourceFilter, ScrapeError, ScrapeOptions, ScrapeService,
-    ScrapeStorageMode, SearchEngine, SearchQuery, SearchSort, SearchSortBy, SortOrder,
-    SubmitDownloadInput, SubscriptionService, filter_and_sort, parse_hdr_format_list,
+    CleanOrphansRequest, DeleteItemRequest, DeleteMode, DownloadService, IdentifyRequest,
+    LibrarySafetyError, LibrarySafetyService, LiveDownloadQuery, MAX_SCRAPE_TASKS,
+    MediaSearchQuery, PriorityProfileRules, ResourceFilter, ScrapeError, ScrapeOptions,
+    ScrapeService, ScrapeStorageMode, SearchEngine, SearchQuery, SearchSort, SearchSortBy,
+    SortOrder, SubmitDownloadInput, SubscriptionService, filter_and_sort, parse_hdr_format_list,
     parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
     parse_video_source_list,
 };
@@ -47,6 +48,8 @@ pub struct McpContext {
     pub priority_profiles: PriorityProfileRepo,
     /// 独立原地影视刮削服务。
     pub scrape: ScrapeService,
+    /// 媒体库安全删除/孤儿巡检服务。
+    pub library_safety: LibrarySafetyService,
 }
 
 fn truncate_text(raw: &str, max_chars: usize) -> String {
@@ -1679,6 +1682,76 @@ async fn identify_library_item(ctx: &McpContext, args: &Value) -> Result<Value, 
     }))
 }
 
+async fn delete_library_item(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        item_id: i64,
+        mode: DeleteMode,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        confirm_entire_torrent: bool,
+        #[serde(default)]
+        force: bool,
+    }
+    let args: Args = parse_args(args)?;
+    if args.item_id <= 0 {
+        return Err(ToolError::InvalidParams("item_id 必须为正整数".to_owned()));
+    }
+    let response = ctx
+        .library_safety
+        .delete_item(
+            args.item_id,
+            &DeleteItemRequest {
+                mode: args.mode,
+                dry_run: args.dry_run,
+                confirm_entire_torrent: args.confirm_entire_torrent,
+                force: args.force,
+            },
+        )
+        .await
+        .map_err(map_safety_tool_error)?;
+    serialize_sanitized(&response)
+}
+
+async fn inspect_library_orphans(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {}
+    let _: Args = parse_args(args)?;
+    let response = ctx
+        .library_safety
+        .inspect_orphans()
+        .await
+        .map_err(map_safety_tool_error)?;
+    serialize_sanitized(&response)
+}
+
+async fn clean_library_orphans(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
+    let request: CleanOrphansRequest = parse_args(args)?;
+    let response = ctx
+        .library_safety
+        .clean_orphans(&request)
+        .await
+        .map_err(map_safety_tool_error)?;
+    serialize_sanitized(&response)
+}
+
+fn map_safety_tool_error(error: LibrarySafetyError) -> ToolError {
+    match error {
+        LibrarySafetyError::NotFound(message)
+        | LibrarySafetyError::InvalidInput { message, .. }
+        | LibrarySafetyError::Conflict { message, .. }
+        | LibrarySafetyError::Unavailable { message, .. } => {
+            ToolError::Execution(truncate_text(&message, 512))
+        }
+        LibrarySafetyError::Storage(_) | LibrarySafetyError::Internal(_) => {
+            ToolError::Execution("媒体库安全操作失败".to_owned())
+        }
+    }
+}
+
 /// 执行内置工具；调用方已完成 Scope/超管权限校验。
 pub(crate) async fn execute_tool(
     ctx: &McpContext,
@@ -1699,6 +1772,9 @@ pub(crate) async fn execute_tool(
         "scrape_path" => scrape_path(ctx, args).await,
         "scrape_library_root" => scrape_library_root(ctx, args).await,
         "identify_library_item" => identify_library_item(ctx, args).await,
+        "delete_library_item" => delete_library_item(ctx, args).await,
+        "inspect_library_orphans" => inspect_library_orphans(ctx, args).await,
+        "clean_library_orphans" => clean_library_orphans(ctx, args).await,
         other => Err(ToolError::InvalidParams(format!(
             "unknown tool: {}",
             truncate_text(other, 64)

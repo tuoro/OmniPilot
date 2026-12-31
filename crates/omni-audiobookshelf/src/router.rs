@@ -334,7 +334,7 @@ async fn enabled_library_root(state: &AbsState, raw_id: &str) -> Result<LibraryR
 async fn load_book(state: &AbsState, item_id: i64) -> Result<(LibraryItem, LibraryRoot), AbsError> {
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await?
         .ok_or(AbsError::NotFound)?;
     if item.item_type != LibraryItemType::Audiobook {

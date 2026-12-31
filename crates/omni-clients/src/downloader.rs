@@ -37,6 +37,80 @@ pub const DOWNLOADER_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 const DOWNLOADER_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(65 * 60);
 /// 单次下载器列表返回的最大种子数（响应体本身另受 4 MiB 上限约束）。
 pub(crate) const MAX_DOWNLOADER_TORRENTS: usize = 2_000;
+/// 单个种子最多解析的文件条目数量（响应体同时受 4 MiB 上限约束）。
+pub const MAX_TORRENT_FILE_ENTRIES: usize = 10_000;
+
+/// 下载器种子的单个文件条目（相对种子根目录的受控相对路径）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TorrentFileEntry {
+    /// 相对种子保存目录的路径（已拒绝绝对路径、`..` 与控制字符）。
+    pub relative_path: String,
+    /// 文件大小（字节）。
+    pub size_bytes: u64,
+    /// 完成进度（0.0..=1.0）。
+    pub progress: f64,
+    /// 是否已完成。
+    pub is_complete: bool,
+}
+
+/// 下载器种子实时详情（含文件列表），覆盖下载器中全部种子。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TorrentDetail {
+    /// 统一小写十六进制 info hash。
+    pub hash: String,
+    /// 种子名称。
+    pub name: String,
+    /// 归一化状态文本。
+    pub state: String,
+    /// 完成进度（0.0..=1.0）。
+    pub progress: f64,
+    /// 种子总大小（字节）。
+    pub total_size_bytes: u64,
+    /// 分享率。
+    pub ratio: f64,
+    /// 已做种秒数。
+    pub seeding_time_secs: u64,
+    /// 下载器保存目录。
+    pub save_path: String,
+    /// 是否正在下载/校验/移动中。
+    pub is_downloading: bool,
+    /// 是否已完成且处于可做种状态。
+    pub is_seeding: bool,
+    /// 是否已完成。
+    pub is_complete: bool,
+    /// 文件列表（受数量与响应体上限约束）。
+    pub files: Vec<TorrentFileEntry>,
+    /// 下载器报告的原始文件条目总数（用于识别被清洗/截断的文件，爆炸半径不可只看清洗后列表）。
+    pub raw_file_count: usize,
+}
+
+/// 将下载器返回的文件相对路径规范化为 `/` 分隔的安全相对路径。
+pub(crate) fn sanitize_torrent_relative_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        if part.chars().any(char::is_control) {
+            return None;
+        }
+        // 拒绝 Windows 盘符/ADS 形态（第二字节为冒号）及 Windows 平台任意冒号；
+        // Unix 合法文件名中的普通冒号（如 "Show: S01E02.mkv"）允许保留。
+        if part.as_bytes().get(1) == Some(&b':') || (cfg!(windows) && part.contains(':')) {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
 /// 错误摘要最大字符数。
 pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 256;
 
@@ -416,6 +490,25 @@ impl DownloaderDriver {
         match self {
             Self::QBittorrent(client) => client.list_torrents().await,
             Self::Transmission(client) => client.list_torrents().await,
+        }
+    }
+
+    /// 查询全部种子实时详情与文件列表（qBittorrent 批量拉取文件列表，Transmission 单次 RPC）。
+    pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.list_torrent_details().await,
+            Self::Transmission(client) => client.list_torrent_details().await,
+        }
+    }
+
+    /// 查询单个种子实时详情；种子不存在返回 `Ok(None)`。
+    pub async fn get_torrent_detail(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<TorrentDetail>, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.get_torrent_detail(info_hash).await,
+            Self::Transmission(client) => client.get_torrent_detail(info_hash).await,
         }
     }
 

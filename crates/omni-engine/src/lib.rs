@@ -4,6 +4,7 @@
 //! 去重、最近搜索上下文缓存与站点种子缓存。
 
 pub mod download;
+pub mod library_safety;
 mod managed;
 pub mod nfo;
 pub mod scrape;
@@ -16,6 +17,14 @@ pub use download::{
     DownloadError, DownloadListResult, DownloadService, DownloadSubmission, DownloaderTestResult,
     DownloaderWarning, LiveDownload, LiveDownloadQuery, MAX_LIVE_DOWNLOADERS, MAX_LIVE_ITEMS,
     SubmitDownloadInput, UpdateDownloadInput,
+};
+pub use library_safety::{
+    AffectedItem, CleanOrphansRequest, CleanOrphansResponse, CleanTorrentPlan, DeleteItemRequest,
+    DeleteItemResponse, DeleteMode, LibrarySafetyError, LibrarySafetyService,
+    MAX_CLEAN_MISSING_ITEMS, MAX_CLEAN_UNLINKED_TORRENTS, OrphanMissingItem, OrphanUnlinkedTorrent,
+    OrphansResponse, RemovedTorrent, TorrentInfo as LibraryTorrentInfo,
+    UnlinkedTorrentCleanRequest, collect_downloader_scan_state, scan_library_root_with_downloaders,
+    unlink_local_media_file,
 };
 pub use nfo::{
     NfoError, artwork_paths, artwork_url, build_nfo_xml, build_tvshow_nfo_xml, nfo_path_for,

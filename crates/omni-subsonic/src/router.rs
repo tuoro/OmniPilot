@@ -374,7 +374,7 @@ async fn get_song(state: &SubsonicState, user_id: i64, params: &Params) -> Resul
     let album = match song.parent_id {
         Some(parent_id) => match state
             .library
-            .get_item(parent_id)
+            .get_visible_item(parent_id)
             .await
             .map_err(|_| ApiError::internal())?
         {

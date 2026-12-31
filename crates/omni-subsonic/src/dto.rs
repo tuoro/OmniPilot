@@ -245,7 +245,7 @@ pub(crate) async fn resolve_track(
     let item_id = parse_prefixed_id(raw_id, "tr-").ok_or_else(ApiError::not_found)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await
         .map_err(|_| ApiError::internal())?
         .ok_or_else(ApiError::not_found)?;
@@ -272,7 +272,7 @@ pub(crate) async fn resolve_album(
     let item_id = parse_prefixed_id(raw_id, "al-").ok_or_else(ApiError::not_found)?;
     let item = state
         .library
-        .get_item(item_id)
+        .get_visible_item(item_id)
         .await
         .map_err(|_| ApiError::internal())?
         .ok_or_else(ApiError::not_found)?;

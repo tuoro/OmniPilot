@@ -12,6 +12,7 @@ base64.workspace = true
 cbc = { version = "0.1", features = ["alloc"] }
 md-5 = "0.10"
 html5ever = "0.27"
+futures-util = "0.3"
 omni-core = { path = "../omni-core" }
 omni-meta = { path = "../omni-meta" }
 omni-storage = { path = "../omni-storage" }

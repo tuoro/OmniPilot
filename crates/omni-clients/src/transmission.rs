@@ -17,8 +17,9 @@ use url::Url;
 
 use crate::downloader::{
     AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, TorrentSource, endpoint_url, is_success,
-    normalize_hash, sanitize_excerpt, status_error,
+    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES, TorrentDetail,
+    TorrentFileEntry, TorrentSource, endpoint_url, is_success, normalize_hash, sanitize_excerpt,
+    sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -416,6 +417,165 @@ impl TransmissionClient {
         Ok(torrents)
     }
 
+    const DETAIL_FIELDS: [&'static str; 12] = [
+        "id",
+        "hashString",
+        "name",
+        "status",
+        "percentDone",
+        "totalSize",
+        "uploadRatio",
+        "secondsSeeding",
+        "downloadDir",
+        "files",
+        "fileStats",
+        "error",
+    ];
+
+    fn detail_from_raw(raw: TrDetailRaw, secrets: &[&str]) -> Option<TorrentDetail> {
+        let hash = normalize_hash(&raw.hash_string)?;
+        let progress = if raw.percent_done.is_finite() {
+            raw.percent_done.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let is_downloading = matches!(raw.status, 1 | 2 | 3 | 4 | 7);
+        let is_complete = progress >= 1.0;
+        let state = match raw.status {
+            0 if is_complete => "completed",
+            0 => "paused",
+            1 | 2 => "checking",
+            3 => "queued",
+            4 => "downloading",
+            5 | 6 => "seeding",
+            7 => "isolated",
+            _ if is_complete => "completed",
+            _ => "queued",
+        };
+        let state = if raw.error != 0 { "failed" } else { state }.to_owned();
+        let is_seeding = is_complete && !is_downloading && raw.error == 0;
+        let file_stats = raw.file_stats;
+        let raw_file_count = raw.files.len();
+        let mut files = Vec::with_capacity(raw_file_count);
+        for (index, file) in raw.files.into_iter().enumerate() {
+            let Some(relative_path) = sanitize_torrent_relative_path(&file.name) else {
+                continue;
+            };
+            let completed = file_stats.get(index).map_or(file.bytes_completed, |stat| {
+                if file.bytes_completed > 0 {
+                    file.bytes_completed
+                } else {
+                    stat.bytes_completed
+                }
+            });
+            let file_progress = if file.length == 0 {
+                if completed >= file.length { 1.0 } else { 0.0 }
+            } else {
+                (completed as f64 / file.length as f64).clamp(0.0, 1.0)
+            };
+            files.push(TorrentFileEntry {
+                relative_path,
+                size_bytes: file.length,
+                progress: file_progress,
+                is_complete: file_progress >= 1.0,
+            });
+        }
+        Some(TorrentDetail {
+            hash,
+            name: sanitize_output(&raw.name, secrets, 512),
+            state,
+            progress,
+            total_size_bytes: raw.total_size,
+            ratio: if raw.upload_ratio.is_finite() {
+                raw.upload_ratio.max(0.0)
+            } else {
+                0.0
+            },
+            seeding_time_secs: raw.seconds_seeding.max(0).unsigned_abs(),
+            save_path: sanitize_output(&raw.download_dir, secrets, 1024),
+            is_downloading,
+            is_seeding,
+            is_complete,
+            files,
+            raw_file_count,
+        })
+    }
+
+    fn parse_details(result: &Value, secrets: &[&str]) -> Result<Vec<TorrentDetail>, ClientError> {
+        let torrents_value = result.get("torrents").ok_or_else(|| {
+            ClientError::InvalidResponse(
+                "Transmission torrent-get response missing torrents field".to_owned(),
+            )
+        })?;
+        let raw: Vec<TrDetailRaw> =
+            serde_json::from_value(torrents_value.clone()).map_err(|error| {
+                ClientError::InvalidResponse(format!(
+                    "Transmission returned invalid torrent details: {error}"
+                ))
+            })?;
+        if raw.len() > MAX_DOWNLOADER_TORRENTS {
+            return Err(ClientError::InvalidResponse(
+                "Transmission torrent list exceeds safety limit".to_owned(),
+            ));
+        }
+        if raw
+            .iter()
+            .any(|item| item.files.len() > MAX_TORRENT_FILE_ENTRIES)
+        {
+            return Err(ClientError::InvalidResponse(
+                "Transmission file list exceeds safety limit".to_owned(),
+            ));
+        }
+        let mut details = Vec::with_capacity(raw.len());
+        for item in raw {
+            if let Some(detail) = Self::detail_from_raw(item, secrets) {
+                details.push(detail);
+            }
+        }
+        Ok(details)
+    }
+
+    /// `torrent-get` 单次 RPC 拉取全部种子详情与文件列表。
+    pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
+        let result = self
+            .rpc("torrent-get", json!({ "fields": Self::DETAIL_FIELDS }))
+            .await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        Self::parse_details(&result, &secrets)
+    }
+
+    /// 查询单个种子实时详情；先按 hash 过滤，空结果时回退全量列表匹配。
+    pub async fn get_torrent_detail(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<TorrentDetail>, ClientError> {
+        let Some(normalized) = normalize_hash(info_hash) else {
+            return Ok(None);
+        };
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        let mut details = match self
+            .rpc(
+                "torrent-get",
+                json!({ "ids": [normalized], "fields": Self::DETAIL_FIELDS }),
+            )
+            .await
+        {
+            Ok(result) => Self::parse_details(&result, &secrets)?,
+            // 部分 Transmission 版本不接受 hashString 作为 ids；协议层拒绝时回退全量匹配。
+            Err(ClientError::InvalidResponse(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if details.is_empty() {
+            let all = self
+                .rpc("torrent-get", json!({ "fields": Self::DETAIL_FIELDS }))
+                .await?;
+            details = Self::parse_details(&all, &secrets)?;
+        }
+        Ok(details.into_iter().find(|detail| detail.hash == normalized))
+    }
+
     async fn resolve_id(&self, info_hash: &str) -> Result<i64, ClientError> {
         let result = self
             .rpc("torrent-get", json!({ "fields": ["id", "hashString"] }))
@@ -602,6 +762,45 @@ struct TrTorrentRaw {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct TrDetailRaw {
+    #[serde(rename = "hashString")]
+    hash_string: String,
+    name: String,
+    status: i64,
+    #[serde(rename = "percentDone")]
+    percent_done: f64,
+    #[serde(rename = "totalSize")]
+    total_size: u64,
+    #[serde(rename = "uploadRatio")]
+    upload_ratio: f64,
+    #[serde(rename = "secondsSeeding")]
+    seconds_seeding: i64,
+    #[serde(rename = "downloadDir")]
+    download_dir: String,
+    files: Vec<TrFileRaw>,
+    #[serde(rename = "fileStats")]
+    file_stats: Vec<TrFileStatRaw>,
+    error: i64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct TrFileRaw {
+    name: String,
+    length: u64,
+    #[serde(rename = "bytesCompleted")]
+    bytes_completed: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct TrFileStatRaw {
+    #[serde(rename = "bytesCompleted")]
+    bytes_completed: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct TrIdRaw {
     id: i64,
@@ -612,6 +811,13 @@ struct TrIdRaw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_details_rejects_missing_torrents_field() {
+        let error = TransmissionClient::parse_details(&json!({}), &[])
+            .expect_err("missing torrents field must be malformed");
+        assert!(matches!(error, ClientError::InvalidResponse(_)));
+    }
 
     #[test]
     fn status_mapping_and_limit_args() {

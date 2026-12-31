@@ -36,11 +36,11 @@ fn scopes_parse_render_and_tool_specs_are_complete() {
         assert_eq!(scope.to_string(), text);
         assert!(names.insert(text));
     }
-    assert_eq!(McpScope::ALL.len(), 10);
+    assert_eq!(McpScope::ALL.len(), 12);
     assert_eq!(McpScope::DEFAULT_READ_ONLY.len(), 6);
     assert!(McpScope::from_str("root:all").is_err());
 
-    assert_eq!(TOOL_SPECS.len(), 12);
+    assert_eq!(TOOL_SPECS.len(), 15);
     let mut tool_names = HashSet::new();
     for spec in TOOL_SPECS {
         assert!(tool_names.insert(spec.name));
@@ -58,6 +58,30 @@ fn scopes_parse_render_and_tool_specs_are_complete() {
         !find_tool("list_downloads")
             .expect("list_downloads")
             .superuser_only
+    );
+    for name in [
+        "delete_library_item",
+        "inspect_library_orphans",
+        "clean_library_orphans",
+    ] {
+        let spec = find_tool(name).expect("library safety tool");
+        assert!(spec.superuser_only, "{name} must be superuser only");
+        assert!(matches!(
+            spec.scope,
+            McpScope::LibraryWrite | McpScope::LibraryRead
+        ));
+    }
+    assert_eq!(
+        find_tool("inspect_library_orphans").expect("inspect").scope,
+        McpScope::LibraryRead
+    );
+    assert_eq!(
+        find_tool("delete_library_item").expect("delete").scope,
+        McpScope::LibraryWrite
+    );
+    assert_eq!(
+        find_tool("clean_library_orphans").expect("clean").scope,
+        McpScope::LibraryWrite
     );
 
     let transfers = tool_input_schema("list_transfers");

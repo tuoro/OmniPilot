@@ -1,0 +1,421 @@
+//! qBittorrent WebAPI old/new response compatibility tests.
+
+mod support;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use omni_clients::{
+    AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, TorrentSource,
+    parse_torrent,
+};
+use omni_storage::{DownloaderKind, DownloaderRecord};
+use serde_json::{Value, json};
+use support::{MockRequest, MockResponse, MockServer};
+
+const PASSWORD: &str = "secret";
+const MAGNET: &str = "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Magnet";
+const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[derive(Default)]
+struct QbState {
+    modern: bool,
+    password: String,
+    logged_in: bool,
+    cookie: String,
+    add_requests: Vec<HashMap<String, String>>,
+    share_forms: Vec<HashMap<String, String>>,
+    torrents: Vec<Value>,
+    race_duplicate: bool,
+    add_attempted: bool,
+    add_status: Option<u16>,
+}
+
+fn form_map(body: &[u8]) -> HashMap<String, String> {
+    url::form_urlencoded::parse(body)
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn multipart_field(body: &[u8], name: &str) -> Option<String> {
+    let needle = format!("name=\"{name}\"");
+    let position = find_subslice(body, needle.as_bytes())?;
+    let after = position + needle.len();
+    let header_end = find_subslice(&body[after..], b"\r\n\r\n")? + after + 4;
+    let rest = &body[header_end..];
+    let end = find_subslice(rest, b"\r\n--")?;
+    String::from_utf8(rest[..end].to_vec()).ok()
+}
+
+fn torrent_bytes(name: &str) -> Vec<u8> {
+    let mut info = Vec::new();
+    info.extend_from_slice(b"d6:lengthi1024e4:name");
+    info.extend_from_slice(format!("{}:", name.len()).as_bytes());
+    info.extend_from_slice(name.as_bytes());
+    info.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
+    info.extend_from_slice(&[7_u8; 20]);
+    info.push(b'e');
+    let mut torrent = Vec::new();
+    torrent.extend_from_slice(b"d8:announce23:http://tracker.example/4:info");
+    torrent.extend_from_slice(&info);
+    torrent.push(b'e');
+    torrent
+}
+
+fn record(base_url: &str) -> DownloaderRecord {
+    DownloaderRecord {
+        id: 1,
+        name: "mock".to_owned(),
+        kind: DownloaderKind::Qbittorrent,
+        base_url: base_url.to_owned(),
+        username: Some("admin".to_owned()),
+        password: Some(PASSWORD.to_owned()),
+        default_save_path: None,
+        default_category: None,
+        default_tags: Vec::new(),
+        path_mappings: Vec::new(),
+        is_default: false,
+        is_active: true,
+        timeout_secs: 5,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+fn existing_torrent(hash: &str) -> Value {
+    json!({
+        "hash": hash,
+        "name": "Existing",
+        "state": "downloading",
+        "progress": 0.1,
+        "dlspeed": 0,
+        "upspeed": 0,
+        "eta": 60,
+        "size": 1024,
+        "total_size": 1024,
+        "save_path": "/downloads",
+        "category": "",
+        "tags": "",
+        "ratio": 0.0,
+        "num_seeds": 0,
+        "num_leechs": 0,
+        "added_on": 1,
+        "completion_on": 0,
+        "dl_limit": -1,
+        "up_limit": -1
+    })
+}
+
+fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockResponse + Send + Sync {
+    move |request| {
+        let mut state = state.lock().expect("qb lock");
+        if request.path == "/api/v2/auth/login" {
+            let form = form_map(&request.body);
+            let ok = form.get("username").map(String::as_str) == Some("admin")
+                && form.get("password").map(String::as_str) == Some(state.password.as_str());
+            if !ok {
+                return if state.modern {
+                    MockResponse::text(401, "Unauthorized")
+                } else {
+                    MockResponse::text(200, "Fails.")
+                };
+            }
+            state.logged_in = true;
+            state.cookie = if state.modern {
+                "QBT_SID_8080=sid-new".to_owned()
+            } else {
+                "SID=sid-old".to_owned()
+            };
+            return if state.modern {
+                MockResponse::new(204)
+                    .header("Set-Cookie", &format!("{}; HttpOnly; Path=/", state.cookie))
+            } else {
+                MockResponse::text(200, "Ok.")
+                    .header("Set-Cookie", &format!("{}; HttpOnly; Path=/", state.cookie))
+            };
+        }
+        let expected_cookie = if state.modern {
+            "QBT_SID_8080=sid-new"
+        } else {
+            "SID=sid-old"
+        };
+        if request.headers.get("cookie").map(String::as_str) != Some(expected_cookie) {
+            return MockResponse::text(403, "Forbidden");
+        }
+        match request.path.as_str() {
+            "/api/v2/app/version" => {
+                MockResponse::text(200, if state.modern { "v5.3.2" } else { "v4.6.0" })
+            }
+            "/api/v2/torrents/add" => {
+                let content_type = request
+                    .headers
+                    .get("content-type")
+                    .cloned()
+                    .unwrap_or_default();
+                let fields = if content_type.starts_with("multipart/form-data") {
+                    ["paused", "stopped", "savepath", "category", "tags"]
+                        .into_iter()
+                        .filter_map(|name| {
+                            multipart_field(&request.body, name)
+                                .map(|value| (name.to_owned(), value))
+                        })
+                        .collect::<HashMap<_, _>>()
+                } else {
+                    form_map(&request.body)
+                };
+                state.add_requests.push(fields);
+                state.add_attempted = true;
+                if let Some(status) = state.add_status {
+                    return MockResponse::text(status, "bad torrent");
+                }
+                if state.race_duplicate {
+                    return if state.modern {
+                        MockResponse::json(409, json!({"error": "Conflict"}))
+                    } else {
+                        MockResponse::text(200, "Fails.")
+                    };
+                }
+                if state.torrents.is_empty() {
+                    state.torrents.push(existing_torrent(HASH));
+                }
+                if state.modern {
+                    let status = if content_type.starts_with("multipart/form-data") {
+                        200
+                    } else {
+                        202
+                    };
+                    MockResponse::json(
+                        status,
+                        json!({
+                            "added_torrent_ids": [HASH],
+                            "failure_count": 0,
+                            "pending_count": if status == 202 { 1 } else { 0 },
+                            "success_count": if status == 202 { 0 } else { 1 }
+                        }),
+                    )
+                } else {
+                    MockResponse::text(200, "Ok.")
+                }
+            }
+            "/api/v2/torrents/info" => {
+                if !state.add_attempted {
+                    return MockResponse::json(200, json!([]));
+                }
+                let Some(raw) = request.query_param("hashes") else {
+                    return MockResponse::json(200, json!(state.torrents.clone()));
+                };
+                let wanted: Vec<String> = raw
+                    .split('|')
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .collect();
+                let items: Vec<Value> = state
+                    .torrents
+                    .iter()
+                    .filter(|item| {
+                        item["hash"]
+                            .as_str()
+                            .is_some_and(|hash| wanted.contains(&hash.to_ascii_lowercase()))
+                    })
+                    .cloned()
+                    .collect();
+                MockResponse::json(200, json!(items))
+            }
+            "/api/v2/torrents/setShareLimits" => {
+                let form = form_map(&request.body);
+                if state.modern {
+                    let missing: Vec<&str> = [
+                        "inactiveSeedingTimeLimit",
+                        "shareLimitAction",
+                        "shareLimitsMode",
+                    ]
+                    .into_iter()
+                    .filter(|key| !form.contains_key(*key))
+                    .collect();
+                    if !missing.is_empty() {
+                        return MockResponse::text(
+                            400,
+                            &format!("Missing required parameters: {}", missing.join(", ")),
+                        );
+                    }
+                }
+                state.share_forms.push(form);
+                MockResponse::text(200, "")
+            }
+            _ => MockResponse::text(404, "Not Found"),
+        }
+    }
+}
+
+async fn setup(modern: bool) -> (MockServer, Arc<Mutex<QbState>>, DownloaderDriver) {
+    let state = Arc::new(Mutex::new(QbState {
+        modern,
+        password: PASSWORD.to_owned(),
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let driver =
+        DownloaderDriver::from_record(http, &record(&server.base_url())).expect("driver builds");
+    (server, state, driver)
+}
+
+#[tokio::test]
+async fn qb_login_supports_old_and_new_webapi_success_and_failure() {
+    for modern in [false, true] {
+        let (_server, state, client) = setup(modern).await;
+        let version = client
+            .test_connection()
+            .await
+            .unwrap_or_else(|error| panic!("modern={modern}: login must succeed: {error:?}"));
+        assert_eq!(version, if modern { "v5.3.2" } else { "v4.6.0" });
+
+        state.lock().expect("lock").password = "wrong".to_owned();
+        let http = HttpClient::new(8, 4).expect("http client");
+        let wrong = DownloaderDriver::from_record(http, &record(&_server.base_url()))
+            .expect("driver builds");
+        let error = wrong
+            .test_connection()
+            .await
+            .expect_err("wrong password must fail");
+        if modern {
+            assert!(
+                matches!(error, omni_clients::ClientError::Status { status: 401, .. }),
+                "modern=true: wrong password error: {error:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn qb_add_sends_paused_and_stopped_for_magnet_and_file() {
+    for modern in [false, true] {
+        let (_server, state, client) = setup(modern).await;
+        for paused in [false, true] {
+            let request = AddTorrentRequest {
+                source: Some(TorrentSource::Link(MAGNET.to_owned())),
+                paused,
+                ..AddTorrentRequest::default()
+            };
+            let outcome = client
+                .add_torrent(&request)
+                .await
+                .unwrap_or_else(|error| panic!("modern={modern} paused={paused}: add: {error:?}"));
+            assert!(!outcome.duplicate);
+            state.lock().expect("lock").torrents.clear();
+        }
+        let file = AddTorrentRequest {
+            source: Some(TorrentSource::Torrent {
+                bytes: torrent_bytes("Movie"),
+                filename: "Movie.torrent".to_owned(),
+            }),
+            paused: true,
+            ..AddTorrentRequest::default()
+        };
+        let outcome = client
+            .add_torrent(&file)
+            .await
+            .unwrap_or_else(|error| panic!("modern={modern} file add: {error:?}"));
+        assert!(!outcome.duplicate);
+        let requests = &state.lock().expect("lock").add_requests;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].get("paused").map(String::as_str), Some("false"));
+        assert_eq!(
+            requests[0].get("stopped").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(requests[1].get("paused").map(String::as_str), Some("true"));
+        assert_eq!(requests[1].get("stopped").map(String::as_str), Some("true"));
+        assert_eq!(requests[2].get("paused").map(String::as_str), Some("true"));
+        assert_eq!(requests[2].get("stopped").map(String::as_str), Some("true"));
+    }
+}
+
+#[tokio::test]
+async fn qb_share_limits_send_required_webapi_fields() {
+    for modern in [false, true] {
+        let (_server, state, client) = setup(modern).await;
+        let update = DownloaderTaskUpdate {
+            ratio_limit: Some(2.0),
+            seeding_time_limit: Some(120),
+            ..DownloaderTaskUpdate::default()
+        };
+        client
+            .update(HASH, &update)
+            .await
+            .unwrap_or_else(|error| panic!("modern={modern}: setShareLimits: {error:?}"));
+        let forms = &state.lock().expect("lock").share_forms;
+        assert_eq!(forms.len(), 1);
+        assert_eq!(
+            forms[0].get("inactiveSeedingTimeLimit").map(String::as_str),
+            Some("-2")
+        );
+        assert_eq!(
+            forms[0].get("shareLimitAction").map(String::as_str),
+            Some("Default")
+        );
+        assert_eq!(
+            forms[0].get("shareLimitsMode").map(String::as_str),
+            Some("Default")
+        );
+    }
+}
+
+#[tokio::test]
+async fn qb_duplicate_add_409_and_legacy_fails_return_duplicate_for_magnet_and_file() {
+    for modern in [false, true] {
+        let file_bytes = torrent_bytes("Movie");
+        let file_hash = parse_torrent(&file_bytes).expect("valid torrent").info_hash;
+        for (source, hash) in [
+            (TorrentSource::Link(MAGNET.to_owned()), HASH.to_owned()),
+            (
+                TorrentSource::Torrent {
+                    bytes: file_bytes,
+                    filename: "Movie.torrent".to_owned(),
+                },
+                file_hash,
+            ),
+        ] {
+            let (_server, state, client) = setup(modern).await;
+            {
+                let mut locked = state.lock().expect("lock");
+                locked.torrents.push(existing_torrent(&hash));
+                locked.race_duplicate = true;
+            }
+            let request = AddTorrentRequest {
+                source: Some(source),
+                ..AddTorrentRequest::default()
+            };
+            let outcome = client.add_torrent(&request).await.unwrap_or_else(|error| {
+                panic!("modern={modern}: duplicate add must succeed: {error:?}")
+            });
+            assert!(outcome.duplicate, "modern={modern}");
+            assert_eq!(outcome.info_hash.as_deref(), Some(hash.as_str()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn qb_other_add_failures_still_error_in_both_modes() {
+    for modern in [false, true] {
+        let (_server, state, client) = setup(modern).await;
+        state.lock().expect("lock").add_status = Some(415);
+        let request = AddTorrentRequest {
+            source: Some(TorrentSource::Link(MAGNET.to_owned())),
+            ..AddTorrentRequest::default()
+        };
+        let error = client
+            .add_torrent(&request)
+            .await
+            .expect_err("415 must error");
+        assert!(
+            matches!(error, omni_clients::ClientError::Status { status: 415, .. }),
+            "modern={modern}: unexpected error: {error:?}"
+        );
+    }
+}

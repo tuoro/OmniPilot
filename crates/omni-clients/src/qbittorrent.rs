@@ -1,7 +1,8 @@
 //! qBittorrent WebUI API v2 原生驱动。
 //!
-//! 认证使用 `POST /api/v2/auth/login` 获取 `SID` Cookie 并缓存在有界会话中
-//! （TTL 30 分钟）；收到 401/403 时清除会话、重新登录并**最多重试一次**。
+//! 认证使用 `POST /api/v2/auth/login` 获取会话 Cookie（旧版 `SID=…`，5.2+
+//! `QBT_SID_<端口>=…`）并缓存在有界会话中（TTL 30 分钟）；收到 401/403 时清除
+//! 会话、重新登录并**最多重试一次**。
 //! 所有错误文本与 `Debug` 均不输出 password、Cookie 或会话 ID。
 
 use std::fmt;
@@ -129,7 +130,7 @@ impl QBittorrentClient {
             })
             .await
             .map_err(|error| error.redact_secrets(&secrets))?;
-        if response.status != 200 {
+        if !is_success(&response) {
             return Err(status_error(
                 response.status,
                 &response.body,
@@ -245,7 +246,6 @@ impl QBittorrentClient {
             headers.push(("Cookie", cookie.as_str()));
             let mut secrets_owned = self.secret_strings(extra_secrets);
             secrets_owned.push(cookie.clone());
-            secrets_owned.push(format!("SID={cookie}"));
             let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
             let response = self
                 .http
@@ -305,6 +305,7 @@ impl QBittorrentClient {
             fields.push(("tags".to_owned(), request.tags.join(",")));
         }
         fields.push(("paused".to_owned(), request.paused.to_string()));
+        fields.push(("stopped".to_owned(), request.paused.to_string()));
         if let Some(ratio) = request.ratio_limit {
             fields.push(("ratioLimit".to_owned(), format!("{ratio}")));
         }
@@ -421,7 +422,7 @@ impl QBittorrentClient {
                 "qBittorrent add",
             ));
         }
-        if is_success(&response) && !expected_hashes.is_empty() {
+        if (is_success(&response) || response.status == 409) && !expected_hashes.is_empty() {
             if let Some(existing) = self.find_torrent_unfiltered(&expected_hashes).await? {
                 return Ok(DownloaderAddOutcome {
                     info_hash: Some(existing.info_hash),
@@ -1196,6 +1197,9 @@ impl QBittorrentClient {
                 ("hashes", info_hash),
                 ("ratioLimit", ratio.as_str()),
                 ("seedingTimeLimit", seeding.as_str()),
+                ("inactiveSeedingTimeLimit", "-2"),
+                ("shareLimitAction", "Default"),
+                ("shareLimitsMode", "Default"),
             ];
             self.post_form("/api/v2/torrents/setShareLimits", &form)
                 .await?;

@@ -256,6 +256,12 @@ async fn build_resolved(state: &SubsonicState, raw_id: &str) -> Result<ResolvedC
         if albums.is_empty() {
             return Err(ApiError::not_found());
         }
+        let album_ids: Vec<i64> = albums.iter().map(|album| album.id).collect();
+        let mut first_songs = state
+            .library
+            .first_music_songs_for_albums(&root_ids, &album_ids)
+            .await
+            .map_err(|_| ApiError::internal())?;
         let root_by_id: HashMap<i64, &LibraryRoot> =
             roots.iter().map(|root| (root.id, root)).collect();
         let mut candidates = Vec::with_capacity(albums.len());
@@ -264,11 +270,7 @@ async fn build_resolved(state: &SubsonicState, raw_id: &str) -> Result<ResolvedC
             let root = root_by_id
                 .get(&album.root_id)
                 .ok_or_else(ApiError::not_found)?;
-            let song = state
-                .library
-                .first_music_album_song(&root_ids, album.id)
-                .await
-                .map_err(|_| ApiError::internal())?;
+            let song = first_songs.remove(&album.id);
             let audio_path = song.as_ref().map(|song| PathBuf::from(&song.path));
             candidates.push(candidate_for_item(&album, root, audio_path));
             entries.push((album, song));

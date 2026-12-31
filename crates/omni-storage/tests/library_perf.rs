@@ -362,6 +362,139 @@ async fn batch_upsert_preserves_parent_links_and_locked_markers() {
 }
 
 #[tokio::test]
+async fn first_music_songs_for_albums_selects_deterministic_first_track_and_chunks_ids() {
+    let (_database, _dir, library, root_id) = setup("first-songs", LibraryRootKind::Music).await;
+    let mut album_drafts = Vec::new();
+    for index in 0..401_i64 {
+        let mut album = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::MusicAlbum,
+            format!("Album {index:03}"),
+            format!("/media/album-{index:03}"),
+        );
+        album.sort_title = format!("album {index:03}");
+        album_drafts.push(album);
+    }
+    let albums = library
+        .upsert_items_batch(&album_drafts)
+        .await
+        .expect("albums insert");
+    assert_eq!(albums.len(), 401);
+
+    let mut track_drafts = Vec::new();
+    for (index, album) in albums.iter().enumerate() {
+        let mut track = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::Audio,
+            format!("Track {index:03}"),
+            format!("/media/album-{index:03}/01.flac"),
+        );
+        track.parent_id = Some(album.id);
+        track.season_number = Some(1);
+        track.episode_number = Some(1);
+        track.sort_title = "track".to_owned();
+        track_drafts.push(track);
+    }
+
+    // 专辑 0：season/episode 更早优先；同为 (1,1) 时按 sort_title NOCASE、再按 id 决出唯一首曲。
+    let album0 = albums[0].id;
+    let mut late_season = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Audio,
+        "late-season",
+        "/media/album-000/late-season.flac",
+    );
+    late_season.parent_id = Some(album0);
+    late_season.season_number = Some(2);
+    late_season.episode_number = Some(1);
+    late_season.sort_title = "aaa".to_owned();
+    track_drafts.push(late_season);
+
+    let mut late_episode = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Audio,
+        "late-episode",
+        "/media/album-000/late-episode.flac",
+    );
+    late_episode.parent_id = Some(album0);
+    late_episode.season_number = Some(1);
+    late_episode.episode_number = Some(2);
+    late_episode.sort_title = "aaa".to_owned();
+    track_drafts.push(late_episode);
+
+    let mut alpha_one = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Audio,
+        "alpha-one",
+        "/media/album-000/alpha-one.flac",
+    );
+    alpha_one.parent_id = Some(album0);
+    alpha_one.season_number = Some(1);
+    alpha_one.episode_number = Some(1);
+    alpha_one.sort_title = "alpha".to_owned();
+    track_drafts.push(alpha_one);
+
+    let mut alpha_two = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Audio,
+        "alpha-two",
+        "/media/album-000/alpha-two.flac",
+    );
+    alpha_two.parent_id = Some(album0);
+    alpha_two.season_number = Some(1);
+    alpha_two.episode_number = Some(1);
+    alpha_two.sort_title = "alpha".to_owned();
+    track_drafts.push(alpha_two);
+
+    // 专辑 1：NULL season/episode 经 COALESCE 视为 0，优先于 season=1。
+    let mut unordered = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Audio,
+        "early-unordered",
+        "/media/album-001/early-unordered.flac",
+    );
+    unordered.parent_id = Some(albums[1].id);
+    unordered.season_number = None;
+    unordered.episode_number = None;
+    unordered.sort_title = "zzz".to_owned();
+    track_drafts.push(unordered);
+
+    library
+        .upsert_items_batch(&track_drafts)
+        .await
+        .expect("tracks insert");
+
+    let album_ids: Vec<i64> = albums.iter().map(|album| album.id).collect();
+    let songs = library
+        .first_music_songs_for_albums(&[root_id], &album_ids)
+        .await
+        .expect("batched first songs");
+    assert_eq!(songs.len(), 401, "every album has exactly one first song");
+    assert_eq!(
+        songs.get(&album0).map(|song| song.title.as_str()),
+        Some("alpha-one"),
+        "season, episode, sort_title COLLATE NOCASE then id decide the first track"
+    );
+    assert_eq!(
+        songs.get(&albums[1].id).map(|song| song.title.as_str()),
+        Some("early-unordered"),
+        "NULL season/episode sort as 0"
+    );
+    assert_eq!(
+        songs.get(&albums[400].id).map(|song| song.title.as_str()),
+        Some("Track 400"),
+        "albums beyond the 400-ID chunk boundary are still included"
+    );
+    assert!(
+        library
+            .first_music_songs_for_albums(&[root_id], &[])
+            .await
+            .expect("empty ids")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn batch_upsert_duplicate_root_path_returns_final_committed_row() {
     let (database, _dir, library, root_id) =
         setup("batch-duplicate", LibraryRootKind::Movies).await;

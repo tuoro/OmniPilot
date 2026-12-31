@@ -28,7 +28,7 @@ use tokio::sync::Semaphore;
 pub use cover_cache::{
     COVER_CACHE_MAX_BYTES, COVER_CACHE_MAX_ENTRIES, COVER_CACHE_MAX_ENTRY_BYTES, CoverCache,
     CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverCandidateState, CoverEmbeddedRead,
-    CoverImageRead, CoverSourceStamp, cached_bytes_body, cover_etag,
+    CoverImageRead, CoverSourceStamp, MAX_CACHED_SKIPPED_CANDIDATES, cached_bytes_body, cover_etag,
     read_contained_image_candidate, read_embedded_cover_candidate,
 };
 pub use etag::{IF_NONE_MATCH_MAX_BYTES, if_none_match_matches};

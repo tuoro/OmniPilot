@@ -32,6 +32,8 @@ pub const COVER_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const COVER_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 /// 封面缓存条目数上限。
 pub const COVER_CACHE_MAX_ENTRIES: usize = 512;
+/// 单条缓存条目允许携带的更高优先级跳过候选数上限；超过则绕过缓存。
+pub const MAX_CACHED_SKIPPED_CANDIDATES: usize = 64;
 
 /// 封面缓存键：完全由数据库元数据派生，不做磁盘 stat。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -162,7 +164,8 @@ pub struct CoverCandidateStamp {
 }
 
 impl CoverCandidateStamp {
-    /// 记录一个当时无法打开的候选（缺失 / symlink / 越界）。
+    /// 记录一个当时无法打开或无法确认稳定状态的候选（缺失 / symlink / 越界 /
+    /// 读取期间变化）。复核时只要该路径可打开就视为状态变化（fail-closed）。
     #[must_use]
     pub fn absent(root: &Path, path: &Path) -> Self {
         Self {
@@ -214,11 +217,12 @@ impl CoverCandidateStamp {
 pub enum CoverImageRead {
     /// 打开失败（缺失 / symlink / 越界 / 非普通文件等）；保留原始错误。
     OpenFailed(EmbyError),
-    /// 文件已打开但读取失败 / 超限 / 不稳定；`stamp` 是观察到的最新文件戳。
+    /// 文件已打开但读取失败 / 超限 / 不稳定；`stamp` 仅在读取前后 `fstat`
+    /// 一致时为 `Some`，否则为 `None`（调用方按 absent 记录，fail-closed）。
     Unusable {
         /// 读取失败原因。
         error: EmbyError,
-        /// 文件存在时的快照（无法获取时为 `None`）。
+        /// 稳定时与读取前一致的文件快照（无法确认稳定时为 `None`）。
         stamp: Option<CoverSourceStamp>,
     },
     /// 读取成功；`stamp` 为 `None` 表示前后 `fstat` 不一致且重试后仍不稳定
@@ -257,35 +261,66 @@ where
             return CoverImageRead::OpenFailed(EmbyError::Forbidden);
         };
         if pre.len > max_bytes {
-            return CoverImageRead::Unusable {
-                error: EmbyError::BadRequest,
-                stamp: Some(pre),
-            };
+            let post = CoverSourceStamp::from_file(root, path, &file);
+            if post.as_ref() == Some(&pre) {
+                return CoverImageRead::Unusable {
+                    error: EmbyError::BadRequest,
+                    stamp: post,
+                };
+            }
+            if attempt == 1 {
+                return CoverImageRead::Unusable {
+                    error: EmbyError::BadRequest,
+                    stamp: None,
+                };
+            }
+            continue;
         }
         let mut bytes = Vec::new();
-        if let Err(error) = (&file)
+        let read_result = (&file)
             .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-        {
-            let post = CoverSourceStamp::from_file(root, path, &file).or(Some(pre));
-            return CoverImageRead::Unusable {
-                error: EmbyError::Io(error),
-                stamp: post,
-            };
+            .read_to_end(&mut bytes);
+        after_read(path);
+        if let Err(error) = read_result {
+            let post = CoverSourceStamp::from_file(root, path, &file);
+            if post.as_ref() == Some(&pre) {
+                return CoverImageRead::Unusable {
+                    error: EmbyError::Io(error),
+                    stamp: post,
+                };
+            }
+            if attempt == 1 {
+                return CoverImageRead::Unusable {
+                    error: EmbyError::Io(error),
+                    stamp: None,
+                };
+            }
+            continue;
         }
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-            let post = CoverSourceStamp::from_file(root, path, &file).or(Some(pre));
-            return CoverImageRead::Unusable {
-                error: EmbyError::BadRequest,
-                stamp: post,
-            };
+            let post = CoverSourceStamp::from_file(root, path, &file);
+            if post.as_ref() == Some(&pre) {
+                return CoverImageRead::Unusable {
+                    error: EmbyError::BadRequest,
+                    stamp: post,
+                };
+            }
+            if attempt == 1 {
+                return CoverImageRead::Unusable {
+                    error: EmbyError::BadRequest,
+                    stamp: None,
+                };
+            }
+            continue;
         }
-        after_read(path);
         let Some(post) = CoverSourceStamp::from_file(root, path, &file) else {
-            return CoverImageRead::Unusable {
-                error: EmbyError::Forbidden,
-                stamp: None,
-            };
+            if attempt == 1 {
+                return CoverImageRead::Unusable {
+                    error: EmbyError::Forbidden,
+                    stamp: None,
+                };
+            }
+            continue;
         };
         if post == pre && post.len == u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
             return CoverImageRead::Loaded {
@@ -308,7 +343,8 @@ where
 pub enum CoverEmbeddedRead {
     /// 打开失败（缺失 / symlink / 越界 / 非普通文件等）。
     OpenFailed(EmbyError),
-    /// 文件已打开但没有可用内嵌封面；`stamp` 是观察到的最新文件戳。
+    /// 文件已打开但没有可用内嵌封面；`stamp` 仅在读取前后 `fstat` 一致时为
+    /// `Some`，否则为 `None`（调用方按 absent 记录，fail-closed）。
     Skipped(Option<CoverSourceStamp>),
     /// 读取成功；`stamp` 为 `None` 表示禁止缓存。
     Loaded {
@@ -325,6 +361,17 @@ pub enum CoverEmbeddedRead {
 ///
 /// 读取期间文件变化时最多重试一次；第二次仍变化则返回字节但 `stamp: None`（禁止缓存）。
 pub fn read_embedded_cover_candidate(root: &Path, path: &Path) -> CoverEmbeddedRead {
+    read_embedded_cover_candidate_with(root, path, |_| {})
+}
+
+fn read_embedded_cover_candidate_with<F>(
+    root: &Path,
+    path: &Path,
+    mut after_read: F,
+) -> CoverEmbeddedRead
+where
+    F: FnMut(&Path),
+{
     for attempt in 0..2 {
         let file = match open_contained_handle(root, path) {
             Ok(file) => file,
@@ -333,34 +380,41 @@ pub fn read_embedded_cover_candidate(root: &Path, path: &Path) -> CoverEmbeddedR
         let Some(pre) = CoverSourceStamp::from_file(root, path, &file) else {
             return CoverEmbeddedRead::OpenFailed(EmbyError::Forbidden);
         };
-        let Ok(probe) = file.try_clone() else {
-            return CoverEmbeddedRead::Skipped(Some(pre));
+        let probe = match file.try_clone() {
+            Ok(probe) => probe,
+            Err(error) => return CoverEmbeddedRead::OpenFailed(EmbyError::Io(error)),
         };
         let cover = match omni_music::read_cover_from_file(file, path) {
-            Ok(cover) if !cover.bytes.is_empty() => cover,
-            _ => {
-                let post = CoverSourceStamp::from_file(root, path, &probe).or(Some(pre));
-                return CoverEmbeddedRead::Skipped(post);
+            Ok(cover) if !cover.bytes.is_empty() => Some(cover),
+            _ => None,
+        };
+        after_read(path);
+        let post = CoverSourceStamp::from_file(root, path, &probe);
+        let stable = post.as_ref() == Some(&pre);
+        match cover {
+            Some(cover) if stable => {
+                return CoverEmbeddedRead::Loaded {
+                    bytes: cover.bytes,
+                    mime: cover.mime,
+                    stamp: post,
+                };
             }
-        };
-        let Some(post) = CoverSourceStamp::from_file(root, path, &probe) else {
-            return CoverEmbeddedRead::Skipped(None);
-        };
-        if post == pre {
-            return CoverEmbeddedRead::Loaded {
-                bytes: cover.bytes,
-                mime: cover.mime,
-                stamp: Some(post),
-            };
+            None if stable => return CoverEmbeddedRead::Skipped(post),
+            Some(cover) => {
+                if attempt == 1 {
+                    return CoverEmbeddedRead::Loaded {
+                        bytes: cover.bytes,
+                        mime: cover.mime,
+                        stamp: None,
+                    };
+                }
+            }
+            None => {
+                if attempt == 1 {
+                    return CoverEmbeddedRead::Skipped(None);
+                }
+            }
         }
-        if attempt == 1 {
-            return CoverEmbeddedRead::Loaded {
-                bytes: cover.bytes,
-                mime: cover.mime,
-                stamp: None,
-            };
-        }
-        // 第一次不一致：重新打开并重读一次。
     }
     CoverEmbeddedRead::Skipped(None)
 }
@@ -555,14 +609,20 @@ impl CoverCache {
         }
     }
 
-    /// 插入条目：超限条目绕过缓存并移除同键旧条目（不驱逐其它条目）；否则先移除同键
-    /// 旧条目（避免重复计费），再按 LRU 驱逐直到总字节数与条目数都满足上限。
+    /// 插入条目：超限条目（字节/条目数/跳过候选数）绕过缓存并移除同键旧条目
+    /// （不驱逐其它条目）；否则先移除同键旧条目（避免重复计费），再按 LRU 驱逐
+    /// 直到总字节数与条目数都满足上限。
     pub fn insert(&self, key: CoverCacheKey, entry: CoverCacheEntry) {
         let bytes = entry.bytes.len();
         let mut inner = self.lock();
         inner.remove(&key);
-        // 单条超限、总上限装不下或条目数上限为 0：绕过缓存（不驱逐其它条目）。
-        if bytes > self.max_entry_bytes || bytes > self.max_bytes || self.max_entries == 0 {
+        // 单条超限、总上限装不下、跳过候选元数据超限或条目数上限为 0：
+        // 绕过缓存（不驱逐其它条目）。
+        if bytes > self.max_entry_bytes
+            || bytes > self.max_bytes
+            || entry.skipped.len() > MAX_CACHED_SKIPPED_CANDIDATES
+            || self.max_entries == 0
+        {
             return;
         }
         while !inner.entries.is_empty()
@@ -1045,6 +1105,83 @@ mod tests {
                 CoverImageRead::OpenFailed(_)
             ));
         }
+    }
+
+    #[test]
+    fn embedded_skipped_candidate_never_returns_unstable_stamp() {
+        let dir = TempDir::new("embedded-unstable-skip");
+        let file = dir.path.join("track.mp3");
+        std::fs::write(&file, b"v0").expect("initial writes");
+        let mut rewrites = 0_usize;
+        let read = read_embedded_cover_candidate_with(&dir.path, &file, |path| {
+            std::fs::write(path, format!("v{}-longer", rewrites + 1)).expect("rewrite in hook");
+            rewrites += 1;
+        });
+        match read {
+            CoverEmbeddedRead::Skipped(None) => {}
+            _ => panic!("continuously changing skipped source must return stamp None"),
+        }
+        assert_eq!(rewrites, 2, "at most one retry");
+
+        // 稳定跳过时仍返回与读取前一致的快照。
+        let stable_file = dir.path.join("stable.mp3");
+        std::fs::write(&stable_file, b"stable").expect("stable writes");
+        match read_embedded_cover_candidate(&dir.path, &stable_file) {
+            CoverEmbeddedRead::Skipped(Some(stamp)) => assert!(stamp.is_fresh()),
+            _ => panic!("stable skipped source must return its stable stamp"),
+        }
+    }
+
+    #[test]
+    fn skipped_candidate_cap_bypasses_cache_without_evicting() {
+        let dir = TempDir::new("skipped-cap");
+        let stamps = |count: usize| -> Vec<CoverCandidateStamp> {
+            (0..count)
+                .map(|index| {
+                    CoverCandidateStamp::absent(&dir.path, &dir.path.join(format!("{index}.mp3")))
+                })
+                .collect()
+        };
+        let cache = CoverCache::with_limits(100_000, 10_000, 10);
+        cache.insert(key("kept", 1), entry_from(b"kept"));
+        cache.insert(key("replace", 1), entry_from(b"replace"));
+
+        let too_many = CoverCacheEntry::with_candidates(
+            cover_etag(b"cover"),
+            "image/jpeg",
+            Bytes::from_static(b"cover"),
+            None,
+            stamps(MAX_CACHED_SKIPPED_CANDIDATES + 1),
+        );
+        cache.insert(key("too-many", 1), too_many);
+        assert!(cache.get(&key("too-many", 1)).is_none());
+        assert_eq!(cache.len(), 2, "excess skipped metadata never enters cache");
+
+        // 同键超限插入移除旧条目但不驱逐其它条目。
+        let replacing = CoverCacheEntry::with_candidates(
+            cover_etag(b"cover"),
+            "image/jpeg",
+            Bytes::from_static(b"cover"),
+            None,
+            stamps(MAX_CACHED_SKIPPED_CANDIDATES + 1),
+        );
+        cache.insert(key("replace", 1), replacing);
+        assert!(cache.get(&key("replace", 1)).is_none());
+        assert!(cache.get(&key("kept", 1)).is_some());
+        assert_eq!(cache.len(), 1);
+
+        // 恰好 64 个跳过候选仍允许缓存。
+        let at_cap = CoverCacheEntry::with_candidates(
+            cover_etag(b"cover"),
+            "image/jpeg",
+            Bytes::from_static(b"cover"),
+            None,
+            stamps(MAX_CACHED_SKIPPED_CANDIDATES),
+        );
+        cache.insert(key("at-cap", 1), at_cap);
+        assert!(cache.get(&key("at-cap", 1)).is_some());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 4 + 5);
     }
 
     #[test]

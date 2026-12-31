@@ -1507,6 +1507,45 @@ impl LibraryRepo {
         row.as_ref().map(item_from_row).transpose()
     }
 
+    /// 批量查询多张专辑的第一首歌曲（`ROW_NUMBER()` 按
+    /// `(COALESCE(season_number, 0), COALESCE(episode_number, 0), sort_title COLLATE NOCASE, id)`
+    /// 升序取 `rn = 1`），按专辑 ID 每批 400 个分块查询，返回 `parent_id -> 第一首歌`。
+    pub async fn first_music_songs_for_albums(
+        &self,
+        root_ids: &[i64],
+        album_ids: &[i64],
+    ) -> Result<HashMap<i64, LibraryItem>, StorageError> {
+        const ALBUM_ID_CHUNK: usize = 400;
+        if root_ids.is_empty() || album_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut songs = HashMap::new();
+        for chunk in album_ids.chunks(ALBUM_ID_CHUNK) {
+            let mut builder = QueryBuilder::<sqlx::Sqlite>::new("WITH ranked AS (SELECT ");
+            builder.push(ITEM_COLUMNS);
+            builder.push(
+                ", ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY \
+                 COALESCE(season_number, 0) ASC, COALESCE(episode_number, 0) ASC, \
+                 sort_title COLLATE NOCASE ASC, id ASC) AS rn \
+                 FROM library_items WHERE item_type = 'Audio' AND parent_id IN (",
+            );
+            push_int_list(&mut builder, chunk);
+            builder.push(") AND ");
+            push_root_filter(&mut builder, "root_id", root_ids);
+            builder.push(") SELECT ");
+            builder.push(ITEM_COLUMNS);
+            builder.push(" FROM ranked WHERE rn = 1");
+            let rows = builder.build().fetch_all(self.pools.read()).await?;
+            for row in &rows {
+                let item = item_from_row(row)?;
+                if let Some(parent_id) = item.parent_id {
+                    songs.insert(parent_id, item);
+                }
+            }
+        }
+        Ok(songs)
+    }
+
     /// SQL 排序 + 过滤 + `LIMIT`/`OFFSET` 的专辑列表（启用 Music 根目录内）。
     pub async fn list_music_album_list(
         &self,

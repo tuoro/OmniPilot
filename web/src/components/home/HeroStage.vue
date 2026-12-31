@@ -4,6 +4,7 @@ import AppButton from '../AppButton.vue'
 import BadgeList from '../BadgeList.vue'
 import { Glass } from '../../lib/glass'
 import { HeroRenderer } from '../../lib/hero'
+import { heroVisible } from '../../stores/shell'
 import type { HeroSlide } from './types'
 
 const props = withDefaults(
@@ -62,13 +63,14 @@ function syncActive(): void {
 function showCurrent(): void {
   const slide = current.value
   if (!slide || isPhone.value) return
-  void renderer.show(slide.key, slide.backdrop, null, 0.5)
+  void renderer.show(slide.key, slide.backdrop ?? slide.poster, null, 0.5)
 }
 
 function preloadAll(): void {
   if (isPhone.value) return
   for (const slide of props.slides) {
-    if (slide.backdrop) renderer.preload(slide.key, slide.backdrop, null, 0.5)
+    const image = slide.backdrop ?? slide.poster
+    if (image) renderer.preload(slide.key, image, null, 0.5)
   }
 }
 
@@ -142,7 +144,7 @@ watch(
 )
 
 watch(
-  () => current.value?.backdrop,
+  () => current.value?.backdrop ?? current.value?.poster,
   () => {
     imageFailed.value = false
     showCurrent()
@@ -158,6 +160,7 @@ watch(
 )
 
 onMounted(async () => {
+  heroVisible.value = true
   mediaQuery = window.matchMedia('(max-width: 700px)')
   isPhone.value = mediaQuery.matches
   mediaQuery.addEventListener('change', onPhoneChange)
@@ -170,6 +173,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  heroVisible.value = false
   if (preloadTimer !== undefined) {
     window.clearTimeout(preloadTimer)
     preloadTimer = undefined
@@ -187,7 +191,7 @@ onBeforeUnmount(() => {
     class="hero dk"
     @pointermove="onPointerMove"
   >
-    <div class="hm" :class="{ failed: imageFailed }">
+    <div class="hm" :class="{ failed: imageFailed, soft: !isPhone && !current?.backdrop }">
       <img
         v-if="displayImage && !imageFailed"
         :src="displayImage"
@@ -236,7 +240,7 @@ onBeforeUnmount(() => {
       <p v-if="current.errorText" class="hero-error" role="alert">{{ current.errorText }}</p>
     </div>
 
-    <div class="hr" role="tablist" aria-label="精选">
+    <div v-if="slides.length > 1" class="hr" role="tablist" aria-label="精选">
       <button
         v-for="(slide, index) in slides"
         :key="slide.key"

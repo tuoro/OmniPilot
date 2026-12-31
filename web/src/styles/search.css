@@ -8,48 +8,265 @@
   padding: 0 var(--px);
 }
 
-.search-page .ph {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 20px;
-  flex-wrap: wrap;
-  padding-top: calc(var(--sat) + 118px);
-  margin-bottom: 28px;
+/* 搜索框始终是同一个元素：没有影片时居中，认出影片后移到大图顶部。 */
+.search-page .sfh {
+  position: absolute;
+  inset: var(--sy) var(--px) auto;
+  z-index: 4;
+  max-width: 720px;
+  margin: 0 auto;
+  text-align: center;
+  transition: top var(--s) var(--spring);
+  --sy: calc(var(--sat) + 15cqh);
 }
 
-.search-page .ph h1 {
-  font-size: var(--fs40);
-  line-height: 1.12;
+.search-page .sfh h1 {
+  margin: 0 0 26px;
+  font-size: var(--fs46);
   font-weight: var(--wd);
+  line-height: 1.12;
   letter-spacing: -0.01em;
 }
 
-.search-page .sct {
-  margin-top: 52px;
+.search-page.film .sfh,
+.search-page.run .sfh {
+  --sy: calc(var(--sat) + 88px);
 }
 
-.search-page .sh {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  margin: 0 0 16px;
+.search-page.film .sfh h1,
+.search-page.run .sfh h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
-.search-page .sh h2 {
-  font-size: var(--fs22);
+.search-page.run:not(.film) .wrap {
+  padding-top: calc(var(--sat) + 208px);
+}
+
+.search-page .run-title {
+  margin: 0 0 6px;
+  font-size: var(--fs34);
+  font-weight: var(--wd);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.search-page .run-sub {
+  margin: 0 0 20px;
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+/* ---------- film stage ---------- */
+.search-page > .hero {
+  height: clamp(500px, 64cqh, 660px);
+  transition: height var(--s) var(--spring);
+}
+
+/* 还没搜索时大图铺满，开始搜索再收上去给结果腾位置。 */
+.search-page:not(.run) > .hero {
+  height: 92cqh;
+}
+
+.search-page:not(.run) .hc {
+  bottom: 24cqh;
+}
+
+.search-page .hc {
+  bottom: 128px;
+  width: min(620px, 56cqw);
+  transition: bottom var(--s) var(--spring);
+}
+
+.search-page .hc .hero-line {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+}
+
+.search-page .hm {
+  -webkit-mask: linear-gradient(#000 74%, transparent 98%);
+  mask: linear-gradient(#000 74%, transparent 98%);
+}
+
+.search-page .hc .nt {
+  color: rgba(255, 255, 255, 0.86);
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.6);
+}
+
+/* 只压暗文字背后那一块，浅色海报上的白字也看得清。 */
+.search-page .hm::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(58% 62% at 14% 56%, rgba(0, 0, 0, 0.46), transparent);
+}
+
+.hm.soft img,
+.hm.soft canvas {
+  filter: blur(28px) saturate(1.2);
+  transform: scale(1.12);
+}
+
+.search-page.film.run .search-run {
+  position: relative;
+  z-index: 2;
+  margin-top: -34px;
+}
+
+.film-enter-active {
+  transition: opacity var(--b), transform var(--s) var(--spring);
+}
+
+.film-leave-active {
+  position: absolute;
+  inset: 0 0 auto;
+  transition: opacity var(--b), transform var(--b);
+}
+
+.film-enter-from,
+.film-leave-to {
+  opacity: 0;
+}
+
+.fan.film-enter-from,
+.fan.film-leave-to {
+  transform: translateY(28px);
+}
+
+/* ---------- poster fan ---------- */
+.fan {
+  --w: clamp(132px, 23cqh, 236px);
+  padding-top: calc(var(--sat) + 15cqh + 218px);
+  padding-bottom: 96px;
+}
+
+.fan-stage {
+  position: relative;
+  height: calc(var(--w) * 1.5 + 52px);
+}
+
+.fan-stage button {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  width: var(--w);
+  aspect-ratio: 2 / 3;
+  margin-left: calc(var(--w) / -2);
+  padding: 0;
+  overflow: hidden;
+  border-radius: 18px;
+  background: var(--fill2);
+  box-shadow: 0 22px 48px -14px rgba(0, 0, 0, 0.6);
+  transform: translate(calc(var(--o) * var(--w) * 0.68), calc(var(--d) * var(--d) * 6px))
+    rotate(calc(var(--o) * 4deg)) scale(calc(1 - var(--d) * 0.05));
+  transform-origin: 50% 100%;
+  transition: transform var(--s) var(--spring), box-shadow var(--b);
+}
+
+.fan-stage button.on {
+  box-shadow: 0 30px 60px -12px rgba(0, 0, 0, 0.7);
+  transform: translate(calc(var(--o) * var(--w) * 0.68), calc(var(--d) * var(--d) * 6px - 22px))
+    rotate(calc(var(--o) * 2.4deg)) scale(calc(1.04 - var(--d) * 0.05));
+}
+
+.fan-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.fan-stage button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: #000;
+  opacity: calc(var(--d) * 0.12);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  transition: opacity var(--b);
+}
+
+.fan-stage button.on::after {
+  opacity: 0;
+}
+
+[data-skin="light"] .fan-stage button {
+  box-shadow: 0 20px 40px -16px rgba(20, 20, 60, 0.42);
+}
+
+[data-skin="light"] .fan-stage button::after {
+  background: var(--bg);
+}
+
+.fan-cap {
+  margin: 18px 0 0;
+  text-align: center;
+  color: var(--t2);
+  font-size: var(--fs14);
+}
+
+.fan-cap b {
+  margin-right: 8px;
+  color: var(--t1);
   font-weight: var(--w3);
-  line-height: 1.3;
 }
 
-.search-page .sh .s {
-  color: var(--t3);
+/* ---------- site progress ---------- */
+.search-page .sp {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  height: 32px;
+  margin-bottom: 14px;
+  color: var(--t2);
   font-size: var(--fs14);
 }
 
-.search-wait-empty {
-  padding: 18px 0;
-  font-size: var(--fs14);
+.search-page .sp-bar {
+  display: flex;
+  flex: 1;
+  gap: 5px;
+}
+
+.search-page .sp-bar i {
+  position: relative;
+  flex: 1;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--fill2);
+}
+
+.search-page .sp-bar i::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--t1);
+  transform: scaleX(var(--p, 0));
+  transform-origin: 0 50%;
+}
+
+.search-page .sp-bar i.er::after {
+  background: var(--warn);
+}
+
+.search-page .sp-text.er {
+  color: var(--warn);
+}
+
+.search-page .sp svg {
+  flex: none;
+  font-size: var(--fs16);
+  transition: transform var(--b) var(--spring);
+}
+
+.search-page .sp[aria-expanded="true"] svg {
+  transform: rotate(180deg);
 }
 
 /* ---------- search box ---------- */
@@ -97,11 +314,24 @@
   display: flex;
   gap: 8px;
   align-items: center;
+  justify-content: center;
   min-height: 22px;
   margin: 12px 4px 0;
   font-size: var(--fs14);
   color: var(--t2);
   flex-wrap: wrap;
+}
+
+.search-page .sfh.dk {
+  color: var(--t1);
+}
+
+.search-page.film .rec {
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.search-page.film .rec b {
+  color: #fff;
 }
 
 .search-page .rec b {
@@ -144,7 +374,7 @@
   display: grid;
   grid-template-columns: repeat(8, 1fr);
   gap: 14px;
-  margin: 26px 0 30px;
+  margin: 6px 0 26px;
 }
 
 .search-page .ln > div {
@@ -471,6 +701,24 @@
   display: block;
 }
 
+/* 画质先说人话，特性用小标签。 */
+.search-page .rq {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.search-page .rq b {
+  flex: none;
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+}
+
+.search-page .top1 .rm::before {
+  opacity: 1;
+}
+
 .search-page .mm {
   display: none;
 }
@@ -479,6 +727,10 @@
   color: var(--t3);
   font-size: var(--fs13);
   line-height: 1.5;
+}
+
+.search-page .rr .rel.bad {
+  color: var(--bad);
 }
 
 .search-page .el {
@@ -595,6 +847,10 @@
 
 /* ---------- tablet ---------- */
 @container app (max-width: 1080px) {
+  .search-page .rr .score-best {
+    display: none;
+  }
+
   .search-page .rh,
   .search-page .rm {
     grid-template-columns: 78px minmax(0, 1fr) 52px 70px 48px 66px 108px;
@@ -616,17 +872,66 @@
 
 /* ---------- phone ---------- */
 @container app (max-width: 700px) {
-  .search-page .ph {
-    padding-top: calc(var(--sat) + 70px);
+  .search-page .sfh {
+    --sy: calc(var(--sat) + 12cqh);
+  }
+
+  .search-page .sfh h1 {
     margin-bottom: 20px;
+    font-size: var(--fs40);
   }
 
-  .search-page .ph h1 {
-    font-size: var(--fs34);
+  .search-page.film .sfh,
+  .search-page.run .sfh {
+    --sy: calc(var(--sat) + 70px);
   }
 
-  .search-page .sct {
-    margin-top: 38px;
+  .search-page.run:not(.film) .wrap {
+    padding-top: calc(var(--sat) + 170px);
+  }
+
+  .search-page .run-title {
+    font-size: var(--fs26);
+  }
+
+  .search-page > .hero {
+    height: clamp(490px, 60cqh, 620px);
+  }
+
+  .search-page .hc {
+    bottom: 92px;
+    width: auto;
+  }
+
+  .search-page:not(.run) > .hero {
+    height: calc(100cqh - 120px);
+  }
+
+  .search-page:not(.run) .hc {
+    bottom: 23cqh;
+  }
+
+  .search-page .hc .nt {
+    display: block;
+  }
+
+  .search-page .hm::after {
+    background: radial-gradient(96% 40% at 50% 62%, rgba(0, 0, 0, 0.56), transparent);
+  }
+
+  .search-page.film.run .search-run {
+    margin-top: -14px;
+  }
+
+  .fan {
+    --w: min(22cqh, 38cqw);
+    margin: 0 calc(var(--px) * -1);
+    padding-top: calc(var(--sat) + 12cqh + 190px);
+    overflow: hidden;
+  }
+
+  .fan-stage button {
+    border-radius: 16px;
   }
 
   .search-page .sf {
@@ -651,7 +956,7 @@
   .search-page .ln {
     grid-template-columns: repeat(4, 1fr);
     gap: 16px 14px;
-    margin: 20px 0 22px;
+    margin: 4px 0 20px;
   }
 
   .search-page .tb {
@@ -787,8 +1092,14 @@
     display: contents;
   }
 
-  .search-page .rr .bds {
+  .search-page .rq {
     grid-area: 1 / 2 / 2 / -1;
+    gap: 8px;
+    overflow: hidden;
+  }
+
+  .search-page .rr .bds {
+    flex-wrap: nowrap;
     gap: 4px;
   }
 

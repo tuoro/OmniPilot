@@ -12,7 +12,7 @@ import { inkSoon, startInk } from '../../lib/ink'
 import { SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/shellPages'
 import { usePoller } from '../../lib/poller'
 import { useTheme } from '../../stores/theme'
-import { useShell } from '../../stores/shell'
+import { heroVisible, useShell } from '../../stores/shell'
 import { useAuth } from '../../stores/auth'
 import { applyPageAmbient } from '../../stores/ambient'
 import { detailOpen } from '../../stores/detail'
@@ -66,7 +66,10 @@ function updateScrollState(): void {
   scrolled.value = y > 40
 
   const hero = document.querySelector<HTMLElement>('#page .hm')
-  const over = pageId.value === 'home' && !!hero && y < hero.offsetHeight - 270
+  const over =
+    heroVisible.value &&
+    !!hero &&
+    y < hero.offsetHeight - Math.min(270, hero.offsetHeight * 0.4)
   onpic.value = over
 
   const liveExpanded = document.querySelector('.live.ex') !== null
@@ -169,6 +172,12 @@ watch(
     }
   },
 )
+
+watch(heroVisible, async () => {
+  await nextTick()
+  updateScrollState()
+  inkSoon(0)
+})
 
 watch(theme, async () => {
   await nextTick()

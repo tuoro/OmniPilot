@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { RowPushState, SearchRow } from '../../lib/search'
 import AppButton from '../AppButton.vue'
 import BadgeList from '../BadgeList.vue'
@@ -18,6 +19,11 @@ const props = withDefaults(
     pushState: () => ({ phase: 'idle', error: '' }),
   },
 )
+
+/** 分辨率和来源决定画质，单独写成一行大字，其余特性仍是小标签。 */
+const HEADLINE = new Set(['4K', '1080P', '720P', 'SD', 'REMUX', 'BLU-RAY', 'BLURAY', 'WEB-DL', 'WEBRIP', 'HDTV'])
+const headline = computed(() => props.row.badges.filter((badge) => HEADLINE.has(badge)).join(' '))
+const traits = computed(() => props.row.badges.filter((badge) => !HEADLINE.has(badge)))
 
 const emit = defineEmits<{
   toggle: []
@@ -40,14 +46,20 @@ const emit = defineEmits<{
       <ScoreBar :score="props.row.total" :max="props.row.max" :best="props.row.best" />
 
       <span class="rn">
-        <BadgeList :labels="props.row.badges" />
+        <span class="rq">
+          <b v-if="headline">{{ headline }}</b>
+          <BadgeList :labels="traits" />
+        </span>
         <span class="mm t2 num">
           <span class="mm-site">{{ props.row.siteName }}</span>
           <span>{{ props.row.sizeText }}</span>
           <span :class="{ bad: props.row.seeders === 0 }">{{ props.row.seeders }} 做种</span>
           <span v-if="props.row.promoLabel">{{ props.row.promoLabel }}</span>
         </span>
-        <span class="el rel">{{ props.row.title }}</span>
+        <span v-if="props.pushState.phase === 'error'" class="el rel bad" role="alert">
+          {{ props.pushState.error || '推送失败' }}
+        </span>
+        <span v-else class="el rel">{{ props.row.title }}</span>
       </span>
 
       <span class="cx">{{ props.row.siteName }}</span>
@@ -74,15 +86,12 @@ const emit = defineEmits<{
           loading-text="推送中"
         />
         <AppButton
-          v-else-if="props.pushState.phase === 'error'"
+          v-else
           variant="sec"
           size="sm"
-          label="推送"
-          state="error"
-          :error-text="props.pushState.error || '推送失败'"
+          :label="props.pushState.phase === 'error' ? '重试' : '推送'"
           @click="emit('push')"
         />
-        <AppButton v-else variant="sec" size="sm" label="推送" @click="emit('push')" />
       </span>
     </div>
 

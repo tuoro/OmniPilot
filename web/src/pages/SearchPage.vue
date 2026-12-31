@@ -13,6 +13,7 @@ import {
 } from '../api/client'
 import type {
   DownloaderChoice,
+  MediaInfo,
   MediaType,
   PriorityProfileView,
   RecognizeContext,
@@ -25,12 +26,14 @@ import AppButton from '../components/AppButton.vue'
 import Fold from '../components/Fold.vue'
 import Icon from '../components/Icon.vue'
 import Popover from '../components/Popover.vue'
-import PosterCard from '../components/PosterCard.vue'
 import Sheet from '../components/Sheet.vue'
+import HeroStage from '../components/home/HeroStage.vue'
+import type { HeroSlide } from '../components/home/types'
+import PosterFan, { type FanPoster } from '../components/search/PosterFan.vue'
 import SearchFilterPanel from '../components/search/SearchFilterPanel.vue'
 import SearchResultRow from '../components/search/SearchResultRow.vue'
-import { ambientImageUrl } from '../lib/images'
-import { getMediaInfo } from '../lib/mediaCache'
+import { ambientImageUrl, heroImageUrl, imageUrl, posterUrl } from '../lib/images'
+import { getMediaInfo, peekMediaInfo } from '../lib/mediaCache'
 import {
   SORT_OPTIONS,
   activeFilterCount,
@@ -66,7 +69,8 @@ import {
 import { buildDownloadRequest } from '../lib/sources'
 import { setPageAmbient } from '../stores/ambient'
 import { useAuth } from '../stores/auth'
-import { useLive, type WaitingMovie } from '../stores/live'
+import { detailTargetFromMedia, openDetail } from '../stores/detail'
+import { useLive } from '../stores/live'
 
 /* ---------- 基础状态 ---------- */
 
@@ -95,7 +99,7 @@ interface StartOptions {
 const route = useRoute()
 const { isSuperuser } = useAuth()
 const live = useLive()
-const { sites, profiles, downloaders, downloads, waitingMovies, referenceLoaded, refreshDownloads } = live
+const { sites, profiles, downloaders, downloads, subscriptions, waitingMovies, referenceLoaded, refreshDownloads } = live
 
 const enabledSites = computed<SiteOption[]>(() => sites.value.filter((site) => site.is_active !== false))
 const enabledDownloaders = computed<DownloaderChoice[]>(() =>
@@ -1193,24 +1197,158 @@ function toggleRow(key: string): void {
 
 /* ---------- 等待片源海报墙 ---------- */
 
-function searchWaitingMovie(movie: WaitingMovie): void {
-  const target: SearchTarget = {
-    mode: 'media',
-    keyword: movie.title,
-    mediaType: 'movie',
-    mediaSource: movie.source,
-    mediaId: movie.mediaId,
-    season: null,
-    episode: null,
-    title: movie.title,
-    year: movie.year,
-  }
-  inputValue.value = movie.title
-  pinnedTarget.value = target
-  pinnedTitle.value = movie.title
-  inputError.value = ''
-  void startSearch(target, movie.title)
+/* ---------- 影片大图与海报 ---------- */
+
+const FAN_SIZE = 7
+
+const mediaInfos = reactive(new Map<string, MediaInfo | null>())
+
+function mediaInfoOf(source: string, type: MediaType, id: string): MediaInfo | null {
+  return mediaInfos.get(`${source}:${type}:${id}`) ?? peekMediaInfo(source, type, id)
 }
+
+async function loadMediaInfo(source: string, type: MediaType, id: string): Promise<void> {
+  const key = `${source}:${type}:${id}`
+  if (mediaInfos.has(key)) return
+  mediaInfos.set(key, null)
+  mediaInfos.set(key, await getMediaInfo(source, type, id))
+}
+
+/** 用户自己的影片：等片源的电影在前，正在追更的剧在后。 */
+const fanTargets = computed(() => {
+  const list: Array<FanPoster & { target: SearchTarget }> = []
+  const add = (target: SearchTarget, caption: string, poster: string | null): void => {
+    const key = `${target.mediaSource}:${target.mediaId}`
+    if (!poster || list.length >= FAN_SIZE || list.some((item) => item.key === key)) return
+    list.push({ key, title: target.title, caption, poster, target })
+  }
+  const base = { mode: 'media' as const, episode: null }
+  for (const movie of waitingMovies.value) {
+    add(
+      { ...base, keyword: movie.title, title: movie.title, mediaType: 'movie', mediaSource: movie.source, mediaId: movie.mediaId, season: null, year: movie.year },
+      '等待片源',
+      movie.poster,
+    )
+  }
+  for (const show of subscriptions.value) {
+    if (show.media_type !== 'tv' || list.length >= FAN_SIZE) continue
+    add(
+      { ...base, keyword: show.title, title: show.title, mediaType: 'tv', mediaSource: show.media_source, mediaId: show.media_id, season: show.season, year: show.year ? String(show.year) : null },
+      show.season ? `正在追更第 ${show.season} 季` : '正在追更',
+      posterUrl(mediaInfoOf(show.media_source, 'tv', show.media_id)?.poster_path),
+    )
+  }
+  return list
+})
+
+function pickFan(key: string): void {
+  const target = fanTargets.value.find((item) => item.key === key)?.target
+  if (!target) return
+  inputValue.value = target.title
+  pinnedTarget.value = target
+  pinnedTitle.value = target.title
+  inputError.value = ''
+  void startSearch(target, target.title)
+}
+
+/** 搜索前跟着输入框认出的影片走，继续打字时保留上一部直到认出新的；开始搜索后固定为正在搜的那一部。 */
+const film = computed<MediaInfo | null>(() => {
+  const target = activeTarget.value
+  if (status.value === 'idle' || !target) {
+    return recognition.value?.data.media_info ?? null
+  }
+  if (!target.mediaSource || !target.mediaId) return null
+  return mediaInfoOf(target.mediaSource, target.mediaType ?? 'unknown', target.mediaId)
+})
+
+watch(
+  activeTarget,
+  (target) => {
+    if (target?.mediaSource && target.mediaId) {
+      void loadMediaInfo(target.mediaSource, target.mediaType ?? 'unknown', target.mediaId)
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => subscriptions.value.filter((show) => show.media_type === 'tv').slice(0, FAN_SIZE),
+  (shows) => shows.forEach((show) => void loadMediaInfo(show.media_source, 'tv', show.media_id)),
+  { immediate: true },
+)
+
+/** 大图或标题上正在显示的片名；输入框认出别的影片时才另外提示。 */
+const stageTitle = computed(
+  () => film.value?.title ?? (status.value === 'idle' ? '' : activeTarget.value?.title || displayQuery.value),
+)
+
+const bestRow = computed(() => rows.value.find((row) => row.best) ?? null)
+
+const bestNote = computed(() => {
+  const row = bestRow.value
+  if (!row) return ''
+  const parts = [row.siteName, row.sizeText, `${row.seeders} 做种`, row.promoLabel].filter(Boolean)
+  return `${status.value === 'searching' ? '目前最佳' : '最佳片源'}：${parts.join(' · ')}`
+})
+
+const filmSlides = computed<HeroSlide[]>(() => {
+  const info = film.value
+  if (!info || (!info.backdrop_path && !info.poster_path)) return []
+  const idle = status.value === 'idle'
+  const row = bestRow.value
+  const push = row ? pushStates[row.key] : undefined
+  const pushed = row !== null && isPushed(row)
+  const season = idle ? recognition.value?.data.meta_info.begin_season : activeTarget.value?.season
+  const slide: HeroSlide = {
+    key: `${info.source}:${info.tmdb_id ?? info.douban_id}`,
+    title: info.title,
+    poster: imageUrl(info.poster_path, 'w780'),
+    backdrop: heroImageUrl(info.backdrop_path),
+    meta: [
+      [info.type === 'tv' ? '剧集' : '电影', season ? `第 ${season} 季` : ''].filter(Boolean).join(' · '),
+      info.genres.slice(0, 2).join(' · '),
+      info.year ?? '',
+      info.runtime ? `${info.runtime} 分钟` : '',
+      info.vote_average ? `${info.source === 'douban' ? '豆瓣' : 'TMDB'} ${info.vote_average.toFixed(1)}` : '',
+    ].filter(Boolean),
+    badges: row?.badges ?? [],
+    line: info.tagline || info.overview || '',
+    primaryLabel: pushed ? '已推送' : row ? '推送最佳片源' : idle ? '搜索片源' : '没有片源',
+    primaryIcon: pushed ? 'check' : row ? 'get' : 'search',
+    primaryLoadingText: row ? '推送中' : '正在找片源',
+    primaryState: row
+      ? push?.phase === 'loading' ? 'loading' : 'idle'
+      : preparing.value || status.value === 'searching' ? 'loading' : 'idle',
+    primaryDisabled: pushed || (!row && !idle),
+    secondaryLabel: '详情',
+    note: idle ? `${enabledSites.value.length} 个站点同时搜索` : bestNote.value,
+    errorText: push?.phase === 'error' ? push.error || '推送失败' : undefined,
+  }
+  return [slide]
+})
+
+function onFilmPrimary(): void {
+  if (bestRow.value) void pushRow(bestRow.value)
+  else void onSubmit()
+}
+
+function onFilmDetail(): void {
+  if (!film.value) return
+  const target = detailTargetFromMedia(film.value, { season: activeTarget.value?.season })
+  if (target) openDetail(target)
+}
+
+const lanesOpen = ref(false)
+const failedLanes = computed(() => lanes.value.filter((lane) => lane.status === 'failed'))
+const laneSummary = computed(() => {
+  if (sitesReturned.value < totalSiteCount.value) {
+    return `已返回 ${sitesReturned.value} / ${totalSiteCount.value} 个站点`
+  }
+  const failed = failedLanes.value
+  if (failed.length === 0) return `${totalSiteCount.value} 个站点全部返回`
+  const names = failed.slice(0, 2).map((lane) => lane.name || '站点').join('、')
+  return `${names}${failed.length > 2 ? ` 等 ${failed.length} 个站点` : ''}没有返回`
+})
 
 /* ---------- 路由查询参数联动 ---------- */
 
@@ -1266,7 +1404,7 @@ watch(phone, (value) => {
 })
 
 watch(
-  () => ambientImageUrl(rows.value[0]?.item.media_info?.poster_path) ?? waitingMovies.value[0]?.poster,
+  () => ambientImageUrl(film.value?.poster_path) ?? fanTargets.value[0]?.poster,
   (image) => setPageAmbient('search', image),
   { immediate: true },
 )
@@ -1295,14 +1433,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="search-page">
-    <div class="wrap">
-      <header class="ph">
-        <div>
-          <h1>搜源</h1>
-        </div>
-      </header>
+  <div class="search-page" :class="{ film: filmSlides.length > 0, run: status !== 'idle' }">
+    <Transition name="film">
+      <HeroStage
+        v-if="filmSlides.length > 0"
+        :slides="filmSlides"
+        :active-index="0"
+        @primary="onFilmPrimary"
+        @secondary="onFilmDetail"
+      />
+    </Transition>
 
+    <div class="wrap">
+      <header class="sfh" :class="{ dk: filmSlides.length > 0 }">
+        <h1>搜源</h1>
       <form class="sf glass" role="search" @submit.prevent="onSubmit">
         <Icon name="search" />
         <input
@@ -1342,7 +1486,7 @@ onBeforeUnmount(() => {
         <template v-else-if="recognitionLoading">
           <span class="t3">正在识别…</span>
         </template>
-        <template v-else-if="recLine">
+        <template v-else-if="recLine && recLine.title !== stageTitle">
           <span>识别为</span>
           <b>{{ recLine.title }}</b>
           <span v-for="(token, index) in recLine.tokens" :key="`${token}-${index}`" class="rec-token">
@@ -1352,6 +1496,7 @@ onBeforeUnmount(() => {
       </div>
 
       <p v-if="inputError" class="search-input-error bad" role="alert">{{ inputError }}</p>
+      </header>
 
       <div v-if="status !== 'idle'" class="search-run">
         <div v-if="runError" class="search-error" role="alert">
@@ -1385,30 +1530,51 @@ onBeforeUnmount(() => {
           />
         </div>
 
-        <div v-if="lanes.length > 0" class="ln" aria-label="站点搜索进度">
-          <div
-            v-for="lane in lanes"
-            :key="lane.key"
-            :class="{ ok: lane.status === 'done', er: lane.status === 'failed' }"
-          >
-            <b>{{ lane.name || '站点' }}</b>
-            <div class="tk" aria-hidden="true">
-              <i :style="{ '--p': laneProgress(lane) }"></i>
-            </div>
-            <span class="ln-st">
-              {{ laneStatusText(lane) }}
-              <button
-                v-if="canRetryLane(lane)"
-                type="button"
-                class="ln-retry"
-                :disabled="lane.retrying"
-                @click="retryLane(lane)"
-              >
-                重试
-              </button>
+        <template v-if="filmSlides.length === 0">
+          <h2 class="run-title">{{ stageTitle }}</h2>
+          <p class="run-sub">没有匹配到影片资料，按片名搜索</p>
+        </template>
+
+        <template v-if="lanes.length > 0">
+          <button type="button" class="sp" :aria-expanded="lanesOpen" @click="lanesOpen = !lanesOpen">
+            <span class="sp-bar" aria-hidden="true">
+              <i
+                v-for="lane in lanes"
+                :key="lane.key"
+                :class="{ er: lane.status === 'failed' }"
+                :style="{ '--p': laneProgress(lane) }"
+              ></i>
             </span>
-          </div>
-        </div>
+            <span class="sp-text num" :class="{ er: failedLanes.length > 0 && sitesReturned === totalSiteCount }">{{ laneSummary }}</span>
+            <Icon name="down" />
+          </button>
+          <Fold :open="lanesOpen">
+            <div class="ln" aria-label="站点搜索进度">
+              <div
+                v-for="lane in lanes"
+                :key="lane.key"
+                :class="{ ok: lane.status === 'done', er: lane.status === 'failed' }"
+              >
+                <b>{{ lane.name || '站点' }}</b>
+                <div class="tk" aria-hidden="true">
+                  <i :style="{ '--p': laneProgress(lane) }"></i>
+                </div>
+                <span class="ln-st">
+                  {{ laneStatusText(lane) }}
+                  <button
+                    v-if="canRetryLane(lane)"
+                    type="button"
+                    class="ln-retry"
+                    :disabled="lane.retrying"
+                    @click="retryLane(lane)"
+                  >
+                    重试
+                  </button>
+                </span>
+              </div>
+            </div>
+          </Fold>
+        </template>
 
         <div class="tb">
           <div class="chs tb-quick">
@@ -1527,11 +1693,8 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="cnl num">
-          <b>{{ rows.length }} 条</b>
-          <template v-if="sitesReturned < totalSiteCount">
-            <span class="sep" aria-hidden="true">·</span>
-            <span>已返回 {{ sitesReturned }} / {{ totalSiteCount }} 个站点</span>
-          </template>
+          <b v-if="rows.length > 0 || status !== 'searching'">{{ rows.length }} 条</b>
+          <span v-else>等第一个站点返回</span>
           <template v-if="schemeExcluded > 0">
             <span class="sep" aria-hidden="true">·</span>
             <span>方案排除 {{ schemeExcluded }} 条</span>
@@ -1595,24 +1758,13 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <section v-else class="sct search-wait">
-        <div class="sh">
-          <h2>等待片源的影片</h2>
-        </div>
-        <div v-if="waitingMovies.length > 0" class="wall">
-          <PosterCard
-            v-for="movie in waitingMovies"
-            :key="movie.key"
-            :title="movie.title"
-            subtitle="找片源"
-            :src="movie.poster"
-            @click="searchWaitingMovie(movie)"
-          />
-        </div>
-        <p v-else class="search-wait-empty t2">
-          现在没有等待片源的影片。搜一部电影或剧集，结果会出现在这里。
-        </p>
-      </section>
+      <Transition name="film">
+        <PosterFan
+          v-if="status === 'idle' && filmSlides.length === 0 && fanTargets.length > 2"
+          :items="fanTargets"
+          @pick="pickFan"
+        />
+      </Transition>
     </div>
 
     <Sheet :open="sheetOpen" ariaLabel="筛选" @update:open="sheetOpen = $event">

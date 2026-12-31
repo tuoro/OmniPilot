@@ -52,7 +52,7 @@ export function ink(): void {
   if (light) {
     const seen = new Set<HTMLElement>()
     const addImage = (image: HTMLImageElement): void => {
-      if (seen.has(image)) return
+      if (seen.has(image) || image.closest('.film-leave-active')) return
       seen.add(image)
       things.push({ e: image, image, r: image.getBoundingClientRect() })
     }

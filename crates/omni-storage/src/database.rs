@@ -69,10 +69,10 @@ impl Database {
     /// `secure_delete = ON` 与 `temp_store = MEMORY`。文件型数据库的读池以
     /// `read_only(true)` + `query_only = ON` 延迟建连，不执行任何写 PRAGMA；内存库
     /// 读池复用写池（独立只读连接会打开另一个空库）。Unix 下将数据库及其
-    /// `-wal`、`-shm` 文件权限收紧为 `0600`。`file:` URI 会先归一化为 SQLite
-    /// 实际打开的本地文件路径，再做符号链接拒绝、权限收紧与凭据迁移；非本地
-    /// authority 或内嵌 query/fragment 的 `file:` URI 直接返回
-    /// [`StorageError::InvalidData`]。
+    /// `-wal`、`-shm` 文件权限收紧为 `0600`。`file:` URI 路径（原始或百分号
+    /// 解码后）在打开数据库前直接返回 [`StorageError::InvalidData`]，仅支持
+    /// `sqlite://<path>`、`sqlite::memory:` 与精确的 `mode=memory`；打开写池后
+    /// 还会用 `PRAGMA database_list` 核对内存/文件判定，判定不一致同样拒绝启动。
     pub async fn init(database_url: &str, max_read_connections: u32) -> Result<Self, StorageError> {
         let options = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
@@ -83,12 +83,12 @@ impl Database {
             .pragma("secure_delete", "ON")
             .pragma("temp_store", "MEMORY");
         let filename = options.get_filename().to_path_buf();
-        // `file:` URI 先归一化为 SQLite 实际打开的本地文件路径；后续的符号链接
-        // 拒绝、0600 权限收紧与凭据迁移 pending 标记都针对真实文件路径，而不是
-        // `file:/...` 字符串本身。内存/临时库没有磁盘路径，读池复用写池。
-        let database_path = match resolve_database_location(database_url, &filename)? {
+        // 内存/临时库没有磁盘路径，读池复用写池；其余仅接受真实本地文件路径，
+        // 后续的符号链接拒绝、0600 权限收紧与凭据迁移 pending 标记都针对该路径。
+        let location = resolve_database_location(database_url, &filename)?;
+        let database_path = match &location {
             DatabaseLocation::Memory => None,
-            DatabaseLocation::File(path) => Some(path),
+            DatabaseLocation::File(path) => Some(path.clone()),
         };
         if let Some(path) = database_path.as_deref() {
             reject_sqlite_symlinks(path)?;
@@ -100,6 +100,10 @@ impl Database {
             .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
             .connect_with(options)
             .await?;
+        if let Err(error) = verify_sqlite_database_location(&write_pool, &location).await {
+            write_pool.close().await;
+            return Err(error);
+        }
 
         let mut database = Self {
             pools: DbPools::new(write_pool.clone(), write_pool.clone()),
@@ -295,89 +299,34 @@ fn sqlite_sidecar_path(filename: &Path, suffix: &str) -> PathBuf {
 enum DatabaseLocation {
     /// 内存或 SQLite 临时库：没有磁盘路径，读池复用写池。
     Memory,
-    /// 真实本地文件路径（`file:` URI 已归一化为文件系统路径）。
+    /// 真实本地文件路径。
     File(PathBuf),
 }
 
-/// 按 sqlx 相同规则切分连接 URL 的查询串（去掉 scheme 后按首个 `?` 切分）。
-fn sqlite_url_query(database_url: &str) -> Option<&str> {
+/// 按 sqlx 相同规则去掉 scheme 并按首个 `?` 切分连接 URL。
+fn split_sqlite_url(database_url: &str) -> (&str, Option<&str>) {
     let stripped = database_url
         .trim_start_matches("sqlite://")
         .trim_start_matches("sqlite:");
-    stripped.split_once('?').map(|(_, query)| query)
+    match stripped.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (stripped, None),
+    }
 }
 
-/// 连接 URL 的查询参数是否显式指定 `mode=memory`（百分号解码后精确匹配键值，
-/// 大小写不敏感）。不使用原始子串匹配，避免路径中的 `mode=memory` 误判。
-fn url_requests_memory_mode(database_url: &str) -> bool {
-    sqlite_url_query(database_url).is_some_and(|query| {
+/// 连接 URL 的查询参数是否显式指定 `mode=memory`（`url::form_urlencoded`
+/// 解码后精确匹配键 `mode` 与值 `memory`，值大小写不敏感）。不使用原始子串
+/// 匹配，避免路径中的 `mode=memory` 误判。
+fn url_requests_memory_mode(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
         url::form_urlencoded::parse(query.as_bytes())
             .any(|(key, value)| key == "mode" && value.eq_ignore_ascii_case("memory"))
     })
 }
 
-/// 解析数据库位置：内存/临时库返回 [`DatabaseLocation::Memory`]；`file:` URI
-/// 归一化为 SQLite 实际打开的本地文件路径，不支持的 URI 形式直接拒绝。
-fn resolve_database_location(
-    database_url: &str,
-    filename: &Path,
-) -> Result<DatabaseLocation, StorageError> {
-    let filename_text = filename.to_str().ok_or_else(|| {
-        StorageError::InvalidData("sqlite database path must be valid UTF-8".to_owned())
-    })?;
-    // `:memory:`、空路径（`sqlite://` / `sqlite://?mode=memory`）、sqlx 为
-    // `:memory:` 生成的 `file:sqlx-in-memory-<seq>`，以及百分号解码后精确等于
-    // `mode=memory` 的查询参数都落到内存库。
-    if filename == Path::new(":memory:")
-        || filename_text.is_empty()
-        || filename_text.starts_with("file:sqlx-in-memory-")
-        || url_requests_memory_mode(database_url)
-    {
-        return Ok(DatabaseLocation::Memory);
-    }
-    let Some(uri) = filename_text.strip_prefix("file:") else {
-        return Ok(DatabaseLocation::File(filename.to_path_buf()));
-    };
-    let path = parse_sqlite_file_uri_path(uri)?;
-    if path.as_os_str().is_empty() {
-        // `file:` / `file:?mode=rwc` / `file://` 空路径是 SQLite 临时库。
-        return Ok(DatabaseLocation::Memory);
-    }
-    Ok(DatabaseLocation::File(path))
-}
-
-/// 把 `file:` 之后的 URI 内容解析为本地文件路径。
-///
-/// 支持 `file:/abs/path`、`file:relative/path`、`file:///abs/path` 与
-/// `file://localhost/abs/path`；非本地 authority、内嵌 `?`/`#`、NUL 与非法
-/// UTF-8 一律返回 [`StorageError::InvalidData`]，不做静默降级。
-fn parse_sqlite_file_uri_path(uri: &str) -> Result<PathBuf, StorageError> {
-    if uri.contains('?') || uri.contains('#') {
-        return Err(StorageError::InvalidData(
-            "sqlite file: URI must not embed a query or fragment in the database path".to_owned(),
-        ));
-    }
-    let path = if let Some(after_slashes) = uri.strip_prefix("//") {
-        let (authority, rest) = match after_slashes.find('/') {
-            Some(index) => (&after_slashes[..index], &after_slashes[index..]),
-            None => (after_slashes, ""),
-        };
-        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
-            return Err(StorageError::InvalidData(format!(
-                "sqlite file: URI authority {authority:?} is not supported; only local files are allowed"
-            )));
-        }
-        rest
-    } else {
-        uri
-    };
-    Ok(PathBuf::from(percent_decode_sqlite_uri_path(path)?))
-}
-
 /// 按 SQLite URI 规则解码路径中的 `%XX`：仅当两位都是十六进制时解码，其余
-/// 字节原样保留。SQLite 收到同一 filename 后还会再解码一次，因此这里的结果
-/// 就是它实际打开的文件路径。
-fn percent_decode_sqlite_uri_path(path: &str) -> Result<String, StorageError> {
+/// 字节原样保留；只用于识别 `file:` 前缀。
+fn percent_decode_sqlite_path(path: &str) -> Vec<u8> {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -394,14 +343,92 @@ fn percent_decode_sqlite_uri_path(path: &str) -> Result<String, StorageError> {
         decoded.push(bytes[index]);
         index += 1;
     }
-    if decoded.contains(&0) {
+    decoded
+}
+
+/// 路径（原始或解码后）是否以 SQLite `file:` URI scheme 开头（大小写不敏感）。
+fn starts_with_sqlite_file_uri(path: &[u8]) -> bool {
+    path.len() >= 5 && path[..5].eq_ignore_ascii_case(b"file:")
+}
+
+/// 解析数据库位置：仅当 URL 路径字面为 `:memory:` 或空，或查询参数精确指定
+/// `mode=memory` 时返回 [`DatabaseLocation::Memory`]；其余一律视为真实文件。
+///
+/// `file:` URI 路径（原始或百分号解码后，大小写不敏感）在内存判定前直接拒绝：
+/// sqlx 会把 `file:` 文件名原样交给 SQLite 的 URI 解析器（带 `vfs=` 时还会
+/// 二次包装），路径语义无法可靠对齐，因此 fail-closed。文件名内嵌 `?`/`#`/
+/// NUL 同样直接拒绝。
+fn resolve_database_location(
+    database_url: &str,
+    filename: &Path,
+) -> Result<DatabaseLocation, StorageError> {
+    let (raw_path, query) = split_sqlite_url(database_url);
+    let reject_file_uri = || {
+        StorageError::InvalidData(
+            "SQLite file: URI paths are not supported; use sqlite://<path> or sqlite::memory:"
+                .to_owned(),
+        )
+    };
+    if starts_with_sqlite_file_uri(raw_path.as_bytes())
+        || starts_with_sqlite_file_uri(&percent_decode_sqlite_path(raw_path))
+    {
+        return Err(reject_file_uri());
+    }
+    let filename_text = filename.to_str().ok_or_else(|| {
+        StorageError::InvalidData("sqlite database path must be valid UTF-8".to_owned())
+    })?;
+    // sqlx 仅对字面 `:memory:` 生成内部合成名 `file:sqlx-in-memory-<seq>`，
+    // 其余以 `file:` 开头的文件名都意味着 SQLite 会按 URI 解析，直接拒绝。
+    if filename_text
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        && raw_path != ":memory:"
+    {
+        return Err(reject_file_uri());
+    }
+    if filename_text.contains('?') || filename_text.contains('#') || filename_text.contains('\0') {
         return Err(StorageError::InvalidData(
-            "sqlite file: URI path must not contain NUL bytes".to_owned(),
+            "sqlite database path must not embed '?', '#' or NUL bytes".to_owned(),
         ));
     }
-    String::from_utf8(decoded).map_err(|_| {
-        StorageError::InvalidData("sqlite file: URI path is not valid UTF-8".to_owned())
-    })
+    if raw_path == ":memory:" || raw_path.is_empty() || url_requests_memory_mode(query) {
+        return Ok(DatabaseLocation::Memory);
+    }
+    Ok(DatabaseLocation::File(filename.to_path_buf()))
+}
+
+/// 防御性核对 SQLite 实际打开的 `main` 数据库：内存判定必须对应空的 `file`
+/// 列，文件判定必须对应非空路径；不一致时返回 [`StorageError::InvalidData`]。
+async fn verify_sqlite_database_location(
+    pool: &SqlitePool,
+    location: &DatabaseLocation,
+) -> Result<(), StorageError> {
+    let databases: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+        .fetch_all(pool)
+        .await?;
+    let main_file = databases
+        .into_iter()
+        .find(|(_, name, _)| name == "main")
+        .map(|(_, _, file)| file)
+        .ok_or_else(|| {
+            StorageError::InvalidData(
+                "SQLite PRAGMA database_list did not report a main database".to_owned(),
+            )
+        })?;
+    match location {
+        DatabaseLocation::Memory if !main_file.is_empty() => {
+            Err(StorageError::InvalidData(format!(
+                "SQLite opened file-backed database {main_file:?} while an in-memory database was requested"
+            )))
+        }
+        DatabaseLocation::File(path) if main_file.is_empty() => {
+            Err(StorageError::InvalidData(format!(
+                "SQLite reported an in-memory main database for file path {}",
+                path.display()
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -714,6 +741,60 @@ mod tests {
         }
         database.health_check().await.expect("health check");
         database.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlx_memory_url_uses_synthetic_filename_and_pragma_location_check_is_fail_closed() {
+        use super::{DatabaseLocation, verify_sqlite_database_location};
+        use crate::StorageError;
+
+        // sqlx 0.8 把字面 `:memory:` 映射为共享缓存合成文件名；解析器必须允许
+        // 这一种 `file:` 文件名，而不是把它当作 file: URI 拒绝。
+        let memory_options: SqliteConnectOptions =
+            "sqlite::memory:".parse().expect("sqlite::memory: parses");
+        assert!(
+            memory_options
+                .get_filename()
+                .to_string_lossy()
+                .starts_with("file:sqlx-in-memory-"),
+            "unexpected sqlx synthetic memory filename: {:?}",
+            memory_options.get_filename()
+        );
+        let memory_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(memory_options)
+            .await
+            .expect("memory pool connects");
+        let error = verify_sqlite_database_location(
+            &memory_pool,
+            &DatabaseLocation::File(PathBuf::from(":memory:")),
+        )
+        .await
+        .expect_err("an in-memory database must not verify as a file");
+        assert!(matches!(error, StorageError::InvalidData(_)));
+        verify_sqlite_database_location(&memory_pool, &DatabaseLocation::Memory)
+            .await
+            .expect("in-memory database verifies as memory");
+        memory_pool.close().await;
+
+        let dir = temp_dir("pragma-location");
+        let db_path = dir.path().join("verify.db");
+        let file_options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let file_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(file_options)
+            .await
+            .expect("file pool connects");
+        let error = verify_sqlite_database_location(&file_pool, &DatabaseLocation::Memory)
+            .await
+            .expect_err("a file database must not verify as memory");
+        assert!(matches!(error, StorageError::InvalidData(_)));
+        verify_sqlite_database_location(&file_pool, &DatabaseLocation::File(db_path.clone()))
+            .await
+            .expect("file database verifies as file");
+        file_pool.close().await;
     }
 
     #[cfg(unix)]

@@ -4,6 +4,7 @@
 //! 零 `SQLITE_BUSY`/死锁压测、`migrate_credentials` 与读池启动兼容、以及
 //! `:memory:` 库复用写池的读写回退。
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,6 +41,120 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+fn cwd_entries() -> BTreeSet<PathBuf> {
+    std::fs::read_dir(std::env::current_dir().expect("current dir"))
+        .expect("current dir readable")
+        .map(|entry| entry.expect("cwd entry").path())
+        .collect()
+}
+
+fn assert_no_new_cwd_entries(label: &str, before: &BTreeSet<PathBuf>) {
+    let created: Vec<PathBuf> = cwd_entries().difference(before).cloned().collect();
+    assert!(
+        created.is_empty(),
+        "{label}: unexpected files created in cwd: {created:?}"
+    );
+}
+
+fn assert_path_absent(label: &str, path: &std::path::Path) {
+    assert!(
+        std::fs::symlink_metadata(path).is_err(),
+        "{label}: unexpected filesystem entry at {}",
+        path.display()
+    );
+}
+
+/// 断言真实文件库已收紧到 0600（Unix），读池是独立的只读池且拒绝写入。
+async fn assert_file_database_is_secure_and_read_only(
+    label: &str,
+    database: &Database,
+    db_path: &std::path::Path,
+) {
+    assert!(
+        db_path.is_file(),
+        "{label}: database file must exist at {}",
+        db_path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(db_path)
+            .expect("database metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "{label}: database file must be tightened to 0600"
+        );
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            if sidecar.exists() {
+                let mode = std::fs::metadata(&sidecar)
+                    .expect("sidecar metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{label}: {} must be 0600", sidecar.display());
+            }
+        }
+    }
+    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+        .fetch_one(database.read_pool())
+        .await
+        .unwrap_or_else(|error| panic!("{label}: read pool query_only: {error}"));
+    assert_eq!(
+        query_only, 1,
+        "{label}: read_pool must stay read-only for a real file database"
+    );
+    let insert_error =
+        sqlx::query("INSERT INTO system_settings (key, value) VALUES ('readonly.file.probe', '1')")
+            .execute(database.read_pool())
+            .await
+            .expect_err("read_pool must reject writes for a real file database");
+    let message = insert_error.to_string().to_lowercase();
+    assert!(
+        message.contains("readonly") || message.contains("read-only"),
+        "{label}: unexpected read-only error: {insert_error}"
+    );
+}
+
+/// 断言真实文件库的读池可见写池数据，且 `PRAGMA database_list` 报告 main 为真实文件。
+async fn assert_real_file_database(label: &str, url: &str, db_path: &std::path::Path) {
+    let database = Database::init(url, 4)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: database initializes: {error}"));
+    assert_file_database_is_secure_and_read_only(label, &database, db_path).await;
+
+    // 写池写入后读池可见，证明读写两池指向同一个真实文件。
+    sqlx::query("INSERT INTO system_settings (key, value) VALUES ('normal.file.probe', '1')")
+        .execute(database.write_pool())
+        .await
+        .unwrap_or_else(|error| panic!("{label}: write_pool insert: {error}"));
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'normal.file.probe'")
+            .fetch_optional(database.read_pool())
+            .await
+            .unwrap_or_else(|error| panic!("{label}: read_pool select: {error}"));
+    assert_eq!(
+        value.as_deref(),
+        Some("1"),
+        "{label}: read_pool must see write_pool data"
+    );
+    let main_file: String =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(database.write_pool())
+            .await
+            .unwrap_or_else(|error| panic!("{label}: database_list: {error}"));
+    assert!(
+        !main_file.is_empty(),
+        "{label}: file database must report a non-empty main file"
+    );
+    database.close().await;
 }
 
 async fn init_file_db(label: &str, read_connections: u32) -> (Database, CredentialVault, TempDir) {
@@ -708,24 +823,8 @@ async fn real_database_under_mode_memory_directory_keeps_read_pool_and_credentia
         .expect("database initializes");
 
     // 目录名里的 `mode=memory` 只是普通路径文本，读池必须仍是独立的只读池。
-    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
-        .fetch_one(database.read_pool())
-        .await
-        .expect("read pool query_only");
-    assert_eq!(
-        query_only, 1,
-        "read_pool must stay read-only for a real file database"
-    );
-    let insert_error =
-        sqlx::query("INSERT INTO system_settings (key, value) VALUES ('mode.memory.probe', '1')")
-            .execute(database.read_pool())
-            .await
-            .expect_err("read_pool must reject writes for a real file database");
-    let message = insert_error.to_string().to_lowercase();
-    assert!(
-        message.contains("readonly") || message.contains("read-only"),
-        "unexpected read-only error: {insert_error}"
-    );
+    assert_file_database_is_secure_and_read_only("mode=memory directory", &database, &db_path)
+        .await;
 
     // 写池写入后读池可见，证明读写两池指向同一个真实文件。
     sqlx::query("INSERT INTO system_settings (key, value) VALUES ('mode.memory.probe', '1')")
@@ -777,17 +876,26 @@ async fn real_database_under_mode_memory_directory_keeps_read_pool_and_credentia
 
 #[tokio::test]
 async fn temporary_and_percent_encoded_memory_databases_reuse_write_pool() {
+    let cwd_before = cwd_entries();
     for (label, url) in [
-        ("file-temp", "sqlite://file:"),
-        ("file-temp-rwc", "sqlite://file:?mode=rwc"),
-        (
-            "percent-encoded-memory",
-            "sqlite://ignored-name?mode=mem%6Fry",
-        ),
+        ("sqlite-memory", "sqlite::memory:"),
+        ("mode-memory", "sqlite://ignored?mode=memory"),
+        ("percent-encoded-memory", "sqlite://ignored?mode=mem%6Fry"),
     ] {
         let database = Database::init(url, 4)
             .await
             .unwrap_or_else(|error| panic!("{label}: database initializes: {error}"));
+
+        // PRAGMA database_list 必须确认 main 没有磁盘文件。
+        let main_file: String =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(database.write_pool())
+                .await
+                .unwrap_or_else(|error| panic!("{label}: database_list: {error}"));
+        assert!(
+            main_file.is_empty(),
+            "{label}: in-memory database must not report a file path, got {main_file:?}"
+        );
 
         // 读写都走写池：写池写入后读池必须看到同一份数据（独立只读连接会打开
         // 另一个空临时库并报 no such table）。
@@ -822,7 +930,7 @@ async fn temporary_and_percent_encoded_memory_databases_reuse_write_pool() {
                 .expect("count memory settings");
         assert_eq!(count, 2, "{label}: both rows visible on the shared pool");
 
-        // 迁移在临时/内存库上同样可用，且不产生任何磁盘 pending 标记。
+        // 迁移在内存库上同样可用，且不产生任何磁盘 pending 标记。
         let vault = CredentialVault::generate().expect("vault generates");
         database
             .migrate_credentials(&vault)
@@ -831,115 +939,104 @@ async fn temporary_and_percent_encoded_memory_databases_reuse_write_pool() {
         database.health_check().await.expect("health check");
         database.close().await;
     }
+    assert_no_new_cwd_entries("memory URLs", &cwd_before);
 }
 
 #[tokio::test]
-async fn file_uri_database_path_is_normalized_for_permissions_and_credentials() {
-    let dir = TempDir::new("file-uri");
-    let db_path = dir.path.join("uri_test.db");
-    let url = format!("sqlite://file:{}?mode=rwc", db_path.display());
-    let database = Database::init(&url, 4)
-        .await
-        .expect("file: URI database initializes");
+async fn file_uri_database_paths_are_rejected_without_creating_files() {
+    let dir = TempDir::new("file-uri-reject");
+    let absolute_uri_db = dir.path.join("uri_test.db");
+    let absolute_encoded_db = dir.path.join("real.db");
+    let embedded_query_db = dir.path.join("embedded_query.db");
+    let embedded_fragment_db = dir.path.join("embedded_fragment.db");
+    let embedded_nul_db = dir.path.join("embedded_nul.db");
+    let cwd_before = cwd_entries();
 
-    // 文件真实落在归一化后的路径，而不是工作目录下字面量 `file:...` 路径。
-    assert!(
-        db_path.is_file(),
-        "database file must exist at {}",
-        db_path.display()
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&db_path)
-            .expect("database metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "file: URI database must be tightened to 0600");
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = db_path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            let sidecar = PathBuf::from(sidecar);
-            if sidecar.exists() {
-                let mode = std::fs::metadata(&sidecar)
-                    .expect("sidecar metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777;
-                assert_eq!(mode, 0o600, "{} must be 0600", sidecar.display());
-            }
-        }
-    }
-
-    // 读池仍是独立只读池。
-    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
-        .fetch_one(database.read_pool())
-        .await
-        .expect("read pool query_only");
-    assert_eq!(query_only, 1);
-
-    // migrate_credentials 把 pending 标记放在真实 DB 目录（而非 `file:` 相对目录）。
-    let vault = CredentialVault::generate().expect("vault generates");
-    let plaintext = "file-uri-plaintext-secret";
-    sqlx::query("INSERT INTO system_settings (key, value) VALUES ('custom.secret', ?)")
-        .bind(serde_json::json!(plaintext).to_string())
-        .execute(database.write_pool())
-        .await
-        .expect("plaintext setting inserted");
-    let pending = dir.path.join(".credential_backfill_pending");
-    std::fs::write(&pending, b"pending\n").expect("pending marker written");
-    database
-        .migrate_credentials(&vault)
-        .await
-        .expect("migrate_credentials succeeds for file: URI database");
-    assert!(
-        !pending.exists(),
-        "pending marker under the real data dir must be removed"
-    );
-    let raw: String =
-        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = 'custom.secret'")
-            .fetch_one(database.read_pool())
+    for (label, url) in [
+        ("empty-file-uri", "sqlite://file:".to_owned()),
+        ("empty-file-uri-rwc", "sqlite://file:?mode=rwc".to_owned()),
+        (
+            "absolute-file-uri",
+            format!("sqlite://file:{}?mode=rwc", absolute_uri_db.display()),
+        ),
+        (
+            "percent-encoded-query-memory",
+            format!(
+                "sqlite://file:{}%3Fmode=rwc?mode=memory",
+                absolute_encoded_db.display()
+            ),
+        ),
+        (
+            "synthetic-in-memory-filename",
+            "sqlite://file:sqlx-in-memory-probe.db?mode=rwc".to_owned(),
+        ),
+        (
+            "vfs-file-uri",
+            "sqlite://file:target.db?mode=rwc&vfs=unix".to_owned(),
+        ),
+        (
+            "percent-encoded-file-scheme",
+            format!("sqlite://%66ile:{}?mode=rwc", absolute_uri_db.display()),
+        ),
+        (
+            "uppercase-file-scheme",
+            format!("sqlite://FILE:{}?mode=rwc", absolute_uri_db.display()),
+        ),
+        (
+            "embedded-query",
+            format!("sqlite://{}%3Fmode=rwc", embedded_query_db.display()),
+        ),
+        (
+            "embedded-fragment",
+            format!("sqlite://{}%23fragment", embedded_fragment_db.display()),
+        ),
+        (
+            "embedded-nul",
+            format!("sqlite://{}%00suffix", embedded_nul_db.display()),
+        ),
+    ] {
+        let error = Database::init(&url, 2)
             .await
-            .expect("encrypted setting readable through read_pool");
-    assert!(raw.starts_with("enc:v1:"));
-    assert_eq!(
-        vault
-            .decrypt_field("system_settings", "value", "custom.secret", &raw)
-            .expect("encrypted setting decrypts"),
-        serde_json::json!(plaintext).to_string()
-    );
-    database.close().await;
-
-    // 非本地 authority 的 file: URI 必须干净拒绝。
-    let rejected =
-        Database::init("sqlite://file://remote-host/share/omnipilot.db?mode=rwc", 2).await;
-    match rejected {
-        Err(StorageError::InvalidData(message)) => {
-            assert!(
-                message.contains("authority"),
-                "unexpected rejection message: {message}"
-            );
-        }
-        other => panic!("remote file: URI authority must be rejected, got {other:?}"),
-    }
-
-    // 符号链接检查对 file: URI 同样生效。
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        let target = dir.path.join("target.db");
-        std::fs::write(&target, b"").expect("target file");
-        let link = dir.path.join("link_uri.db");
-        symlink(&target, &link).expect("symlink");
-        let error = Database::init(&format!("sqlite://file:{}?mode=rwc", link.display()), 2)
-            .await
-            .expect_err("file: URI symlink must be rejected");
+            .expect_err(&format!("{label}: URL must be rejected"));
         assert!(
             matches!(error, StorageError::InvalidData(_)),
-            "unexpected symlink error: {error:?}"
+            "{label}: expected StorageError::InvalidData, got {error:?}"
         );
     }
+
+    // 拒绝必须发生在打开 SQLite 之前：临时目录与 cwd 均不得出现任何文件。
+    let created_in_temp: Vec<PathBuf> = std::fs::read_dir(&dir.path)
+        .expect("read temp dir")
+        .map(|entry| entry.expect("temp entry").path())
+        .collect();
+    assert!(
+        created_in_temp.is_empty(),
+        "rejected file: URIs must not create files in {}: {created_in_temp:?}",
+        dir.path.display()
+    );
+    assert_path_absent("rejected file: URIs", &absolute_uri_db);
+    assert_path_absent("rejected file: URIs", &absolute_encoded_db);
+    assert_path_absent("rejected file: URIs", &embedded_query_db);
+    assert_path_absent("rejected file: URIs", &embedded_fragment_db);
+    assert_path_absent("rejected file: URIs", &embedded_nul_db);
+    assert_no_new_cwd_entries("rejected file: URIs", &cwd_before);
+}
+
+#[tokio::test]
+async fn normal_file_database_url_mode_rwc_keeps_secure_read_only_file_pool() {
+    let dir = TempDir::new("normal-rwc");
+    let db_path = dir.path.join("normal.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    assert_real_file_database("mode=rwc", &url, &db_path).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn normal_file_database_url_vfs_unix_keeps_secure_read_only_file_pool() {
+    let dir = TempDir::new("normal-vfs");
+    let db_path = dir.path.join("normal.db");
+    let url = format!("sqlite://{}?vfs=unix", db_path.display());
+    assert_real_file_database("vfs=unix", &url, &db_path).await;
 }
 
 #[tokio::test]

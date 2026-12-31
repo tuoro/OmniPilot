@@ -154,19 +154,26 @@ fn is_secure_origin(
         return false;
     }
     // `X-Forwarded-For` 与 `X-Forwarded-Proto` 必须按同一套可信代理边界解析：
-    // 右起可信跳数包含直连 `peer` 本身以及连续的受信 XFF 跳。协议 token 取
-    // `tokens[len - trusted_hops]`，从而忽略客户端在左侧伪造的 token，同时支持
-    // 多级可信代理链（如 CDN -> Nginx -> OmniPilot）。
+    // 右起可信跳数包含直连 `peer` 本身以及连续的受信 XFF 跳。
+    // - 单个 XFP token：按覆盖模式处理（标准反向代理会覆盖为单值，多级
+    //   CDN→Nginx 链中内层代理也会转发外层单一值），直接采用该 token；
+    // - 多个 XFP token：取 `tokens[len - trusted_hops]`，忽略客户端在左侧
+    //   伪造的 token；若 `trusted_hops > tokens.len()`（追加链短于可信 XFF
+    //   跳链），无法定位可信 token，fail-closed 返回 false，绝不回退到最左端。
     let xff_values: Vec<&[u8]> = headers
         .get_all("x-forwarded-for")
         .iter()
         .map(HeaderValue::as_bytes)
         .collect();
     let trusted_hops = trusted.trusted_proxy_hops(peer, &xff_values);
-    let index = tokens.len().saturating_sub(trusted_hops);
-    tokens
-        .get(index)
-        .is_some_and(|token| token.eq_ignore_ascii_case("https"))
+    let selected = if tokens.len() == 1 {
+        tokens.first()
+    } else if trusted_hops > tokens.len() {
+        return false;
+    } else {
+        tokens.get(tokens.len() - trusted_hops)
+    };
+    selected.is_some_and(|token| token.eq_ignore_ascii_case("https"))
 }
 
 /// 已签发的 JWT 载荷（Route A 精简字段）。
@@ -1110,5 +1117,40 @@ mod tests {
         ));
         // 右侧 XFF 不可信时只有 peer 一跳：只能取最右 token。
         assert!(!secure("10.0.0.2", &["198.51.100.7"], &["https, http"]));
+    }
+
+    #[test]
+    fn xfp_single_token_supports_overwrite_proxy_and_short_chain_fails_closed() {
+        let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted");
+        let uri: Uri = "/api/v1/users/me".parse().expect("uri");
+        let secure = |peer: &str, xff: &[&str], xfp: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in xff {
+                headers.append(
+                    "x-forwarded-for",
+                    HeaderValue::from_str(value).expect("xff"),
+                );
+            }
+            for value in xfp {
+                headers.append(
+                    "x-forwarded-proto",
+                    HeaderValue::from_str(value).expect("xfp"),
+                );
+            }
+            let peer = SocketAddr::new(peer.parse::<IpAddr>().expect("peer ip"), 40_000);
+            RequestOrigin::resolve_with_peer(peer, &uri, &headers, &trusted).is_secure
+        };
+
+        // 两级可信跳（CDN -> Nginx -> OmniPilot）但内层代理以覆盖模式写入单个
+        // `https` token：单 token 直接采用，仍判定为安全来源。
+        assert!(secure("10.0.0.2", &["198.51.100.7, 10.0.0.1"], &["https"]));
+        // 三级可信跳（peer + 两个受信 XFF 跳）而 XFP 追加链只有两个 token：
+        // trusted_hops(3) > tokens.len()(2)，无法定位可信 token，必须 fail-closed，
+        // 绝不能回退到最左端被客户端伪造的 `https`。
+        assert!(!secure(
+            "10.0.0.2",
+            &["198.51.100.7, 10.0.0.1, 10.0.0.3"],
+            &["https, http"]
+        ));
     }
 }

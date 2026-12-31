@@ -1243,6 +1243,26 @@ mod tests {
     }
 
     #[test]
+    fn redacts_structured_header_and_bodies_keys_in_json_only() {
+        let bodies = redact_secrets_in_text(r#"{"bodies": ["SECRET"]}"#);
+        assert_eq!(bodies, format!("{{\"bodies\":{}}}", omni_core::REDACTED));
+        assert!(!bodies.contains("SECRET"), "leaked: {bodies}");
+        assert_eq!(redact_secrets_in_text(&bodies), bodies);
+
+        let header = redact_secrets_in_text(r#"{"header": "SECRET"}"#);
+        assert_eq!(
+            header,
+            format!("{{\"header\":\"{}\"}}", omni_core::REDACTED)
+        );
+        assert!(!header.contains("SECRET"), "leaked: {header}");
+        assert_eq!(redact_secrets_in_text(&header), header);
+
+        // 结构化专属词段不得在自由文本日志中误伤普通字段。
+        let log = "body=hello headers: 2 header: 2 bodies=2";
+        assert_eq!(redact_secrets_in_text(log), log);
+    }
+
+    #[test]
     fn redacts_plural_sensitive_keys_in_text_and_json() {
         let text = "api_keys=SECRET_API_KEYS privateKeys=SECRET_PRIVATE_KEYS access_keys=SECRET_ACCESS_KEYS signingKeys=SECRET_SIGNING_KEYS device_keys=SECRET_DEVICE_KEYS keys=SECRET_KEYS tokens=SECRET_TOKENS";
         let redacted = redact_secrets_in_text(text);

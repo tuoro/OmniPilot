@@ -1054,14 +1054,24 @@ impl LibraryRepo {
     }
 
     /// 更新条目的标准标记槽位并锁定标记（后续扫描不再覆盖）；条目不存在返回 `None`。
+    ///
+    /// 读取当前行、计算单调递增的 `updated_at`、写回与回读都在写池的
+    /// `BEGIN IMMEDIATE` 事务内完成，并发更新不会让 `updated_at` 回退或丢失。
     pub async fn update_markers(
         &self,
         item_id: i64,
         markers: &Markers,
     ) -> Result<Option<LibraryItem>, StorageError> {
-        let Some(existing) = self.get_item(item_id).await? else {
+        let sql = format!("SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ?");
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(&sql)
+            .bind(item_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let Some(row) = row else {
             return Ok(None);
         };
+        let existing = item_from_row(&row)?;
         let updated_at = unix_now().max(existing.updated_at.saturating_add(1));
         let markers_json = serde_json::to_string(markers)
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
@@ -1071,9 +1081,15 @@ impl LibraryRepo {
         .bind(markers_json)
         .bind(updated_at)
         .bind(item_id)
-        .execute(self.pools.write())
+        .execute(&mut *transaction)
         .await?;
-        self.get_item(item_id).await
+        let row = sqlx::query(&sql)
+            .bind(item_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let updated = item_from_row(&row)?;
+        transaction.commit().await?;
+        Ok(Some(updated))
     }
 
     /// 按类型统计条目数量；`root_ids` 为 `None` 时统计全部。

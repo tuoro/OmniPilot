@@ -259,15 +259,25 @@ impl BuiltinModuleRepo {
     }
 
     /// 部分更新模块；配置 JSON 以行绑定 AAD 加密落盘，间隔自动钳制。
+    ///
+    /// 读取当前行、合并补丁、写回与回读都在写池的 `BEGIN IMMEDIATE` 事务内完成，
+    /// 并发更新不同字段时不会用陈旧快照覆盖彼此的修改。
     pub async fn update(
         &self,
         id: &str,
         patch: &BuiltinModulePatch,
     ) -> Result<Option<BuiltinModuleRecord>, StorageError> {
         ensure_module_id(id)?;
-        let Some(current) = self.get_by_id(id).await? else {
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let sql = format!("SELECT {MODULE_COLUMNS} FROM builtin_modules WHERE id = ?");
+        let row = sqlx::query_as::<_, BuiltinModuleRow>(&sql)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let Some(row) = row else {
             return Ok(None);
         };
+        let current = parse_module_row(row, &self.vault)?;
         let enabled = patch.enabled.unwrap_or(current.enabled);
         let interval = patch
             .interval_secs
@@ -309,7 +319,7 @@ impl BuiltinModuleRepo {
                 .bind(interval)
                 .bind(now)
                 .bind(id)
-                .execute(self.pools.write())
+                .execute(&mut *transaction)
                 .await?;
             }
             Some(Some(cipher)) => {
@@ -322,7 +332,7 @@ impl BuiltinModuleRepo {
                 .bind(interval)
                 .bind(now)
                 .bind(id)
-                .execute(self.pools.write())
+                .execute(&mut *transaction)
                 .await?;
             }
             None => {
@@ -334,11 +344,17 @@ impl BuiltinModuleRepo {
                 .bind(interval)
                 .bind(now)
                 .bind(id)
-                .execute(self.pools.write())
+                .execute(&mut *transaction)
                 .await?;
             }
         }
-        self.get_by_id(id).await
+        let row = sqlx::query_as::<_, BuiltinModuleRow>(&sql)
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let record = parse_module_row(row, &self.vault)?;
+        transaction.commit().await?;
+        Ok(Some(record))
     }
 
     /// 记录一次运行结果；摘要截断到 512 字节并清除控制字符。

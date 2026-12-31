@@ -358,14 +358,24 @@ impl WebhookRepo {
     }
 
     /// 部分更新 Webhook；密钥变更按当前行 AAD 重新加密。
+    ///
+    /// 读取当前行、合并补丁、写回与回读都在写池的 `BEGIN IMMEDIATE` 事务内完成，
+    /// 并发更新不同字段时不会用陈旧快照覆盖彼此的修改。
     pub async fn update(
         &self,
         id: i64,
         patch: &WebhookPatch,
     ) -> Result<Option<WebhookRecord>, StorageError> {
-        let Some(current) = self.get_by_id(id).await? else {
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let sql = format!("SELECT {WEBHOOK_COLUMNS} FROM webhooks WHERE id = ?");
+        let row = sqlx::query_as::<_, WebhookRow>(&sql)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let Some(row) = row else {
             return Ok(None);
         };
+        let current = parse_row(row, &self.vault)?;
         let name = match patch.name.as_deref() {
             Some(raw) => validate_name(raw)?,
             None => current.name.clone(),
@@ -414,7 +424,7 @@ impl WebhookRepo {
                 .bind(timeout_secs)
                 .bind(now)
                 .bind(id)
-                .execute(self.pools.write())
+                .execute(&mut *transaction)
                 .await
                 .map_err(map_unique_conflict)?;
             }
@@ -431,7 +441,7 @@ impl WebhookRepo {
                 .bind(timeout_secs)
                 .bind(now)
                 .bind(id)
-                .execute(self.pools.write())
+                .execute(&mut *transaction)
                 .await
                 .map_err(map_unique_conflict)?;
             }
@@ -447,12 +457,18 @@ impl WebhookRepo {
                 .bind(timeout_secs)
                 .bind(now)
                 .bind(id)
-                .execute(self.pools.write())
+                .execute(&mut *transaction)
                 .await
                 .map_err(map_unique_conflict)?;
             }
         }
-        self.get_by_id(id).await
+        let row = sqlx::query_as::<_, WebhookRow>(&sql)
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let record = parse_row(row, &self.vault)?;
+        transaction.commit().await?;
+        Ok(Some(record))
     }
 
     /// 删除 Webhook。

@@ -78,8 +78,6 @@ export function ink(): void {
 
   const hero = !isPhone() ? document.querySelector<HTMLImageElement>('.hr button.on img') : null
   const focus = Number.parseFloat(hero?.dataset.focus ?? '') || 0.5
-  const over = app.classList.contains('onpic')
-  const veiled = document.querySelector<HTMLElement>('.edge')?.classList.contains('on') ?? false
 
   const lum = (g: DOMRect, W = 12, H = 4): number => {
     const kx = W / g.width
@@ -159,8 +157,7 @@ export function ink(): void {
     const row = Array.from(app.querySelectorAll<HTMLElement>(on)).filter(
       (element) => !element.classList.contains('pi'),
     )
-    const average = count > 0 ? sum / count : 0
-    const value = veiled && on === '.top' ? (over ? average * 0.7 : average * 0.7 + 0.28) : average
+    const value = count > 0 ? sum / count : 0
     const wasDark = row[0]?.classList.contains('dk') ?? false
     const dark = count > 0 && (value < 0.46 || (wasDark && value <= 0.54))
     row.forEach((element) => element.classList.toggle('dk', dark))

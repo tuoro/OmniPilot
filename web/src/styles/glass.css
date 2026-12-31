@@ -14,12 +14,6 @@
   transition: var(--ink);
 }
 
-@property --v {
-  syntax: "<color>";
-  inherits: false;
-  initial-value: transparent;
-}
-
 @property --gl {
   syntax: "<number>";
   inherits: false;

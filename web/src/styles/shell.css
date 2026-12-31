@@ -49,7 +49,7 @@
   opacity: 0;
 }
 
-/* ---------- shell page and edge veil ---------- */
+/* ---------- shell page ---------- */
 .page {
   position: relative;
   z-index: 1;
@@ -66,53 +66,6 @@
     opacity: 0;
     transform: translateY(8px);
   }
-}
-
-/* 内容滑到导航下面时逐渐变模糊：下层轻、上层重，两层接力，只带一点底色，不压黑。
-   透明度写在两层自己身上，写在父级会让 backdrop-filter 取不到背后的内容。 */
-.edge {
-  position: absolute;
-  inset: 0 0 auto;
-  height: calc(var(--sat) + 96px);
-  z-index: 9;
-  pointer-events: none;
-  --v: var(--bg);
-  transition: --v var(--b);
-}
-
-.edge::before,
-.edge::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  transition: opacity var(--b);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
-  -webkit-mask: linear-gradient(#000 72%, transparent);
-  mask: linear-gradient(#000 72%, transparent);
-}
-
-.edge::after {
-  background: color-mix(in srgb, var(--v) 34%, transparent);
-  -webkit-backdrop-filter: blur(22px);
-  backdrop-filter: blur(22px);
-  -webkit-mask: linear-gradient(#000 30%, transparent 84%);
-  mask: linear-gradient(#000 30%, transparent 84%);
-}
-
-.edge.on::before,
-.edge.on::after {
-  opacity: 1;
-}
-
-.noblur .edge::after {
-  background: color-mix(in srgb, var(--v) 62%, transparent);
-}
-
-.onpic .edge,
-.app:has(.top.dk) .edge {
-  --v: #060609;
 }
 
 .onpic .nav {
@@ -144,12 +97,13 @@
   font-size: var(--fs16);
   font-weight: var(--w3);
   letter-spacing: -0.01em;
-  transition: color var(--b);
+  transition: color var(--b), opacity var(--b);
 }
 
-/* 顶部只剩淡淡一层底色，标志自己带一圈光晕保证看得清。 */
-.app:has(.edge.on) .brand {
-  text-shadow: 0 0 6px var(--bg), 0 0 16px var(--bg);
+/* 标志没有自己的底，内容滑上来会叠字，所以离开页面顶部就淡出。 */
+.app.scrolled .brand:not(:focus-visible) {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .onpic .brand {

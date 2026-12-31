@@ -27,18 +27,19 @@ import {
   formatBytes,
   formatClock,
   formatDate,
-  formatDateTimeSeconds,
   formatInterval,
+  formatMoment,
   formatPercent,
+  formatRuntime,
 } from '../lib/format'
-import { backdropUrl, heroImageUrl, imageUrl, posterUrl } from '../lib/images'
+import { ambientImageUrl, backdropUrl, heroImageUrl, imageUrl, posterUrl } from '../lib/images'
 import { getMediaInfo } from '../lib/mediaCache'
 import { prefersReducedMotion } from '../lib/motion'
-import { bestSource, buildDownloadRequest, searchMediaSources } from '../lib/sources'
+import { bestSource, buildDownloadRequest, releaseBadges, searchMediaSources } from '../lib/sources'
 import { formatRequirement } from '../lib/status'
 import { useAuth } from '../stores/auth'
 import { detailOpen, openDetail, type DetailTarget } from '../stores/detail'
-import { setHomeAmbient } from '../stores/ambient'
+import { setPageAmbient } from '../stores/ambient'
 import {
   downloads,
   downloadsError,
@@ -46,6 +47,7 @@ import {
   downloadsLoading,
   profiles,
   refreshDownloads,
+  releaseNameOf,
   refreshSubscriptions,
   refreshTransfers,
   subscriptions,
@@ -485,7 +487,7 @@ function heroNote(model: HeroModel): string {
     return `下载中 ${formatPercent(model.download.progress, 0)}`
   }
   if (model.kind === 'library' && model.transfer) {
-    return `${formatDateTimeSeconds(model.transfer.updated_at)} 入库 · ${formatBytes(model.transfer.file_size)}`
+    return `${formatMoment(model.transfer.updated_at)} 入库 · ${formatBytes(model.transfer.file_size)}`
   }
   if (model.kind === 'tracking') {
     const next = nextPendingEpisode(model.views)
@@ -526,8 +528,14 @@ function heroMeta(model: HeroModel): string[] {
       ? `剧集 · 第 ${model.season ?? 1} 季`
       : '电影'
   const meta = [typeLabel]
+  if (model.info?.genres?.length) meta.push(model.info.genres.slice(0, 2).join(' · '))
   if (model.info?.year) meta.push(model.info.year)
-  if (model.info?.runtime) meta.push(`${model.info.runtime} 分钟`)
+  if (model.mediaType === 'tv') {
+    if (model.views.length > 0) meta.push(`${model.views.length} 集`)
+  } else {
+    const runtime = formatRuntime(model.info?.runtime)
+    if (runtime) meta.push(runtime)
+  }
   return meta
 }
 
@@ -539,8 +547,8 @@ const heroSlides = computed<HeroSlide[]>(() =>
       poster: imageUrl(model.info?.poster_path, 'w780'),
       backdrop: heroImageUrl(model.info?.backdrop_path),
       meta: heroMeta(model),
-      overview: model.info?.overview ?? '',
-      badges: model.info?.genres?.slice(0, 4) ?? [],
+      line: model.info?.tagline || model.info?.overview || '',
+      badges: releaseBadges(releaseNameOf(model.source, model.mediaType, model.id)).slice(0, 4),
       primaryLabel: '详情',
       secondaryLabel: '详情',
       note: heroNote(model),
@@ -621,7 +629,7 @@ watch(
   [heroIndex, () => currentHero.value?.info?.poster_path],
   () => {
     const model = currentHero.value
-    setHomeAmbient(model?.info?.poster_path ?? null)
+    setPageAmbient('home', ambientImageUrl(model?.info?.poster_path))
   },
   { immediate: true },
 )
@@ -844,7 +852,7 @@ const libraryCards = computed<LibraryCard[]>(() => {
     cards.push({
       key,
       title,
-      subtitle: `${episode} · ${formatDate(transfer.updated_at)}`,
+      subtitle: `${episode} · ${formatMoment(transfer.updated_at)}`,
       poster: posterUrl(info?.poster_path),
       detail: {
         source,
@@ -1237,7 +1245,6 @@ onBeforeUnmount(() => {
       <section class="dkh" :class="{ over: heroSlides.length > 0 }">
         <div class="hx sh">
           <h2>正在追更</h2>
-          <span v-if="trackingCards.length" class="s">{{ trackingCards.length }} 部</span>
         </div>
         <AsyncState
           :state="trackingState"
@@ -1268,7 +1275,6 @@ onBeforeUnmount(() => {
       <section class="sct wrap">
         <div class="sh">
           <h2>{{ libraryTitle }}</h2>
-          <span v-if="libraryCards.length" class="s">{{ libraryCards.length }} 部</span>
         </div>
         <AsyncState
           :state="libraryState"
@@ -1299,7 +1305,6 @@ onBeforeUnmount(() => {
       <section v-if="waitCards.length > 0" class="sct wrap">
         <div class="sh">
           <h2>等待片源</h2>
-          <span class="s">{{ waitCards.length }} 部</span>
         </div>
         <AsyncState
           :state="waitState"

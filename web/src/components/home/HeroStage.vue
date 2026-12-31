@@ -208,7 +208,7 @@ onBeforeUnmount(() => {
         <span v-for="item in current.meta" :key="item">{{ item }}</span>
         <BadgeList :labels="current.badges" />
       </div>
-      <p class="hero-line">{{ current.overview }}</p>
+      <p class="hero-line">{{ current.line }}</p>
       <div class="ac">
         <AppButton
           :label="current.primaryLabel"

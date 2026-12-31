@@ -7,6 +7,7 @@ import AuthThemeToggle from '../components/AuthThemeToggle.vue'
 import TextField from '../components/TextField.vue'
 import { ApiError, errorMessage, extractFieldErrors } from '../api/client'
 import { amb } from '../lib/ambient'
+import { AUTH_AMBIENT } from '../lib/ambientArt'
 import { sanitizeRedirect } from '../lib/redirect'
 import { bootstrapAuth, useAuth } from '../stores/auth'
 
@@ -121,7 +122,7 @@ function onBrowserOnline(): void {
 
 onMounted(() => {
   document.title = '登录 · OmniPilot'
-  amb('home', 0.34)
+  amb(AUTH_AMBIENT, 0.34)
   window.addEventListener('online', onBrowserOnline)
 })
 

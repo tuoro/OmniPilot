@@ -7,6 +7,7 @@ import AuthThemeToggle from '../components/AuthThemeToggle.vue'
 import TextField from '../components/TextField.vue'
 import { ApiError, errorMessage, extractFieldErrors } from '../api/client'
 import { amb } from '../lib/ambient'
+import { AUTH_AMBIENT } from '../lib/ambientArt'
 import { useAuth } from '../stores/auth'
 
 const API_KEY_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
@@ -132,7 +133,7 @@ async function onSubmit(): Promise<void> {
 
 onMounted(() => {
   document.title = '首次设置 · OmniPilot'
-  amb('home', 0.34)
+  amb(AUTH_AMBIENT, 0.34)
 })
 </script>
 

@@ -47,7 +47,7 @@ const emit = defineEmits<{
           <span :class="{ bad: props.row.seeders === 0 }">{{ props.row.seeders }} 做种</span>
           <span v-if="props.row.promoLabel">{{ props.row.promoLabel }}</span>
         </span>
-        <span class="el">{{ props.row.title }}</span>
+        <span class="el rel">{{ props.row.title }}</span>
       </span>
 
       <span class="cx">{{ props.row.siteName }}</span>

@@ -140,7 +140,7 @@
   line-height: 1.55;
   text-wrap: pretty;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   line-clamp: 3;
 }
 
@@ -919,6 +919,24 @@ button.epr:hover {
 
   .home-page .over {
     margin-top: 18px;
+  }
+
+  /* 手机上标题不压在大图上，跟随主题颜色。 */
+  .home-page .dkh h2 {
+    color: var(--t1);
+    text-shadow: none;
+  }
+
+  [data-skin="light"] .hr button {
+    background: rgba(28, 28, 31, 0.22);
+  }
+
+  [data-skin="light"] .hr button i {
+    background: none;
+  }
+
+  [data-skin="light"] .hr button i::after {
+    background: rgba(28, 28, 31, 0.7);
   }
 
   .home-page .sct {

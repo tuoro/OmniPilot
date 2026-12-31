@@ -3,7 +3,7 @@ import { ambientState, type AmbientLayerState } from '../../lib/ambient'
 
 function layerStyle(layer: AmbientLayerState): Record<string, string> {
   return {
-    backgroundImage: layer.image ? `url(${layer.image})` : 'none',
+    backgroundImage: layer.image ? `url("${layer.image}")` : 'none',
     '--ao': String(layer.opacity),
   }
 }

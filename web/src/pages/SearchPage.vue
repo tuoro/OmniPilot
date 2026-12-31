@@ -29,6 +29,7 @@ import PosterCard from '../components/PosterCard.vue'
 import Sheet from '../components/Sheet.vue'
 import SearchFilterPanel from '../components/search/SearchFilterPanel.vue'
 import SearchResultRow from '../components/search/SearchResultRow.vue'
+import { ambientImageUrl } from '../lib/images'
 import { getMediaInfo } from '../lib/mediaCache'
 import {
   SORT_OPTIONS,
@@ -63,6 +64,7 @@ import {
   type StreamTargetOptions,
 } from '../lib/search'
 import { buildDownloadRequest } from '../lib/sources'
+import { setPageAmbient } from '../stores/ambient'
 import { useAuth } from '../stores/auth'
 import { useLive, type WaitingMovie } from '../stores/live'
 
@@ -1263,6 +1265,12 @@ watch(phone, (value) => {
   if (!value) sheetOpen.value = false
 })
 
+watch(
+  () => ambientImageUrl(rows.value[0]?.item.media_info?.poster_path) ?? waitingMovies.value[0]?.poster,
+  (image) => setPageAmbient('search', image),
+  { immediate: true },
+)
+
 onMounted(() => {
   phoneQuery = window.matchMedia('(max-width: 700px)')
   phone.value = phoneQuery.matches
@@ -1520,7 +1528,7 @@ onBeforeUnmount(() => {
 
         <div class="cnl num">
           <b>{{ rows.length }} 条</b>
-          <template v-if="totalSiteCount > 0">
+          <template v-if="sitesReturned < totalSiteCount">
             <span class="sep" aria-hidden="true">·</span>
             <span>已返回 {{ sitesReturned }} / {{ totalSiteCount }} 个站点</span>
           </template>
@@ -1590,7 +1598,6 @@ onBeforeUnmount(() => {
       <section v-else class="sct search-wait">
         <div class="sh">
           <h2>等待片源的影片</h2>
-          <span v-if="waitingMovies.length > 0" class="s">{{ waitingMovies.length }} 部</span>
         </div>
         <div v-if="waitingMovies.length > 0" class="wall">
           <PosterCard

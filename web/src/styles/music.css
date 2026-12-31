@@ -46,10 +46,9 @@
   gap: 18px;
 }
 
-.music-page .music-section-title {
-  font-size: var(--fs22);
-  font-weight: var(--w3);
-  line-height: 1.3;
+.music-page .music-actions {
+  display: flex;
+  gap: 8px;
 }
 
 .music-page .music-scan {
@@ -67,36 +66,6 @@
 .music-page .music-scan-submit {
   flex: none;
   margin-top: 25px;
-}
-
-.music-page .music-summary {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 14px 18px;
-  border-radius: 18px;
-  background: var(--fill);
-  color: var(--t2);
-  font-size: var(--fs14);
-  line-height: 1.5;
-}
-
-.music-page .music-summary-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 18px;
-}
-
-.music-page .music-summary-line b {
-  color: var(--t1);
-  font-weight: var(--w3);
-}
-
-.music-page .music-summary-path {
-  color: var(--t3);
-  font-size: var(--fs13);
-  overflow-wrap: anywhere;
 }
 
 .music-page .music-summary-warn {
@@ -140,10 +109,6 @@
 }
 
 /* ---------- 封面墙：容器查询列宽，手机固定两列 ---------- */
-
-.music-page .music-wall-wrap {
-  container-type: inline-size;
-}
 
 .music-page .music-wall {
   display: grid;
@@ -1090,6 +1055,10 @@
 }
 
 @media (max-width: 640px) {
+  .music-page .ph {
+    gap: 14px;
+  }
+
   .music-page .music-wall {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 24px 16px;

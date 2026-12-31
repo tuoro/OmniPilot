@@ -20,14 +20,15 @@ import SegmentedControl from '../components/SegmentedControl.vue'
 import { episodeText, parseEpisodeList } from '../lib/episodes'
 import {
   formatBytes,
-  formatDateTime,
+  formatMoment,
   formatEta,
   formatPercent,
   formatSpeed,
 } from '../lib/format'
-import { backdropUrl, posterThumbUrl, posterUrl } from '../lib/images'
+import { ambientImageUrl, backdropUrl, posterThumbUrl, posterUrl } from '../lib/images'
 import { getMediaInfo, mediaCacheKey, peekMediaInfo } from '../lib/mediaCache'
 import { transferModeLabel } from '../lib/status'
+import { setPageAmbient } from '../stores/ambient'
 import { useAuth } from '../stores/auth'
 import { openDetail, type DetailTarget } from '../stores/detail'
 import {
@@ -762,6 +763,17 @@ function openTransferDetail(record: TransferRecord): void {
   if (target) openDetail(target)
 }
 
+watch(
+  () => {
+    const task = visibleDownloads.value[0]
+    const record = liveTransfers.value[0]
+    const info = (task && downloadInfo(task)) ?? (record && transferInfo(record))
+    return ambientImageUrl(info?.poster_path)
+  },
+  (image) => setPageAmbient('transfer', image),
+  { immediate: true },
+)
+
 function transferAttachments(record: TransferRecord): string {
   const parts: string[] = []
   if (record.nfo_written) parts.push('NFO')
@@ -1069,9 +1081,9 @@ onBeforeUnmount(() => {
                 <span>{{ formatEta(task.eta) || '正在下载' }}</span>
               </template>
               <template v-else-if="task.status === 'seeding'">
-                <span>
-                  <b>↑ {{ formatSpeed(task.upload_speed) }}</b> · 分享率 {{ task.ratio.toFixed(2) }}
-                </span>
+                <b>↑ {{ formatSpeed(task.upload_speed) }}</b>
+                <br />
+                <span>分享率 {{ task.ratio.toFixed(2) }}</span>
                 <template v-if="downloadLimitText(task)">
                   <br />
                   <span class="dl-limit">{{ downloadLimitText(task) }}</span>
@@ -1240,14 +1252,17 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="tf-meta">
-                  <div class="tf-status-line">
-                    <span class="tf-status" :class="transferStatusClass(record)">
+                  <div class="tf-status-line" :title="transferAttachments(record) || undefined">
+                    <span
+                      v-if="record.status !== 'completed'"
+                      class="tf-status"
+                      :class="transferStatusClass(record)"
+                    >
                       {{ transferStatusLabel(record) }}
                     </span>
                     <span>{{ transferModeLabel(record.transfer_mode) }} · {{ formatBytes(record.file_size) }}</span>
-                    <span v-if="transferAttachments(record)">{{ transferAttachments(record) }}</span>
-                    <span>{{ formatDateTime(record.updated_at) }}</span>
                   </div>
+                  <div class="tf-when">{{ formatMoment(record.updated_at) }}</div>
                   <p v-if="record.status === 'skipped'" class="tf-reason is-skipped">
                     媒体库里已经有这个文件
                   </p>

@@ -345,6 +345,7 @@
     overflow-x: auto;
     scrollbar-width: none;
     scroll-snap-type: x proximity;
+    scroll-padding-inline: var(--px);
   }
 
   .track-page .track-week::-webkit-scrollbar {

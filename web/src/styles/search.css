@@ -475,6 +475,12 @@
   display: none;
 }
 
+.search-page .rel {
+  color: var(--t3);
+  font-size: var(--fs13);
+  line-height: 1.5;
+}
+
 .search-page .el {
   display: block;
   overflow: hidden;

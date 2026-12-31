@@ -1,5 +1,5 @@
-//! 安全原子文件转移引擎：hardlink / symlink / copy / move、路径边界、NFO/封面、
-//! 媒体服务器刷新与安全回滚。
+//! 安全原子文件转移引擎：hardlink / symlink / copy / move、路径边界、
+//! NFO/剧集 `tvshow.nfo`/封面、媒体服务器刷新与安全回滚。
 //!
 //! 安全边界：
 //! - `source_path` 经 `canonicalize` 后必须严格位于 `canonical(source_dir)` 之下，
@@ -12,8 +12,10 @@
 //!   `sync_all` + 原子 `rename`，RAII 守卫保证任何失败都会清理临时文件。
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::{self, Debug};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,15 +31,17 @@ use omni_storage::{
     TransferRecordPatch, TransferRecordRepo, TransferStatus, WatchDirectoryRecord,
     WatchDirectoryRepo,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as TokioMutex, Semaphore};
 
-use crate::nfo;
+use crate::{nfo, scrape};
 
 /// 阻塞文件系统操作的最大并发数（绝不超过 `max_blocking_threads(16)` 的一半，
 /// 避免占满阻塞池；Argon2 登录已使用专用 OS 线程，不占用该池）。
 pub const MAX_TRANSFER_CONCURRENCY: usize = 2;
 /// 同时进行的回滚操作上限。
 const MAX_ROLLBACK_IN_FLIGHT: usize = 64;
+/// 同剧集元数据/海报写盘的进程内串行化分段数（固定内存，按 show_dir 哈希取段）。
+const SHOW_METADATA_LOCK_STRIPES: usize = 128;
 /// 重命名模板允许的最大路径段数。
 const MAX_TEMPLATE_SEGMENTS: usize = 8;
 /// 单个路径段最大字节数。
@@ -96,7 +100,20 @@ pub struct TransferService {
     events: EventBus,
     concurrency: Arc<Semaphore>,
     in_flight: Arc<Mutex<HashSet<i64>>>,
+    show_locks: Arc<Vec<TokioMutex<()>>>,
     artwork_allow_private: bool,
+}
+
+fn show_metadata_lock_index(show_dir: &Path) -> usize {
+    let mut hasher = DefaultHasher::new();
+    show_dir.hash(&mut hasher);
+    (hasher.finish() as usize) % SHOW_METADATA_LOCK_STRIPES
+}
+
+fn is_tvshow_nfo_file_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("tvshow.nfo"))
 }
 
 impl Debug for TransferService {
@@ -128,6 +145,11 @@ impl TransferService {
             events,
             concurrency: Arc::new(Semaphore::new(MAX_TRANSFER_CONCURRENCY)),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            show_locks: Arc::new(
+                (0..SHOW_METADATA_LOCK_STRIPES)
+                    .map(|_| TokioMutex::new(()))
+                    .collect(),
+            ),
             artwork_allow_private: false,
         }
     }
@@ -310,18 +332,67 @@ impl TransferService {
                 Ok(updated)
             }
             Ok(FileOutcome::Completed) => {
+                let is_tv =
+                    media_type == Some(MediaType::Tv) || season.is_some() || episode.is_some();
+                let show_dir = (is_tv && (watch.scrape_nfo || watch.download_artwork))
+                    .then(|| scrape::derive_show_dir(&resolved.target_root, &target_abs))
+                    .flatten();
+                // 目标视频若恰好名为 `tvshow.<ext>`（大小写变体在大小写不敏感文件系统上
+                // 同样命中），单集 NFO 与剧集级 `tvshow.nfo` 会落到同一路径；此时保留
+                // 剧集级元数据语义。直接位于目标根目录的剧集同样禁止写根级 `tvshow.nfo`。
+                let episode_nfo_path = nfo::nfo_path_for(&target_abs);
+                let episode_nfo_collides = match show_dir.as_deref() {
+                    Some(dir) => {
+                        episode_nfo_path.parent() == Some(dir)
+                            && is_tvshow_nfo_file_name(&episode_nfo_path)
+                    }
+                    None => is_tv && is_tvshow_nfo_file_name(&episode_nfo_path),
+                };
                 let mut nfo_written = false;
                 if watch.scrape_nfo {
-                    nfo_written = self
-                        .write_nfo(&target_abs, &meta, media.as_ref(), season, episode)
-                        .await;
+                    if episode_nfo_collides {
+                        tracing::warn!(
+                            "episode NFO path collides with tvshow.nfo; skipping episode NFO"
+                        );
+                    } else {
+                        nfo_written = self
+                            .write_nfo(
+                                &target_abs,
+                                &resolved.target_root,
+                                &meta,
+                                media.as_ref(),
+                                season,
+                                episode,
+                            )
+                            .await;
+                    }
+                }
+                // 同一剧集的 tvshow.nfo/海报写盘在进程内串行化，避免并发分集同时通过
+                // “尚未存在”检查而重复下载或覆盖刚写入的共享文件。
+                let show_guard = match show_dir.as_deref() {
+                    Some(show_dir) => Some(
+                        self.show_locks[show_metadata_lock_index(show_dir)]
+                            .lock()
+                            .await,
+                    ),
+                    None => None,
+                };
+                if watch.scrape_nfo && is_tv {
+                    self.write_tvshow_nfo(
+                        &target_abs,
+                        &resolved.target_root,
+                        &meta,
+                        media.as_ref(),
+                    )
+                    .await;
                 }
                 let mut artwork_written = false;
                 if watch.download_artwork {
                     artwork_written = self
-                        .download_artwork(&target_abs, &resolved.target_root, media.as_ref())
+                        .download_artwork(&target_abs, &resolved.target_root, media.as_ref(), is_tv)
                         .await;
                 }
+                drop(show_guard);
                 let updated = self
                     .transfer_records
                     .update(
@@ -417,6 +488,7 @@ impl TransferService {
     async fn write_nfo(
         &self,
         target: &Path,
+        target_root: &Path,
         meta: &MetaInfo,
         media: Option<&MediaInfo>,
         season: Option<i64>,
@@ -434,7 +506,10 @@ impl TransferService {
             tracing::warn!("refusing to overwrite the transferred media file with NFO");
             return false;
         }
-        let result = self.run_blocking(move || write_atomic(&path, &bytes)).await;
+        let root = target_root.to_path_buf();
+        let result = self
+            .run_blocking(move || scrape::write_file_sync(&root, &path, &bytes))
+            .await;
         match result {
             Ok(Ok(())) => true,
             Ok(Err(error)) => {
@@ -448,20 +523,67 @@ impl TransferService {
         }
     }
 
+    /// 剧集转移后按共享安全规则补写 `show_dir/tvshow.nfo`：
+    /// - 直接位于目标根目录的剧集不写剧集级文件；
+    /// - 已存在（含用户编辑）时不覆盖，符号链接/非普通文件等不安全目标直接拒绝；
+    /// - 写入复用 fd-relative 原子写盘，不跟随中间目录或目标符号链接。
+    async fn write_tvshow_nfo(
+        &self,
+        target: &Path,
+        target_root: &Path,
+        meta: &MetaInfo,
+        media: Option<&MediaInfo>,
+    ) {
+        let Some(show_dir) = scrape::derive_show_dir(target_root, target) else {
+            return;
+        };
+        let tvshow_path = nfo::tvshow_nfo_path(&show_dir);
+        let bytes = match nfo::build_tvshow_nfo_xml(meta, media) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!("tvshow.nfo build failed: {error}");
+                return;
+            }
+        };
+        let root = target_root.to_path_buf();
+        let result = self
+            .run_blocking(
+                move || match scrape::check_output_target(&root, &tvshow_path) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => scrape::write_file_sync(&root, &tvshow_path, &bytes),
+                    Err(error) => Err(error),
+                },
+            )
+            .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!("tvshow.nfo rejected or write failed: {error}"),
+            Err(error) => tracing::warn!("tvshow.nfo write task failed: {error}"),
+        }
+    }
+
     async fn download_artwork(
         &self,
         target: &Path,
         target_root: &Path,
         media: Option<&MediaInfo>,
+        is_tv: bool,
     ) -> bool {
         let Some(media) = media else {
             return false;
         };
-        let directory = target
-            .parent()
-            .filter(|parent| parent.starts_with(target_root))
-            .unwrap_or(target_root)
-            .to_path_buf();
+        let directory = if is_tv {
+            let Some(show_dir) = scrape::derive_show_dir(target_root, target) else {
+                return false;
+            };
+            show_dir
+        } else {
+            target
+                .parent()
+                .filter(|parent| parent.starts_with(target_root))
+                .unwrap_or(target_root)
+                .to_path_buf()
+        };
         let (poster_dest, fanart_dest) = nfo::artwork_paths(&directory);
         let mut written = false;
         for (raw, destination) in [
@@ -471,6 +593,25 @@ impl TransferService {
             if destination == target {
                 tracing::warn!("refusing to overwrite the transferred media file with artwork");
                 continue;
+            }
+            if is_tv {
+                let root = target_root.to_path_buf();
+                let dest = destination.clone();
+                match self
+                    .run_blocking(move || scrape::check_output_target(&root, &dest))
+                    .await
+                {
+                    Ok(Ok(true)) => continue,
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!("artwork target rejected: {error}");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!("artwork target check failed: {error}");
+                        continue;
+                    }
+                }
             }
             let Some(url) =
                 raw.and_then(|raw| nfo::artwork_url_with_policy(raw, self.artwork_allow_private))
@@ -500,8 +641,13 @@ impl TransferService {
                 .await
             {
                 Ok(bytes) if !bytes.is_empty() && bytes.len() <= ARTWORK_MAX_BYTES => {
+                    if scrape::validate_image(&bytes).is_none() {
+                        tracing::warn!("artwork content is not a valid JPEG/PNG/WebP image");
+                        continue;
+                    }
+                    let root = target_root.to_path_buf();
                     let result = self
-                        .run_blocking(move || write_atomic(&destination, &bytes))
+                        .run_blocking(move || scrape::write_file_sync(&root, &destination, &bytes))
                         .await;
                     if matches!(result, Ok(Ok(()))) {
                         written = true;
@@ -1295,20 +1441,6 @@ impl Drop for TempFileGuard {
             }
         }
     }
-}
-
-/// 同目录临时文件 + `sync_all` + 原子 `rename` 写入。
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    let tmp = temp_path(parent);
-    let _guard = TempFileGuard::new(tmp.clone());
-    fs::write(&tmp, bytes)?;
-    let file = fs::OpenOptions::new().write(true).open(&tmp)?;
-    file.sync_all()?;
-    rename_replace(&tmp, path)?;
-    Ok(())
 }
 
 enum RollbackFailure {

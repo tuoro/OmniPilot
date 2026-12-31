@@ -22,6 +22,20 @@ use omni_engine::{TransferError, TransferService};
 use omni_storage::{MediaServerKind, NewMediaServer, OverwriteMode, TransferMode, TransferStatus};
 use serde_json::{Value, json};
 
+const JPEG_BYTES: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+    0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x12, 0x34, 0xFF, 0x00, 0x56,
+    0xFF, 0xD9,
+];
+const PNG_BYTES: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x60, 0x60, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0x01, 0xF6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
 fn write_file(path: &Path, content: &[u8]) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("parent creates");
@@ -557,12 +571,45 @@ async fn tmdb_movie(State(mock): State<TmdbMock>, AxumPath(id): AxumPath<String>
 
 async fn tmdb_poster(State(mock): State<TmdbMock>) -> Response {
     mock.poster_hits.fetch_add(1, Ordering::SeqCst);
-    Bytes::from_static(b"JPEG-POSTER-BYTES").into_response()
+    Bytes::from_static(JPEG_BYTES).into_response()
 }
 
 async fn tmdb_backdrop(State(mock): State<TmdbMock>) -> Response {
     mock.backdrop_hits.fetch_add(1, Ordering::SeqCst);
-    Bytes::from_static(b"JPEG-BACKDROP-BYTES").into_response()
+    Bytes::from_static(PNG_BYTES).into_response()
+}
+
+fn tv_json(base: &str) -> Value {
+    json!({
+        "id": 1396,
+        "name": "Breaking Bad",
+        "original_name": "Breaking Bad Original",
+        "first_air_date": "2008-01-20",
+        "overview": "A chemistry teacher turns to crime",
+        "poster_path": format!("{base}/poster.jpg"),
+        "backdrop_path": format!("{base}/backdrop.jpg"),
+        "vote_average": 8.9,
+        "genres": [{"id": 18, "name": "Drama"}, {"id": 80, "name": "Crime"}],
+        "number_of_seasons": 5,
+        "number_of_episodes": 62,
+        "status": "Ended"
+    })
+}
+
+async fn tmdb_tv_search(State(mock): State<TmdbMock>) -> Json<Value> {
+    Json(json!({
+        "page": 1,
+        "total_pages": 1,
+        "total_results": 1,
+        "results": [tv_json(&mock.base)]
+    }))
+}
+
+async fn tmdb_tv(State(mock): State<TmdbMock>, AxumPath(id): AxumPath<String>) -> Response {
+    if id != "1396" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(tv_json(&mock.base)).into_response()
 }
 
 async fn spawn_tmdb_mock() -> (SocketAddr, TmdbMock) {
@@ -578,6 +625,8 @@ async fn spawn_tmdb_mock() -> (SocketAddr, TmdbMock) {
     let router = Router::new()
         .route("/search/movie", get(tmdb_search))
         .route("/movie/{id}", get(tmdb_movie))
+        .route("/search/tv", get(tmdb_tv_search))
+        .route("/tv/{id}", get(tmdb_tv))
         .route("/poster.jpg", get(tmdb_poster))
         .route("/backdrop.jpg", get(tmdb_backdrop))
         .with_state(mock.clone());
@@ -691,11 +740,11 @@ async fn artwork_download_nfo_and_media_server_refresh_are_isolated() {
     assert!(nfo.contains("<tmdbid>123</tmdbid>"));
     assert_eq!(
         std::fs::read(dst.join("poster.jpg")).expect("poster"),
-        b"JPEG-POSTER-BYTES"
+        JPEG_BYTES
     );
     assert_eq!(
         std::fs::read(dst.join("fanart.jpg")).expect("fanart"),
-        b"JPEG-BACKDROP-BYTES"
+        PNG_BYTES
     );
     assert_eq!(emby_mock.refresh_hits.load(Ordering::SeqCst), 1);
 
@@ -721,6 +770,541 @@ async fn artwork_download_nfo_and_media_server_refresh_are_isolated() {
     // 该标题不在 TMDB mock 中，刮削失败也不阻断转移。
     assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
     assert_eq!(emby_mock.refresh_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn tv_transfer_writes_tvshow_nfo_show_artwork_and_preserves_existing_metadata() {
+    let (tmdb_addr, tmdb_mock) = spawn_tmdb_mock().await;
+    let config = ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: format!("http://{tmdb_addr}"),
+            api_key: Some("tmdb-test-key".to_owned()),
+            bearer_token: None,
+            language: "en-US".to_owned(),
+            timeout: Duration::from_secs(5),
+        }),
+        ..ScraperConfig::default()
+    };
+    let harness = Harness::new("tv-tvshow-nfo", config).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(
+        &src.join("Breaking Bad (2008)/Season 01/S01E01.mkv"),
+        b"episode one bytes",
+    );
+    write_file(
+        &src.join("Breaking Bad (2008)/Season 01/S01E02.mkv"),
+        b"episode two bytes",
+    );
+    let watch = harness
+        .add_watch(
+            "tv-tvshow-nfo",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            Some("{title} ({year})/Season {season:02}/S{season:02}E{episode:02}{ext}"),
+            true,
+            true,
+            false,
+        )
+        .await;
+    let first = harness
+        .transfers
+        .transfer_file(watch.id, "Breaking Bad (2008)/Season 01/S01E01.mkv", None)
+        .await
+        .expect("first episode transfer");
+    assert_eq!(first.status, TransferStatus::Completed, "{first:?}");
+    assert_eq!(first.media_type, Some(MediaType::Tv));
+    assert_eq!(first.season, Some(1));
+    assert_eq!(first.episode, Some(1));
+    assert!(first.nfo_written);
+    assert!(first.artwork_written);
+
+    let show_dir = dst.join("Breaking Bad (2008)");
+    let season_dir = show_dir.join("Season 01");
+    let episode_target = season_dir.join("S01E01.mkv");
+    assert_eq!(
+        std::fs::read(&episode_target).expect("episode target readable"),
+        b"episode one bytes"
+    );
+    let episode_nfo_path = season_dir.join("S01E01.nfo");
+    let episode_nfo_bytes = std::fs::read(&episode_nfo_path).expect("episode nfo written");
+    let episode_xml = String::from_utf8(episode_nfo_bytes.clone()).expect("episode nfo utf8");
+    assert!(episode_xml.contains("<episodedetails>"));
+    let episode_nfo = omni_emby::parse_nfo_bytes(&episode_nfo_bytes);
+    assert_eq!(episode_nfo.season, Some(1));
+    assert_eq!(episode_nfo.episode, Some(1));
+    assert_eq!(episode_nfo.title.as_deref(), Some("Breaking Bad S01E01"));
+
+    let tvshow_path = show_dir.join("tvshow.nfo");
+    let tvshow_bytes = std::fs::read(&tvshow_path).expect("tvshow nfo written");
+    let tvshow_xml = String::from_utf8(tvshow_bytes.clone()).expect("tvshow nfo utf8");
+    assert!(tvshow_xml.contains("<tvshow>"));
+    let tvshow = omni_emby::parse_nfo_bytes(&tvshow_bytes);
+    assert_eq!(tvshow.title.as_deref(), Some("Breaking Bad"));
+    assert_eq!(
+        tvshow.original_title.as_deref(),
+        Some("Breaking Bad Original")
+    );
+    assert_eq!(tvshow.year, Some(2008));
+    assert_eq!(tvshow.tmdb_id.as_deref(), Some("1396"));
+    assert_eq!(
+        tvshow.plot.as_deref(),
+        Some("A chemistry teacher turns to crime")
+    );
+    assert_eq!(
+        std::fs::read(show_dir.join("poster.jpg")).expect("show poster"),
+        JPEG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(show_dir.join("fanart.jpg")).expect("show fanart"),
+        PNG_BYTES
+    );
+    assert!(!season_dir.join("poster.jpg").exists());
+    assert!(!season_dir.join("fanart.jpg").exists());
+    assert!(!season_dir.join("tvshow.nfo").exists());
+    assert_eq!(tmdb_mock.poster_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tmdb_mock.backdrop_hits.load(Ordering::SeqCst), 1);
+
+    // 同剧第二集：已有 tvshow.nfo（模拟用户编辑）与剧集海报不得被覆盖或重复下载。
+    let edited_tvshow = b"<tvshow><title>Hand Edited</title></tvshow>";
+    write_file(&tvshow_path, edited_tvshow);
+    let second = harness
+        .transfers
+        .transfer_file(watch.id, "Breaking Bad (2008)/Season 01/S01E02.mkv", None)
+        .await
+        .expect("second episode transfer");
+    assert_eq!(second.status, TransferStatus::Completed, "{second:?}");
+    assert!(second.nfo_written);
+    assert!(!second.artwork_written);
+    assert_eq!(
+        std::fs::read(&tvshow_path).expect("edited tvshow nfo"),
+        edited_tvshow
+    );
+    assert_eq!(tmdb_mock.poster_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tmdb_mock.backdrop_hits.load(Ordering::SeqCst), 1);
+    assert!(season_dir.join("S01E02.mkv").is_file());
+    assert!(season_dir.join("S01E02.nfo").is_file());
+
+    // 回滚单集只移除该集目标视频，共享 tvshow.nfo 与剧集海报必须保留。
+    let rolled = harness
+        .transfers
+        .rollback_transfer(first.id)
+        .await
+        .expect("rollback first episode");
+    assert_eq!(rolled.status, TransferStatus::RolledBack);
+    assert!(!episode_target.exists());
+    assert!(season_dir.join("S01E02.mkv").is_file());
+    assert_eq!(
+        std::fs::read(&tvshow_path).expect("tvshow nfo preserved"),
+        edited_tvshow
+    );
+    assert_eq!(
+        std::fs::read(show_dir.join("poster.jpg")).expect("poster preserved"),
+        JPEG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(show_dir.join("fanart.jpg")).expect("fanart preserved"),
+        PNG_BYTES
+    );
+    deactivate_watch(&harness, watch.id).await;
+}
+
+#[tokio::test]
+async fn tv_transfer_at_target_root_skips_tvshow_nfo_and_show_artwork() {
+    let (tmdb_addr, tmdb_mock) = spawn_tmdb_mock().await;
+    let config = ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: format!("http://{tmdb_addr}"),
+            api_key: Some("tmdb-test-key".to_owned()),
+            bearer_token: None,
+            language: "en-US".to_owned(),
+            timeout: Duration::from_secs(5),
+        }),
+        ..ScraperConfig::default()
+    };
+    let harness = Harness::new("tv-root-direct", config).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(&src.join("Breaking Bad S01E01.mkv"), b"root episode bytes");
+    let watch = harness
+        .add_watch(
+            "tv-root-direct",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            true,
+            true,
+            false,
+        )
+        .await;
+    let record = harness
+        .transfers
+        .transfer_file(watch.id, "Breaking Bad S01E01.mkv", None)
+        .await
+        .expect("root episode transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    assert_eq!(record.media_type, Some(MediaType::Tv));
+    assert_eq!(record.media_source.as_deref(), Some("tmdb"));
+    assert_eq!(record.media_id.as_deref(), Some("1396"));
+    assert!(record.nfo_written);
+    assert!(!record.artwork_written);
+    assert_eq!(
+        std::fs::read(dst.join("Breaking Bad S01E01.mkv")).expect("root target"),
+        b"root episode bytes"
+    );
+    let episode_nfo =
+        std::fs::read_to_string(dst.join("Breaking Bad S01E01.nfo")).expect("episode nfo");
+    assert!(episode_nfo.contains("<episodedetails>"));
+    assert!(!dst.join("tvshow.nfo").exists());
+    assert!(!dst.join("poster.jpg").exists());
+    assert!(!dst.join("fanart.jpg").exists());
+    assert_eq!(tmdb_mock.poster_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(tmdb_mock.backdrop_hits.load(Ordering::SeqCst), 0);
+    deactivate_watch(&harness, watch.id).await;
+}
+
+#[tokio::test]
+async fn tv_transfer_named_tvshow_keeps_show_level_nfo() {
+    let harness = Harness::new("tv-tvshow-collision", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(
+        &src.join("Breaking Bad (2008)/Season 01/S01E01.mkv"),
+        b"collision episode bytes",
+    );
+    let watch = harness
+        .add_watch(
+            "tv-tvshow-collision",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            Some("{title} ({year})/tvshow{ext}"),
+            true,
+            false,
+            false,
+        )
+        .await;
+    let record = harness
+        .transfers
+        .transfer_file(watch.id, "Breaking Bad (2008)/Season 01/S01E01.mkv", None)
+        .await
+        .expect("collision episode transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    let show_dir = dst.join("Breaking Bad (2008)");
+    assert!(show_dir.join("tvshow.mkv").is_file());
+    let tvshow_bytes = std::fs::read(show_dir.join("tvshow.nfo")).expect("tvshow nfo");
+    let tvshow_xml = String::from_utf8(tvshow_bytes.clone()).expect("tvshow nfo utf8");
+    assert!(tvshow_xml.contains("<tvshow>"));
+    assert!(!tvshow_xml.contains("<episodedetails>"));
+    let parsed = omni_emby::parse_nfo_bytes(&tvshow_bytes);
+    assert_eq!(parsed.title.as_deref(), Some("Breaking Bad"));
+    assert_eq!(parsed.year, Some(2008));
+    assert!(!record.nfo_written);
+    deactivate_watch(&harness, watch.id).await;
+}
+
+#[tokio::test]
+async fn tv_transfer_reserved_tvshow_name_never_writes_root_tvshow_nfo() {
+    let harness = Harness::new("tv-root-reserved", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(
+        &src.join("Breaking Bad (2008)/Season 01/S01E01.mkv"),
+        b"reserved lowercase episode",
+    );
+    write_file(
+        &src.join("Breaking Bad (2008)/Season 01/S01E02.mkv"),
+        b"reserved mixedcase episode",
+    );
+    for (name, template, source, target_name, nfo_name, dest) in [
+        (
+            "tv-root-reserved-lower",
+            "tvshow{ext}",
+            "Breaking Bad (2008)/Season 01/S01E01.mkv",
+            "tvshow.mkv",
+            "tvshow.nfo",
+            dst.join("lower"),
+        ),
+        (
+            "tv-root-reserved-mixed",
+            "TVShow{ext}",
+            "Breaking Bad (2008)/Season 01/S01E02.mkv",
+            "TVShow.mkv",
+            "TVShow.nfo",
+            dst.join("mixed"),
+        ),
+    ] {
+        std::fs::create_dir_all(&dest).expect("dest");
+        let watch = harness
+            .add_watch(
+                name,
+                &src,
+                &dest,
+                TransferMode::Copy,
+                OverwriteMode::Skip,
+                Some(template),
+                true,
+                false,
+                false,
+            )
+            .await;
+        let record = harness
+            .transfers
+            .transfer_file(watch.id, source, None)
+            .await
+            .expect("reserved name transfer");
+        assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+        assert!(dest.join(target_name).is_file());
+        assert!(!dest.join(nfo_name).exists(), "{nfo_name} must not exist");
+        assert!(
+            !dest.join("tvshow.nfo").exists(),
+            "root tvshow.nfo must never be written"
+        );
+        assert!(!record.nfo_written);
+        deactivate_watch(&harness, watch.id).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tv_transfer_refuses_symlinked_tvshow_nfo_without_touching_external_file() {
+    use std::os::unix::fs::symlink;
+
+    let harness = Harness::new("tv-symlink-tvshow", ScraperConfig::default()).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(
+        &src.join("Breaking Bad (2008)/Season 01/S01E01.mkv"),
+        b"symlink episode bytes",
+    );
+    let show_dir = dst.join("Breaking Bad (2008)");
+    std::fs::create_dir_all(&show_dir).expect("show dir");
+    let external = root.join("external-tvshow.nfo");
+    let sentinel = b"<tvshow><title>External Secret</title></tvshow>";
+    write_file(&external, sentinel);
+    let tvshow_link = show_dir.join("tvshow.nfo");
+    symlink(&external, &tvshow_link).expect("tvshow symlink creates");
+    let watch = harness
+        .add_watch(
+            "tv-symlink-tvshow",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            Some("{title} ({year})/Season {season:02}/S{season:02}E{episode:02}{ext}"),
+            true,
+            false,
+            false,
+        )
+        .await;
+    let record = harness
+        .transfers
+        .transfer_file(watch.id, "Breaking Bad (2008)/Season 01/S01E01.mkv", None)
+        .await
+        .expect("symlink episode transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    assert!(record.nfo_written);
+    assert!(
+        dst.join("Breaking Bad (2008)/Season 01/S01E01.nfo")
+            .is_file(),
+        "episode nfo must still be written"
+    );
+    assert_eq!(
+        std::fs::read(&external).expect("external file readable"),
+        sentinel,
+        "external symlink target must never be overwritten"
+    );
+    let link_meta = std::fs::symlink_metadata(&tvshow_link).expect("tvshow symlink meta");
+    assert!(link_meta.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_link(&tvshow_link).expect("tvshow link target"),
+        external
+    );
+    deactivate_watch(&harness, watch.id).await;
+}
+
+#[tokio::test]
+async fn movie_transfer_keeps_artwork_in_movie_directory_and_overwrites_existing() {
+    let (tmdb_addr, tmdb_mock) = spawn_tmdb_mock().await;
+    let config = ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: format!("http://{tmdb_addr}"),
+            api_key: Some("tmdb-test-key".to_owned()),
+            bearer_token: None,
+            language: "en-US".to_owned(),
+            timeout: Duration::from_secs(5),
+        }),
+        ..ScraperConfig::default()
+    };
+    let harness = Harness::new("movie-artwork-dir", config).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(&src.join("Artwork Movie (2020).mkv"), b"movie bytes");
+    let movie_dir = dst.join("Artwork Movie (2020)");
+    write_file(&movie_dir.join("poster.jpg"), b"OLD-POSTER");
+    let watch = harness
+        .add_watch(
+            "movie-artwork-dir",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            Some("{title} ({year})/{title} ({year}){ext}"),
+            true,
+            true,
+            false,
+        )
+        .await;
+    let record = harness
+        .transfers
+        .transfer_file(watch.id, "Artwork Movie (2020).mkv", None)
+        .await
+        .expect("movie transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    assert_eq!(record.media_type, Some(MediaType::Movie));
+    assert!(record.nfo_written);
+    assert!(record.artwork_written);
+    assert!(movie_dir.join("Artwork Movie (2020).mkv").is_file());
+    assert!(movie_dir.join("Artwork Movie (2020).nfo").is_file());
+    assert_eq!(
+        std::fs::read(movie_dir.join("poster.jpg")).expect("movie poster"),
+        JPEG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(movie_dir.join("fanart.jpg")).expect("movie fanart"),
+        PNG_BYTES
+    );
+    assert!(!dst.join("poster.jpg").exists());
+    assert!(!dst.join("fanart.jpg").exists());
+    assert_eq!(tmdb_mock.poster_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tmdb_mock.backdrop_hits.load(Ordering::SeqCst), 1);
+    deactivate_watch(&harness, watch.id).await;
+}
+
+#[derive(Clone)]
+struct HtmlArtworkMock {
+    base: String,
+}
+
+fn html_movie_json(base: &str) -> Value {
+    json!({
+        "id": 901,
+        "title": "Html Poster Movie",
+        "original_title": "Html Poster Movie",
+        "release_date": "2020-05-01",
+        "overview": "html poster movie",
+        "poster_path": format!("{base}/html.jpg"),
+        "backdrop_path": null
+    })
+}
+
+async fn html_movie_search(State(mock): State<HtmlArtworkMock>) -> Json<Value> {
+    Json(json!({
+        "page": 1,
+        "total_pages": 1,
+        "total_results": 1,
+        "results": [html_movie_json(&mock.base)]
+    }))
+}
+
+async fn html_movie_detail(
+    State(mock): State<HtmlArtworkMock>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if id != "901" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(html_movie_json(&mock.base)).into_response()
+}
+
+async fn html_movie_poster() -> Response {
+    Bytes::from_static(b"<html><body>not an image</body></html>").into_response()
+}
+
+#[tokio::test]
+async fn artwork_html_error_page_is_not_written_as_poster() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("html mock binds");
+    let addr = listener.local_addr().expect("html mock addr");
+    let mock = HtmlArtworkMock {
+        base: format!("http://{addr}"),
+    };
+    let router = Router::new()
+        .route("/search/movie", get(html_movie_search))
+        .route("/movie/{id}", get(html_movie_detail))
+        .route("/html.jpg", get(html_movie_poster))
+        .with_state(mock);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let config = ScraperConfig {
+        tmdb: Some(TmdbConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some("tmdb-test-key".to_owned()),
+            bearer_token: None,
+            language: "en-US".to_owned(),
+            timeout: Duration::from_secs(5),
+        }),
+        ..ScraperConfig::default()
+    };
+    let harness = Harness::new("artwork-html", config).await;
+    let root = harness.root();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    std::fs::create_dir_all(&src).expect("src");
+    std::fs::create_dir_all(&dst).expect("dst");
+    write_file(
+        &src.join("Html Poster Movie (2020).mkv"),
+        b"html poster movie bytes",
+    );
+    let watch = harness
+        .add_watch(
+            "artwork-html",
+            &src,
+            &dst,
+            TransferMode::Copy,
+            OverwriteMode::Skip,
+            None,
+            true,
+            true,
+            false,
+        )
+        .await;
+    let record = harness
+        .transfers
+        .transfer_file(watch.id, "Html Poster Movie (2020).mkv", None)
+        .await
+        .expect("html poster transfer");
+    assert_eq!(record.status, TransferStatus::Completed, "{record:?}");
+    assert!(record.nfo_written);
+    assert!(!record.artwork_written);
+    assert!(!dst.join("poster.jpg").exists());
+    assert!(!dst.join("fanart.jpg").exists());
+    deactivate_watch(&harness, watch.id).await;
 }
 
 #[tokio::test]
@@ -1536,7 +2120,7 @@ async fn slow_poster_movie(State(mock): State<SlowPosterMock>) -> Json<Value> {
 async fn slow_poster(State(mock): State<SlowPosterMock>) -> Response {
     mock.poster_hits.fetch_add(1, Ordering::SeqCst);
     mock.gate.notified().await;
-    Bytes::from_static(b"SLOW-POSTER-BYTES").into_response()
+    Bytes::from_static(JPEG_BYTES).into_response()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1641,7 +2225,7 @@ async fn watcher_reload_waits_for_inflight_artwork_and_completes_record() {
     assert!(records[0].artwork_written);
     assert_eq!(
         std::fs::read(dst.join("poster.jpg")).expect("poster written"),
-        b"SLOW-POSTER-BYTES"
+        JPEG_BYTES
     );
     assert!(dst.join("Slow Poster Movie (2020).mkv").exists());
     watcher.shutdown().await;

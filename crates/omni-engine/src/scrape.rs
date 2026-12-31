@@ -1367,21 +1367,7 @@ fn build_candidate(
     let season = video_meta.begin_season.or(season_from_dir);
     let episode = video_meta.begin_episode;
     let root_path = &resolved.root.path;
-    let show_dir = match parent {
-        Some(parent) if parent != *root_path => {
-            if is_season_directory(&parent) {
-                match parent.parent() {
-                    Some(grand) if grand != root_path && grand.starts_with(root_path) => {
-                        Some(grand.to_path_buf())
-                    }
-                    _ => Some(parent),
-                }
-            } else {
-                Some(parent)
-            }
-        }
-        _ => None,
-    };
+    let show_dir = derive_show_dir(root_path, path);
     if let Some(show_dir) = show_dir.as_deref() {
         if show_dir == root_path || !show_dir.starts_with(root_path) {
             return Err(ScrapeError::Forbidden(
@@ -1722,7 +1708,7 @@ fn plan_artwork(
     }
 }
 
-fn check_output_target(root_path: &Path, target: &Path) -> Result<bool, String> {
+pub(crate) fn check_output_target(root_path: &Path, target: &Path) -> Result<bool, String> {
     if !target.starts_with(root_path) {
         return Err("目标路径越出允许根目录，已拒绝写入".to_owned());
     }
@@ -1804,7 +1790,7 @@ fn check_directory_target(root_path: &Path, directory: &Path) -> Result<(), Stri
     Ok(())
 }
 
-fn write_file_sync(root_path: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_sync(root_path: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         write_file_fd_relative(root_path, target, bytes)
@@ -2081,7 +2067,7 @@ fn rename_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn validate_image(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn validate_image(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         return validate_jpeg(bytes).then_some("jpeg");
     }
@@ -2397,6 +2383,26 @@ fn validate_webp(bytes: &[u8]) -> bool {
     chunks > 0 && pos == bytes.len()
 }
 
+/// 按与独立刮削一致的安全规则推导剧集根目录：`Season XX` / `SXX` / `Specials`
+/// 的父目录严格位于根目录之内时取上一级，否则取视频父目录；直接位于根目录下
+/// 的视频不产生剧集级目录（绝不向根目录写剧集级文件）。
+pub(crate) fn derive_show_dir(root_path: &Path, target: &Path) -> Option<PathBuf> {
+    let parent = target.parent()?;
+    if parent == root_path || !parent.starts_with(root_path) {
+        return None;
+    }
+    if is_season_directory(parent) {
+        match parent.parent() {
+            Some(grand) if grand != root_path && grand.starts_with(root_path) => {
+                Some(grand.to_path_buf())
+            }
+            _ => Some(parent.to_path_buf()),
+        }
+    } else {
+        Some(parent.to_path_buf())
+    }
+}
+
 fn is_season_directory(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -2503,7 +2509,7 @@ fn build_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{season_dir_number, validate_image};
+    use super::{derive_show_dir, season_dir_number, validate_image};
 
     const VALID_JPEG: &[u8] = &[
         0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
@@ -2637,5 +2643,40 @@ mod tests {
         assert_eq!(season_dir_number("Season"), None);
         assert_eq!(season_dir_number("Extras"), None);
         assert_eq!(season_dir_number("S01E01"), None);
+    }
+
+    #[test]
+    fn show_dir_derivation_matches_season_layout_and_never_returns_root() {
+        use std::path::Path;
+
+        let root = Path::new("/media/tv");
+        for target in [
+            "/media/tv/Breaking Bad (2008)/Season 01/S01E01.mkv",
+            "/media/tv/Breaking Bad (2008)/season 2/S01E01.mkv",
+            "/media/tv/Breaking Bad (2008)/S03/S01E01.mkv",
+            "/media/tv/Breaking Bad (2008)/Specials/S01E01.mkv",
+            "/media/tv/Breaking Bad (2008)/S01E01.mkv",
+        ] {
+            assert_eq!(
+                derive_show_dir(root, Path::new(target)),
+                Some(Path::new("/media/tv/Breaking Bad (2008)").to_path_buf()),
+                "{target}"
+            );
+        }
+        // 季目录直接位于根目录下时回退到季目录本身（与 scrape 既有行为一致）。
+        assert_eq!(
+            derive_show_dir(root, Path::new("/media/tv/Season 01/S01E01.mkv")),
+            Some(Path::new("/media/tv/Season 01").to_path_buf())
+        );
+        // 直接位于根目录下的视频绝不产生剧集级目录。
+        assert_eq!(
+            derive_show_dir(root, Path::new("/media/tv/S01E01.mkv")),
+            None
+        );
+        // 越出根目录的路径不产生剧集级目录。
+        assert_eq!(
+            derive_show_dir(root, Path::new("/media/other/Show/Season 01/S01E01.mkv")),
+            None
+        );
     }
 }

@@ -26,6 +26,7 @@ const MAX_FILTER_CHARS: usize = 128;
 const MAX_SITE_IDS: usize = 200;
 const MAX_SAVE_PATH_BYTES: usize = 1_024;
 const MAX_TOTAL_EPISODES: i64 = 1_000;
+const MAX_EPISODE_OFFSET: i64 = 2_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +52,8 @@ pub(crate) struct SubscriptionCreateRequest {
     year: Option<i64>,
     #[serde(default)]
     season: Option<i64>,
+    #[serde(default)]
+    episode_offset: Option<i64>,
     #[serde(default)]
     total_episodes: Option<i64>,
     #[serde(default)]
@@ -86,6 +89,8 @@ pub(crate) struct SubscriptionPatchRequest {
     year: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     season: Option<Option<i64>>,
+    #[serde(default)]
+    episode_offset: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     total_episodes: Option<Option<i64>>,
     #[serde(default)]
@@ -254,6 +259,17 @@ fn validate_save_path(raw: Option<&str>) -> Result<Option<String>, ApiError> {
     Ok(Some(trimmed.to_owned()))
 }
 
+fn validate_episode_offset(value: i64) -> Result<i64, ApiError> {
+    if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&value) {
+        return Err(field_error(
+            "body",
+            "episode_offset",
+            format!("episode_offset 必须在 -{MAX_EPISODE_OFFSET} 到 {MAX_EPISODE_OFFSET} 之间"),
+        ));
+    }
+    Ok(value)
+}
+
 fn validate_interval(value: i64) -> Result<i64, ApiError> {
     if !(300..=604_800).contains(&value) {
         return Err(field_error(
@@ -372,6 +388,7 @@ pub(crate) async fn create_subscription(
     let media_id = validate_media_id(&request.media_id)?;
     let year = validate_year(request.year)?;
     let season = validate_season(media_type, request.season)?;
+    let episode_offset = validate_episode_offset(request.episode_offset.unwrap_or(0))?;
     let total_episodes = validate_total(request.total_episodes)?;
     let quality_filter = validate_filter(request.quality_filter.as_deref(), "quality_filter")?;
     let resolution_filter =
@@ -415,6 +432,7 @@ pub(crate) async fn create_subscription(
                 media_id,
                 year,
                 season,
+                episode_offset,
                 total_episodes,
                 downloaded_episodes: Vec::new(),
                 quality_filter,
@@ -482,6 +500,10 @@ pub(crate) async fn patch_subscription(
                 Some(validate_season(media_type, value)?)
             }
         },
+        episode_offset: request
+            .episode_offset
+            .map(validate_episode_offset)
+            .transpose()?,
         total_episodes: match request.total_episodes {
             None => None,
             Some(value) => Some(validate_total(value)?),

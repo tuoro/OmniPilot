@@ -438,6 +438,7 @@ async fn watch_directory_crud_validation_and_transfer_cascade() {
             media_id: "42".to_owned(),
             year: Some(2024),
             season: None,
+            episode_offset: 0,
             total_episodes: None,
             downloaded_episodes: Vec::new(),
             quality_filter: None,
@@ -488,6 +489,7 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
         media_id: "100".to_owned(),
         year: Some(2020),
         season,
+        episode_offset: 0,
         total_episodes: season.map(|_| 10),
         downloaded_episodes: vec![3, 1, 1, 2],
         quality_filter: Some("  BluRay, WEB-DL ".to_owned()),
@@ -571,6 +573,7 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
             Some(alice.id),
             &SubscriptionPatch {
                 season: Some(Some(2)),
+                episode_offset: None,
                 ..SubscriptionPatch::default()
             },
         )
@@ -632,6 +635,7 @@ async fn subscription_due_query_and_check_state_round_trip() {
         media_id: media_id.to_owned(),
         year: None,
         season: None,
+        episode_offset: 0,
         total_episodes: None,
         downloaded_episodes: Vec::new(),
         quality_filter: None,
@@ -683,6 +687,8 @@ async fn subscription_due_query_and_check_state_round_trip() {
                 last_checked_at: 1_000,
                 next_check_at: 4_600,
                 last_error: Some("  some error\n"),
+                consecutive_failures: 0,
+                next_retry_at: None,
             },
         )
         .await
@@ -705,6 +711,8 @@ async fn subscription_due_query_and_check_state_round_trip() {
                 last_checked_at: 1_100,
                 next_check_at: 4_700,
                 last_error: None,
+                consecutive_failures: 0,
+                next_retry_at: None,
             },
         )
         .await
@@ -721,6 +729,8 @@ async fn subscription_due_query_and_check_state_round_trip() {
                 last_checked_at: 1_000,
                 next_check_at: 4_600,
                 last_error: None,
+                consecutive_failures: 0,
+                next_retry_at: None,
             },
         )
         .await
@@ -740,6 +750,8 @@ async fn subscription_due_query_and_check_state_round_trip() {
                 last_checked_at: 1_200,
                 next_check_at: 4_800,
                 last_error: None,
+                consecutive_failures: 0,
+                next_retry_at: None,
             },
         )
         .await
@@ -767,6 +779,7 @@ async fn subscription_same_second_cas_is_monotonic_and_completed_is_terminal() {
         media_id: media_id.to_owned(),
         year: None,
         season: None,
+        episode_offset: 0,
         total_episodes: None,
         downloaded_episodes: Vec::new(),
         quality_filter: None,
@@ -811,6 +824,8 @@ async fn subscription_same_second_cas_is_monotonic_and_completed_is_terminal() {
                 last_checked_at: 1_000,
                 next_check_at: 1_300,
                 last_error: None,
+                consecutive_failures: 0,
+                next_retry_at: None,
             },
         )
         .await
@@ -849,6 +864,8 @@ async fn subscription_same_second_cas_is_monotonic_and_completed_is_terminal() {
                 last_checked_at: 1_100,
                 next_check_at: 1_400,
                 last_error: None,
+                consecutive_failures: 0,
+                next_retry_at: None,
             },
         )
         .await
@@ -1070,6 +1087,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             media_id: format!("inactive-{index}"),
             year: Some(2024),
             season: Some(1),
+            episode_offset: 0,
             total_episodes: Some(1),
             downloaded_episodes: Vec::new(),
             quality_filter: None,
@@ -1095,6 +1113,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             media_id: "active".to_owned(),
             year: Some(2024),
             season: Some(1),
+            episode_offset: 0,
             total_episodes: Some(1),
             downloaded_episodes: Vec::new(),
             quality_filter: None,
@@ -1124,6 +1143,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             media_id: "too-long".to_owned(),
             year: Some(2024),
             season: Some(1),
+            episode_offset: 0,
             total_episodes: Some(1001),
             downloaded_episodes: Vec::new(),
             quality_filter: None,
@@ -1148,6 +1168,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             media_id: "max-show".to_owned(),
             year: Some(2024),
             season: Some(1),
+            episode_offset: 0,
             total_episodes: Some(1000),
             downloaded_episodes: (1..=1000).collect(),
             quality_filter: None,

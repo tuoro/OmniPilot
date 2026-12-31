@@ -513,6 +513,56 @@ pub struct DownloaderAddOutcome {
     pub info_hash_v2: Option<String>,
 }
 
+/// qBittorrent 风险码：`limit_utp_rate == false`，uTP 流量不受限速约束。
+pub const QB_UTP_RATE_NOT_LIMITED: &str = "qb_utp_rate_not_limited";
+/// qBittorrent 风险码：`limit_tcp_overhead == false`，TCP 开销不受限速约束。
+pub const QB_TCP_OVERHEAD_NOT_LIMITED: &str = "qb_tcp_overhead_not_limited";
+/// Transmission 风险码：`alt-speed-enabled == true`，替代限速模式处于开启状态。
+pub const TR_ALT_SPEED_ENABLED: &str = "tr_alt_speed_enabled";
+
+/// 全局传输限速（字节/秒，0 表示不限速）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GlobalTransferLimits {
+    /// 上传限速（字节/秒；0 表示不限速）。
+    pub upload_limit_bytes: u64,
+    /// 下载限速（字节/秒；0 表示不限速）。
+    pub download_limit_bytes: u64,
+}
+
+/// 全局传输实时状态与当前常规限速（字节/秒）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GlobalTransferStatus {
+    /// 当前上传速度（字节/秒）。
+    pub upload_speed_bps: u64,
+    /// 当前下载速度（字节/秒）。
+    pub download_speed_bps: u64,
+    /// 当前上传限速（字节/秒；0 表示不限速）。
+    pub upload_limit_bytes: u64,
+    /// 当前下载限速（字节/秒；0 表示不限速）。
+    pub download_limit_bytes: u64,
+}
+
+/// 全局限速前置只读检查结果（只读，绝不修改用户偏好）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThrottlePreflight {
+    /// 可能绕过限速的风险码列表。
+    pub bypass_risks: Vec<String>,
+    /// 当前下载限速（字节/秒；0 表示不限速或未启用）。
+    pub download_limit_bytes: u64,
+    /// 下载限速是否启用。
+    pub download_limit_enabled: bool,
+    /// 当前上传限速（字节/秒；0 表示不限速或未启用）。
+    pub upload_limit_bytes: u64,
+    /// 上传限速是否启用。
+    pub upload_limit_enabled: bool,
+    /// uTP 流量是否受速率限制（`None` 表示未知/不适用）。
+    pub utp_rate_limited: Option<bool>,
+    /// TCP 开销是否计入限速（`None` 表示未知/不适用）。
+    pub tcp_overhead_limited: Option<bool>,
+    /// 替代限速模式是否开启（`None` 表示未知/不适用）。
+    pub alt_speed_enabled: Option<bool>,
+}
+
 /// 统一下载器驱动枚举。
 #[derive(Debug)]
 pub enum DownloaderDriver {
@@ -612,6 +662,57 @@ impl DownloaderDriver {
         match self {
             Self::QBittorrent(client) => client.resume(info_hash).await,
             Self::Transmission(client) => client.resume(info_hash).await,
+        }
+    }
+
+    /// 只读检查全局限速前置条件（风险码与当前常规限速），不修改用户偏好。
+    pub async fn preflight_throttle(&self) -> Result<ThrottlePreflight, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.preflight_throttle().await,
+            Self::Transmission(client) => client.preflight_throttle().await,
+        }
+    }
+
+    /// 读取当前全局传输限速（字节/秒，0 表示不限速）。
+    pub async fn get_global_transfer_limits(&self) -> Result<GlobalTransferLimits, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.get_global_transfer_limits().await,
+            Self::Transmission(client) => client.get_global_transfer_limits().await,
+        }
+    }
+
+    /// 设置全局传输限速（字节/秒，0 表示不限速）。
+    pub async fn set_global_transfer_limits(
+        &self,
+        limits: &GlobalTransferLimits,
+    ) -> Result<(), ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.set_global_transfer_limits(limits).await,
+            Self::Transmission(client) => client.set_global_transfer_limits(limits).await,
+        }
+    }
+
+    /// 读取全局传输实时状态与当前常规限速。
+    pub async fn get_global_transfer_status(&self) -> Result<GlobalTransferStatus, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.get_global_transfer_status().await,
+            Self::Transmission(client) => client.get_global_transfer_status().await,
+        }
+    }
+
+    /// 批量暂停种子（qBittorrent 校验/去重后单次请求；Transmission 缺失 hash 跳过）。
+    pub async fn pause_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.pause_torrents(hashes).await,
+            Self::Transmission(client) => client.pause_torrents(hashes).await,
+        }
+    }
+
+    /// 批量恢复种子（qBittorrent 校验/去重后单次请求；Transmission 缺失 hash 跳过）。
+    pub async fn resume_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.resume_torrents(hashes).await,
+            Self::Transmission(client) => client.resume_torrents(hashes).await,
         }
     }
 

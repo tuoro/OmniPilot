@@ -18,7 +18,8 @@ use url::Url;
 
 use crate::downloader::{
     AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES, SnapshotBudget,
+    DownloaderTorrent, GlobalTransferLimits, GlobalTransferStatus, MAX_DOWNLOADER_TORRENTS,
+    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TR_ALT_SPEED_ENABLED, ThrottlePreflight,
     TorrentDetail, TorrentFileEntry, TorrentSource, endpoint_url, is_success, normalize_hash,
     sanitize_excerpt, sanitize_torrent_relative_path, status_error,
 };
@@ -717,11 +718,11 @@ impl TransmissionClient {
         Ok(details.into_iter().find(|detail| detail.hash == normalized))
     }
 
-    async fn resolve_id(&self, info_hash: &str) -> Result<i64, ClientError> {
+    async fn fetch_torrent_ids(&self) -> Result<Vec<TrIdRaw>, ClientError> {
         let result = self
             .rpc("torrent-get", json!({ "fields": ["id", "hashString"] }))
             .await?;
-        let raw: Vec<TrIdRaw> = result
+        result
             .get("torrents")
             .cloned()
             .map(serde_json::from_value)
@@ -730,9 +731,14 @@ impl TransmissionClient {
                 ClientError::InvalidResponse(format!(
                     "Transmission returned invalid torrent ids: {error}"
                 ))
-            })?
-            .unwrap_or_default();
-        raw.into_iter()
+            })
+            .map(Option::unwrap_or_default)
+    }
+
+    async fn resolve_id(&self, info_hash: &str) -> Result<i64, ClientError> {
+        self.fetch_torrent_ids()
+            .await?
+            .into_iter()
             .find(|item| normalize_hash(&item.hash_string).is_some_and(|hash| hash == info_hash))
             .map(|item| item.id)
             .ok_or_else(|| ClientError::NotFound("transmission torrent not found".to_owned()))
@@ -750,6 +756,120 @@ impl TransmissionClient {
         let id = self.resolve_id(info_hash).await?;
         self.rpc("torrent-start", json!({ "ids": [id] })).await?;
         Ok(())
+    }
+
+    async fn batch_action(&self, method: &str, hashes: &[String]) -> Result<(), ClientError> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let mut by_hash: HashMap<String, i64> = HashMap::new();
+        for item in self.fetch_torrent_ids().await? {
+            if let Some(hash) = normalize_hash(&item.hash_string) {
+                by_hash.entry(hash).or_insert(item.id);
+            }
+        }
+        let mut ids: Vec<i64> = Vec::new();
+        for raw in hashes {
+            let Some(hash) = normalize_hash(raw) else {
+                continue;
+            };
+            if let Some(id) = by_hash.get(&hash) {
+                if !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.rpc(method, json!({ "ids": ids })).await?;
+        Ok(())
+    }
+
+    /// 批量暂停种子（best effort：远端缺失的 hash 跳过，不整体失败）。
+    pub async fn pause_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
+        self.batch_action("torrent-stop", hashes).await
+    }
+
+    /// 批量恢复种子（best effort：远端缺失的 hash 跳过，不整体失败）。
+    pub async fn resume_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
+        self.batch_action("torrent-start", hashes).await
+    }
+
+    async fn session_get(&self) -> Result<TrSessionRaw, ClientError> {
+        let arguments = self.rpc("session-get", json!({})).await?;
+        serde_json::from_value(arguments).map_err(|error| {
+            ClientError::InvalidResponse(format!(
+                "Transmission returned invalid session settings: {error}"
+            ))
+        })
+    }
+
+    /// 只读检查全局限速前置条件（`session-get`），绝不修改 session 设置。
+    pub async fn preflight_throttle(&self) -> Result<ThrottlePreflight, ClientError> {
+        let raw = self.session_get().await?;
+        let limits = tr_session_limits(&raw);
+        let mut bypass_risks = Vec::new();
+        if raw.alt_speed_enabled == Some(true) {
+            bypass_risks.push(TR_ALT_SPEED_ENABLED.to_owned());
+        }
+        Ok(ThrottlePreflight {
+            bypass_risks,
+            download_limit_bytes: limits.download_limit_bytes,
+            download_limit_enabled: raw.speed_limit_down_enabled == Some(true),
+            upload_limit_bytes: limits.upload_limit_bytes,
+            upload_limit_enabled: raw.speed_limit_up_enabled == Some(true),
+            // Transmission 没有独立的 uTP 限速开关：启用 uTP 时会话常规限速同样作用于 uTP。
+            utp_rate_limited: raw.utp_enabled,
+            tcp_overhead_limited: None,
+            alt_speed_enabled: raw.alt_speed_enabled,
+        })
+    }
+
+    /// `session-get`：读取当前常规限速（enabled 时 KB/s × 1024，否则 0）。
+    pub async fn get_global_transfer_limits(&self) -> Result<GlobalTransferLimits, ClientError> {
+        let raw = self.session_get().await?;
+        Ok(tr_session_limits(&raw))
+    }
+
+    /// `session-set`：写入当前常规限速（KB/s，非零按 1 KiB/s 向上取整）。
+    ///
+    /// 绝不发送 `alt-speed-enabled`，也不触碰替代限速模式。
+    pub async fn set_global_transfer_limits(
+        &self,
+        limits: &GlobalTransferLimits,
+    ) -> Result<(), ClientError> {
+        let (upload_enabled, upload_kib) = tr_limit_arguments(limits.upload_limit_bytes);
+        let (download_enabled, download_kib) = tr_limit_arguments(limits.download_limit_bytes);
+        self.rpc(
+            "session-set",
+            json!({
+                "speed-limit-up-enabled": upload_enabled,
+                "speed-limit-up": upload_kib,
+                "speed-limit-down-enabled": download_enabled,
+                "speed-limit-down": download_kib,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// `session-stats`（实时速度，B/s）+ `session-get`（当前常规限速，B/s）。
+    pub async fn get_global_transfer_status(&self) -> Result<GlobalTransferStatus, ClientError> {
+        let stats_value = self.rpc("session-stats", json!({})).await?;
+        let stats: TrSessionStatsRaw = serde_json::from_value(stats_value).map_err(|error| {
+            ClientError::InvalidResponse(format!(
+                "Transmission returned invalid session stats: {error}"
+            ))
+        })?;
+        let raw = self.session_get().await?;
+        let limits = tr_session_limits(&raw);
+        Ok(GlobalTransferStatus {
+            upload_speed_bps: stats.upload_speed.max(0).unsigned_abs(),
+            download_speed_bps: stats.download_speed.max(0).unsigned_abs(),
+            upload_limit_bytes: limits.upload_limit_bytes,
+            download_limit_bytes: limits.download_limit_bytes,
+        })
     }
 
     /// `torrent-remove`（`delete-local-data`）。
@@ -802,6 +922,35 @@ impl TransmissionClient {
 /// 非零亚 KiB 值按 `div_ceil(1024)` 向上取整，至少 1 KiB/s。
 fn bytes_to_kilobytes(bytes: u64) -> u64 {
     bytes.div_ceil(1024).max(1)
+}
+
+/// 由 `session-get` 的常规限速字段换算全局限速（enabled 时 KB/s × 1024，否则 0）。
+fn tr_session_limits(raw: &TrSessionRaw) -> GlobalTransferLimits {
+    GlobalTransferLimits {
+        upload_limit_bytes: tr_limit_bytes(raw.speed_limit_up, raw.speed_limit_up_enabled),
+        download_limit_bytes: tr_limit_bytes(raw.speed_limit_down, raw.speed_limit_down_enabled),
+    }
+}
+
+fn tr_limit_bytes(value_kib: Option<i64>, enabled: Option<bool>) -> u64 {
+    if enabled == Some(true) {
+        value_kib
+            .unwrap_or(0)
+            .max(0)
+            .unsigned_abs()
+            .saturating_mul(1024)
+    } else {
+        0
+    }
+}
+
+/// bytes/s → `(enabled, KB/s)`：0 表示不限速（enabled=false, 0 KB/s）。
+fn tr_limit_arguments(bytes: u64) -> (bool, u64) {
+    if bytes == 0 {
+        (false, 0)
+    } else {
+        (true, bytes_to_kilobytes(bytes))
+    }
 }
 
 fn apply_limit_args(
@@ -957,6 +1106,32 @@ struct TrIdRaw {
     id: i64,
     #[serde(rename = "hashString")]
     hash_string: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TrSessionRaw {
+    #[serde(rename = "speed-limit-up")]
+    speed_limit_up: Option<i64>,
+    #[serde(rename = "speed-limit-up-enabled")]
+    speed_limit_up_enabled: Option<bool>,
+    #[serde(rename = "speed-limit-down")]
+    speed_limit_down: Option<i64>,
+    #[serde(rename = "speed-limit-down-enabled")]
+    speed_limit_down_enabled: Option<bool>,
+    #[serde(rename = "utp-enabled")]
+    utp_enabled: Option<bool>,
+    #[serde(rename = "alt-speed-enabled")]
+    alt_speed_enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TrSessionStatsRaw {
+    #[serde(rename = "uploadSpeed")]
+    upload_speed: i64,
+    #[serde(rename = "downloadSpeed")]
+    download_speed: i64,
 }
 
 #[cfg(test)]

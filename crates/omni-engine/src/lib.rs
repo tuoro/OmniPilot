@@ -7,6 +7,7 @@ pub mod download;
 pub mod library_safety;
 mod managed;
 pub mod nfo;
+pub mod playback_throttle;
 pub mod scrape;
 pub mod search;
 pub mod subscribe;
@@ -30,6 +31,13 @@ pub use nfo::{
     NfoError, artwork_paths, artwork_url, build_nfo_xml, build_tvshow_nfo_xml, nfo_path_for,
     tvshow_nfo_path,
 };
+pub use playback_throttle::{
+    DEFAULT_TICK_INTERVAL, DEFAULT_VERIFICATION_DELAY, DEFAULT_WAN_BITRATE_BPS,
+    DIAG_EXTERNAL_LIMIT_OVERRIDDEN, DIAG_THROUGHPUT_EXCEEDS_LIMIT, DIAG_UTP_OR_OVERHEAD_BYPASS,
+    PlaybackThrottleDownloaderStatus, PlaybackThrottleError, PlaybackThrottlePreflightEntry,
+    PlaybackThrottleService, PlaybackThrottleStatus, VERIFICATION_TOLERANCE_BYTES,
+    VERIFICATION_TOLERANCE_FACTOR, is_lan_ip,
+};
 pub use scrape::{
     DEFAULT_SCRAPE_LIMIT, IdentifyRequest, MAX_ARTWORK_BYTES, MAX_SCRAPE_CONCURRENCY,
     MAX_SCRAPE_DEPTH, MAX_SCRAPE_LIMIT, MAX_SCRAPE_SCAN_FILES, MAX_SCRAPE_TASKS, ScrapeError,
@@ -51,8 +59,9 @@ pub use search::{
     score_context_with_rules, score_context_with_weights, sort_results,
 };
 pub use subscribe::{
-    DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY, DEFAULT_SCHEDULER_TICK, SubscribeError,
-    SubscriptionCheckResult, SubscriptionScheduler, SubscriptionService,
+    DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY, DEFAULT_SCHEDULER_TICK,
+    MAX_CONSECUTIVE_FAILURES, SubscribeError, SubscriptionCheckResult, SubscriptionScheduler,
+    SubscriptionService,
 };
 pub use transfer::{
     MAX_TRANSFER_CONCURRENCY, MEDIA_EXTENSIONS, TransferError, TransferService, is_media_file_name,

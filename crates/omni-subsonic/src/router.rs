@@ -131,6 +131,7 @@ async fn handle_request(
     match dispatch(
         &state,
         user.id,
+        ip,
         endpoint,
         &params,
         &parts.headers,
@@ -196,6 +197,7 @@ fn resolve_client_ip(
 async fn dispatch(
     state: &SubsonicState,
     user_id: i64,
+    client_ip: IpAddr,
     endpoint: &str,
     params: &Params,
     headers: &HeaderMap,
@@ -213,12 +215,12 @@ async fn dispatch(
         "getAlbumList2" => DispatchOutcome::Payload(get_album_list2(state, user_id, params).await?),
         "search3" => DispatchOutcome::Payload(search3(state, user_id, params).await?),
         "getCoverArt" => DispatchOutcome::Raw(cover_response(state, params, headers).await?),
-        "stream" => {
-            DispatchOutcome::Raw(stream_response(state, params, headers, false, head_only).await?)
-        }
-        "download" => {
-            DispatchOutcome::Raw(stream_response(state, params, headers, true, head_only).await?)
-        }
+        "stream" => DispatchOutcome::Raw(
+            stream_response(state, user_id, client_ip, params, headers, false, head_only).await?,
+        ),
+        "download" => DispatchOutcome::Raw(
+            stream_response(state, user_id, client_ip, params, headers, true, head_only).await?,
+        ),
         "scrobble" => DispatchOutcome::Payload(scrobble(state, user_id, params).await?),
         "star" => DispatchOutcome::Payload(set_star(state, user_id, params, true).await?),
         "unstar" => DispatchOutcome::Payload(set_star(state, user_id, params, false).await?),
@@ -736,8 +738,25 @@ async fn get_starred2(state: &SubsonicState, user_id: i64) -> Result<Node, ApiEr
     Ok(Node::payload().child(starred2))
 }
 
+fn estimate_track_bitrate_bps(item: &LibraryItem) -> Option<u64> {
+    let size = item.file_size?;
+    let ticks = item.duration_ticks?;
+    if size <= 0 || ticks <= 0 {
+        return None;
+    }
+    let seconds = ticks as f64 / 10_000_000.0;
+    let bps = (size as f64 * 8.0 / seconds).round();
+    if bps.is_finite() && bps > 0.0 {
+        Some((bps as u64).min(500_000_000))
+    } else {
+        None
+    }
+}
+
 async fn stream_response(
     state: &SubsonicState,
+    user_id: i64,
+    client_ip: IpAddr,
     params: &Params,
     headers: &HeaderMap,
     download: bool,
@@ -745,6 +764,13 @@ async fn stream_response(
 ) -> Result<Response, ApiError> {
     let raw_id = params.required("id")?;
     let (track, root) = resolve_track(state, raw_id).await?;
+    if let Some(tracker) = state.playback_sessions.as_ref() {
+        tracker.report(
+            format!("subsonic:{user_id}:{}", track.id),
+            client_ip,
+            estimate_track_bitrate_bps(&track),
+        );
+    }
     let permit = state
         .stream_semaphore
         .clone()

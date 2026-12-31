@@ -56,6 +56,47 @@ const MAX_SESSIONS_PER_USER: usize = 32;
 /// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不信任 XFF）。
 const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
+/// Emby 播放会话键（同一登录会话共享，Stopped 时显式结束）。
+fn playback_session_key(auth: &EmbyAuthContext) -> String {
+    format!("emby:{}", auth.session.id)
+}
+
+/// 由文件大小与时长估算码率（bps）；字段缺失或非法时返回 `None`。
+fn estimate_item_bitrate_bps(item: &LibraryItem) -> Option<u64> {
+    let size = item.file_size?;
+    let ticks = item.duration_ticks?;
+    if size <= 0 || ticks <= 0 {
+        return None;
+    }
+    let seconds = ticks as f64 / 10_000_000.0;
+    let bps = (size as f64 * 8.0 / seconds).round();
+    if bps.is_finite() && bps > 0.0 {
+        Some((bps as u64).min(500_000_000))
+    } else {
+        None
+    }
+}
+
+/// 轻量上报活跃播放会话（未注入注册表或缺少客户端 IP 时静默跳过）。
+fn report_emby_playback(
+    state: &EmbyState,
+    auth: &EmbyAuthContext,
+    item: &LibraryItem,
+    client_ip: Option<IpAddr>,
+) {
+    let Some(tracker) = state.playback_sessions.as_ref() else {
+        return;
+    };
+    let Some(ip) = client_ip else {
+        return;
+    };
+    tracker.report(
+        playback_session_key(auth),
+        ip,
+        estimate_item_bitrate_bps(item),
+    );
+}
+
 type OptString = Option<String>;
 type OptStr<'a> = Option<&'a str>;
 
@@ -1552,18 +1593,22 @@ fn markers_list(markers: &Markers) -> Vec<Value> {
 async fn playback_info_get(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, EmbyError> {
-    let value = build_playback_info(&state, &auth, &id).await?;
+    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    let value = build_playback_info(&state, &auth, &id, client_ip).await?;
     Ok(playback_info_response(value))
 }
 
 async fn playback_info_post(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, EmbyError> {
-    let value = build_playback_info(&state, &auth, &id).await?;
+    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    let value = build_playback_info(&state, &auth, &id, client_ip).await?;
     Ok(playback_info_response(value))
 }
 
@@ -1761,6 +1806,7 @@ async fn build_playback_info(
     state: &EmbyState,
     auth: &EmbyAuthContext,
     id_raw: &str,
+    client_ip: Option<IpAddr>,
 ) -> Result<Value, EmbyError> {
     let item_id = parse_i64_id(id_raw).ok_or(EmbyError::NotFound)?;
     let item = state
@@ -1774,6 +1820,7 @@ async fn build_playback_info(
     ) {
         return Err(EmbyError::NotFound);
     }
+    report_emby_playback(state, auth, &item, client_ip);
     let root = visible_item_root(state, &item).await?;
     let media_streams = effective_media_streams(state, &item, &root).await?;
     let streams: Vec<Value> = media_streams
@@ -1867,33 +1914,52 @@ async fn build_playback_info(
 async fn video_stream(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, EmbyError> {
-    let _ = &auth;
-    stream_item(&state, &id, &headers, method == Method::HEAD).await
+    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    stream_item(
+        &state,
+        &auth,
+        &id,
+        &headers,
+        method == Method::HEAD,
+        client_ip,
+    )
+    .await
 }
 
 async fn audio_stream(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, EmbyError> {
-    let _ = &auth;
-    stream_item(&state, &id, &headers, method == Method::HEAD).await
+    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    stream_item(
+        &state,
+        &auth,
+        &id,
+        &headers,
+        method == Method::HEAD,
+        client_ip,
+    )
+    .await
 }
 
 async fn video_stream_variant(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath((id, stream_name)): AxumPath<(String, String)>,
     headers: HeaderMap,
     method: Method,
 ) -> Result<Response, EmbyError> {
-    let _ = &auth;
+    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
     let lower = stream_name.to_ascii_lowercase();
     let extension = lower.strip_prefix("stream.").ok_or(EmbyError::NotFound)?;
     if !matches!(
@@ -1915,14 +1981,24 @@ async fn video_stream_variant(
     ) {
         return Err(EmbyError::NotFound);
     }
-    stream_item(&state, &id, &headers, method == Method::HEAD).await
+    stream_item(
+        &state,
+        &auth,
+        &id,
+        &headers,
+        method == Method::HEAD,
+        client_ip,
+    )
+    .await
 }
 
 async fn stream_item(
     state: &EmbyState,
+    auth: &EmbyAuthContext,
     id_raw: &str,
     headers: &HeaderMap,
     head_only: bool,
+    client_ip: Option<IpAddr>,
 ) -> Result<Response, EmbyError> {
     let item_id = parse_i64_id(id_raw).ok_or(EmbyError::NotFound)?;
     let item = state
@@ -1936,6 +2012,7 @@ async fn stream_item(
     ) {
         return Err(EmbyError::NotFound);
     }
+    report_emby_playback(state, auth, &item, client_ip);
     let root = visible_item_root(state, &item).await?;
     if item.is_strm {
         let root_for_strm = root.clone();
@@ -2554,25 +2631,31 @@ struct PlaybackReport {
 async fn session_playing(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
-    report_progress(&state, &auth, payload, false).await
+    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    report_progress(&state, &auth, payload, false, client_ip).await
 }
 
 async fn session_progress(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
-    report_progress(&state, &auth, payload, false).await
+    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    report_progress(&state, &auth, payload, false, client_ip).await
 }
 
 async fn session_stopped(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
-    report_progress(&state, &auth, payload, true).await
+    let client_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
+    report_progress(&state, &auth, payload, true, client_ip).await
 }
 
 async fn report_progress(
@@ -2580,6 +2663,7 @@ async fn report_progress(
     auth: &EmbyAuthContext,
     payload: Result<Json<PlaybackReport>, JsonRejection>,
     stopped: bool,
+    client_ip: Option<IpAddr>,
 ) -> Result<StatusCode, EmbyError> {
     let report = payload.map_err(|_| EmbyError::BadRequest)?.0;
     let item_id = report
@@ -2596,6 +2680,13 @@ async fn report_progress(
         return Err(EmbyError::NotFound);
     }
     ensure_item_root_enabled(state, &item).await?;
+    if stopped {
+        if let Some(tracker) = state.playback_sessions.as_ref() {
+            tracker.end(&playback_session_key(auth));
+        }
+    } else {
+        report_emby_playback(state, auth, &item, client_ip);
+    }
     let position = report.position_ticks.unwrap_or(0).max(0);
     if stopped {
         let explicit = report.played.unwrap_or(false);

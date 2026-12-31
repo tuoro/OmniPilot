@@ -10,11 +10,12 @@ use omni_clients::{
     DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_SOURCE_CONCURRENCY, HttpClient, MediaScraper,
     ScraperConfig,
 };
-use omni_core::{AppConfig, Error as CoreError, EventBus, TrustedProxies};
+use omni_core::{AppConfig, Error as CoreError, EventBus, PlaybackSessionTracker, TrustedProxies};
 use omni_engine::{
     DEFAULT_DEBOUNCE, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY,
-    DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, LibrarySafetyService, ScrapeService,
-    SearchEngine, SubscriptionScheduler, SubscriptionService, TransferService,
+    DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, LibrarySafetyService,
+    PlaybackThrottleService, ScrapeService, SearchEngine, SubscriptionScheduler,
+    SubscriptionService, TransferService,
 };
 use omni_music::{MusicClients, MusicService};
 use omni_plugin::{ModuleRuntime, PluginContext};
@@ -22,9 +23,9 @@ use omni_storage::{
     AbsSessionRepo, AudiobookProgressRepo, BoundedCache, BuiltinModuleRepo, CredentialVault,
     Database, DownloadTaskRepo, DownloaderRepo, EmbySessionRepo, LibraryRepo, McpApiKeyRepo,
     McpAuditRepo, MediaServerRepo, MetadataCacheRepo, NotificationChannelRepo, PlayStateRepo,
-    PriorityProfileRepo, SiteRepo, SiteStatisticRepo, StorageError, SubscriptionRepo,
-    SubsonicCredentialRepo, SubsonicStarRepo, SystemSettingsRepo, TransferRecordRepo, UserRepo,
-    WatchDirectoryRepo, WebhookRepo,
+    PlaybackThrottleRepo, PriorityProfileRepo, SiteRepo, SiteStatisticRepo, StorageError,
+    SubscriptionRepo, SubsonicCredentialRepo, SubsonicStarRepo, SystemSettingsRepo,
+    TransferRecordRepo, UserRepo, WatchDirectoryRepo, WebhookRepo,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -203,6 +204,8 @@ pub struct AppState {
     pub subscription_service: SubscriptionService,
     /// 有界订阅定时调度器。
     pub subscription_scheduler: SubscriptionScheduler,
+    /// 可选四闭环播放智能限速服务（默认关闭，后台 ticker 随状态启动）。
+    pub playback_throttle: PlaybackThrottleService,
     /// MCP API Key 仓储。
     pub mcp_keys: McpApiKeyRepo,
     /// MCP 审计日志仓储。
@@ -680,6 +683,15 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         DEFAULT_SCHEDULER_BATCH,
         DEFAULT_SCHEDULER_CONCURRENCY,
     );
+    let playback_throttle = PlaybackThrottleService::new(
+        PlaybackThrottleRepo::new(pools.clone()),
+        downloaders.clone(),
+        http.clone(),
+        PlaybackSessionTracker::new(),
+    );
+    if let Err(error) = playback_throttle.recover_stale_throttles().await {
+        tracing::warn!("playback throttle startup recovery failed: {error}");
+    }
     let musicbrainz_base = read_music_base_value(
         &system_settings,
         "music.musicbrainz_base_url",
@@ -823,6 +835,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         watcher,
         subscription_service,
         subscription_scheduler,
+        playback_throttle,
         mcp_keys,
         mcp_audit,
         mcp,
@@ -853,6 +866,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         tracing::warn!("watcher initial reload failed: {error}");
     }
     state.subscription_scheduler.start();
+    state.playback_throttle.start();
     Ok(state)
 }
 

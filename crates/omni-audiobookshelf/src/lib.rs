@@ -13,7 +13,7 @@ mod util;
 use std::sync::Arc;
 
 use axum::Router;
-use omni_core::TrustedProxies;
+use omni_core::{PlaybackSessionTracker, TrustedProxies};
 use omni_emby::{CoverCache, EmbyAuth, LoginThrottle};
 use omni_storage::{AbsSessionRepo, AudiobookProgressRepo, LibraryRepo, UserRepo};
 use tokio::sync::Semaphore;
@@ -45,6 +45,8 @@ pub struct AbsState {
     pub cover_cache: Arc<CoverCache>,
     /// 会话有效期（秒）。
     pub session_ttl_secs: i64,
+    /// 可选活跃播放会话注册表（供播放智能限速引擎追踪 LAN/WAN 播放）。
+    pub playback_sessions: Option<Arc<PlaybackSessionTracker>>,
 }
 
 impl AbsState {
@@ -70,6 +72,7 @@ impl AbsState {
             file_read_semaphore: Arc::new(Semaphore::new(4)),
             cover_cache: Arc::new(CoverCache::new()),
             session_ttl_secs: 30 * 24 * 60 * 60,
+            playback_sessions: None,
         }
     }
 
@@ -119,6 +122,13 @@ impl AbsState {
     #[must_use]
     pub fn with_session_ttl_secs(mut self, ttl_secs: i64) -> Self {
         self.session_ttl_secs = ttl_secs;
+        self
+    }
+
+    /// 注入活跃播放会话注册表（供播放智能限速引擎追踪）。
+    #[must_use]
+    pub fn with_playback_sessions(mut self, playback_sessions: PlaybackSessionTracker) -> Self {
+        self.playback_sessions = Some(Arc::new(playback_sessions));
         self
     }
 }

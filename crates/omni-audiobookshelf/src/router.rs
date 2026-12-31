@@ -1052,13 +1052,31 @@ async fn resolve_audio_path(
 
 async fn item_file(
     State(state): State<AbsState>,
-    _auth: AbsMediaAuth,
+    auth: AbsMediaAuth,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath((id, ino)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, AbsError> {
     let item_id = parse_item_id(&id)?;
     let ino = ino.trim().parse::<u32>().map_err(|_| AbsError::NotFound)?;
     let (item, root) = load_book(&state, item_id).await?;
+    if let (Some(tracker), Some(Extension(ConnectInfo(address)))) =
+        (state.playback_sessions.as_ref(), peer)
+    {
+        let bitrate = item
+            .file_size
+            .zip(item.duration_ticks)
+            .filter(|(size, ticks)| *size > 0 && *ticks > 0)
+            .map(|(size, ticks)| {
+                let seconds = ticks as f64 / 10_000_000.0;
+                ((size as f64 * 8.0 / seconds).round() as u64).min(500_000_000)
+            });
+        tracker.report(
+            format!("abs:{}:{}:{}", auth.authenticated.user.id, item_id, ino),
+            address.ip(),
+            bitrate,
+        );
+    }
     let path = resolve_audio_path(&state, &item, ino).await?;
     let filename = sanitize_filename(&basename(&path));
     let permit = acquire_stream_permit(&state)?;

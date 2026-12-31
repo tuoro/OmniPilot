@@ -19,7 +19,8 @@ use crate::error::StorageError;
 const SUBSCRIPTION_COLUMNS: &str = "id, user_id, title, media_type, media_source, media_id, year, \
     season, total_episodes, downloaded_episodes_json, quality_filter, resolution_filter, \
     site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
-    next_check_at, last_error, created_at, updated_at, priority_profile_id";
+    next_check_at, last_error, created_at, updated_at, priority_profile_id, episode_offset, \
+    consecutive_failures, next_retry_at";
 
 /// 已下载集数 JSON 数组的硬上限。
 pub const MAX_DOWNLOADED_EPISODES: usize = 1_000;
@@ -33,6 +34,8 @@ pub const MAX_CHECK_INTERVAL_SECS: i64 = 604_800;
 pub const MAX_TOTAL_EPISODES: i64 = 1_000;
 /// 单集集号上限。
 pub const MAX_EPISODE_NUMBER: i64 = 10_000;
+/// 订阅集数偏移的绝对值上限。
+pub const MAX_EPISODE_OFFSET: i64 = 2_000;
 /// 标题最大字符数。
 const MAX_TITLE_CHARS: usize = 256;
 /// 媒体 ID 最大字节数。
@@ -108,6 +111,8 @@ pub struct SubscriptionRecord {
     pub year: Option<i64>,
     /// 季号（电影为 `None`）。
     pub season: Option<i64>,
+    /// 集数偏移（`-2000..=2000`）；用于把发布标题里的绝对集数换算为逻辑集数。
+    pub episode_offset: i64,
     /// 可选总集数（用于判断剧集自动完结）。
     pub total_episodes: Option<i64>,
     /// 已下载集数（去重、升序）。
@@ -134,6 +139,10 @@ pub struct SubscriptionRecord {
     pub next_check_at: i64,
     /// 上次检查的安全错误摘要。
     pub last_error: Option<String>,
+    /// 连续检查失败次数（成功后清零）。
+    pub consecutive_failures: i64,
+    /// 下一次允许重试的时间（指数退避；成功或手动重置后为 `None`）。
+    pub next_retry_at: Option<i64>,
     /// 创建时间（Unix 秒）。
     pub created_at: i64,
     /// 最近修改时间（Unix 秒）。
@@ -157,6 +166,8 @@ pub struct NewSubscription {
     pub year: Option<i64>,
     /// 季号。
     pub season: Option<i64>,
+    /// 集数偏移（默认 0，范围 `-2000..=2000`）。
+    pub episode_offset: i64,
     /// 可选总集数。
     pub total_episodes: Option<i64>,
     /// 已下载集数。
@@ -198,6 +209,8 @@ pub struct SubscriptionPatch {
     pub year: Option<Option<i64>>,
     /// 新季号。
     pub season: Option<Option<i64>>,
+    /// 新集数偏移。
+    pub episode_offset: Option<i64>,
     /// 新总集数。
     pub total_episodes: Option<Option<i64>>,
     /// 新已下载集数。
@@ -308,6 +321,15 @@ fn validate_season(
         ),
         (_, value) => Ok(value),
     }
+}
+
+fn validate_episode_offset(value: i64) -> Result<i64, StorageError> {
+    if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&value) {
+        return Err(StorageError::InvalidData(format!(
+            "subscription episode_offset must be between -{MAX_EPISODE_OFFSET} and {MAX_EPISODE_OFFSET}"
+        )));
+    }
+    Ok(value)
 }
 
 fn validate_total_episodes(total: Option<i64>) -> Result<Option<i64>, StorageError> {
@@ -442,6 +464,13 @@ fn validate_interval(value: i64) -> Result<i64, StorageError> {
     Ok(value)
 }
 
+/// 指数退避：60s、120s、240s、...，上限 3600s。
+fn failure_backoff_secs(failures: i64) -> i64 {
+    let exponent = u32::try_from(failures.saturating_sub(1).clamp(0, 10)).unwrap_or(0);
+    let factor = 1_i64.checked_shl(exponent).unwrap_or(1024);
+    60_i64.saturating_mul(factor).min(3_600)
+}
+
 fn sanitize_error(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let cleaned: String = raw
@@ -507,6 +536,7 @@ impl SubscriptionRepo {
         let media_id = validate_media_id(&subscription.media_id)?;
         let year = validate_year(subscription.year)?;
         let season = validate_season(media_type, subscription.season)?;
+        let episode_offset = validate_episode_offset(subscription.episode_offset)?;
         let total_episodes = validate_total_episodes(subscription.total_episodes)?;
         let downloaded_episodes = validate_episodes(&subscription.downloaded_episodes)?;
         let quality_filter =
@@ -544,10 +574,11 @@ impl SubscriptionRepo {
         }
         let result = sqlx::query(
             "INSERT INTO subscriptions (user_id, title, media_type, media_source, media_id, year, \
-             season, total_episodes, downloaded_episodes_json, quality_filter, resolution_filter, \
-             site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
-             next_check_at, last_error, created_at, updated_at, priority_profile_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)",
+             season, episode_offset, total_episodes, downloaded_episodes_json, quality_filter, \
+             resolution_filter, site_ids_json, downloader_id, save_path, status, \
+             check_interval_secs, last_checked_at, next_check_at, last_error, created_at, \
+             updated_at, priority_profile_id, consecutive_failures, next_retry_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, 0, NULL)",
         )
         .bind(subscription.user_id)
         .bind(&title)
@@ -556,6 +587,7 @@ impl SubscriptionRepo {
         .bind(&media_id)
         .bind(year)
         .bind(season)
+        .bind(episode_offset)
         .bind(total_episodes)
         .bind(&downloaded_json)
         .bind(quality_filter.as_deref())
@@ -649,10 +681,10 @@ impl SubscriptionRepo {
         let result = sqlx::query(
             "UPDATE subscriptions SET \
                 title = ?, media_type = ?, media_source = ?, media_id = ?, year = ?, season = ?, \
-                total_episodes = ?, downloaded_episodes_json = ?, quality_filter = ?, \
-                resolution_filter = ?, site_ids_json = ?, downloader_id = ?, save_path = ?, \
-                status = ?, check_interval_secs = ?, last_checked_at = ?, next_check_at = ?, \
-                last_error = ?, updated_at = ?, priority_profile_id = ? \
+                episode_offset = ?, total_episodes = ?, downloaded_episodes_json = ?, \
+                quality_filter = ?, resolution_filter = ?, site_ids_json = ?, downloader_id = ?, \
+                save_path = ?, status = ?, check_interval_secs = ?, last_checked_at = ?, \
+                next_check_at = ?, last_error = ?, updated_at = ?, priority_profile_id = ? \
              WHERE id = ?",
         )
         .bind(&merged.title)
@@ -661,6 +693,7 @@ impl SubscriptionRepo {
         .bind(&merged.media_id)
         .bind(merged.year)
         .bind(merged.season)
+        .bind(merged.episode_offset)
         .bind(merged.total_episodes)
         .bind(&downloaded_json)
         .bind(merged.quality_filter.as_deref())
@@ -833,7 +866,8 @@ impl SubscriptionRepo {
         let next_updated = unix_now().max(existing.updated_at.saturating_add(1));
         let result = sqlx::query(
             "UPDATE subscriptions SET downloaded_episodes_json = ?, status = ?, last_checked_at = ?, \
-             next_check_at = ?, last_error = ?, updated_at = ? \
+             next_check_at = ?, last_error = ?, consecutive_failures = ?, next_retry_at = ?, \
+             updated_at = ? \
              WHERE id = ? AND user_id = ? AND status = 'active' AND updated_at = ?",
         )
         .bind(&episodes_json)
@@ -841,6 +875,154 @@ impl SubscriptionRepo {
         .bind(update.last_checked_at)
         .bind(update.next_check_at)
         .bind(error.as_deref())
+        .bind(update.consecutive_failures)
+        .bind(update.next_retry_at)
+        .bind(next_updated)
+        .bind(id)
+        .bind(user_id)
+        .bind(expected_updated_at)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => subscription_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
+    /// 手动重置退避状态：清零连续失败计数、清除下次重试时间并立即进入调度窗口。
+    ///
+    /// 仅在订阅存在且属于 `owner`（`None` 表示超管）时生效；不改变 `status`，
+    /// 因此已完成/暂停订阅仍需通过 `resume` 或状态检查处理。
+    pub async fn reset_backoff(
+        &self,
+        id: i64,
+        owner: Option<i64>,
+    ) -> Result<Option<SubscriptionRecord>, StorageError> {
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let sql = match owner {
+            Some(_) => format!(
+                "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ? AND user_id = ?"
+            ),
+            None => format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?"),
+        };
+        let mut query = sqlx::query(&sql).bind(id);
+        if let Some(user_id) = owner {
+            query = query.bind(user_id);
+        }
+        let row = query.fetch_optional(&mut *transaction).await?;
+        let Some(row) = row else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+        let existing = subscription_from_row(&row)?;
+        if existing.status == SubscriptionStatus::Completed {
+            transaction.rollback().await?;
+            return Ok(Some(existing));
+        }
+        let now = unix_now();
+        let next_updated = now.max(existing.updated_at.saturating_add(1));
+        let result = sqlx::query(
+            "UPDATE subscriptions SET consecutive_failures = 0, next_retry_at = NULL, \
+             next_check_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(now)
+        .bind(next_updated)
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!("SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => subscription_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
+    /// 记录一次订阅检查失败并施加指数退避（CAS：仅当仍为 `active` 且
+    /// `updated_at` 未被其它操作改变时写入）。
+    ///
+    /// 退避序列为 `60s -> 120s -> 240s -> ...`，上限 3600 秒；连续失败达到
+    /// `max_failures` 后转为 `paused` 终态等待管理员手动 `resume`。返回更新后的
+    /// 记录；CAS 失败返回 `Ok(None)`，绝不覆盖用户 pause/PATCH/delete。
+    pub async fn record_check_failure(
+        &self,
+        id: i64,
+        user_id: i64,
+        expected_updated_at: i64,
+        error: &str,
+        max_failures: i64,
+        now: i64,
+    ) -> Result<Option<SubscriptionRecord>, StorageError> {
+        let max_failures = max_failures.clamp(1, 100);
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let existing_sql = format!(
+            "SELECT {SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE id = ? AND user_id = ?"
+        );
+        let existing_row = sqlx::query(&existing_sql)
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let Some(existing_row) = existing_row else {
+            transaction.rollback().await?;
+            return Ok(None);
+        };
+        let existing = subscription_from_row(&existing_row)?;
+        if existing.status != SubscriptionStatus::Active
+            || existing.updated_at != expected_updated_at
+        {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let failures = existing.consecutive_failures.saturating_add(1).max(1);
+        let delay = failure_backoff_secs(failures);
+        let next_retry_at = now.saturating_add(delay);
+        let status = if failures >= max_failures {
+            SubscriptionStatus::Paused
+        } else {
+            SubscriptionStatus::Active
+        };
+        let base_error = sanitize_error(Some(error)).unwrap_or_else(|| "check_failed".to_owned());
+        let last_error = if failures >= max_failures {
+            let suffix = "; max_consecutive_failures";
+            let budget = MAX_ERROR_CHARS.saturating_sub(suffix.chars().count());
+            let prefix: String = base_error.chars().take(budget).collect();
+            format!("{prefix}{suffix}")
+        } else {
+            base_error
+        };
+        let next_updated = now.max(existing.updated_at.saturating_add(1));
+        let result = sqlx::query(
+            "UPDATE subscriptions SET consecutive_failures = ?, next_retry_at = ?, \
+             next_check_at = ?, status = ?, last_error = ?, last_checked_at = ?, updated_at = ? \
+             WHERE id = ? AND user_id = ? AND status = 'active' AND updated_at = ?",
+        )
+        .bind(failures)
+        .bind(next_retry_at)
+        .bind(next_retry_at)
+        .bind(status.as_str())
+        .bind(&last_error)
+        .bind(now)
         .bind(next_updated)
         .bind(id)
         .bind(user_id)
@@ -913,7 +1095,8 @@ impl SubscriptionRepo {
         let now = unix_now();
         let next_updated = now.max(existing.updated_at.saturating_add(1));
         let result = sqlx::query(
-            "UPDATE subscriptions SET status = 'active', next_check_at = ?, updated_at = ? \
+            "UPDATE subscriptions SET status = 'active', next_check_at = ?, \
+             consecutive_failures = 0, next_retry_at = NULL, updated_at = ? \
              WHERE id = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'",
         )
         .bind(now)
@@ -954,6 +1137,10 @@ pub struct CheckStateUpdate<'a> {
     pub next_check_at: i64,
     /// 安全错误摘要。
     pub last_error: Option<&'a str>,
+    /// 连续失败次数。
+    pub consecutive_failures: i64,
+    /// 下一次重试时间（指数退避）。
+    pub next_retry_at: Option<i64>,
 }
 
 fn merge_patch(
@@ -983,6 +1170,10 @@ fn merge_patch(
     let season = match patch.season {
         Some(value) => validate_season(media_type, value)?,
         None => validate_season(media_type, existing.season)?,
+    };
+    let episode_offset = match patch.episode_offset {
+        Some(value) => validate_episode_offset(value)?,
+        None => existing.episode_offset,
     };
     let total_episodes = match patch.total_episodes {
         Some(value) => validate_total_episodes(value)?,
@@ -1044,6 +1235,7 @@ fn merge_patch(
         media_id,
         year,
         season,
+        episode_offset,
         total_episodes,
         downloaded_episodes,
         quality_filter,
@@ -1057,6 +1249,8 @@ fn merge_patch(
         last_checked_at,
         next_check_at,
         last_error,
+        consecutive_failures: existing.consecutive_failures,
+        next_retry_at: existing.next_retry_at,
         created_at: existing.created_at,
         updated_at: existing.updated_at,
     })
@@ -1092,6 +1286,7 @@ fn subscription_from_row(row: &SqliteRow) -> Result<SubscriptionRecord, StorageE
         media_id: row.try_get("media_id")?,
         year: row.try_get("year")?,
         season: row.try_get("season")?,
+        episode_offset: row.try_get("episode_offset")?,
         total_episodes: row.try_get("total_episodes")?,
         downloaded_episodes: decode_episodes(&episodes_json)?,
         quality_filter: row.try_get("quality_filter")?,
@@ -1105,6 +1300,8 @@ fn subscription_from_row(row: &SqliteRow) -> Result<SubscriptionRecord, StorageE
         last_checked_at: row.try_get("last_checked_at")?,
         next_check_at: row.try_get("next_check_at")?,
         last_error: row.try_get("last_error")?,
+        consecutive_failures: row.try_get("consecutive_failures")?,
+        next_retry_at: row.try_get("next_retry_at")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

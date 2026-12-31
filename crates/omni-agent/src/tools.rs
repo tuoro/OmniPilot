@@ -1408,6 +1408,7 @@ async fn create_subscription(
         media_id,
         year: args.year,
         season: args.season,
+        episode_offset: 0,
         total_episodes: args.total_episodes,
         downloaded_episodes: Vec::new(),
         quality_filter: args.quality_filter,

@@ -18,9 +18,9 @@ use omni_clients::{HttpClient, MediaLibraryQuery, MediaServerClient};
 use omni_core::{Event, EventBus, MediaType};
 use omni_storage::{
     CheckStateUpdate, DownloaderRepo, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
-    MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription, PriorityProfileRecord,
-    PriorityProfileRepo, StorageError, SubscriptionPatch, SubscriptionRecord, SubscriptionRepo,
-    SubscriptionStatus, User, UserRepo, unix_now,
+    MAX_EPISODE_OFFSET, MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription,
+    PriorityProfileRecord, PriorityProfileRepo, StorageError, SubscriptionPatch,
+    SubscriptionRecord, SubscriptionRepo, SubscriptionStatus, User, UserRepo, unix_now,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -85,6 +85,22 @@ fn invalid(field: &'static str, message: impl Into<String>) -> SubscribeError {
         field,
         message: message.into(),
     }
+}
+
+/// 连续失败达到该阈值后订阅转入 `paused` 终态，等待管理员手动 `resume`。
+pub const MAX_CONSECUTIVE_FAILURES: i64 = 10;
+/// 失败退避基数（秒）。
+const FAILURE_BACKOFF_BASE_SECS: i64 = 60;
+/// 失败退避上限（秒）。
+const FAILURE_BACKOFF_MAX_SECS: i64 = 3_600;
+
+/// 指数退避：`60s -> 120s -> 240s -> ...`，上限 3600s。
+fn failure_backoff_secs(failures: i64) -> i64 {
+    let exponent = u32::try_from(failures.saturating_sub(1).clamp(0, 10)).unwrap_or(0);
+    let factor = 1_i64.checked_shl(exponent).unwrap_or(1024);
+    FAILURE_BACKOFF_BASE_SECS
+        .saturating_mul(factor)
+        .min(FAILURE_BACKOFF_MAX_SECS)
 }
 
 /// 单次订阅检查结果。
@@ -232,6 +248,14 @@ impl SubscriptionService {
             ));
         }
         input.user_id = actor.id;
+        if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&input.episode_offset) {
+            return Err(invalid(
+                "episode_offset",
+                format!(
+                    "episode_offset must be between -{MAX_EPISODE_OFFSET} and {MAX_EPISODE_OFFSET}"
+                ),
+            ));
+        }
         self.validate_downloader(input.downloader_id).await?;
         self.subscriptions
             .create(&input)
@@ -248,6 +272,16 @@ impl SubscriptionService {
     ) -> Result<SubscriptionRecord, SubscribeError> {
         if let Some(Some(downloader_id)) = patch.downloader_id {
             self.validate_downloader(Some(downloader_id)).await?;
+        }
+        if let Some(offset) = patch.episode_offset {
+            if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&offset) {
+                return Err(invalid(
+                    "episode_offset",
+                    format!(
+                        "episode_offset must be between -{MAX_EPISODE_OFFSET} and {MAX_EPISODE_OFFSET}"
+                    ),
+                ));
+            }
         }
         self.subscriptions
             .update(id, Self::owner_filter(actor), patch)
@@ -363,6 +397,16 @@ impl SubscriptionService {
         id: i64,
     ) -> Result<SubscriptionCheckResult, SubscribeError> {
         let record = self.get(actor, id).await?;
+        // 手动检查会重置退避状态并立刻重试（暂停/完结订阅仍保持既有语义）。
+        let record = if record.status == SubscriptionStatus::Active {
+            self.subscriptions
+                .reset_backoff(id, Self::owner_filter(actor))
+                .await
+                .map_err(map_storage_error)?
+                .unwrap_or(record)
+        } else {
+            record
+        };
         self.run_check(record, None).await
     }
 
@@ -382,7 +426,28 @@ impl SubscriptionService {
         if record.status != SubscriptionStatus::Active {
             return Ok(());
         }
-        self.run_check(record, cancel).await.map(|_| ())
+        let result = self.run_check(record.clone(), cancel).await;
+        if let Err(error) = &result {
+            // 状态冲突/取消/不存在不计入失败；真实检查错误施加有界指数退避。
+            if !matches!(
+                error,
+                SubscribeError::Conflict(_) | SubscribeError::NotFound(_)
+            ) {
+                let message = truncate_message(&format!("check_failed: {error}"));
+                let _ = self
+                    .subscriptions
+                    .record_check_failure(
+                        record.id,
+                        record.user_id,
+                        record.updated_at,
+                        &message,
+                        MAX_CONSECUTIVE_FAILURES,
+                        unix_now(),
+                    )
+                    .await;
+            }
+        }
+        result.map(|_| ())
     }
 
     async fn run_check(
@@ -741,7 +806,28 @@ impl SubscriptionService {
         outcome: CheckOutcome,
     ) -> Result<SubscriptionCheckResult, SubscribeError> {
         let now = unix_now();
-        let next_check_at = now.saturating_add(record.check_interval_secs);
+        let failed =
+            outcome.last_error.is_some() && outcome.status != SubscriptionStatus::Completed;
+        let mut status = outcome.status;
+        let mut last_error = outcome.last_error.clone();
+        let (consecutive_failures, next_retry_at, next_check_at) = if failed {
+            let failures = record.consecutive_failures.saturating_add(1).max(1);
+            let delay = failure_backoff_secs(failures);
+            let retry_at = now.saturating_add(delay);
+            if failures >= MAX_CONSECUTIVE_FAILURES {
+                status = SubscriptionStatus::Paused;
+                let base = last_error
+                    .clone()
+                    .unwrap_or_else(|| "check_failed".to_owned());
+                let suffix = "; max_consecutive_failures";
+                let budget = MAX_MESSAGE_CHARS.saturating_sub(suffix.chars().count());
+                let prefix: String = base.chars().take(budget).collect();
+                last_error = Some(format!("{prefix}{suffix}"));
+            }
+            (failures, Some(retry_at), retry_at)
+        } else {
+            (0, None, now.saturating_add(record.check_interval_secs))
+        };
         let updated = self
             .subscriptions
             .update_check_state(
@@ -750,10 +836,12 @@ impl SubscriptionService {
                 record.updated_at,
                 &CheckStateUpdate {
                     downloaded_episodes: &episodes,
-                    status: outcome.status,
+                    status,
                     last_checked_at: now,
                     next_check_at,
-                    last_error: outcome.last_error.as_deref(),
+                    last_error: last_error.as_deref(),
+                    consecutive_failures,
+                    next_retry_at,
                 },
             )
             .await?;
@@ -769,7 +857,7 @@ impl SubscriptionService {
         self.events.publish(Event::subscription_checked(
             record.id,
             record.user_id,
-            outcome.status.as_str(),
+            status.as_str(),
             outcome.submitted,
             completed,
         ));
@@ -986,14 +1074,26 @@ fn plan_candidate(
                 return None;
             }
         }
-        let begin = meta.and_then(|meta| meta.begin_episode);
-        let end = meta.and_then(|meta| meta.end_episode);
-        if let Some(begin) = begin {
-            if !(1..=MAX_EPISODE_NUMBER).contains(&begin) {
+        let raw_begin = meta.and_then(|meta| meta.begin_episode);
+        let raw_end = meta.and_then(|meta| meta.end_episode);
+        if let Some(raw_begin) = raw_begin {
+            if !(1..=MAX_EPISODE_NUMBER).contains(&raw_begin) {
                 return None;
             }
-            let end = end.unwrap_or(begin);
-            if end < begin
+            let raw_end = raw_end.unwrap_or(raw_begin);
+            if raw_end < raw_begin
+                || raw_end > MAX_EPISODE_NUMBER
+                || raw_end - raw_begin >= MAX_DOWNLOADED_EPISODES as i64
+            {
+                return None;
+            }
+            // 发布标题中的绝对集数按订阅偏移换算为逻辑集数；越界/溢出/非正集号
+            // 一律视为不匹配，绝不 panic 或写入负集号。
+            let offset = record.episode_offset;
+            let begin = raw_begin.checked_add(offset)?;
+            let end = raw_end.checked_add(offset)?;
+            if begin < 1
+                || end < begin
                 || end > MAX_EPISODE_NUMBER
                 || end - begin >= MAX_DOWNLOADED_EPISODES as i64
             {
@@ -1269,5 +1369,110 @@ impl Drop for SchedulerInner {
         if let Some(handle) = handle {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::TorrentInfo;
+
+    fn tv_record(episode_offset: i64, downloaded: Vec<u32>) -> SubscriptionRecord {
+        SubscriptionRecord {
+            id: 1,
+            user_id: 1,
+            title: "Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: "999".to_owned(),
+            year: Some(2024),
+            season: Some(2),
+            episode_offset,
+            total_episodes: None,
+            downloaded_episodes: downloaded,
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            priority_profile_id: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            last_checked_at: None,
+            next_check_at: 0,
+            last_error: None,
+            consecutive_failures: 0,
+            next_retry_at: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn context(begin: i64, end: Option<i64>) -> SearchContext {
+        let meta = omni_meta::MetaInfo {
+            media_type: MediaType::Tv,
+            name: "Show".to_owned(),
+            begin_season: Some(2),
+            begin_episode: Some(begin),
+            end_episode: end,
+            ..omni_meta::MetaInfo::default()
+        };
+        let torrent = TorrentInfo {
+            enclosure: Some("https://example.test/show.torrent".to_owned()),
+            title: Some("Show S02 E13".to_owned()),
+            seeders: 10,
+            size: 1_000,
+            ..TorrentInfo::default()
+        };
+        SearchContext {
+            meta_info: Some(Box::new(meta)),
+            torrent_info: Some(Box::new(torrent)),
+            ..SearchContext::default()
+        }
+    }
+
+    #[test]
+    fn episode_offset_maps_absolute_episode_to_logical_episode() {
+        let record = tv_record(-12, Vec::new());
+        let plan = plan_candidate(&context(13, None), &record, None).expect("candidate matches");
+        assert_eq!(plan.new_episodes, vec![1]);
+        assert_eq!(plan.episodes_text.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn episode_offset_maps_absolute_range_to_logical_range() {
+        let record = tv_record(-12, Vec::new());
+        let plan = plan_candidate(&context(13, Some(14)), &record, None).expect("range matches");
+        assert_eq!(plan.new_episodes, vec![1, 2]);
+        assert_eq!(plan.episodes_text.as_deref(), Some("1,2"));
+    }
+
+    #[test]
+    fn episode_offset_skips_already_downloaded_logical_episodes() {
+        let record = tv_record(-12, vec![1]);
+        let plan =
+            plan_candidate(&context(13, Some(14)), &record, None).expect("candidate matches");
+        assert_eq!(plan.new_episodes, vec![2]);
+    }
+
+    #[test]
+    fn non_positive_episode_after_offset_is_rejected_without_panic() {
+        let record = tv_record(-13, Vec::new());
+        assert!(plan_candidate(&context(13, None), &record, None).is_none());
+        let record = tv_record(-2_000, Vec::new());
+        assert!(plan_candidate(&context(13, None), &record, None).is_none());
+        assert!(plan_candidate(&context(13, Some(14)), &record, None).is_none());
+    }
+
+    #[test]
+    fn episode_after_offset_overflowing_upper_bound_is_rejected() {
+        let record = tv_record(2_000, Vec::new());
+        assert!(plan_candidate(&context(10_000, None), &record, None).is_none());
+        assert!(plan_candidate(&context(9_999, Some(10_000)), &record, None).is_none());
+        let record = tv_record(0, Vec::new());
+        assert!(plan_candidate(&context(13, None), &record, None).is_some());
+        let record = tv_record(-12, Vec::new());
+        let plan = plan_candidate(&context(13, None), &record, None).expect("matching season");
+        assert_eq!(plan.new_episodes, vec![1]);
     }
 }

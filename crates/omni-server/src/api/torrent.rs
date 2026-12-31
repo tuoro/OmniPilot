@@ -141,6 +141,8 @@ pub(crate) async fn reidentify_torrent(
             ));
         }
     };
+    // 显式重新识别：清空负缓存，保证手动纠偏立刻生效。
+    state.scraper.clear_negative_cache();
     let identified = state
         .search
         .reidentify_torrent(&domain, &torrent_hash, explicit)

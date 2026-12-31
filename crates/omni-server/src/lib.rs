@@ -54,6 +54,20 @@ pub fn build_app(state: AppState) -> Router {
                 .put(api::system::put_setting)
                 .delete(api::system::delete_setting),
         )
+        // 可选播放智能限速（默认关闭，全部端点仅超级管理员）
+        .route(
+            &path("/system/playback-throttle"),
+            get(api::playback_throttle::get_playback_throttle)
+                .patch(api::playback_throttle::patch_playback_throttle),
+        )
+        .route(
+            &path("/system/playback-throttle/preflight"),
+            post(api::playback_throttle::preflight_playback_throttle),
+        )
+        .route(
+            &path("/system/playback-throttle/restore"),
+            post(api::playback_throttle::restore_playback_throttle),
+        )
         // 用户
         .route(
             &path("/users"),
@@ -433,6 +447,7 @@ pub fn build_emby_state(state: &AppState) -> omni_emby::EmbyState {
     .with_managed_media_dir(state.managed_media_dir.clone())
     .with_trusted_proxies(state.security.trusted_proxies.clone())
     .with_login_throttle(state.login_throttle.clone())
+    .with_playback_sessions(state.playback_throttle.sessions())
 }
 
 /// 构造共享的 Argon2 密码校验适配器（Emby / Subsonic / Audiobookshelf 复用）。
@@ -454,6 +469,7 @@ pub fn build_subsonic_state(state: &AppState) -> omni_subsonic::SubsonicState {
     )
     .with_trusted_proxies(state.security.trusted_proxies.clone())
     .with_login_throttle(state.login_throttle.clone())
+    .with_playback_sessions(state.playback_throttle.sessions())
 }
 
 /// 使用已初始化的应用状态构造内置 OpenSubsonic 协议路由。
@@ -474,6 +490,7 @@ pub fn build_abs_state(state: &AppState) -> omni_audiobookshelf::AbsState {
     )
     .with_trusted_proxies(state.security.trusted_proxies.clone())
     .with_login_throttle(state.login_throttle.clone())
+    .with_playback_sessions(state.playback_throttle.sessions())
 }
 
 /// 使用已初始化的应用状态构造内置 Audiobookshelf 协议路由。

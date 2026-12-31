@@ -436,6 +436,7 @@ fn tv_subscription(user_id: i64, downloader_id: i64, site_id: i64) -> NewSubscri
         media_id: "999".to_owned(),
         year: Some(2024),
         season: Some(2),
+        episode_offset: 0,
         total_episodes: Some(2),
         downloaded_episodes: Vec::new(),
         quality_filter: None,
@@ -611,6 +612,7 @@ async fn library_present_completes_subscription_without_downloading() {
                 media_id: "123".to_owned(),
                 year: Some(2020),
                 season: None,
+                episode_offset: 0,
                 total_episodes: None,
                 downloaded_episodes: Vec::new(),
                 quality_filter: None,
@@ -904,6 +906,8 @@ async fn scheduler_checks_due_subscriptions_and_stops_after_shutdown() {
                 last_checked_at: last_checked.unwrap_or_default(),
                 next_check_at: omni_storage::unix_now() - 10,
                 last_error: None,
+                consecutive_failures: 0,
+                next_retry_at: None,
             },
         )
         .await
@@ -1138,6 +1142,7 @@ async fn scheduler_skips_inactive_owner_subscriptions() {
                 media_id: format!("inactive-{index}"),
                 year: Some(2024),
                 season: Some(2),
+                episode_offset: 0,
                 total_episodes: Some(1),
                 downloaded_episodes: Vec::new(),
                 quality_filter: None,

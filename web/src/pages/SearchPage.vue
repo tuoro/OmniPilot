@@ -85,10 +85,8 @@ interface SearchLane {
   name: string
   siteId: number | null
   status: 'running' | 'done' | 'failed'
-  count: number
   errorCode: string
   startedAt: number
-  retrying: boolean
 }
 
 interface StartOptions {
@@ -137,8 +135,6 @@ const activeSearchId = ref('')
 const cacheMode = ref<CacheMode>('ok')
 const profileResults = ref<SearchContext[]>([])
 const shownResults = ref<SearchContext[]>([])
-const extraResults = ref<SearchContext[]>([])
-const retryRejected = ref(0)
 const schemeExcluded = ref(0)
 const filterExcluded = ref(0)
 const fullTotal = ref(0)
@@ -316,16 +312,6 @@ function laneProgress(lane: SearchLane): number {
   return Math.min(0.97, 1 - Math.exp(-elapsed / 900))
 }
 
-function laneStatusText(lane: SearchLane): string {
-  if (lane.status === 'running') return lane.retrying ? '重试中' : '搜索中'
-  if (lane.status === 'done') return `${lane.count} 条`
-  return siteErrorLabel(lane.errorCode)
-}
-
-function canRetryLane(lane: SearchLane): boolean {
-  return lane.status === 'failed' && !lane.retrying && isRetryableSiteError(lane.errorCode)
-}
-
 function fillPlaceholders(): void {
   if (lanes.value.length === 0) return
   const used = new Set(lanes.value.map((lane) => lane.name).filter((name) => name !== ''))
@@ -344,10 +330,10 @@ watch(enabledSites, fillPlaceholders)
 /* ---------- SSE 生命周期 ---------- */
 
 let stream: EventSource | null = null
-const retryStreams = new Map<string, EventSource>()
+let retryStream: EventSource | null = null
 let runSeq = 0
 let prepareSeq = 0
-// 结果视图代数：单站重试开始/合并时自增，使进行中的 /search/last 重算与 afterDone 失效。
+// 结果视图代数：重试开始/合并时自增，使进行中的 /search/last 重算与 afterDone 失效。
 let viewGen = 0
 
 function closeStream(): void {
@@ -358,17 +344,12 @@ function closeStream(): void {
   stream = null
 }
 
-function closeRetry(key: string): void {
-  const es = retryStreams.get(key)
-  if (!es) return
-  es.onmessage = null
-  es.onerror = null
-  es.close()
-  retryStreams.delete(key)
-}
-
-function closeRetries(): void {
-  for (const key of [...retryStreams.keys()]) closeRetry(key)
+function closeRetry(): void {
+  if (!retryStream) return
+  retryStream.onmessage = null
+  retryStream.onerror = null
+  retryStream.close()
+  retryStream = null
 }
 
 function laneForSite(name: string): SearchLane {
@@ -386,14 +367,21 @@ function laneForSite(name: string): SearchLane {
     name,
     siteId: site?.id ?? null,
     status: 'running',
-    count: 0,
     errorCode: '',
     startedAt: performance.now(),
-    retrying: false,
   }
   lanes.value.push(lane)
   ensureTick()
   return lane
+}
+
+function failRunningLanes(code: string): void {
+  for (const lane of lanes.value) {
+    if (lane.status !== 'running') continue
+    lane.status = 'failed'
+    lane.errorCode = code
+  }
+  stopTickIfIdle()
 }
 
 function applyLocalView(): void {
@@ -416,10 +404,8 @@ function handleStart(searchId: string, total: number): void {
       name: site?.name ?? '',
       siteId: site?.id ?? null,
       status: 'running',
-      count: 0,
       errorCode: '',
       startedAt: performance.now(),
-      retrying: false,
     })
   }
   lanes.value = list
@@ -427,14 +413,12 @@ function handleStart(searchId: string, total: number): void {
   ensureTick()
 }
 
-function handleSite(siteName: string | null, rawCount: number, error: string | null): void {
+function handleSite(siteName: string | null, error: string | null): void {
   const name = siteName?.trim() || '未知站点'
   const lane = laneForSite(name)
   if (lane.siteId === null) {
     lane.siteId = enabledSites.value.find((entry) => entry.name === name)?.id ?? null
   }
-  lane.count = rawCount
-  lane.retrying = false
   if (error) {
     lane.status = 'failed'
     lane.errorCode = error
@@ -464,22 +448,15 @@ function handleDone(
   closeStream()
   status.value = 'done'
   viewGen += 1
-  for (const lane of lanes.value) {
-    if (lane.status === 'running' && !lane.retrying) {
-      lane.status = 'failed'
-      lane.errorCode = 'incomplete'
-    }
-  }
-  stopTickIfIdle()
+  failRunningLanes('incomplete')
   activeSearchId.value = searchId
   const episode = activeTarget.value?.episode ?? null
-  const doneItems = filterByEpisode(results, episode)
-  const merged = dedupeResults([...doneItems, ...extraResults.value])
-  schemeExcluded.value = rejected + retryRejected.value
+  const merged = dedupeResults(filterByEpisode(results, episode))
+  schemeExcluded.value = rejected
   profileResults.value = merged
   profileTotal.value = merged.length
   fullTotal.value = merged.length + schemeExcluded.value
-  cacheMode.value = extraResults.value.length > 0 ? 'broken' : 'ok'
+  cacheMode.value = 'ok'
   applyLocalView()
   if (expandedKey.value && !shownResults.value.some((item) => resultKey(item) === expandedKey.value)) {
     expandedKey.value = null
@@ -490,13 +467,7 @@ function handleDone(
 function handleErrorEvent(code: string, message: string): void {
   closeStream()
   status.value = 'error'
-  for (const lane of lanes.value) {
-    if (lane.status === 'running' && !lane.retrying) {
-      lane.status = 'failed'
-      lane.errorCode = 'incomplete'
-    }
-  }
-  stopTickIfIdle()
+  failRunningLanes('incomplete')
   runError.value = searchErrorLabel(code, message)
 }
 
@@ -506,7 +477,7 @@ function handleStreamEvent(event: NonNullable<ReturnType<typeof parseSearchStrea
     return
   }
   if (event.type === 'site') {
-    handleSite(event.page.site_name, event.raw_count, event.page.error)
+    handleSite(event.page.site_name, event.page.error)
     return
   }
   if (event.type === 'result') {
@@ -555,13 +526,7 @@ async function handleStreamError(token: number, es: EventSource): Promise<void> 
     es.close()
   }
   status.value = 'error'
-  for (const lane of lanes.value) {
-    if (lane.status === 'running' && !lane.retrying) {
-      lane.status = 'failed'
-      lane.errorCode = 'network'
-    }
-  }
-  stopTickIfIdle()
+  failRunningLanes('network')
   runError.value = '连接中断了，正在确认登录状态…'
   try {
     // EventSource 不暴露 HTTP 状态：用普通 Bearer 请求区分 401 与网络 / 并发上限（最多 4 个）。
@@ -604,7 +569,7 @@ async function fetchAllLast(params: SearchLastParams): Promise<SearchContext[]> 
 
 async function recomputeFromLast(token: number, searchId = activeSearchId.value): Promise<void> {
   if (status.value !== 'done') return
-  if (cacheMode.value !== 'ok' || retryStreams.size > 0) {
+  if (cacheMode.value !== 'ok' || retryStream) {
     applyLocalView()
     return
   }
@@ -615,7 +580,7 @@ async function recomputeFromLast(token: number, searchId = activeSearchId.value)
     const context: SearchLastContext = await searchApi.lastContext()
     if (req !== recomputeSeq || token !== runSeq) return
     if (status.value !== 'done') return
-    if (gen !== viewGen || retryStreams.size > 0) {
+    if (gen !== viewGen || retryStream) {
       applyLocalView()
       return
     }
@@ -632,7 +597,7 @@ async function recomputeFromLast(token: number, searchId = activeSearchId.value)
       buildLastQuery(emptyFilters(), profileId, sortKey.value, sortAsc.value),
     )
     if (req !== recomputeSeq || token !== runSeq) return
-    if (gen !== viewGen || cacheMode.value !== 'ok' || retryStreams.size > 0) {
+    if (gen !== viewGen || cacheMode.value !== 'ok' || retryStream) {
       applyLocalView()
       return
     }
@@ -643,7 +608,7 @@ async function recomputeFromLast(token: number, searchId = activeSearchId.value)
         buildLastQuery(filters.value, profileId, sortKey.value, sortAsc.value),
       )
       if (req !== recomputeSeq || token !== runSeq) return
-      if (gen !== viewGen || cacheMode.value !== 'ok' || retryStreams.size > 0) {
+      if (gen !== viewGen || cacheMode.value !== 'ok' || retryStream) {
         applyLocalView()
         return
       }
@@ -683,7 +648,7 @@ async function afterDone(token: number, searchId: string): Promise<void> {
   }
   if (token !== runSeq || status.value !== 'done' || activeSearchId.value !== searchId) return
   // 期间若有单站重试开始/合并，缓存已不再代表整轮结果，放弃本次重算。
-  if (gen !== viewGen || retryStreams.size > 0) return
+  if (gen !== viewGen || retryStream) return
   if (context.diagnostics?.search_id !== searchId) {
     cacheMode.value = 'unavailable'
     return
@@ -740,7 +705,7 @@ async function startSearch(
   preparing.value = false
   const token = ++runSeq
   closeStream()
-  closeRetries()
+  closeRetry()
   stopTick()
   clearRecomputeTimer()
   recomputeSeq += 1
@@ -757,8 +722,6 @@ async function startSearch(
   lanes.value = []
   profileResults.value = []
   shownResults.value = []
-  extraResults.value = []
-  retryRejected.value = 0
   schemeExcluded.value = 0
   filterExcluded.value = 0
   fullTotal.value = 0
@@ -834,135 +797,90 @@ function retryCurrentSearch(): void {
   })
 }
 
-/* ---------- 单站重试 ---------- */
+/* ---------- 重试没有返回的站点 ---------- */
 
-function mergeRetryIntoView(items: SearchContext[]): void {
-  if (status.value === 'done' || status.value === 'error') {
-    viewGen += 1
-    const merged = dedupeResults([...profileResults.value, ...items])
-    profileResults.value = merged
-    profileTotal.value = merged.length
-    fullTotal.value = merged.length + schemeExcluded.value
-    cacheMode.value = 'broken'
-    applyLocalView()
+const failedLanes = computed(() => lanes.value.filter((lane) => lane.status === 'failed'))
+const retryableLanes = computed(() =>
+  status.value === 'done' && sitesReturned.value === totalSiteCount.value
+    ? failedLanes.value.filter((lane) => lane.siteId !== null && isRetryableSiteError(lane.errorCode))
+    : [],
+)
+const laneSummary = computed(() => {
+  if (sitesReturned.value < totalSiteCount.value) {
+    return `已返回 ${sitesReturned.value} / ${totalSiteCount.value} 个站点`
   }
+  const failed = failedLanes.value
+  if (failed.length === 0) return `${totalSiteCount.value} 个站点全部返回`
+  const names = failed.map((lane) => lane.name || '站点')
+  if (failed.length === 1) return `${names[0]} ${siteErrorLabel(failed[0]?.errorCode)}`
+  return failed.length === 2 ? `${names.join('、')}没有返回` : `${failed.length} 个站点没有返回`
+})
+
+function mergeRetryIntoView(items: SearchContext[], rejected: number): void {
+  viewGen += 1
+  const merged = dedupeResults([...profileResults.value, ...items])
+  schemeExcluded.value += rejected
+  profileResults.value = merged
+  profileTotal.value = merged.length
+  fullTotal.value = merged.length + schemeExcluded.value
+  cacheMode.value = 'broken'
+  applyLocalView()
 }
 
-async function retryLane(lane: SearchLane): Promise<void> {
+async function retryFailedSites(): Promise<void> {
   const target = activeTarget.value
-  if (!target || lane.status !== 'failed' || lane.retrying) return
-  if (!isRetryableSiteError(lane.errorCode)) return
-  let siteId = lane.siteId
-  if (siteId === null) siteId = enabledSites.value.find((entry) => entry.name === lane.name)?.id ?? null
-  if (siteId === null) {
-    recomputeError.value = '找不到这个站点，无法重试'
-    return
-  }
-  lane.siteId = siteId
-  closeRetry(lane.key)
+  const failed = retryableLanes.value
+  if (!target || failed.length === 0) return
+  closeRetry()
   viewGen += 1
   const token = runSeq
-  lane.status = 'running'
-  lane.retrying = true
-  lane.startedAt = performance.now()
-  lane.count = 0
-  lane.errorCode = ''
-  ensureTick()
   const options: StreamTargetOptions = {
     mediaType: target.mediaType,
     season: target.season,
     profileId: selectedProfileId.value,
-    sites: [siteId],
+    sites: failed.flatMap((lane) => lane.siteId ?? []),
   }
-  const url =
-    target.mode === 'media' && target.mediaSource && target.mediaId
-      ? mediaStreamUrl(target.mediaSource, target.mediaId, options)
-      : titleStreamUrl(target.keyword, options)
+  for (const lane of failed) {
+    lane.status = 'running'
+    lane.startedAt = performance.now()
+    lane.errorCode = ''
+  }
+  ensureTick()
   try {
-    // 单站重试同样是 EventSource，打开前续期资源 Cookie。
+    // 重试同样是 EventSource，打开前续期资源 Cookie。
     await ensureResourceCookie()
   } catch (error) {
-    if (token !== runSeq) return
-    lane.retrying = false
-    lane.status = 'failed'
-    lane.errorCode = isUnauthorized(error) ? 'unauthorized' : 'network'
-    stopTickIfIdle()
+    if (token === runSeq) failRunningLanes(isUnauthorized(error) ? 'unauthorized' : 'network')
     return
   }
   if (token !== runSeq) return
-  const es = new EventSource(url)
-  retryStreams.set(lane.key, es)
-  let siteSeen = false
-  let siteError: string | null = null
+  const es = new EventSource(
+    target.mode === 'media' && target.mediaSource && target.mediaId
+      ? mediaStreamUrl(target.mediaSource, target.mediaId, options)
+      : titleStreamUrl(target.keyword, options),
+  )
+  retryStream = es
   es.onmessage = (event: MessageEvent) => {
-    if (token !== runSeq || retryStreams.get(lane.key) !== es) return
-    const data = typeof event.data === 'string' ? event.data : ''
-    const parsed = parseSearchStreamEvent(data)
-    if (!parsed) return
-    if (parsed.type === 'site') {
-      siteSeen = true
-      siteError = parsed.page.error
-      lane.count = parsed.raw_count
-      if (parsed.page.error) {
-        lane.status = 'failed'
-        lane.errorCode = parsed.page.error
-        lane.retrying = false
-        closeRetry(lane.key)
-        stopTickIfIdle()
-      } else {
-        lane.status = 'done'
-        lane.errorCode = ''
-      }
-      return
-    }
-    if (parsed.type === 'done') {
-      closeRetry(lane.key)
-      lane.retrying = false
-      if (siteError) {
-        lane.status = 'failed'
-        lane.errorCode = siteError
-      } else {
-        lane.status = 'done'
-        lane.errorCode = ''
-        if (!siteSeen) {
-          lane.count = parsed.results.length
-        }
-      }
-      const items = filterByEpisode(parsed.results, target.episode)
-      const rejected = rejectionCount(parsed.diagnostics, 'priority_filter')
-      if (status.value === 'done' || status.value === 'error') {
-        schemeExcluded.value += rejected
-      } else {
-        retryRejected.value += rejected
-      }
-      extraResults.value = dedupeResults([...extraResults.value, ...items])
-      mergeRetryIntoView(items)
-      stopTickIfIdle()
-      return
-    }
-    if (parsed.type === 'error') {
-      closeRetry(lane.key)
-      lane.retrying = false
-      lane.status = 'failed'
-      lane.errorCode = parsed.code
-      stopTickIfIdle()
+    if (token !== runSeq || retryStream !== es) return
+    const parsed = parseSearchStreamEvent(typeof event.data === 'string' ? event.data : '')
+    if (parsed?.type === 'site') {
+      handleSite(parsed.page.site_name, parsed.page.error)
+    } else if (parsed?.type === 'done') {
+      closeRetry()
+      failRunningLanes('incomplete')
+      mergeRetryIntoView(
+        filterByEpisode(parsed.results, target.episode),
+        rejectionCount(parsed.diagnostics, 'priority_filter'),
+      )
+    } else if (parsed?.type === 'error') {
+      closeRetry()
+      failRunningLanes(parsed.code)
     }
   }
   es.onerror = () => {
-    if (token !== runSeq || retryStreams.get(lane.key) !== es) return
-    closeRetry(lane.key)
-    lane.retrying = false
-    lane.status = 'failed'
-    lane.errorCode = 'network'
-    stopTickIfIdle()
-    void usersApi
-      .me()
-      .then(() => {
-        if (token === runSeq) lane.errorCode = 'network'
-      })
-      .catch((error: unknown) => {
-        if (token === runSeq) lane.errorCode = isUnauthorized(error) ? 'unauthorized' : 'network'
-      })
+    if (token !== runSeq || retryStream !== es) return
+    closeRetry()
+    failRunningLanes('network')
   }
 }
 
@@ -1412,18 +1330,6 @@ function onFilmDetail(): void {
   if (target) openDetail(target)
 }
 
-const lanesOpen = ref(false)
-const failedLanes = computed(() => lanes.value.filter((lane) => lane.status === 'failed'))
-const laneSummary = computed(() => {
-  if (sitesReturned.value < totalSiteCount.value) {
-    return `已返回 ${sitesReturned.value} / ${totalSiteCount.value} 个站点`
-  }
-  const failed = failedLanes.value
-  if (failed.length === 0) return `${totalSiteCount.value} 个站点全部返回`
-  const names = failed.slice(0, 2).map((lane) => lane.name || '站点').join('、')
-  return `${names}${failed.length > 2 ? ` 等 ${failed.length} 个站点` : ''}没有返回`
-})
-
 /* ---------- 路由查询参数联动 ---------- */
 
 function handleRouteRequest(request: RouteSearchRequest): void {
@@ -1495,7 +1401,7 @@ onBeforeUnmount(() => {
   recomputeSeq += 1
   recognitionSeq += 1
   closeStream()
-  closeRetries()
+  closeRetry()
   stopTick()
   clearRecomputeTimer()
   if (recognitionTimer !== undefined) {
@@ -1626,7 +1532,7 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-if="lanes.length > 0">
-          <button type="button" class="sp" :aria-expanded="lanesOpen" @click="lanesOpen = !lanesOpen">
+          <div class="sp">
             <span class="sp-bar" aria-hidden="true">
               <i
                 v-for="lane in lanes"
@@ -1635,35 +1541,15 @@ onBeforeUnmount(() => {
                 :style="{ '--p': laneProgress(lane) }"
               ></i>
             </span>
-            <span class="sp-text num" :class="{ er: failedLanes.length > 0 && sitesReturned === totalSiteCount }">{{ laneSummary }}</span>
-            <Icon name="down" />
-          </button>
-          <Fold :open="lanesOpen">
-            <div class="ln" aria-label="站点搜索进度">
-              <div
-                v-for="lane in lanes"
-                :key="lane.key"
-                :class="{ ok: lane.status === 'done', er: lane.status === 'failed' }"
-              >
-                <b>{{ lane.name || '站点' }}</b>
-                <div class="tk" aria-hidden="true">
-                  <i :style="{ '--p': laneProgress(lane) }"></i>
-                </div>
-                <span class="ln-st">
-                  {{ laneStatusText(lane) }}
-                  <button
-                    v-if="canRetryLane(lane)"
-                    type="button"
-                    class="ln-retry"
-                    :disabled="lane.retrying"
-                    @click="retryLane(lane)"
-                  >
-                    重试
-                  </button>
-                </span>
-              </div>
-            </div>
-          </Fold>
+            <span
+              class="sp-text num"
+              role="status"
+              :class="{ er: failedLanes.length > 0 && sitesReturned === totalSiteCount }"
+            >{{ laneSummary }}</span>
+            <button v-if="retryableLanes.length > 0" type="button" class="sp-retry" @click="retryFailedSites">
+              重试
+            </button>
+          </div>
         </template>
 
         <div class="tb">

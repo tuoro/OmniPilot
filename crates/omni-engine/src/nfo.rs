@@ -402,10 +402,63 @@ fn write_episode(
     Ok(())
 }
 
+/// 生成标准 Kodi / Emby / Jellyfin / Plex 兼容的剧集 `<tvshow>` NFO。
+///
+/// 输出包含剧集标题、原始标题、年份、简介、TMDB/IMDb/豆瓣标识、评分、流派与
+/// 封面引用；`media` 为 `None` 时仅使用本地识别结果。所有文本均由 `quick-xml`
+/// 转义并过滤 XML 1.0 非法控制字符。
+pub fn build_tvshow_nfo_xml(
+    meta: &MetaInfo,
+    media: Option<&MediaInfo>,
+) -> Result<Vec<u8>, NfoError> {
+    let mut writer = Writer::new(Vec::with_capacity(1_024));
+    writer.write_event(Event::Decl(BytesDecl::new(
+        "1.0",
+        Some("UTF-8"),
+        Some("yes"),
+    )))?;
+    writer.write_event(Event::Start(BytesStart::new("tvshow")))?;
+    let title = series_title(meta, media);
+    write_text(&mut writer, "title", &title)?;
+    if let Some(info) = media {
+        if let Some(original) = info.original_title.as_deref() {
+            write_text(&mut writer, "originaltitle", original)?;
+        }
+        write_text(&mut writer, "plot", info.overview.as_deref().unwrap_or(""))?;
+        write_text(
+            &mut writer,
+            "tagline",
+            info.tagline.as_deref().unwrap_or(""),
+        )?;
+        if let Some(runtime) = info.runtime {
+            write_number(&mut writer, "runtime", Some(i64::from(runtime)))?;
+        }
+        if let Some(rating) = info.vote_average {
+            write_text_raw(&mut writer, "rating", &format!("{rating:.1}"))?;
+        }
+        write_text(&mut writer, "status", info.status.as_deref().unwrap_or(""))?;
+        write_text(&mut writer, "source", &info.source)?;
+    }
+    if let Some(year) = resolved_year(meta, media) {
+        write_text(&mut writer, "year", &year)?;
+    }
+    write_common_ids(&mut writer, meta, media)?;
+    write_genres(&mut writer, media)?;
+    write_artwork(&mut writer, media)?;
+    writer.write_event(Event::End(BytesEnd::new("tvshow")))?;
+    Ok(writer.into_inner())
+}
+
 /// 与目标视频同目录同名的 `.nfo` 路径。
 #[must_use]
 pub fn nfo_path_for(target: &Path) -> PathBuf {
     target.with_extension("nfo")
+}
+
+/// 剧集目录下的 `tvshow.nfo` 路径。
+#[must_use]
+pub fn tvshow_nfo_path(show_dir: &Path) -> PathBuf {
+    show_dir.join("tvshow.nfo")
 }
 
 /// 封面与背景图的目标文件名（与视频同目录）。
@@ -537,7 +590,7 @@ mod tests {
 
     use super::{
         artwork_paths, artwork_url, artwork_url_is_public, artwork_url_with_policy, build_nfo_xml,
-        nfo_path_for,
+        build_tvshow_nfo_xml, nfo_path_for, tvshow_nfo_path,
     };
     use url::Url;
 
@@ -825,6 +878,96 @@ mod tests {
         }
         let url = Url::parse("https://img.example/poster.jpg").expect("url parses");
         assert!(!artwork_url_is_public(&url).await);
+    }
+
+    #[test]
+    fn tvshow_nfo_escapes_xml_and_round_trips_through_emby_parser() {
+        let mut meta = meta(MediaType::Tv, "Show & <Friends>");
+        meta.year = "2020".to_owned();
+        let media = MediaInfo {
+            media_type: MediaType::Tv,
+            title: "Show & <Friends>".to_owned(),
+            original_title: Some("Original \"Show\" & Friends".to_owned()),
+            year: Some("2020".to_owned()),
+            tmdb_id: Some(1396),
+            imdb_id: Some("tt0903747".to_owned()),
+            overview: Some("Plot with <script>alert('x')</script> & ampersands".to_owned()),
+            poster_path: Some("/poster.jpg".to_owned()),
+            backdrop_path: Some("https://img.example/backdrop.jpg".to_owned()),
+            vote_average: Some(9.25),
+            genres: vec!["Drama & Mystery".to_owned(), "Sci-Fi".to_owned()],
+            source: "tmdb".to_owned(),
+            ..MediaInfo::default()
+        };
+        let bytes = build_tvshow_nfo_xml(&meta, Some(&media)).expect("tvshow nfo builds");
+        let xml = String::from_utf8(bytes.clone()).expect("utf8");
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"));
+        assert!(xml.contains("<tvshow>"));
+        assert!(xml.contains("</tvshow>"));
+        assert!(xml.contains("<title>Show &amp; &lt;Friends&gt;</title>"));
+        assert!(
+            xml.contains("<originaltitle>Original &quot;Show&quot; &amp; Friends</originaltitle>")
+        );
+        assert!(xml.contains("<year>2020</year>"));
+        assert!(xml.contains("<plot>Plot with &lt;script&gt;alert(&apos;x&apos;)&lt;/script&gt; &amp; ampersands</plot>"));
+        assert!(xml.contains("<tmdbid>1396</tmdbid>"));
+        assert!(xml.contains("<uniqueid type=\"tmdb\" default=\"true\">1396</uniqueid>"));
+        assert!(xml.contains("<rating>9.2</rating>"));
+        assert!(xml.contains("<genre>Drama &amp; Mystery</genre>"));
+        assert!(xml.contains("<genre>Sci-Fi</genre>"));
+        assert!(!xml.contains("<script>"));
+        let texts = parse_texts(&xml);
+        let title = texts
+            .iter()
+            .find(|(tag, _)| tag == "title")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(title, Some("Show & <Friends>"));
+        let parsed = omni_emby_parse_for_test(&bytes);
+        assert_eq!(parsed.0.as_deref(), Some("Show & <Friends>"));
+        assert_eq!(parsed.1.as_deref(), Some("Original \"Show\" & Friends"));
+        assert_eq!(parsed.2, Some(2020));
+        assert_eq!(
+            parsed.3.as_deref(),
+            Some("Plot with <script>alert('x')</script> & ampersands")
+        );
+        assert_eq!(parsed.4.as_deref(), Some("1396"));
+        assert_eq!(parsed.5.as_deref(), Some("tt0903747"));
+        assert_eq!(
+            tvshow_nfo_path(std::path::Path::new("/media/show")),
+            std::path::PathBuf::from("/media/show/tvshow.nfo")
+        );
+    }
+
+    #[test]
+    fn tvshow_nfo_without_media_uses_local_metadata() {
+        let mut meta = meta(MediaType::Tv, "Local Show");
+        meta.year = "2021".to_owned();
+        let bytes = build_tvshow_nfo_xml(&meta, None).expect("tvshow nfo builds");
+        let parsed = omni_emby::parse_nfo_bytes(&bytes);
+        assert_eq!(parsed.title.as_deref(), Some("Local Show"));
+        assert_eq!(parsed.year, Some(2021));
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn omni_emby_parse_for_test(
+        bytes: &[u8],
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
+        let parsed = omni_emby::parse_nfo_bytes(bytes);
+        (
+            parsed.title,
+            parsed.original_title,
+            parsed.year,
+            parsed.plot,
+            parsed.tmdb_id,
+            parsed.imdb_id,
+        )
     }
 
     fn assert_eq_path(actual: &std::path::Path, expected: &str) {

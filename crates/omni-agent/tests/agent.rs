@@ -36,11 +36,11 @@ fn scopes_parse_render_and_tool_specs_are_complete() {
         assert_eq!(scope.to_string(), text);
         assert!(names.insert(text));
     }
-    assert_eq!(McpScope::ALL.len(), 9);
+    assert_eq!(McpScope::ALL.len(), 10);
     assert_eq!(McpScope::DEFAULT_READ_ONLY.len(), 6);
     assert!(McpScope::from_str("root:all").is_err());
 
-    assert_eq!(TOOL_SPECS.len(), 9);
+    assert_eq!(TOOL_SPECS.len(), 11);
     let mut tool_names = HashSet::new();
     for spec in TOOL_SPECS {
         assert!(tool_names.insert(spec.name));
@@ -105,6 +105,7 @@ fn tool_output_sanitizer_redacts_credentials_paths_and_url_queries() {
         "magnet": "magnet:?xt=urn:btih:abcdef&dn=release&tr=https://tracker.example/announce",
         "headers": {"X-Custom": "header-secret"},
         "body": "body-secret",
+        "target_path": "Show/Season 01/Episode.mkv",
         "null_secret": null,
         "safe_number": 42,
         "safe_bool": false
@@ -137,6 +138,7 @@ fn tool_output_sanitizer_redacts_credentials_paths_and_url_queries() {
     assert!(!magnet.contains("tracker.example"));
     assert_eq!(output["headers"], "[REDACTED]");
     assert_eq!(output["body"], "[REDACTED]");
+    assert_eq!(output["target_path"], "[REDACTED]");
     assert!(output["null_secret"].is_null());
     assert_eq!(output["safe_number"], 42);
     assert_eq!(output["safe_bool"], false);

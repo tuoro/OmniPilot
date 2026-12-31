@@ -694,6 +694,33 @@ impl HttpClient {
         timeout: Duration,
         secrets: &[&str],
     ) -> Result<Vec<u8>, ClientError> {
+        self.get_bytes_pinned_with_limit(
+            provider,
+            url,
+            host,
+            addrs,
+            headers,
+            timeout,
+            secrets,
+            self.inner.max_response_bytes,
+        )
+        .await
+    }
+
+    /// 与 [`Self::get_bytes_pinned`] 相同，但显式指定本次响应体上限（例如封面下载
+    /// 使用 16 MiB 上限）。连接仍固定到已校验地址并禁止任何重定向。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_bytes_pinned_with_limit(
+        &self,
+        provider: ProviderKind,
+        url: &Url,
+        host: Option<&str>,
+        addrs: &[std::net::SocketAddr],
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        secrets: &[&str],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ClientError> {
         let deadline = Instant::now() + timeout;
         let permits = self.acquire_until(provider, deadline).await?;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -722,6 +749,7 @@ impl HttpClient {
             headers,
             deadline,
             secrets,
+            max_bytes,
         )
         .await
     }
@@ -958,6 +986,7 @@ impl HttpClient {
             headers,
             deadline,
             secrets,
+            self.inner.max_response_bytes,
         )
         .await
     }
@@ -972,6 +1001,7 @@ impl HttpClient {
         headers: &[(&str, &str)],
         deadline: Instant,
         secrets: &[&str],
+        limit: usize,
     ) -> Result<Vec<u8>, ClientError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -985,7 +1015,6 @@ impl HttpClient {
         }
         let response = request.send().await.map_err(ClientError::from_reqwest)?;
         let status = response.status();
-        let limit = self.inner.max_response_bytes;
 
         if status.is_success() {
             if let Some(length) = response.content_length() {

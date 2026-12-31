@@ -222,6 +222,11 @@ pub fn build_app(state: AppState) -> Router {
             post(api::library::scan_root),
         )
         .route(
+            &path("/library/roots/{id}/scrape"),
+            post(api::scrape::scrape_library_root),
+        )
+        .route(&path("/scrape/path"), post(api::scrape::scrape_path))
+        .route(
             &path("/library/items/{id}/markers"),
             patch(api::library::patch_markers),
         )

@@ -5,10 +5,11 @@ use std::str::FromStr;
 use omni_clients::{MediaScraper, MediaSources};
 use omni_core::{MediaType, has_private_segment, is_sensitive_key, normalize_key};
 use omni_engine::{
-    DownloadService, LiveDownloadQuery, MediaSearchQuery, PriorityProfileRules, ResourceFilter,
-    SearchEngine, SearchQuery, SearchSort, SearchSortBy, SortOrder, SubmitDownloadInput,
-    SubscriptionService, filter_and_sort, parse_hdr_format_list, parse_keyword_list,
-    parse_priority_profile_rules, parse_resolution_list, parse_video_source_list,
+    DownloadService, LiveDownloadQuery, MAX_SCRAPE_TASKS, MediaSearchQuery, PriorityProfileRules,
+    ResourceFilter, ScrapeError, ScrapeOptions, ScrapeService, SearchEngine, SearchQuery,
+    SearchSort, SearchSortBy, SortOrder, SubmitDownloadInput, SubscriptionService, filter_and_sort,
+    parse_hdr_format_list, parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
+    parse_video_source_list,
 };
 use omni_music::{MusicSearchKind, MusicService};
 use omni_storage::{
@@ -43,6 +44,8 @@ pub struct McpContext {
     pub music: MusicService,
     /// 资源优先级方案仓储。
     pub priority_profiles: PriorityProfileRepo,
+    /// 独立原地影视刮削服务。
+    pub scrape: ScrapeService,
 }
 
 fn truncate_text(raw: &str, max_chars: usize) -> String {
@@ -800,6 +803,34 @@ fn serialize_sanitized<T: serde::Serialize>(value: &T) -> Result<Value, ToolErro
     Ok(sanitize_tool_output(encoded))
 }
 
+/// 刮削报告专用序列化：`target_path` 已由服务层保证为相对路径或展示名，不走
+/// 通用路径键的一刀切替换，但仍对字段值执行凭据与宿主机绝对路径扫描脱敏；
+/// 其余字段继续沿用 [`sanitize_tool_output`] 的严格规则。
+fn serialize_scrape_report<T: serde::Serialize>(
+    report: &T,
+    target_path: &str,
+) -> Result<Value, ToolError> {
+    let encoded = serde_json::to_value(report)
+        .map_err(|error| ToolError::Execution(format!("failed to serialize result: {error}")))?;
+    let mut sanitized = sanitize_tool_output(encoded);
+    if let Value::Object(map) = &mut sanitized {
+        map.insert(
+            "target_path".to_owned(),
+            Value::String(sanitize_string(target_path)),
+        );
+    }
+    Ok(sanitized)
+}
+
+fn map_scrape_tool_error(error: ScrapeError) -> ToolError {
+    match error {
+        ScrapeError::Busy => ToolError::Execution(format!(
+            "刮削并发受限：最多允许 {MAX_SCRAPE_TASKS} 个任务同时运行，请稍后再试"
+        )),
+        other => ToolError::Execution(truncate_text(&other.to_string(), 512)),
+    }
+}
+
 async fn recognize_media(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
     #[derive(Debug, Deserialize, Default)]
     #[serde(deny_unknown_fields)]
@@ -1457,6 +1488,119 @@ async fn search_music(ctx: &McpContext, args: &Value) -> Result<Value, ToolError
     serialize_sanitized(&response)
 }
 
+fn default_scrape_true() -> bool {
+    true
+}
+
+fn default_scrape_limit() -> usize {
+    omni_engine::DEFAULT_SCRAPE_LIMIT
+}
+
+fn validate_scrape_args(
+    media_type: Option<MediaType>,
+    tmdb_id: Option<i64>,
+    limit: usize,
+) -> Result<(), ToolError> {
+    if let Some(media_type) = media_type {
+        if !matches!(media_type, MediaType::Movie | MediaType::Tv) {
+            return Err(ToolError::InvalidParams(
+                "media_type 仅支持 movie 或 tv".to_owned(),
+            ));
+        }
+    }
+    if let Some(tmdb_id) = tmdb_id {
+        if tmdb_id <= 0 {
+            return Err(ToolError::InvalidParams("tmdb_id 必须为正整数".to_owned()));
+        }
+    }
+    if limit == 0 || limit > omni_engine::MAX_SCRAPE_LIMIT {
+        return Err(ToolError::InvalidParams(format!(
+            "limit 必须在 1..={} 之间",
+            omni_engine::MAX_SCRAPE_LIMIT
+        )));
+    }
+    Ok(())
+}
+
+async fn scrape_path(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        path: String,
+        #[serde(default)]
+        media_type: Option<MediaType>,
+        #[serde(default)]
+        tmdb_id: Option<i64>,
+        #[serde(default)]
+        overwrite_nfo: bool,
+        #[serde(default)]
+        overwrite_artwork: bool,
+        #[serde(default = "default_scrape_true")]
+        download_artwork: bool,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default = "default_scrape_limit")]
+        limit: usize,
+    }
+    let args: Args = parse_args(args)?;
+    validate_scrape_args(args.media_type, args.tmdb_id, args.limit)?;
+    let options = ScrapeOptions {
+        media_type: args.media_type,
+        tmdb_id: args.tmdb_id,
+        overwrite_nfo: args.overwrite_nfo,
+        overwrite_artwork: args.overwrite_artwork,
+        download_artwork: args.download_artwork,
+        dry_run: args.dry_run,
+        limit: args.limit,
+    };
+    let report = ctx
+        .scrape
+        .scrape_path(&args.path, options)
+        .await
+        .map_err(map_scrape_tool_error)?;
+    serialize_scrape_report(&report, &report.target_path)
+}
+
+async fn scrape_library_root(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        root_id: i64,
+        #[serde(default)]
+        overwrite_nfo: bool,
+        #[serde(default)]
+        overwrite_artwork: bool,
+        #[serde(default = "default_scrape_true")]
+        download_artwork: bool,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default = "default_scrape_limit")]
+        limit: usize,
+        #[serde(default = "default_scrape_true")]
+        rescan_after: bool,
+    }
+    let args: Args = parse_args(args)?;
+    if args.root_id <= 0 {
+        return Err(ToolError::InvalidParams("root_id 必须为正整数".to_owned()));
+    }
+    validate_scrape_args(None, None, args.limit)?;
+    let options = ScrapeOptions {
+        media_type: None,
+        tmdb_id: None,
+        overwrite_nfo: args.overwrite_nfo,
+        overwrite_artwork: args.overwrite_artwork,
+        download_artwork: args.download_artwork,
+        dry_run: args.dry_run,
+        limit: args.limit,
+    };
+    let report = ctx
+        .scrape
+        .scrape_library_root(args.root_id, options, args.rescan_after)
+        .await
+        .map_err(map_scrape_tool_error)?;
+    serialize_scrape_report(&report, &report.target_path)
+}
+
 /// 执行内置工具；调用方已完成 Scope/超管权限校验。
 pub(crate) async fn execute_tool(
     ctx: &McpContext,
@@ -1474,6 +1618,8 @@ pub(crate) async fn execute_tool(
         "create_subscription" => create_subscription(ctx, user, args).await,
         "list_transfers" => list_transfers(ctx, args).await,
         "search_music" => search_music(ctx, args).await,
+        "scrape_path" => scrape_path(ctx, args).await,
+        "scrape_library_root" => scrape_library_root(ctx, args).await,
         other => Err(ToolError::InvalidParams(format!(
             "unknown tool: {}",
             truncate_text(other, 64)

@@ -43,6 +43,7 @@ pub use probe::{
 pub use router::build_emby_router;
 pub use scanner::{
     MAX_SCAN_DEPTH, MAX_SCAN_DIRS, MAX_SCAN_ENTRIES, MAX_SCAN_FILES, ScanStats, scan_library_root,
+    scan_library_root as scan_root,
 };
 pub use stream::{
     LocalMediaFile, RangeOutcome, build_stream_response, media_content_type, normalize_root_path,

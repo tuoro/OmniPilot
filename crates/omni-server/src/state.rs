@@ -12,8 +12,8 @@ use omni_clients::{
 use omni_core::{AppConfig, Error as CoreError, EventBus, TrustedProxies};
 use omni_engine::{
     DEFAULT_DEBOUNCE, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_CONCURRENCY,
-    DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, SearchEngine, SubscriptionScheduler,
-    SubscriptionService, TransferService,
+    DEFAULT_SCHEDULER_TICK, DirectoryWatcher, DownloadService, ScrapeService, SearchEngine,
+    SubscriptionScheduler, SubscriptionService, TransferService,
 };
 use omni_music::{MusicClients, MusicService};
 use omni_plugin::{ModuleRuntime, PluginContext};
@@ -190,6 +190,8 @@ pub struct AppState {
     pub priority_profiles: PriorityProfileRepo,
     /// 安全原子文件转移服务。
     pub transfers: TransferService,
+    /// 独立原地影视刮削服务（API 与 MCP 共享）。
+    pub scrape: ScrapeService,
     /// 有界去抖目录监控。
     pub watcher: DirectoryWatcher,
     /// 订阅管理服务。
@@ -640,6 +642,12 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         transfers.clone(),
         DEFAULT_DEBOUNCE,
     );
+    let scrape = ScrapeService::new(
+        library.clone(),
+        watch_directories.clone(),
+        scraper.clone(),
+        http.clone(),
+    );
     let subscription_service = SubscriptionService::new(
         subscriptions.clone(),
         users.clone(),
@@ -718,6 +726,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         transfers: transfer_records.clone(),
         music: music.clone(),
         priority_profiles: priority_profiles.clone(),
+        scrape: scrape.clone(),
     };
     let mcp = McpService::new(
         users.clone(),
@@ -792,6 +801,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         subscriptions,
         priority_profiles,
         transfers,
+        scrape,
         watcher,
         subscription_service,
         subscription_scheduler,

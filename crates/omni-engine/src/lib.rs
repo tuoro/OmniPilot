@@ -5,6 +5,7 @@
 
 pub mod download;
 pub mod nfo;
+pub mod scrape;
 pub mod search;
 pub mod subscribe;
 pub mod transfer;
@@ -15,7 +16,15 @@ pub use download::{
     DownloaderWarning, LiveDownload, LiveDownloadQuery, MAX_LIVE_DOWNLOADERS, MAX_LIVE_ITEMS,
     SubmitDownloadInput, UpdateDownloadInput,
 };
-pub use nfo::{NfoError, artwork_paths, artwork_url, build_nfo_xml, nfo_path_for};
+pub use nfo::{
+    NfoError, artwork_paths, artwork_url, build_nfo_xml, build_tvshow_nfo_xml, nfo_path_for,
+    tvshow_nfo_path,
+};
+pub use scrape::{
+    DEFAULT_SCRAPE_LIMIT, MAX_ARTWORK_BYTES, MAX_SCRAPE_CONCURRENCY, MAX_SCRAPE_DEPTH,
+    MAX_SCRAPE_LIMIT, MAX_SCRAPE_SCAN_FILES, MAX_SCRAPE_TASKS, ScrapeError, ScrapeItemReport,
+    ScrapeOptions, ScrapeReport, ScrapeService,
+};
 pub use search::{
     CustomScoreRule, HDR_FORMAT_WHITELIST, MAX_CUSTOM_RULES, MAX_FILTER_KEYWORDS,
     MAX_FILTER_LIST_ITEMS, MAX_FILTER_SITE_IDS, MAX_FILTER_SIZE_GB, MAX_KEYWORD_CHARS,

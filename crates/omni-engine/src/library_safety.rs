@@ -11,7 +11,10 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use omni_clients::{ClientError, DownloaderDriver, HttpClient, TorrentDetail, TorrentFileEntry};
+use omni_clients::{
+    ClientError, DownloaderDriver, HttpClient, MAX_SNAPSHOT_TIMEOUT_SECS, SnapshotBudget,
+    TorrentDetail,
+};
 use omni_emby::{
     DownloaderScanState, EmbyError, ScanStats, TorrentScanEntry, TorrentScanFile, artwork_path,
 };
@@ -342,6 +345,7 @@ pub async fn collect_downloader_scan_state(
             return state;
         }
     };
+    let mut snapshot_budget = SnapshotBudget::new();
     for record in records {
         let driver = match DownloaderDriver::from_record(http.clone(), &record) {
             Ok(driver) => driver,
@@ -354,9 +358,22 @@ pub async fn collect_downloader_scan_state(
                 continue;
             }
         };
-        let timeout = downloader_timeout(&record);
+        let timeout = downloader_snapshot_timeout(&record);
         match tokio::time::timeout(timeout, driver.list_torrent_details()).await {
             Ok(Ok(details)) => {
+                let mut next_budget = snapshot_budget.clone();
+                let within_budget = details
+                    .iter()
+                    .all(|detail| next_budget.try_add_detail(detail).is_ok());
+                if !within_budget {
+                    tracing::warn!(
+                        downloader_id = record.id,
+                        downloader_name = %safe_display_name(&record.name),
+                        "下载器快照聚合超过安全上限，扫描继续 Fail-Open 并保留既有绑定"
+                    );
+                    continue;
+                }
+                snapshot_budget = next_budget;
                 state.online_downloader_ids.push(record.id);
                 for detail in details {
                     let files = detail
@@ -377,10 +394,11 @@ pub async fn collect_downloader_scan_state(
                     });
                 }
             }
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
                 tracing::warn!(
                     downloader_id = record.id,
                     downloader_name = %safe_display_name(&record.name),
+                    reason = downloader_error_reason(&error),
                     "下载器实时查询失败，扫描继续 Fail-Open 并保留既有绑定"
                 );
             }
@@ -388,6 +406,7 @@ pub async fn collect_downloader_scan_state(
                 tracing::warn!(
                     downloader_id = record.id,
                     downloader_name = %safe_display_name(&record.name),
+                    reason = "timeout",
                     "下载器实时查询失败，扫描继续 Fail-Open 并保留既有绑定"
                 );
             }
@@ -524,6 +543,16 @@ impl LibrarySafetyService {
         request: &DeleteItemRequest,
     ) -> Result<DeleteItemResponse, LibrarySafetyError> {
         let (item, root) = self.load_leaf(item_id).await?;
+        // 与根扫描共用同一把每根锁：写删除期间持有，避免扫描把已删条目/绑定复活。
+        let _root_guard = if request.dry_run {
+            None
+        } else {
+            Some(
+                omni_emby::library_root_scan_lock(root.id)
+                    .lock_owned()
+                    .await,
+            )
+        };
         let target_affected = Self::affected_item(&item, &root);
         let mut response = DeleteItemResponse {
             item_id,
@@ -555,19 +584,28 @@ impl LibrarySafetyService {
             return Ok(response);
         }
 
-        // 护栏二：挂载健康熔断。
-        let Some(canonical_root) = mount_healthy_root(&root) else {
-            response.blocked_reason = Some("mount_mismatch".to_owned());
-            return Ok(response);
+        // 护栏二：挂载健康熔断（Unix 下 root_dev 缺失同样 Fail-Closed）。
+        let canonical_root = match mount_healthy_root(&root) {
+            Ok(canonical_root) => canonical_root,
+            Err(reason) => {
+                response.blocked_reason = Some(reason.to_owned());
+                if reason == "mount_unverified" {
+                    response.hr_warnings.push(
+                        "根目录挂载盘号基线尚未建立，请先完成一次健康扫描以建立盘号基线后再执行安全删除"
+                            .to_owned(),
+                    );
+                }
+                return Ok(response);
+            }
         };
         if relative_under_root(&canonical_root, &item.path).is_none() {
             response.blocked_reason = Some("path_outside_root".to_owned());
             return Ok(response);
         }
 
-        // 护栏三：下载器在线熔断 + 未绑定种子的自动识别。
+        // 护栏三：下载器在线熔断 + 未绑定种子的自动识别 + 全部启用下载器交叉确认。
+        let live = self.collect_live_downloaders().await?;
         let mut effective: Option<(DownloaderRecord, TorrentDetail)> = None;
-        let mut offline_force_warning: Option<String> = None;
         if let (Some(downloader_id), Some(hash)) =
             (item.downloader_id, item.torrent_hash.as_deref())
         {
@@ -577,13 +615,69 @@ impl LibrarySafetyService {
                     response.blocked_reason = Some("torrent_not_found".to_owned());
                     return Ok(response);
                 }
-                BoundLookup::Unavailable => {
-                    response.blocked_reason = Some("downloader_unreachable".to_owned());
+                BoundLookup::Unavailable(reason) => {
+                    response.blocked_reason = Some(reason.to_owned());
                     return Ok(response);
                 }
             }
+            if let Some((bound_record, bound_detail)) = effective.as_ref() {
+                let bound_paths = torrent_owned_file_paths(bound_detail);
+                let mut conflicts: Vec<String> = Vec::new();
+                for (record, details) in &live.online {
+                    for detail in details {
+                        if record.id == bound_record.id
+                            && detail.hash.eq_ignore_ascii_case(&bound_detail.hash)
+                        {
+                            continue;
+                        }
+                        let other_paths = torrent_owned_file_paths(detail);
+                        if other_paths.iter().any(|path| bound_paths.contains(path))
+                            || torrent_owns_item_path(detail, &canonical_root, &item.path)
+                        {
+                            conflicts.push(format!(
+                                "下载器「{}」中的种子 {}",
+                                safe_display_name(&record.name),
+                                detail.hash.to_ascii_lowercase()
+                            ));
+                        }
+                    }
+                }
+                if !conflicts.is_empty() {
+                    response.hr_warnings.push(format!(
+                        "检测到其他在线种子重复做种同一文件（{}），删除可能连带抹掉其文件；如已确认安全，请显式传入 force=true",
+                        conflicts.join("；")
+                    ));
+                    response.requires_force = true;
+                    if !request.force {
+                        response.blocked_reason = Some("ambiguous_torrent".to_owned());
+                        return Ok(response);
+                    }
+                }
+                let other_offline: Vec<&(DownloaderRecord, &'static str)> =
+                    live.offline.iter().collect();
+                if !other_offline.is_empty() {
+                    let names = other_offline
+                        .iter()
+                        .map(|(record, reason)| {
+                            format!(
+                                "「{}」（{}）",
+                                safe_display_name(&record.name),
+                                offline_reason_label(reason)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    response.hr_warnings.push(format!(
+                        "存在其他已启用下载器离线或不可确认：{names}；无法排除该文件正在其他下载器做种，如已确认安全，请显式传入 force=true"
+                    ));
+                    response.requires_force = true;
+                    if !request.force {
+                        response.blocked_reason = Some("offline_downloader_unconfirmed".to_owned());
+                        return Ok(response);
+                    }
+                }
+            }
         } else {
-            let live = self.collect_live_downloaders().await?;
             let mut matches: Vec<(DownloaderRecord, TorrentDetail)> = Vec::new();
             for (record, details) in &live.online {
                 for detail in details {
@@ -598,31 +692,34 @@ impl LibrarySafetyService {
             }
             if let Some(found) = matches.pop() {
                 effective = Some(found);
-            } else if !live.offline.is_empty() {
+            }
+            if !live.offline.is_empty() {
+                let names = live
+                    .offline
+                    .iter()
+                    .map(|(record, reason)| {
+                        format!(
+                            "「{}」（{}）",
+                            safe_display_name(&record.name),
+                            offline_reason_label(reason)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、");
+                response.hr_warnings.push(format!(
+                    "存在离线下载器：{names}；无法确认该文件是否正在做种；如已确认安全，请显式传入 force=true"
+                ));
+                response.requires_force = true;
                 if !request.force {
                     response.blocked_reason = Some("downloader_unreachable".to_owned());
-                    response.requires_force = true;
-                    response.hr_warnings.push(
-                        "存在离线下载器，无法确认该文件是否正在做种；如已确认安全，请显式传入 force=true"
-                            .to_owned(),
-                    );
                     return Ok(response);
                 }
-                offline_force_warning = Some(
-                    "存在离线下载器，已按 force=true 跳过离线做种确认，仅执行本地单文件删除"
-                        .to_owned(),
-                );
             }
-        }
-
-        if let Some(warning) = offline_force_warning {
-            response.hr_warnings.push(warning);
-            response.requires_force = true;
         }
 
         if let Some((record, detail)) = effective {
             let affected_items = self
-                .affected_items_for_torrent(&item, &root, &canonical_root, &record, &detail)
+                .affected_items_for_torrent(&root, &canonical_root, &record, &detail)
                 .await?;
             let affected_views: Vec<AffectedItem> = affected_items
                 .iter()
@@ -666,6 +763,62 @@ impl LibrarySafetyService {
                 response.blocked_reason = Some("pt_hr_guard_blocked".to_owned());
                 return Ok(response);
             }
+            // P2-2：删除前实时复核该种子最新详情，消除快照到删除之间的 TOCTOU 窗口。
+            let refreshed = match self.fetch_detail_for_record(&record, &detail.hash).await {
+                DetailLookup::Online(detail) => *detail,
+                DetailLookup::NotFound => {
+                    response.blocked_reason = Some("torrent_not_found".to_owned());
+                    return Ok(response);
+                }
+                DetailLookup::Unavailable(reason) => {
+                    response.blocked_reason = Some(reason.to_owned());
+                    return Ok(response);
+                }
+            };
+            let affected_items = self
+                .affected_items_for_torrent(&root, &canonical_root, &record, &refreshed)
+                .await?;
+            if !affected_items.iter().any(|(entry, _)| entry.id == item.id) {
+                response.blocked_reason = Some("torrent_not_found".to_owned());
+                return Ok(response);
+            }
+            let affected_views: Vec<AffectedItem> = affected_items
+                .iter()
+                .map(|(entry, entry_root)| Self::affected_item(entry, entry_root))
+                .collect();
+            let files_mismatch = refreshed.raw_file_count != refreshed.files.len();
+            let is_multi_file = refreshed.raw_file_count > 1
+                || refreshed.files.len() > 1
+                || affected_views.len() > 1
+                || files_mismatch;
+            let refreshed_hr = hr_warnings_for_detail(&refreshed);
+            response.affected_items = affected_views;
+            response.torrent_info = Some(TorrentInfo {
+                downloader_id: record.id,
+                downloader_name: safe_display_name(&record.name),
+                torrent_hash: refreshed.hash.to_ascii_lowercase(),
+                name: safe_display_name(&refreshed.name),
+                state: safe_display_name(&refreshed.state),
+                total_size_bytes: refreshed.total_size_bytes,
+                ratio: refreshed.ratio,
+                seeding_time_secs: refreshed.seeding_time_secs,
+                is_multi_file,
+                file_count: refreshed.raw_file_count.max(refreshed.files.len()),
+            });
+            response.requires_confirm_entire_torrent = is_multi_file;
+            if !refreshed_hr.is_empty() {
+                response.hr_warnings.extend(refreshed_hr);
+                response.requires_force = true;
+            }
+            if is_multi_file && !request.confirm_entire_torrent {
+                response.blocked_reason =
+                    Some("multi_file_torrent_confirmation_required".to_owned());
+                return Ok(response);
+            }
+            if !response.hr_warnings.is_empty() && !request.force {
+                response.blocked_reason = Some("pt_hr_guard_blocked".to_owned());
+                return Ok(response);
+            }
             let driver = match DownloaderDriver::from_record(self.http.clone(), &record) {
                 Ok(driver) => driver,
                 Err(_) => {
@@ -675,7 +828,7 @@ impl LibrarySafetyService {
             };
             let timeout = downloader_timeout(&record);
             let delete_result =
-                tokio::time::timeout(timeout, driver.delete(&detail.hash, true)).await;
+                tokio::time::timeout(timeout, driver.delete(&refreshed.hash, true)).await;
             match delete_result {
                 Ok(Ok(())) => {}
                 Ok(Err(ClientError::Timeout(_))) | Err(_) => {
@@ -699,8 +852,8 @@ impl LibrarySafetyService {
             response.executed = true;
             response.deleted_torrent = true;
             response.deleted_item_ids = deleted;
-            response.deleted_local_files = if detail.raw_file_count > 0 {
-                detail.raw_file_count
+            response.deleted_local_files = if refreshed.raw_file_count > 0 {
+                refreshed.raw_file_count
             } else {
                 response.deleted_item_ids.len()
             };
@@ -711,8 +864,17 @@ impl LibrarySafetyService {
         if request.dry_run {
             return Ok(response);
         }
-        let removed = match unlink_local_media_file(&canonical_root, &item.path) {
+        let removed = match unlink_local_media_file(
+            &canonical_root,
+            &item.path,
+            item.source_dev,
+            item.source_ino,
+        ) {
             Ok(removed) => removed,
+            Err("source_identity_mismatch") => {
+                response.blocked_reason = Some("source_identity_mismatch".to_owned());
+                return Ok(response);
+            }
             Err(_) => {
                 response.blocked_reason = Some("local_delete_failed".to_owned());
                 return Ok(response);
@@ -782,10 +944,11 @@ impl LibrarySafetyService {
         let live = self.collect_live_downloaders().await?;
         let mut downloader_warnings = Vec::new();
         let mut unlinked_torrents = Vec::new();
-        for (record, _) in &live.offline {
+        for (record, reason) in &live.offline {
             downloader_warnings.push(format!(
-                "下载器「{}」暂时不可用，已跳过实时巡检",
-                safe_display_name(&record.name)
+                "下载器「{}」{}，已跳过实时巡检",
+                safe_display_name(&record.name),
+                offline_reason_label(reason)
             ));
         }
         for (record, details) in &live.online {
@@ -915,7 +1078,7 @@ impl LibrarySafetyService {
             .collect();
 
         let live = self.collect_live_downloaders().await?;
-        let mut online_details: HashMap<i64, (DownloaderRecord, Vec<TorrentDetail>)> = live
+        let online_details: HashMap<i64, (DownloaderRecord, Vec<TorrentDetail>)> = live
             .online
             .into_iter()
             .map(|(record, details)| (record.id, (record, details)))
@@ -941,6 +1104,7 @@ impl LibrarySafetyService {
         let mut torrent_plans: Vec<CleanTorrentPlan> = Vec::new();
         let mut selected: Vec<(i64, TorrentDetail, bool)> = Vec::new();
         let mut all_hr_warnings = Vec::new();
+        let mut soft_block_reason: Option<&'static str> = None;
         for (downloader_id, hash, delete_files) in torrent_requests {
             if active_bindings.contains(&(downloader_id, hash.clone())) {
                 return Err(LibrarySafetyError::Conflict {
@@ -954,21 +1118,46 @@ impl LibrarySafetyService {
                     message: "下载器暂时不可用，无法确认种子实时状态".to_owned(),
                 });
             }
-            let Some((record, details)) = online_details.get_mut(&downloader_id) else {
-                return Err(LibrarySafetyError::Unavailable {
-                    code: "downloader_unreachable",
-                    message: "下载器未启用或暂时不可用，无法确认种子实时状态".to_owned(),
-                });
-            };
-            let Some(detail) = details
+            let other_offline: Vec<&(DownloaderRecord, &'static str)> = live
+                .offline
                 .iter()
-                .find(|detail| detail.hash.eq_ignore_ascii_case(&hash))
-                .cloned()
-            else {
-                return Err(LibrarySafetyError::Conflict {
-                    code: "torrent_not_found",
-                    message: "下载器在线但未找到指定种子".to_owned(),
-                });
+                .filter(|(record, _)| record.id != downloader_id)
+                .collect();
+            if !other_offline.is_empty() {
+                let names = other_offline
+                    .iter()
+                    .map(|(record, reason)| {
+                        format!(
+                            "「{}」（{}）",
+                            safe_display_name(&record.name),
+                            offline_reason_label(reason)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、");
+                all_hr_warnings.push(format!(
+                    "存在其他已启用下载器离线或不可确认：{names}；无法排除同一文件正在其他下载器做种，如已确认安全，请显式传入 force=true"
+                ));
+                soft_block_reason = Some("offline_downloader_unconfirmed");
+            }
+            let (record, detail) = {
+                let Some((record, details)) = online_details.get(&downloader_id) else {
+                    return Err(LibrarySafetyError::Unavailable {
+                        code: "downloader_unreachable",
+                        message: "下载器未启用或暂时不可用，无法确认种子实时状态".to_owned(),
+                    });
+                };
+                let Some(detail) = details
+                    .iter()
+                    .find(|detail| detail.hash.eq_ignore_ascii_case(&hash))
+                    .cloned()
+                else {
+                    return Err(LibrarySafetyError::Conflict {
+                        code: "torrent_not_found",
+                        message: "下载器在线但未找到指定种子".to_owned(),
+                    });
+                };
+                (record.clone(), detail)
             };
             if !(detail.is_complete || detail.is_seeding) {
                 return Err(LibrarySafetyError::Conflict {
@@ -981,6 +1170,36 @@ impl LibrarySafetyService {
                     code: "torrent_linked_to_active_item",
                     message: "该种子文件仍关联活跃媒体条目，拒绝按孤立种子清理".to_owned(),
                 });
+            }
+            // P1-6：枚举全部在线下载器，若其他种子精确占用同一文件（重复做种），
+            // 未显式 force 时阻断，防止清理 A 种子连带抹掉 B 下载器正在做种的文件。
+            let owned_paths = torrent_owned_file_paths(&detail);
+            if !owned_paths.is_empty() {
+                let mut conflicts = Vec::new();
+                for (other_record, other_details) in online_details.values() {
+                    for other in other_details {
+                        if other_record.id == downloader_id
+                            && other.hash.eq_ignore_ascii_case(&detail.hash)
+                        {
+                            continue;
+                        }
+                        let other_paths = torrent_owned_file_paths(other);
+                        if other_paths.iter().any(|path| owned_paths.contains(path)) {
+                            conflicts.push(format!(
+                                "下载器「{}」中的种子 {}",
+                                safe_display_name(&other_record.name),
+                                other.hash.to_ascii_lowercase()
+                            ));
+                        }
+                    }
+                }
+                if !conflicts.is_empty() {
+                    all_hr_warnings.push(format!(
+                        "检测到其他在线种子重复做种同一文件（{}），清理可能连带抹掉其文件；如已确认安全，请显式传入 force=true",
+                        conflicts.join("；")
+                    ));
+                    soft_block_reason = Some("ambiguous_torrent");
+                }
             }
             let hr_warnings = hr_warnings_for_detail(&detail);
             all_hr_warnings.extend(hr_warnings.iter().cloned());
@@ -1011,9 +1230,25 @@ impl LibrarySafetyService {
             return Ok(response);
         }
         if requires_force && !request.force {
-            response.blocked_reason = Some("pt_hr_guard_blocked".to_owned());
+            response.blocked_reason = Some(
+                soft_block_reason
+                    .unwrap_or("pt_hr_guard_blocked")
+                    .to_owned(),
+            );
             return Ok(response);
         }
+        // P2-8：按 root_id 升序获取全部涉及根的扫描互斥锁，避免与根扫描竞态及死锁。
+        let mut root_ids: Vec<i64> = roots_by_id.keys().copied().collect();
+        root_ids.sort_unstable();
+        let mut root_guards = Vec::with_capacity(root_ids.len());
+        for root_id in root_ids {
+            root_guards.push(
+                omni_emby::library_root_scan_lock(root_id)
+                    .lock_owned()
+                    .await,
+            );
+        }
+        let _root_guards = root_guards;
 
         if !missing_ids.is_empty() {
             let deleted = self.library.delete_missing_items(&missing_ids).await?;
@@ -1034,6 +1269,35 @@ impl LibrarySafetyService {
                     message: "下载器暂时不可用，无法执行种子删除".to_owned(),
                 });
             };
+            // P2-2：删除前实时重新拉取该种子最新详情，复核 H&R 与 unlinked 状态。
+            let refreshed = match self.fetch_detail_for_record(record, &detail.hash).await {
+                DetailLookup::Online(detail) => *detail,
+                DetailLookup::NotFound => {
+                    return Err(LibrarySafetyError::Conflict {
+                        code: "torrent_not_found",
+                        message: "下载器在线但未找到指定种子，已中止清理".to_owned(),
+                    });
+                }
+                DetailLookup::Unavailable(reason) => {
+                    return Err(LibrarySafetyError::Unavailable {
+                        code: reason,
+                        message: "下载器暂时不可用，无法确认种子最新状态".to_owned(),
+                    });
+                }
+            };
+            if !(refreshed.is_complete || refreshed.is_seeding) {
+                return Err(LibrarySafetyError::Conflict {
+                    code: "torrent_not_unlinked_eligible",
+                    message: "该种子在清理前已不再处于已完成/做种状态，已中止".to_owned(),
+                });
+            }
+            let refreshed_hr = hr_warnings_for_detail(&refreshed);
+            if !refreshed_hr.is_empty() && !request.force {
+                return Err(LibrarySafetyError::Conflict {
+                    code: "pt_hr_guard_blocked",
+                    message: "该种子在清理前触发 PT H&R 护栏（未完成/暂停或分享率与做种时长不足），已中止".to_owned(),
+                });
+            }
             let active_again = self
                 .library
                 .list_items(&LibraryItemFilter {
@@ -1051,8 +1315,8 @@ impl LibrarySafetyService {
                     && item
                         .torrent_hash
                         .as_deref()
-                        .is_some_and(|hash| hash.eq_ignore_ascii_case(&detail.hash))
-            }) || torrent_owns_active_item(&detail, &roots_again, &active_again)
+                        .is_some_and(|hash| hash.eq_ignore_ascii_case(&refreshed.hash))
+            }) || torrent_owns_active_item(&refreshed, &roots_again, &active_again)
             {
                 return Err(LibrarySafetyError::Conflict {
                     code: "torrent_linked_to_active_item",
@@ -1067,7 +1331,8 @@ impl LibrarySafetyService {
                     }
                 })?;
             let timeout = downloader_timeout(record);
-            match tokio::time::timeout(timeout, driver.delete(&detail.hash, delete_files)).await {
+            match tokio::time::timeout(timeout, driver.delete(&refreshed.hash, delete_files)).await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(ClientError::Timeout(_))) | Err(_) => {
                     return Err(LibrarySafetyError::Unavailable {
@@ -1086,15 +1351,15 @@ impl LibrarySafetyService {
                 response.deleted_local_files =
                     response
                         .deleted_local_files
-                        .saturating_add(if detail.raw_file_count > 0 {
-                            detail.raw_file_count
+                        .saturating_add(if refreshed.raw_file_count > 0 {
+                            refreshed.raw_file_count
                         } else {
-                            detail.files.len()
+                            refreshed.files.len()
                         });
             }
             response.removed_torrents.push(RemovedTorrent {
                 downloader_id,
-                torrent_hash: detail.hash.to_ascii_lowercase(),
+                torrent_hash: refreshed.hash.to_ascii_lowercase(),
                 delete_files,
             });
         }
@@ -1105,7 +1370,6 @@ impl LibrarySafetyService {
 
     async fn affected_items_for_torrent(
         &self,
-        target: &LibraryItem,
         target_root: &LibraryRoot,
         canonical_root: &Path,
         record: &DownloaderRecord,
@@ -1123,6 +1387,7 @@ impl LibrarySafetyService {
             })
             .await?;
         let hash = detail.hash.to_ascii_lowercase();
+        let owned_paths = torrent_owned_file_paths(detail);
         let mut affected: Vec<(LibraryItem, LibraryRoot)> = Vec::new();
         for item in items {
             let Some(root) = roots_by_id.get(&item.root_id) else {
@@ -1133,13 +1398,16 @@ impl LibrarySafetyService {
                     .torrent_hash
                     .as_deref()
                     .is_some_and(|bound| bound.eq_ignore_ascii_case(&hash));
+            // 只包含两类确凿条目：已绑定该 (downloader_id, hash) 的条目，或当前根内
+            // 与种子真实文件精确规范化路径一致的条目；绝不使用后缀/文件名猜测。
             let path_match = item.root_id == target_root.id
                 && matches!(
                     item.item_type,
                     LibraryItemType::Movie | LibraryItemType::Episode
                 )
-                && torrent_owns_item_path(detail, canonical_root, &item.path);
-            if item.id == target.id || binding_match || path_match {
+                && canonical_item_under_root(canonical_root, &item.path)
+                    .is_some_and(|path| owned_paths.contains(&path));
+            if binding_match || path_match {
                 affected.push((item, root.clone()));
             }
         }
@@ -1150,25 +1418,37 @@ impl LibrarySafetyService {
 
     async fn fetch_bound_detail(&self, downloader_id: i64, hash: &str) -> BoundLookup {
         let Ok(Some(record)) = self.downloaders.get_by_id(downloader_id).await else {
-            return BoundLookup::Unavailable;
+            return BoundLookup::Unavailable("downloader_unreachable");
         };
         if !record.is_active {
-            return BoundLookup::Unavailable;
+            return BoundLookup::Unavailable("downloader_unreachable");
         }
-        let Ok(driver) = DownloaderDriver::from_record(self.http.clone(), &record) else {
-            return BoundLookup::Unavailable;
+        match self.fetch_detail_for_record(&record, hash).await {
+            DetailLookup::Online(detail) => {
+                BoundLookup::Online(Box::new(record), Box::new(*detail))
+            }
+            DetailLookup::NotFound => BoundLookup::NotFound,
+            DetailLookup::Unavailable(reason) => BoundLookup::Unavailable(reason),
+        }
+    }
+
+    async fn fetch_detail_for_record(&self, record: &DownloaderRecord, hash: &str) -> DetailLookup {
+        let Ok(driver) = DownloaderDriver::from_record(self.http.clone(), record) else {
+            return DetailLookup::Unavailable("downloader_unreachable");
         };
-        let timeout = downloader_timeout(&record);
+        let timeout = downloader_timeout(record);
         match tokio::time::timeout(timeout, driver.get_torrent_detail(hash)).await {
-            Ok(Ok(Some(detail))) => BoundLookup::Online(Box::new(record), Box::new(detail)),
-            Ok(Ok(None)) => BoundLookup::NotFound,
-            Ok(Err(_)) | Err(_) => BoundLookup::Unavailable,
+            Ok(Ok(Some(detail))) => DetailLookup::Online(Box::new(detail)),
+            Ok(Ok(None)) => DetailLookup::NotFound,
+            Ok(Err(error)) => DetailLookup::Unavailable(bound_error_reason(&error)),
+            Err(_) => DetailLookup::Unavailable("downloader_unreachable"),
         }
     }
 
     async fn collect_live_downloaders(&self) -> Result<LiveDownloaders, LibrarySafetyError> {
         let mut online = Vec::new();
         let mut offline = Vec::new();
+        let mut snapshot_budget = SnapshotBudget::new();
         let records = self.downloaders.list_active().await?;
         for record in records {
             let driver = match DownloaderDriver::from_record(self.http.clone(), &record) {
@@ -1178,10 +1458,22 @@ impl LibrarySafetyService {
                     continue;
                 }
             };
-            let timeout = downloader_timeout(&record);
+            let timeout = downloader_snapshot_timeout(&record);
             match tokio::time::timeout(timeout, driver.list_torrent_details()).await {
-                Ok(Ok(details)) => online.push((record, details)),
-                Ok(Err(_)) | Err(_) => offline.push((record, "unreachable")),
+                Ok(Ok(details)) => {
+                    let mut next_budget = snapshot_budget.clone();
+                    let within_budget = details
+                        .iter()
+                        .all(|detail| next_budget.try_add_detail(detail).is_ok());
+                    if !within_budget {
+                        offline.push((record, "snapshot_too_large"));
+                        continue;
+                    }
+                    snapshot_budget = next_budget;
+                    online.push((record, details));
+                }
+                Ok(Err(error)) => offline.push((record, downloader_error_reason(&error))),
+                Err(_) => offline.push((record, "unreachable")),
             }
         }
         Ok(LiveDownloaders { online, offline })
@@ -1191,7 +1483,13 @@ impl LibrarySafetyService {
 enum BoundLookup {
     Online(Box<DownloaderRecord>, Box<TorrentDetail>),
     NotFound,
-    Unavailable,
+    Unavailable(&'static str),
+}
+
+enum DetailLookup {
+    Online(Box<TorrentDetail>),
+    NotFound,
+    Unavailable(&'static str),
 }
 
 struct LiveDownloaders {
@@ -1207,28 +1505,44 @@ fn downloader_timeout(record: &DownloaderRecord) -> Duration {
     )
 }
 
+fn downloader_snapshot_timeout(_record: &DownloaderRecord) -> Duration {
+    // 外层硬上界仅用于防止无限卡死；客户端内部按种子数量/批次放宽的预算更短。
+    Duration::from_secs(MAX_SNAPSHOT_TIMEOUT_SECS + 5)
+}
+
+fn downloader_error_reason(error: &ClientError) -> &'static str {
+    match error {
+        ClientError::ResponseTooLarge { .. } | ClientError::SnapshotLimit { .. } => {
+            "snapshot_too_large"
+        }
+        _ => "unreachable",
+    }
+}
+
+fn bound_error_reason(error: &ClientError) -> &'static str {
+    match error {
+        ClientError::ResponseTooLarge { .. } | ClientError::SnapshotLimit { .. } => {
+            "downloader_snapshot_too_large"
+        }
+        _ => "downloader_unreachable",
+    }
+}
+
+fn offline_reason_label(reason: &str) -> &'static str {
+    match reason {
+        "snapshot_too_large" | "downloader_snapshot_too_large" => "快照超过安全上限",
+        "driver_unavailable" => "驱动不可用",
+        _ => "离线或不可达",
+    }
+}
+
 fn safe_display_name(raw: &str) -> String {
     let cleaned = raw
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .take(256)
         .collect::<String>();
-    let trimmed = cleaned.trim();
-    // 下载器名称/种子名可能被用户或对端构造成绝对路径；响应中只保留最后一段，
-    // 避免任何宿主机绝对路径泄露。
-    if trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || trimmed.as_bytes().get(1) == Some(&b':')
-    {
-        trimmed
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    omni_core::redact_embedded_paths(cleaned.trim())
 }
 
 fn normalize_torrent_hash(raw: &str) -> Option<String> {
@@ -1277,6 +1591,12 @@ fn hr_warnings_for_detail(detail: &TorrentDetail) -> Vec<String> {
             "种子当前正在下载/校验中（状态：{}），删除会中断任务并可能影响 PT 考核",
             safe_display_name(&detail.state)
         ));
+    } else if !detail.is_complete || !detail.is_seeding {
+        warnings.push(format!(
+            "种子尚未完成或当前不在做种状态（状态：{}，进度 {:.0}%），删除可能影响 PT 考核",
+            safe_display_name(&detail.state),
+            detail.progress.clamp(0.0, 1.0) * 100.0
+        ));
     }
     if detail.ratio < PT_MIN_RATIO && detail.seeding_time_secs < PT_MIN_SEEDING_SECS {
         warnings.push(format!(
@@ -1288,21 +1608,23 @@ fn hr_warnings_for_detail(detail: &TorrentDetail) -> Vec<String> {
     warnings
 }
 
-fn mount_healthy_root(root: &LibraryRoot) -> Option<PathBuf> {
-    let metadata = std::fs::metadata(&root.path).ok()?;
+fn mount_healthy_root(root: &LibraryRoot) -> Result<PathBuf, &'static str> {
+    let metadata = std::fs::metadata(&root.path).map_err(|_| "mount_mismatch")?;
     if !metadata.is_dir() {
-        return None;
+        return Err("mount_mismatch");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if let Some(expected) = root.root_dev {
-            if i64::try_from(metadata.dev()).ok() != Some(expected) {
-                return None;
-            }
+        let Some(expected) = root.root_dev else {
+            // Unix 上缺失盘号基线无法排除掉盘/换盘，必须 Fail-Closed。
+            return Err("mount_unverified");
+        };
+        if i64::try_from(metadata.dev()).ok() != Some(expected) {
+            return Err("mount_mismatch");
         }
     }
-    std::fs::canonicalize(&root.path).ok()
+    std::fs::canonicalize(&root.path).map_err(|_| "mount_mismatch")
 }
 
 fn relative_under_root(canonical_root: &Path, path: &str) -> Option<PathBuf> {
@@ -1415,52 +1737,40 @@ fn sanitize_relative_path(raw: &str) -> Option<String> {
     }
 }
 
-fn relative_path_matches_suffix(relative_file: &str, wanted: &str) -> bool {
-    let file_parts: Vec<&str> = relative_file.split('/').collect();
-    let wanted_parts: Vec<&str> = wanted.split('/').collect();
-    file_parts.len() >= wanted_parts.len()
-        && file_parts[file_parts.len() - wanted_parts.len()..] == wanted_parts[..]
+/// 规范化 `save_path + relative_path` 并返回精确文件路径；`..`、绝对路径或盘符路径
+/// 一律拒绝，存在时 canonicalize 以解析父目录符号链接。
+fn canonical_torrent_file_path(save_path: &str, relative_path: &str) -> Option<String> {
+    let relative = sanitize_relative_path(relative_path)?;
+    let direct = normalize_lexical_path(&Path::new(save_path).join(&relative));
+    let canonical = std::fs::canonicalize(&direct).unwrap_or(direct);
+    Some(canonical.to_string_lossy().into_owned())
 }
 
-fn torrent_owns_item_path(detail: &TorrentDetail, canonical_root: &Path, item_path: &str) -> bool {
-    let Some(item_relative) = relative_under_root(canonical_root, item_path) else {
-        return false;
-    };
-    let item_relative = item_relative.to_string_lossy().replace('\\', "/");
-    let item_canonical = std::fs::canonicalize(item_path)
+/// 种子真实文件的精确规范化路径集合（O(1) 匹配，供爆炸半径/重复做种检测）。
+fn torrent_owned_file_paths(detail: &TorrentDetail) -> HashSet<String> {
+    detail
+        .files
+        .iter()
+        .filter_map(|file| canonical_torrent_file_path(&detail.save_path, &file.relative_path))
+        .collect()
+}
+
+fn canonical_item_under_root(canonical_root: &Path, item_path: &str) -> Option<String> {
+    relative_under_root(canonical_root, item_path)?;
+    let canonical = std::fs::canonicalize(item_path)
         .unwrap_or_else(|_| normalize_lexical_path(Path::new(item_path)));
-    let item_canonical_string = item_canonical.to_string_lossy().into_owned();
-    for file in &detail.files {
-        if !file_matches_item(
-            detail,
-            file,
-            canonical_root,
-            &item_relative,
-            &item_canonical_string,
-        ) {
-            continue;
-        }
-        return true;
+    if !canonical.starts_with(canonical_root) {
+        return None;
     }
-    false
+    Some(canonical.to_string_lossy().into_owned())
 }
 
-fn file_matches_item(
-    detail: &TorrentDetail,
-    file: &TorrentFileEntry,
-    canonical_root: &Path,
-    item_relative: &str,
-    item_canonical_string: &str,
-) -> bool {
-    let Some(relative) = sanitize_relative_path(&file.relative_path) else {
+/// 只做精确规范化路径匹配：绝不按文件名/相对后缀跨目录猜测。
+fn torrent_owns_item_path(detail: &TorrentDetail, canonical_root: &Path, item_path: &str) -> bool {
+    let Some(item_canonical) = canonical_item_under_root(canonical_root, item_path) else {
         return false;
     };
-    let direct = normalize_lexical_path(&Path::new(&detail.save_path).join(&relative));
-    let direct = std::fs::canonicalize(&direct).unwrap_or(direct);
-    if direct.starts_with(canonical_root) {
-        return direct.to_string_lossy() == item_canonical_string;
-    }
-    relative_path_matches_suffix(item_relative, &relative)
+    torrent_owned_file_paths(detail).contains(&item_canonical)
 }
 
 /// 仅删除 canonical_root 下的单个普通文件。
@@ -1471,6 +1781,8 @@ fn file_matches_item(
 pub fn unlink_local_media_file(
     canonical_root: &Path,
     item_path: &str,
+    source_dev: Option<i64>,
+    source_ino: Option<i64>,
 ) -> Result<bool, &'static str> {
     let relative = relative_under_root(canonical_root, item_path).ok_or("path_outside_root")?;
     let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
@@ -1488,6 +1800,11 @@ pub fn unlink_local_media_file(
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::io::OwnedFd;
+
+        // P2-5：缺失 inode 身份或与实际文件不一致时 Fail-Closed，防止误删被替换的新文件。
+        let (Some(expected_dev), Some(expected_ino)) = (source_dev, source_ino) else {
+            return Err("source_identity_mismatch");
+        };
 
         fn c_name(bytes: &[u8]) -> Result<CString, &'static str> {
             CString::new(bytes).map_err(|_| "invalid_path")
@@ -1524,6 +1841,11 @@ pub fn unlink_local_media_file(
                 if !file_type.is_file() {
                     return Err("refusing_non_regular_file");
                 }
+                let actual_dev = i64::try_from(i128::from(stat.st_dev)).ok();
+                let actual_ino = i64::try_from(i128::from(stat.st_ino)).ok();
+                if actual_dev != Some(expected_dev) || actual_ino != Some(expected_ino) {
+                    return Err("source_identity_mismatch");
+                }
             }
             Err(rustix::io::Errno::NOENT) => return Ok(false),
             Err(_) => return Err("stat_failed"),
@@ -1536,6 +1858,7 @@ pub fn unlink_local_media_file(
     }
     #[cfg(not(unix))]
     {
+        let _ = (source_dev, source_ino);
         let path = canonical_root.join(&relative);
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
@@ -1557,6 +1880,7 @@ pub fn unlink_local_media_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omni_clients::TorrentFileEntry;
 
     fn detail(
         state: &str,
@@ -1623,13 +1947,34 @@ mod tests {
             sanitize_relative_path("Show: S01E02.mkv").as_deref(),
             Some("Show: S01E02.mkv")
         );
-        assert!(relative_path_matches_suffix(
-            "Show/Season 1/ep.mkv",
-            "Season 1/ep.mkv"
-        ));
-        assert!(!relative_path_matches_suffix(
-            "Show/Season 10/ep.mkv",
-            "Season 1/ep.mkv"
-        ));
+    }
+
+    #[test]
+    fn incomplete_torrents_trigger_hr_warnings_even_with_high_ratio() {
+        let mut paused = detail("pausedDL", 2.0, 80 * 3600, false);
+        paused.is_complete = false;
+        paused.is_seeding = false;
+        paused.progress = 0.4;
+        let warnings = hr_warnings_for_detail(&paused);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("尚未完成"));
+
+        let mut paused_complete = detail("pausedUP", 2.0, 80 * 3600, false);
+        paused_complete.is_seeding = true;
+        assert!(hr_warnings_for_detail(&paused_complete).is_empty());
+    }
+
+    #[test]
+    fn safe_display_name_redacts_embedded_paths_and_file_urls() {
+        assert_eq!(
+            safe_display_name("x /Users/alice/secret.mkv"),
+            format!("x {}", omni_core::REDACTED)
+        );
+        assert_eq!(
+            safe_display_name("file:///Users/alice/secret.mkv"),
+            omni_core::REDACTED
+        );
+        assert!(!safe_display_name("x /Users/alice/secret.mkv").contains("/Users/"));
+        assert!(!safe_display_name("file:///Users/alice/secret.mkv").contains("file://"));
     }
 }

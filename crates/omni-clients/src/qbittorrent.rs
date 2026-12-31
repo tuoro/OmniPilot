@@ -18,9 +18,10 @@ use url::Url;
 use crate::bencode::{parse_magnet_infohashes_checked, parse_torrent};
 use crate::downloader::{
     AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES, TorrentDetail,
-    TorrentFileEntry, TorrentSource, endpoint_url, is_success, normalize_hash, sanitize_filename,
-    sanitize_torrent_relative_path, status_error,
+    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS,
+    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource,
+    endpoint_url, is_success, normalize_hash, sanitize_filename, sanitize_torrent_relative_path,
+    status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, HttpMethod};
@@ -621,9 +622,9 @@ impl QBittorrentClient {
         })?;
         let raw_file_count = raw.len();
         if raw_file_count > MAX_TORRENT_FILE_ENTRIES {
-            return Err(ClientError::InvalidResponse(
-                "qBittorrent file list exceeds safety limit".to_owned(),
-            ));
+            return Err(ClientError::SnapshotLimit {
+                limit: "torrent file count",
+            });
         }
         let mut files = Vec::with_capacity(raw_file_count);
         for item in raw {
@@ -680,10 +681,13 @@ impl QBittorrentClient {
             state.as_str(),
             "downloading"
                 | "metaDL"
+                | "forcedMetaDL"
                 | "queuedDL"
                 | "stalledDL"
                 | "checkingDL"
                 | "forcedDL"
+                | "pausedDL"
+                | "stoppedDL"
                 | "allocating"
                 | "checkingResumeData"
                 | "moving"
@@ -724,9 +728,9 @@ impl QBittorrentClient {
     pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
         let raw = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
         if raw.len() > MAX_DOWNLOADER_TORRENTS {
-            return Err(ClientError::InvalidResponse(
-                "qBittorrent torrent list exceeds safety limit".to_owned(),
-            ));
+            return Err(ClientError::SnapshotLimit {
+                limit: "torrent count",
+            });
         }
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
@@ -739,28 +743,37 @@ impl QBittorrentClient {
                 Some((torrent_id, hash, item))
             })
             .collect();
-        let results: Vec<Result<QbDetailParts, ClientError>> =
-            futures_util::stream::iter(items.into_iter().map(
+        // 按种子数量放宽总预算（每轮 4 路并发 × 单请求超时），并受硬上界约束。
+        let rounds = items.len().div_ceil(4).saturating_add(1);
+        let budget = self
+            .timeout
+            .saturating_mul(u32::try_from(rounds).unwrap_or(u32::MAX))
+            .min(Duration::from_secs(MAX_SNAPSHOT_TIMEOUT_SECS));
+        let snapshot = tokio::time::timeout(budget, async {
+            let mut stream = futures_util::stream::iter(items.into_iter().map(
                 |(torrent_id, hash, item)| async move {
                     let (files, raw_file_count) = self.fetch_torrent_files(&torrent_id).await?;
-                    Ok((item, hash, files, raw_file_count))
+                    Ok::<_, ClientError>((item, hash, files, raw_file_count))
                 },
             ))
-            .buffer_unordered(4)
-            .collect()
-            .await;
-        let mut details = Vec::new();
-        for result in results {
-            let (item, hash, files, raw_file_count) = result?;
-            details.push(Self::detail_from_raw(
-                item,
-                hash,
-                files,
-                raw_file_count,
-                &secrets,
-            ));
+            .buffer_unordered(4);
+            let mut budget = SnapshotBudget::new();
+            let mut details = Vec::new();
+            while let Some(result) = stream.next().await {
+                let (item, hash, files, raw_file_count) = result?;
+                let detail = Self::detail_from_raw(item, hash, files, raw_file_count, &secrets);
+                budget.try_add_detail(&detail)?;
+                details.push(detail);
+            }
+            Ok::<_, ClientError>(details)
+        })
+        .await;
+        match snapshot {
+            Ok(result) => result,
+            Err(_) => Err(ClientError::Timeout(
+                "qBittorrent file snapshot budget exhausted".to_owned(),
+            )),
         }
-        Ok(details)
     }
 
     /// 查询单个种子实时详情；先按 hashes 过滤，空结果时回退全量列表按 v1/v2 别名匹配。
@@ -1247,8 +1260,6 @@ struct QbTorrentRaw {
     dl_limit: Option<i64>,
     up_limit: Option<i64>,
 }
-
-type QbDetailParts = (QbTorrentRaw, String, Vec<TorrentFileEntry>, usize);
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]

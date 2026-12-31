@@ -111,6 +111,7 @@ fn client_error_code(error: &ClientError) -> String {
         ClientError::CircuitOpen(_) => "circuit_open".to_owned(),
         ClientError::InvalidResponse(_) | ClientError::Serialization(_) => "parse_error".to_owned(),
         ClientError::ResponseTooLarge { .. } => "response_too_large".to_owned(),
+        ClientError::SnapshotLimit { .. } => "snapshot_too_large".to_owned(),
         ClientError::Http(_) => "network_error".to_owned(),
         ClientError::Config(_) | ClientError::NoProvider => "config_error".to_owned(),
         ClientError::NotFound(_) => "not_found".to_owned(),

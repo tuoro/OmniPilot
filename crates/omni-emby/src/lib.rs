@@ -52,7 +52,7 @@ pub use probe::{
 pub use router::build_emby_router;
 pub use scanner::{
     DownloaderScanState, MAX_SCAN_DEPTH, MAX_SCAN_DIRS, MAX_SCAN_ENTRIES, MAX_SCAN_FILES,
-    ScanStats, TorrentScanEntry, TorrentScanFile, scan_library_root,
+    ScanStats, TorrentScanEntry, TorrentScanFile, library_root_scan_lock, scan_library_root,
     scan_library_root as scan_root, scan_library_root_with_downloader_state,
     scan_library_root_with_managed_media, scan_library_root_with_skip_paths,
 };

@@ -35,9 +35,9 @@ pub(crate) async fn delete_item(
         .map_err(map_safety_error)?;
     let status = match response.blocked_reason.as_deref() {
         None => StatusCode::OK,
-        Some("downloader_unreachable" | "downloader_delete_failed") => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        Some(
+            "downloader_unreachable" | "downloader_delete_failed" | "downloader_snapshot_too_large",
+        ) => StatusCode::SERVICE_UNAVAILABLE,
         Some("local_delete_failed") => StatusCode::INTERNAL_SERVER_ERROR,
         Some(_) => StatusCode::CONFLICT,
     };

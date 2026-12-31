@@ -1775,3 +1775,181 @@ async fn transmission_v2_only_torrent_add_keeps_sha256_hash() {
     assert_eq!(duplicate.info_hash.as_deref(), Some(v2.as_str()));
     assert_eq!(state.lock().expect("tr state").torrents.len(), 1);
 }
+
+#[tokio::test]
+async fn transmission_list_details_fetches_base_then_files_in_batches() {
+    const TORRENT_COUNT: usize = 250;
+    let handler = move |request: &MockRequest| {
+        if request.path != "/transmission/rpc" {
+            return MockResponse::text(404, "Not Found");
+        }
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if body["method"].as_str() != Some("torrent-get") {
+            return MockResponse::json(200, json!({"result": "success", "arguments": {}}));
+        }
+        let fields: Vec<&str> = body["arguments"]["fields"]
+            .as_array()
+            .map(|fields| fields.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let wants_files = fields.contains(&"files");
+        let requested_ids: Vec<i64> = body["arguments"]["ids"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        let selected: Vec<i64> = if wants_files && !requested_ids.is_empty() {
+            requested_ids
+        } else {
+            (1..=TORRENT_COUNT as i64).collect()
+        };
+        let torrents: Vec<Value> = selected
+            .into_iter()
+            .map(|id| {
+                if wants_files {
+                    json!({
+                        "id": id,
+                        "files": [{"name": "movie.mkv", "length": 100, "bytesCompleted": 100}],
+                        "fileStats": [{"bytesCompleted": 100}]
+                    })
+                } else {
+                    json!({
+                        "id": id,
+                        "hashString": format!("{id:040x}"),
+                        "name": format!("Torrent {id}"),
+                        "status": 6,
+                        "percentDone": 1.0,
+                        "totalSize": 100,
+                        "uploadRatio": 2.0,
+                        "secondsSeeding": 288_000,
+                        "downloadDir": "/downloads",
+                        "error": 0
+                    })
+                }
+            })
+            .collect();
+        MockResponse::json(
+            200,
+            json!({"result": "success", "arguments": {"torrents": torrents}}),
+        )
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            TR_PASSWORD,
+        ),
+    )
+    .expect("transmission driver");
+    let details = client.list_torrent_details().await.expect("list details");
+    assert_eq!(details.len(), TORRENT_COUNT);
+    assert_eq!(details[0].files.len(), 1);
+    assert_eq!(details[0].files[0].relative_path, "movie.mkv");
+    assert_eq!(details[0].save_path, "/downloads");
+    assert!(details[0].is_seeding);
+
+    let mut base_requests = 0usize;
+    let mut batch_requests: Vec<Vec<i64>> = Vec::new();
+    for request in server.requests() {
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if body["method"].as_str() != Some("torrent-get") {
+            continue;
+        }
+        let fields: Vec<&str> = body["arguments"]["fields"]
+            .as_array()
+            .map(|fields| fields.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if fields.contains(&"files") || fields.contains(&"fileStats") {
+            assert!(fields.contains(&"files"));
+            assert!(fields.contains(&"fileStats"));
+            let ids: Vec<i64> = body["arguments"]["ids"]
+                .as_array()
+                .expect("batch ids")
+                .iter()
+                .filter_map(Value::as_i64)
+                .collect();
+            assert!(
+                ids.len() <= 100,
+                "batch must not exceed 100 torrent ids: {}",
+                ids.len()
+            );
+            batch_requests.push(ids);
+        } else {
+            assert!(
+                !fields.contains(&"files") && !fields.contains(&"fileStats"),
+                "base request must not include files/fileStats"
+            );
+            base_requests += 1;
+        }
+    }
+    assert_eq!(base_requests, 1, "exactly one lightweight base request");
+    batch_requests.sort_by_key(Vec::len);
+    let batch_sizes: Vec<usize> = batch_requests.iter().map(Vec::len).collect();
+    assert_eq!(batch_sizes, vec![50, 100, 100]);
+    let total_ids: usize = batch_sizes.iter().sum();
+    assert_eq!(total_ids, TORRENT_COUNT);
+}
+
+#[tokio::test]
+async fn qbittorrent_snapshot_file_limit_returns_snapshot_limit() {
+    const TORRENT_COUNT: usize = 6;
+    const FILES_PER_TORRENT: usize = 10_000;
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=snapshot; HttpOnly; Path=/")
+        }
+        "/api/v2/torrents/info" => {
+            let torrents: Vec<Value> = (1..=TORRENT_COUNT)
+                .map(|index| {
+                    json!({
+                        "hash": format!("{index:040x}"),
+                        "name": format!("Torrent {index}"),
+                        "state": "uploading",
+                        "progress": 1.0,
+                        "size": 1,
+                        "total_size": 1,
+                        "save_path": "/downloads",
+                        "ratio": 2.0,
+                        "seeding_time": 288_000
+                    })
+                })
+                .collect();
+            MockResponse::json(200, json!(torrents))
+        }
+        "/api/v2/torrents/files" => {
+            let files: Vec<Value> = (0..FILES_PER_TORRENT)
+                .map(|index| {
+                    json!({
+                        "name": format!("f{index:05}.mkv"),
+                        "size": 1,
+                        "progress": 1.0,
+                        "bytesCompleted": 1
+                    })
+                })
+                .collect();
+            MockResponse::json(200, json!(files))
+        }
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("qbittorrent driver");
+    let error = client
+        .list_torrent_details()
+        .await
+        .expect_err("aggregate file count must exceed snapshot limit");
+    assert!(
+        matches!(
+            error,
+            omni_clients::ClientError::SnapshotLimit {
+                limit: "total file count"
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+}

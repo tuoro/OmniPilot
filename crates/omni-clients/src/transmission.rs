@@ -5,6 +5,7 @@
 //! 重试一次。password、Basic 认证头与 Session-Id 永不进入
 //! `Debug`、错误文本或 API 响应。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -17,9 +18,9 @@ use url::Url;
 
 use crate::downloader::{
     AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES, TorrentDetail,
-    TorrentFileEntry, TorrentSource, endpoint_url, is_success, normalize_hash, sanitize_excerpt,
-    sanitize_torrent_relative_path, status_error,
+    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES, SnapshotBudget,
+    TorrentDetail, TorrentFileEntry, TorrentSource, endpoint_url, is_success, normalize_hash,
+    sanitize_excerpt, sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -432,6 +433,26 @@ impl TransmissionClient {
         "error",
     ];
 
+    /// 轻量基础字段：不含 `files` / `fileStats`，避免大库单次响应超过 4 MiB。
+    const BASE_FIELDS: [&'static str; 10] = [
+        "id",
+        "hashString",
+        "name",
+        "status",
+        "percentDone",
+        "totalSize",
+        "uploadRatio",
+        "secondsSeeding",
+        "downloadDir",
+        "error",
+    ];
+
+    /// 文件列表分批拉取字段。
+    const FILE_FIELDS: [&'static str; 3] = ["id", "files", "fileStats"];
+
+    /// 每批拉取文件列表的种子 ID 数量。
+    const FILE_BATCH_SIZE: usize = 100;
+
     fn detail_from_raw(raw: TrDetailRaw, secrets: &[&str]) -> Option<TorrentDetail> {
         let hash = normalize_hash(&raw.hash_string)?;
         let progress = if raw.percent_done.is_finite() {
@@ -514,35 +535,124 @@ impl TransmissionClient {
                 ))
             })?;
         if raw.len() > MAX_DOWNLOADER_TORRENTS {
-            return Err(ClientError::InvalidResponse(
-                "Transmission torrent list exceeds safety limit".to_owned(),
-            ));
+            return Err(ClientError::SnapshotLimit {
+                limit: "torrent count",
+            });
         }
         if raw
             .iter()
             .any(|item| item.files.len() > MAX_TORRENT_FILE_ENTRIES)
         {
-            return Err(ClientError::InvalidResponse(
-                "Transmission file list exceeds safety limit".to_owned(),
-            ));
+            return Err(ClientError::SnapshotLimit {
+                limit: "torrent file count",
+            });
         }
+        let mut budget = SnapshotBudget::new();
         let mut details = Vec::with_capacity(raw.len());
         for item in raw {
             if let Some(detail) = Self::detail_from_raw(item, secrets) {
+                budget.try_add_detail(&detail)?;
                 details.push(detail);
             }
         }
         Ok(details)
     }
 
-    /// `torrent-get` 单次 RPC 拉取全部种子详情与文件列表。
+    async fn fetch_files_batches(
+        &self,
+        ids: &[i64],
+        files_by_id: &mut HashMap<i64, TrFilesRaw>,
+    ) -> Result<(), ClientError> {
+        let mut stack: Vec<Vec<i64>> = ids
+            .chunks(Self::FILE_BATCH_SIZE)
+            .map(<[i64]>::to_vec)
+            .collect();
+        stack.reverse();
+        while let Some(batch) = stack.pop() {
+            let result = match self
+                .rpc(
+                    "torrent-get",
+                    json!({ "ids": batch, "fields": Self::FILE_FIELDS }),
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(ClientError::ResponseTooLarge { .. }) if batch.len() > 1 => {
+                    // 单批仍超过 4 MiB：二分重试，直到单个种子；单种子超限仍失败。
+                    let middle = batch.len() / 2;
+                    stack.push(batch[middle..].to_vec());
+                    stack.push(batch[..middle].to_vec());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let torrents_value = result.get("torrents").ok_or_else(|| {
+                ClientError::InvalidResponse(
+                    "Transmission torrent-get response missing torrents field".to_owned(),
+                )
+            })?;
+            let raw: Vec<TrFilesRaw> =
+                serde_json::from_value(torrents_value.clone()).map_err(|error| {
+                    ClientError::InvalidResponse(format!(
+                        "Transmission returned invalid torrent files: {error}"
+                    ))
+                })?;
+            for item in raw {
+                files_by_id.insert(item.id, item);
+            }
+        }
+        Ok(())
+    }
+
+    /// `torrent-get`：先拉轻量基础字段，再按 100 个 ID 分批拉取文件列表，
+    /// 每批响应仍受 4 MiB 上限约束（超限自动二分重试），并在合并时执行快照聚合预算。
     pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
         let result = self
-            .rpc("torrent-get", json!({ "fields": Self::DETAIL_FIELDS }))
+            .rpc("torrent-get", json!({ "fields": Self::BASE_FIELDS }))
             .await?;
+        let torrents_value = result.get("torrents").ok_or_else(|| {
+            ClientError::InvalidResponse(
+                "Transmission torrent-get response missing torrents field".to_owned(),
+            )
+        })?;
+        let base: Vec<TrDetailRaw> =
+            serde_json::from_value(torrents_value.clone()).map_err(|error| {
+                ClientError::InvalidResponse(format!(
+                    "Transmission returned invalid torrent details: {error}"
+                ))
+            })?;
+        if base.len() > MAX_DOWNLOADER_TORRENTS {
+            return Err(ClientError::SnapshotLimit {
+                limit: "torrent count",
+            });
+        }
+        let ids: Vec<i64> = base
+            .iter()
+            .map(|item| item.id)
+            .filter(|id| *id > 0)
+            .collect();
+        let mut files_by_id: HashMap<i64, TrFilesRaw> = HashMap::new();
+        self.fetch_files_batches(&ids, &mut files_by_id).await?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        Self::parse_details(&result, &secrets)
+        let mut budget = SnapshotBudget::new();
+        let mut details = Vec::with_capacity(base.len());
+        for mut item in base {
+            if let Some(files) = files_by_id.remove(&item.id) {
+                item.files = files.files;
+                item.file_stats = files.file_stats;
+            }
+            if item.files.len() > MAX_TORRENT_FILE_ENTRIES {
+                return Err(ClientError::SnapshotLimit {
+                    limit: "torrent file count",
+                });
+            }
+            if let Some(detail) = Self::detail_from_raw(item, &secrets) {
+                budget.try_add_detail(&detail)?;
+                details.push(detail);
+            }
+        }
+        Ok(details)
     }
 
     /// 查询单个种子实时详情；先按 hash 过滤，空结果时回退全量列表匹配。
@@ -568,10 +678,7 @@ impl TransmissionClient {
             Err(error) => return Err(error),
         };
         if details.is_empty() {
-            let all = self
-                .rpc("torrent-get", json!({ "fields": Self::DETAIL_FIELDS }))
-                .await?;
-            details = Self::parse_details(&all, &secrets)?;
+            details = self.list_torrent_details().await?;
         }
         Ok(details.into_iter().find(|detail| detail.hash == normalized))
     }
@@ -764,6 +871,7 @@ struct TrTorrentRaw {
 #[derive(Debug, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct TrDetailRaw {
+    id: i64,
     #[serde(rename = "hashString")]
     hash_string: String,
     name: String,
@@ -782,6 +890,15 @@ struct TrDetailRaw {
     #[serde(rename = "fileStats")]
     file_stats: Vec<TrFileStatRaw>,
     error: i64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct TrFilesRaw {
+    id: i64,
+    files: Vec<TrFileRaw>,
+    #[serde(rename = "fileStats")]
+    file_stats: Vec<TrFileStatRaw>,
 }
 
 #[derive(Debug, Deserialize, Default)]

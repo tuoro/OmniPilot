@@ -1504,6 +1504,9 @@ fn video_is_unchanged(
     if existing.file_size != Some(file.size) || existing.file_mtime != Some(file.mtime) {
         return false;
     }
+    if existing.missing_since.is_some() {
+        return false;
+    }
     match tv {
         Some(_) => {
             series_path.is_some_and(|path| context.existing.contains_key(path))
@@ -3459,7 +3462,10 @@ async fn process_folder_audiobook(
 
 /// 每个根目录一把扫描互斥锁：同一根目录并发扫描以 `try_lock` 快速返回
 /// [`EmbyError::ScanInProgress`]，不同根目录互不阻塞。
-fn scan_root_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+///
+/// 删除/孤儿清理等写操作可通过本函数按 `root_id` 获取同一把锁，与根扫描互斥。
+#[must_use]
+pub fn library_root_scan_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
         OnceLock::new();
     let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -3471,6 +3477,10 @@ fn scan_root_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
             .entry(root_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
     )
+}
+
+fn scan_root_lock(root_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    library_root_scan_lock(root_id)
 }
 
 /// 清理前复核根目录身份：canonical 路径与 Unix `(dev, ino)` 都必须与遍历开始时一致。
@@ -3610,13 +3620,6 @@ fn sanitize_scan_relative_path(raw: &str) -> Option<String> {
     }
 }
 
-fn relative_path_matches_suffix(relative_file: &str, wanted: &str) -> bool {
-    let file_parts: Vec<&str> = relative_file.split('/').collect();
-    let wanted_parts: Vec<&str> = wanted.split('/').collect();
-    file_parts.len() >= wanted_parts.len()
-        && file_parts[file_parts.len() - wanted_parts.len()..] == wanted_parts[..]
-}
-
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -3703,10 +3706,6 @@ async fn scan_library_root_internal(
         traversal_errors,
         truncated,
     } = walk;
-    let root_dev_consistent = root.root_dev.is_none() || root.root_dev == root_dev;
-    if root_dev_consistent {
-        library.set_root_dev(root.id, root_dev).await?;
-    }
 
     // 同盘挪动无损继承：旧路径消失但同根内出现相同 (st_dev, st_ino) 的新路径时，
     // 原地更新旧条目的 path，保留条目 ID、锁定标记、播放进度、托管封面与字幕。
@@ -3831,80 +3830,84 @@ async fn scan_library_root_internal(
 
     let mut torrent_bindings: HashMap<String, Vec<(i64, String)>> = HashMap::new();
     let mut skip_paths_effective = skip_for_seen.clone();
+    let mut effective_downloader_state = downloader_state;
     if let Some(state) = downloader_state {
-        let mut incomplete_paths: HashSet<String> = HashSet::new();
+        // 防御性快照聚合预算：超限时整份下载器快照按 Fail-Open 忽略（保留既有绑定，
+        // 不误清理），与 omni-clients / library_safety 的聚合上限保持一致。
+        const MAX_SCAN_SNAPSHOT_FILES: usize = 50_000;
+        const MAX_SCAN_SNAPSHOT_PATH_BYTES: usize = 32 * 1024 * 1024;
+        let mut snapshot_files = 0usize;
+        let mut snapshot_path_bytes = 0usize;
+        let mut snapshot_oversized = false;
         for torrent in &state.torrents {
-            let hash = torrent.torrent_hash.to_ascii_lowercase();
+            snapshot_files =
+                snapshot_files.saturating_add(torrent.files.len().max(torrent.raw_file_count));
             for file in &torrent.files {
-                let Some(relative) = sanitize_scan_relative_path(&file.relative_path) else {
-                    continue;
-                };
-                let direct = normalize_lexical_path(&Path::new(&torrent.save_path).join(&relative));
-                let direct = std::fs::canonicalize(&direct).unwrap_or(direct);
-                let direct_under_root = direct.starts_with(&canonical_root);
-                let incomplete = !torrent.is_complete || !file.is_complete;
-                if direct_under_root {
+                snapshot_path_bytes = snapshot_path_bytes.saturating_add(file.relative_path.len());
+            }
+        }
+        if snapshot_files > MAX_SCAN_SNAPSHOT_FILES
+            || snapshot_path_bytes > MAX_SCAN_SNAPSHOT_PATH_BYTES
+        {
+            snapshot_oversized = true;
+            tracing::warn!(
+                snapshot_files,
+                snapshot_path_bytes,
+                "下载器快照超过安全上限，已按 Fail-Open 忽略本次快照并保留既有绑定"
+            );
+        }
+        if !snapshot_oversized {
+            let scanned_by_path: HashMap<String, usize> = files
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.path_string.clone(), index))
+                .collect();
+            let mut incomplete_paths: HashSet<String> = HashSet::new();
+            for torrent in &state.torrents {
+                let hash = torrent.torrent_hash.to_ascii_lowercase();
+                for file in &torrent.files {
+                    let Some(relative) = sanitize_scan_relative_path(&file.relative_path) else {
+                        continue;
+                    };
+                    // 只做精确规范化路径匹配：save_path + relative_path 规范化后必须
+                    // 精确命中当前 canonical_root 下的真实文件；绝不按文件名/后缀跨目录猜测。
+                    let direct =
+                        normalize_lexical_path(&Path::new(&torrent.save_path).join(&relative));
+                    let direct = std::fs::canonicalize(&direct).unwrap_or(direct);
+                    if !direct.starts_with(&canonical_root) {
+                        continue;
+                    }
                     let direct_string = direct.to_string_lossy().into_owned();
+                    let incomplete = !torrent.is_complete || !file.is_complete;
                     if incomplete {
                         incomplete_paths.insert(direct_string);
-                    } else if let Some(scanned) =
-                        files.iter().find(|item| item.path_string == direct_string)
-                    {
+                    } else if let Some(&index) = scanned_by_path.get(&direct_string) {
                         torrent_bindings
-                            .entry(scanned.path_string.clone())
+                            .entry(files[index].path_string.clone())
                             .or_default()
                             .push((torrent.downloader_id, hash.clone()));
                     }
-                    continue;
                 }
-                // Docker/下载器路径映射：仅当保存目录不在当前根内时，按唯一受控相对后缀匹配。
-                let mut candidates: Vec<String> = files
-                    .iter()
-                    .filter_map(|item| {
-                        let relative_file = Path::new(&item.path_string)
-                            .strip_prefix(&canonical_root)
-                            .ok()?
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        relative_path_matches_suffix(&relative_file, &relative)
-                            .then(|| item.path_string.clone())
-                    })
-                    .collect();
+            }
+            if !incomplete_paths.is_empty() {
+                files.retain(|file| !incomplete_paths.contains(&file.path_string));
+                for path in &incomplete_paths {
+                    torrent_bindings.remove(path);
+                }
+                skip_paths_effective.extend(incomplete_paths.iter().map(PathBuf::from));
+            }
+            for candidates in torrent_bindings.values_mut() {
                 candidates.sort();
                 candidates.dedup();
-                if candidates.len() != 1 {
-                    // 歧义时宁可不绑定；但未完成文件必须保守跳过全部候选，防止把
-                    // 下载中的文件当成已完成条目入库。
-                    if incomplete {
-                        for candidate in candidates {
-                            incomplete_paths.insert(candidate);
-                        }
-                    }
-                    continue;
-                }
-                if incomplete {
-                    incomplete_paths.insert(candidates[0].clone());
-                } else {
-                    torrent_bindings
-                        .entry(candidates[0].clone())
-                        .or_default()
-                        .push((torrent.downloader_id, hash.clone()));
-                }
             }
-        }
-        if !incomplete_paths.is_empty() {
-            files.retain(|file| !incomplete_paths.contains(&file.path_string));
-            for path in &incomplete_paths {
-                torrent_bindings.remove(path);
-            }
-            skip_paths_effective.extend(incomplete_paths.iter().map(PathBuf::from));
-        }
-        for candidates in torrent_bindings.values_mut() {
-            candidates.sort();
-            candidates.dedup();
+        } else {
+            effective_downloader_state = None;
         }
     }
+    let downloader_state = effective_downloader_state;
 
+    let existing_was_empty = existing_items.is_empty();
+    let saw_scanned_files = !files.is_empty();
     let mut context = ScanContext {
         library,
         root_id: root.id,
@@ -4017,6 +4020,20 @@ async fn scan_library_root_internal(
 
     // 所有叶子条目必须在清理判定前落库并计入 `seen`（否则新库会被误判为空挂载）。
     context.flush_leaves().await?;
+
+    // 挂载盘号基线（root_dev）：只在健康扫描且确实见到文件时持久化，绝不把首次
+    // 空目录/未挂载时的父盘 st_dev 写入而永久锁死根目录。若当前盘号与基线不一致，
+    // 但该根在 DB 中没有任何条目且本次健康见到文件，则允许重新建立基线。
+    let scan_healthy = !context.stats.truncated
+        && context.stats.traversal_errors == 0
+        && context.stats.file_errors == 0;
+    let saw_files = saw_scanned_files;
+    let root_dev_consistent = root.root_dev.is_none()
+        || root.root_dev == root_dev
+        || (existing_was_empty && scan_healthy && saw_files);
+    if root_dev_consistent && scan_healthy && saw_files && root.root_dev != root_dev {
+        library.set_root_dev(root.id, root_dev).await?;
+    }
 
     // 下载器绑定回填与陈旧绑定清理：只处理在线下载器；离线下载器的绑定原样保留。
     if let Some(state) = downloader_state {

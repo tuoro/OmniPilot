@@ -402,6 +402,46 @@ pub fn is_sensitive_text_key(key: &str) -> bool {
 
 /// 判断键名是否包含 `private` 词段（如 `private`、`isPrivate`、`private_data`）。
 ///
+/// 将展示字符串中内嵌的宿主绝对路径、Windows 盘符路径与 `file://` URL 替换为
+/// [`REDACTED`]，只保留路径之前的安全文本前缀。
+///
+/// 用于下载器/种子/根目录等外部可控名称的输出脱敏：无论路径出现在开头还是
+/// 内嵌在名称中间（例如 `x /Users/alice/secret.mkv` 或
+/// `file:///Users/alice/secret.mkv`），都绝不让绝对路径出现在响应中。
+#[must_use]
+pub fn redact_embedded_paths(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut cut = raw.len();
+    for (index, character) in raw.char_indices() {
+        if character == '/' || character == '\\' {
+            cut = index;
+            break;
+        }
+        if character.is_ascii_alphabetic()
+            && bytes.get(index + 1) == Some(&b':')
+            && matches!(bytes.get(index + 2), Some(b'/' | b'\\'))
+        {
+            cut = index;
+            break;
+        }
+    }
+    let lowercase = raw.to_ascii_lowercase();
+    if let Some(position) = lowercase.find("file://") {
+        if position < cut {
+            cut = position;
+        }
+    }
+    if cut >= raw.len() {
+        return raw.to_owned();
+    }
+    let prefix = raw[..cut].trim_end();
+    if prefix.is_empty() {
+        REDACTED.to_owned()
+    } else {
+        format!("{prefix} {REDACTED}")
+    }
+}
+
 /// 该词段仅用于结构化输出/配置的按值判定：布尔值与 `null` 作为普通标志保留，
 /// 字符串、对象、数组等非布尔载荷按敏感值脱敏。凭据键（如 `private_key`）
 /// 仍由 [`is_sensitive_key`] 独立判定。
@@ -422,9 +462,10 @@ pub fn has_private_segment(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        EXACT_SENSITIVE_KEYS, PLAIN_WORD_SEGMENTS, SENSITIVE_SEGMENTS, SUBSTRING_SENSITIVE_ROOTS,
-        contains_sensitive_marker, has_private_segment, is_sensitive_key, is_sensitive_text_key,
-        key_letter_mask, normalize_key,
+        EXACT_SENSITIVE_KEYS, PLAIN_WORD_SEGMENTS, REDACTED, SENSITIVE_SEGMENTS,
+        SUBSTRING_SENSITIVE_ROOTS, contains_sensitive_marker, has_private_segment,
+        is_sensitive_key, is_sensitive_text_key, key_letter_mask, normalize_key,
+        redact_embedded_paths,
     };
 
     #[test]
@@ -805,5 +846,26 @@ mod tests {
         let long_visible = format!("{}_display_name", "a".repeat(80));
         assert!(is_sensitive_key(&long_sensitive));
         assert!(!is_sensitive_key(&long_visible));
+    }
+
+    #[test]
+    fn redacts_embedded_absolute_paths_and_file_urls() {
+        assert_eq!(
+            redact_embedded_paths("x /Users/alice/secret.mkv"),
+            format!("x {REDACTED}")
+        );
+        assert_eq!(
+            redact_embedded_paths("file:///Users/alice/secret.mkv"),
+            REDACTED
+        );
+        assert_eq!(
+            redact_embedded_paths("x file:///Users/alice/secret.mkv"),
+            format!("x {REDACTED}")
+        );
+        assert_eq!(
+            redact_embedded_paths(r"C:\Users\alice\secret.mkv"),
+            REDACTED
+        );
+        assert_eq!(redact_embedded_paths("Show: S01E02"), "Show: S01E02");
     }
 }

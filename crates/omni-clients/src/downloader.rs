@@ -39,6 +39,84 @@ const DOWNLOADER_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(65 * 60);
 pub(crate) const MAX_DOWNLOADER_TORRENTS: usize = 2_000;
 /// 单个种子最多解析的文件条目数量（响应体同时受 4 MiB 上限约束）。
 pub const MAX_TORRENT_FILE_ENTRIES: usize = 10_000;
+/// 单次下载器快照聚合允许的最大文件条目总数。
+pub const MAX_SNAPSHOT_FILES: usize = 50_000;
+/// 单次下载器快照聚合允许的最大文件路径字节总数。
+pub const MAX_SNAPSHOT_PATH_BYTES: usize = 32 * 1024 * 1024;
+/// 单次下载器快照拉取的外层超时硬上界（秒），防止无限卡死。
+pub const MAX_SNAPSHOT_TIMEOUT_SECS: u64 = 600;
+
+/// 下载器快照级聚合预算：累计文件条目数与路径字节数，超限立即失败。
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotBudget {
+    files: usize,
+    path_bytes: usize,
+}
+
+impl SnapshotBudget {
+    /// 创建空预算。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前累计文件条目数。
+    #[must_use]
+    pub const fn files(&self) -> usize {
+        self.files
+    }
+
+    /// 当前累计路径字节数。
+    #[must_use]
+    pub const fn path_bytes(&self) -> usize {
+        self.path_bytes
+    }
+
+    /// 累计单个种子详情的文件条目与路径字节；超限返回 [`ClientError::SnapshotLimit`]。
+    pub fn try_add_detail(&mut self, detail: &TorrentDetail) -> Result<(), ClientError> {
+        let file_count = detail.files.len().max(detail.raw_file_count);
+        self.files = self.files.saturating_add(file_count);
+        if self.files > MAX_SNAPSHOT_FILES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "total file count",
+            });
+        }
+        let path_bytes: usize = detail
+            .files
+            .iter()
+            .map(|file| file.relative_path.len())
+            .fold(0usize, usize::saturating_add);
+        self.path_bytes = self.path_bytes.saturating_add(path_bytes);
+        if self.path_bytes > MAX_SNAPSHOT_PATH_BYTES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "total path bytes",
+            });
+        }
+        Ok(())
+    }
+
+    /// 仅累计文件路径字节（用于流式解析阶段提前中止）。
+    pub fn try_add_path_bytes(&mut self, bytes: usize) -> Result<(), ClientError> {
+        self.path_bytes = self.path_bytes.saturating_add(bytes);
+        if self.path_bytes > MAX_SNAPSHOT_PATH_BYTES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "total path bytes",
+            });
+        }
+        Ok(())
+    }
+
+    /// 累计文件条目数（用于流式解析阶段提前中止）。
+    pub fn try_add_files(&mut self, files: usize) -> Result<(), ClientError> {
+        self.files = self.files.saturating_add(files);
+        if self.files > MAX_SNAPSHOT_FILES {
+            return Err(ClientError::SnapshotLimit {
+                limit: "total file count",
+            });
+        }
+        Ok(())
+    }
+}
 
 /// 下载器种子的单个文件条目（相对种子根目录的受控相对路径）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -493,7 +571,8 @@ impl DownloaderDriver {
         }
     }
 
-    /// 查询全部种子实时详情与文件列表（qBittorrent 批量拉取文件列表，Transmission 单次 RPC）。
+    /// 查询全部种子实时详情与文件列表（qBittorrent 并发流式拉取文件列表，
+    /// Transmission 先拉基础字段再按批拉取 files/fileStats，均受快照聚合预算约束）。
     pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
         match self {
             Self::QBittorrent(client) => client.list_torrent_details().await,
@@ -688,5 +767,27 @@ mod tests {
         let debug = format!("{source:?}");
         assert!(!debug.contains("passkey"));
         assert!(!debug.contains("secret"));
+    }
+
+    #[test]
+    fn snapshot_budget_enforces_file_and_path_byte_limits() {
+        let mut files = SnapshotBudget::new();
+        files.try_add_files(MAX_SNAPSHOT_FILES).expect("at limit");
+        assert!(matches!(
+            files.try_add_files(1),
+            Err(ClientError::SnapshotLimit {
+                limit: "total file count"
+            })
+        ));
+        let mut bytes = SnapshotBudget::new();
+        bytes
+            .try_add_path_bytes(MAX_SNAPSHOT_PATH_BYTES)
+            .expect("at limit");
+        assert!(matches!(
+            bytes.try_add_path_bytes(1),
+            Err(ClientError::SnapshotLimit {
+                limit: "total path bytes"
+            })
+        ));
     }
 }

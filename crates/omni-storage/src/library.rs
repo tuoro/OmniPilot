@@ -26,6 +26,10 @@ const ITEM_COLUMNS: &str = "id, root_id, parent_id, item_type, title, sort_title
 const ITEM_COLUMNS_S: &str = "s.id, s.root_id, s.parent_id, s.item_type, s.title, s.sort_title, s.original_title, s.overview, s.year, s.premiere_date, s.season_number, s.episode_number, s.tmdb_id, s.douban_id, s.imdb_id, s.path, s.is_strm, s.container, s.file_size, s.file_mtime, s.duration_ticks, s.media_streams_json, s.chapters_json, s.markers_json, s.markers_locked, s.metadata_locked, s.poster_path, s.backdrop_path, s.poster_url, s.backdrop_url, s.etag, s.created_at, s.updated_at, s.artist, s.album_artist, s.narrator, s.genre, s.bitrate_kbps, s.source_dev, s.source_ino, s.downloader_id, s.torrent_hash, s.missing_since";
 const SESSION_COLUMNS: &str = "id, user_id, token_hash, token_version, client_name, device_id, device_name, created_at, last_active_at, expires_at";
 
+/// 播放器可见性条件：`Series`/`Season` 必须至少有一个活跃（未失联）的 `Episode` 叶子后代，
+/// 避免整剧失联后仍向播放器暴露空壳容器。
+const VISIBLE_CONTAINER_FILTER: &str = " AND (item_type NOT IN ('Series', 'Season') OR EXISTS (SELECT 1 FROM library_items AS leaf WHERE leaf.missing_since IS NULL AND leaf.item_type = 'Episode' AND (leaf.parent_id = library_items.id OR leaf.parent_id IN (SELECT s.id FROM library_items AS s WHERE s.parent_id = library_items.id))))";
+
 /// 媒体库根目录类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -970,6 +974,7 @@ async fn upsert_item_on(
                  AND library_items.source_ino IS COALESCE(excluded.source_ino, library_items.source_ino) \
                  AND library_items.downloader_id IS COALESCE(excluded.downloader_id, library_items.downloader_id) \
                  AND library_items.torrent_hash IS COALESCE(excluded.torrent_hash, library_items.torrent_hash) \
+                 AND library_items.missing_since IS excluded.missing_since \
              THEN library_items.updated_at \
              ELSE MAX(excluded.updated_at, library_items.updated_at + 1) END",
         )
@@ -1127,9 +1132,15 @@ impl LibraryRepo {
         }
         let hosts_json = serde_json::to_string(&hosts)
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
+        // 修改根路径时清空挂载盘号基线，等待下一次健康扫描重新建立，避免旧盘号永久失配。
+        let root_dev = if path != existing.path {
+            None
+        } else {
+            existing.root_dev
+        };
         let updated_at = unix_now().max(existing.updated_at.saturating_add(1));
         sqlx::query(
-            "UPDATE library_roots SET name = ?, kind = ?, path = ?, strm_enabled = ?, strm_allowed_hosts_json = ?, enabled = ?, updated_at = ? WHERE id = ?",
+            "UPDATE library_roots SET name = ?, kind = ?, path = ?, strm_enabled = ?, strm_allowed_hosts_json = ?, enabled = ?, root_dev = ?, updated_at = ? WHERE id = ?",
         )
         .bind(&name)
         .bind(kind.as_str())
@@ -1137,6 +1148,7 @@ impl LibraryRepo {
         .bind(strm_enabled)
         .bind(&hosts_json)
         .bind(enabled)
+        .bind(root_dev)
         .bind(updated_at)
         .bind(id)
         .execute(&mut *tx)
@@ -1187,12 +1199,17 @@ impl LibraryRepo {
         row.as_ref().map(item_from_row).transpose()
     }
 
-    /// 按 ID 查询面向播放器的可见条目（默认过滤 `missing_since IS NOT NULL`）。
+    /// 按 ID 查询面向播放器的可见条目（默认过滤 `missing_since IS NOT NULL` 与空壳
+    /// `Series`/`Season` 容器）。
     pub async fn get_visible_item(&self, id: i64) -> Result<Option<LibraryItem>, StorageError> {
-        Ok(self
-            .get_item(id)
-            .await?
-            .filter(|item| item.missing_since.is_none()))
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ? AND missing_since IS NULL{VISIBLE_CONTAINER_FILTER}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(self.pools.read())
+            .await?;
+        row.as_ref().map(item_from_row).transpose()
     }
 
     /// 按 ID 批量查询媒体条目（用于列表 DTO 的父级批量解析，避免 N+1）。
@@ -1825,9 +1842,9 @@ impl LibraryRepo {
         let rows: Vec<(String, i64)> = match root_ids {
             Some([]) => return Ok(counts),
             Some(ids) => {
-                let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT item_type, COUNT(*) FROM library_items WHERE missing_since IS NULL AND root_id IN (",
-                );
+                let mut builder = QueryBuilder::<sqlx::Sqlite>::new(format!(
+                    "SELECT item_type, COUNT(*) FROM library_items WHERE missing_since IS NULL{VISIBLE_CONTAINER_FILTER} AND root_id IN ("
+                ));
                 for (index, id) in ids.iter().enumerate() {
                     if index > 0 {
                         builder.push(", ");
@@ -1841,11 +1858,10 @@ impl LibraryRepo {
                     .await?
             }
             None => {
-                sqlx::query_as(
-                    "SELECT item_type, COUNT(*) FROM library_items WHERE missing_since IS NULL GROUP BY item_type",
-                )
-                    .fetch_all(self.pools.read())
-                    .await?
+                let sql = format!(
+                    "SELECT item_type, COUNT(*) FROM library_items WHERE missing_since IS NULL{VISIBLE_CONTAINER_FILTER} GROUP BY item_type"
+                );
+                sqlx::query_as(&sql).fetch_all(self.pools.read()).await?
             }
         };
         for (item_type, count) in rows {
@@ -2417,6 +2433,7 @@ fn push_conditions(
 ) {
     if !filter.include_missing {
         builder.push(" AND missing_since IS NULL");
+        builder.push(VISIBLE_CONTAINER_FILTER);
     }
     if let Some(root_ids) = &filter.root_ids {
         push_in_i64(builder, "root_id", root_ids);

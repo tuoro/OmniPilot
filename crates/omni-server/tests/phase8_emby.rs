@@ -2961,14 +2961,28 @@ async fn show_seasons_and_episodes_honor_pagination_and_cap_absurd_limit() {
         );
         draft.parent_id = Some(series.id);
         draft.season_number = Some(index);
-        season_ids.push(
-            app.state
-                .library
-                .upsert_item(&draft)
-                .await
-                .expect("season")
-                .id,
+        let season_id = app
+            .state
+            .library
+            .upsert_item(&draft)
+            .await
+            .expect("season")
+            .id;
+        season_ids.push(season_id);
+        let mut episode = NewLibraryItem::new(
+            root.id,
+            LibraryItemType::Episode,
+            format!("Base Episode {index}"),
+            format!("/tmp/phase8-show-pagination/Show/Season {index}/base.mkv"),
         );
+        episode.parent_id = Some(season_id);
+        episode.season_number = Some(index);
+        episode.episode_number = Some(1);
+        app.state
+            .library
+            .upsert_item(&episode)
+            .await
+            .expect("base episode");
     }
     let page = send(
         &router,
@@ -3029,7 +3043,7 @@ async fn show_seasons_and_episodes_honor_pagination_and_cap_absurd_limit() {
     .await;
     assert_eq!(page.status, StatusCode::OK);
     let body = page.json();
-    assert_eq!(body["TotalRecordCount"], 12);
+    assert_eq!(body["TotalRecordCount"], 532);
     assert_eq!(body["StartIndex"], 2);
     assert_eq!(body["Items"].as_array().expect("items").len(), 3);
     let capped = send(
@@ -3042,8 +3056,12 @@ async fn show_seasons_and_episodes_honor_pagination_and_cap_absurd_limit() {
     )
     .await;
     let body = capped.json();
-    assert_eq!(body["TotalRecordCount"], 12);
-    assert_eq!(body["Items"].as_array().expect("items").len(), 12);
+    assert_eq!(body["TotalRecordCount"], 532);
+    assert_eq!(
+        body["Items"].as_array().expect("items").len(),
+        500,
+        "Limit must be capped at 500"
+    );
     let by_season = send(
         &router,
         Method::GET,
@@ -3057,7 +3075,7 @@ async fn show_seasons_and_episodes_honor_pagination_and_cap_absurd_limit() {
     )
     .await;
     let body = by_season.json();
-    assert_eq!(body["TotalRecordCount"], 12);
+    assert_eq!(body["TotalRecordCount"], 13);
     assert_eq!(body["Items"].as_array().expect("items").len(), 5);
 }
 
@@ -3102,12 +3120,26 @@ async fn season_id_from_disabled_root_returns_uniform_not_found() {
         .upsert_item(&season_draft)
         .await
         .expect("season");
+    let mut episode_draft = NewLibraryItem::new(
+        root.id,
+        LibraryItemType::Episode,
+        "Episode 1",
+        "/tmp/phase8-season-oracle/Show/Season 1/E01.mkv",
+    );
+    episode_draft.parent_id = Some(season.id);
+    episode_draft.season_number = Some(1);
+    episode_draft.episode_number = Some(1);
+    app.state
+        .library
+        .upsert_item(&episode_draft)
+        .await
+        .expect("episode");
     let router = build_emby_app(&app.state);
     let (token, uid) = emby_login(&router, "admin", ADMIN_PW).await;
     let path = format!("/Users/{uid}/Items?SeasonId={}", season.id);
     let visible = send(&router, Method::GET, &path, &token, &[], None).await;
     assert_eq!(visible.status, StatusCode::OK);
-    assert_eq!(visible.json()["TotalRecordCount"], 0);
+    assert_eq!(visible.json()["TotalRecordCount"], 1);
 
     let disabled = app
         .request(

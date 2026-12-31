@@ -804,7 +804,7 @@ async fn missing_since_soft_lifecycle_hides_from_emby_and_restores_on_reappearan
 }
 
 #[tokio::test]
-async fn scan_docker_suffix_mapping_ambiguity_and_online_stale_binding_clear() {
+async fn scan_exact_path_binding_never_uses_suffix_and_online_stale_binding_clear() {
     let _guard = SCAN_LOCK.lock().await;
     let app = TestApp::new("pt-docker-suffix").await;
     let (admin, _api_key) = app.bootstrap_admin("ptdock").await;
@@ -819,7 +819,11 @@ async fn scan_docker_suffix_mapping_ambiguity_and_online_stale_binding_clear() {
 
     let mock = MockState::new();
     let unique_hash = hash(0x61);
-    let unique = MockTorrent::movie(&unique_hash, "Unique (2020).mkv", "/downloads");
+    let unique = MockTorrent::movie(
+        &unique_hash,
+        "Unique (2020).mkv",
+        &root_path.to_string_lossy(),
+    );
     mock.push(unique);
     let dup_hash = hash(0x62);
     let dup = MockTorrent::movie(&dup_hash, "Dup.mkv", "/downloads");
@@ -858,15 +862,12 @@ async fn scan_docker_suffix_mapping_ambiguity_and_online_stale_binding_clear() {
     let response = scan(&app, &admin.access_token, root_id).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     let items = items_in_root(&app, root_id).await;
+    assert_eq!(items.len(), 6, "all six files must be indexed");
     assert!(
-        !items
+        items
             .iter()
             .any(|item| item.path.ends_with("Mapped Partial (2021).mkv")),
-        "unique suffix matched incomplete file must be skipped"
-    );
-    assert!(
-        !items.iter().any(|item| item.path.ends_with("Dup2.mkv")),
-        "ambiguous suffix incomplete files must all be skipped"
+        "out-of-root incomplete torrent must not skip unrelated local file"
     );
     let unique_item = items
         .iter()
@@ -877,17 +878,19 @@ async fn scan_docker_suffix_mapping_ambiguity_and_online_stale_binding_clear() {
         unique_item.torrent_hash.as_deref(),
         Some(unique_hash.as_str())
     );
-    let dup_items: Vec<_> = items
-        .iter()
-        .filter(|item| item.path.ends_with("Dup.mkv"))
-        .collect();
-    assert_eq!(dup_items.len(), 2);
-    assert!(
-        dup_items
+    for suffix in ["Dup.mkv", "Dup2.mkv", "Mapped Partial (2021).mkv"] {
+        let matching: Vec<_> = items
             .iter()
-            .all(|item| item.downloader_id.is_none() && item.torrent_hash.is_none()),
-        "ambiguous suffix must not bind either candidate"
-    );
+            .filter(|item| item.path.ends_with(suffix))
+            .collect();
+        assert!(!matching.is_empty());
+        assert!(
+            matching
+                .iter()
+                .all(|item| item.downloader_id.is_none() && item.torrent_hash.is_none()),
+            "suffix-only matches must never bind ({suffix})"
+        );
+    }
 
     // 下载器在线且确认种子已不存在：清理陈旧绑定。
     mock.torrents
@@ -1668,13 +1671,8 @@ async fn delete_local_single_file_refuses_symlink_and_keeps_siblings_and_parent(
             Some(&json!({"mode": "with_source", "dry_run": false})),
         )
         .await;
-    assert_eq!(
-        escape.status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "{}",
-        escape.text()
-    );
-    assert_eq!(escape.json()["blocked_reason"], "local_delete_failed");
+    assert_eq!(escape.status, StatusCode::CONFLICT, "{}", escape.text());
+    assert_eq!(escape.json()["blocked_reason"], "source_identity_mismatch");
     assert!(outside.exists(), "symlink target must never be deleted");
     assert!(symlink.exists(), "symlink itself must not be unlinked");
     assert!(
@@ -2268,4 +2266,1294 @@ async fn mcp_library_safety_tools_scopes_superuser_and_sanitized_output() {
     )
     .await;
     assert!(unknown.json().get("error").is_some());
+}
+
+#[tokio::test]
+async fn exact_path_matching_excludes_cross_directory_and_cross_root_same_name() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-cross-path").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptcross").await;
+    let dir = common::TempDir::new("cross-path-root");
+    let tv_root_path = dir.path.join("tv");
+    let show_a_file = tv_root_path.join("ShowA/Season 1/01.mkv");
+    let show_b_file = tv_root_path.join("ShowB/Season 1/01.mkv");
+    write_file(&show_a_file, b"show a episode");
+    write_file(&show_b_file, b"show b episode");
+    let movie_root_a_path = dir.path.join("movies-a");
+    let movie_root_b_path = dir.path.join("movies-b");
+    let movie_a_file = movie_root_a_path.join("movie.mkv");
+    let movie_b_file = movie_root_b_path.join("movie.mkv");
+    write_file(&movie_a_file, b"movie a");
+    write_file(&movie_b_file, b"movie b");
+
+    let mock = MockState::new();
+    let show_a_hash = hash(0x71);
+    mock.push(MockTorrent::movie(
+        &show_a_hash,
+        "01.mkv",
+        &tv_root_path.join("ShowA/Season 1").to_string_lossy(),
+    ));
+    let movie_a_hash = hash(0x72);
+    mock.push(MockTorrent::movie(
+        &movie_a_hash,
+        "movie.mkv",
+        &movie_root_a_path.to_string_lossy(),
+    ));
+    let base_url = spawn_qb(mock.clone()).await;
+    let downloader_id = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-cross",
+        "qbittorrent",
+        &base_url,
+    )
+    .await;
+    let tv_root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Cross TV",
+        "movies",
+        &tv_root_path,
+    )
+    .await;
+    let movie_root_a_id = create_root(
+        &app,
+        &admin.access_token,
+        "Cross Movies A",
+        "movies",
+        &movie_root_a_path,
+    )
+    .await;
+    let movie_root_b_id = create_root(
+        &app,
+        &admin.access_token,
+        "Cross Movies B",
+        "movies",
+        &movie_root_b_path,
+    )
+    .await;
+    for root_id in [tv_root_id, movie_root_a_id, movie_root_b_id] {
+        let response = scan(&app, &admin.access_token, root_id).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    }
+
+    let tv_items = items_in_root(&app, tv_root_id).await;
+    let show_a_item = tv_items
+        .iter()
+        .find(|item| item.path.ends_with("ShowA/Season 1/01.mkv"))
+        .expect("show a item");
+    let show_b_item = tv_items
+        .iter()
+        .find(|item| item.path.ends_with("ShowB/Season 1/01.mkv"))
+        .expect("show b item");
+    assert_eq!(show_a_item.downloader_id, Some(downloader_id));
+    assert_eq!(
+        show_a_item.torrent_hash.as_deref(),
+        Some(show_a_hash.as_str())
+    );
+    assert!(
+        show_b_item.downloader_id.is_none(),
+        "same suffix in ShowB must not bind"
+    );
+    assert!(show_b_item.torrent_hash.is_none());
+
+    let movie_a_item = items_in_root(&app, movie_root_a_id).await.remove(0);
+    let movie_b_item = items_in_root(&app, movie_root_b_id).await.remove(0);
+    assert_eq!(movie_a_item.downloader_id, Some(downloader_id));
+    assert_eq!(
+        movie_a_item.torrent_hash.as_deref(),
+        Some(movie_a_hash.as_str())
+    );
+    assert!(
+        movie_b_item.downloader_id.is_none(),
+        "same name in other root must not bind"
+    );
+
+    let response = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", show_a_item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false})),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let body = response.json();
+    assert_eq!(
+        body["affected_items"].as_array().expect("affected").len(),
+        1,
+        "affected radius must only include exact bound item"
+    );
+    assert_eq!(body["affected_items"][0]["id"], show_a_item.id);
+    assert!(!show_a_file.exists());
+    assert!(show_b_file.exists(), "ShowB same-name file must remain");
+    assert!(
+        items_in_root(&app, tv_root_id)
+            .await
+            .iter()
+            .any(|item| item.id == show_b_item.id)
+    );
+
+    let response = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", movie_a_item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false})),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let body = response.json();
+    assert_eq!(
+        body["affected_items"].as_array().expect("affected").len(),
+        1
+    );
+    assert_eq!(body["affected_items"][0]["id"], movie_a_item.id);
+    assert!(!movie_a_file.exists());
+    assert!(
+        movie_b_file.exists(),
+        "other-root same-name file must remain"
+    );
+    assert!(
+        items_in_root(&app, movie_root_b_id)
+            .await
+            .iter()
+            .any(|item| item.id == movie_b_item.id)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn root_dev_requires_healthy_nonempty_scan_and_patch_clears_baseline() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-root-dev").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptrootdev").await;
+    let dir = common::TempDir::new("root-dev");
+
+    // 空目录首扫绝不写入父盘 st_dev。
+    let empty_path = dir.path.join("empty");
+    std::fs::create_dir_all(&empty_path).expect("empty dir");
+    let empty_root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Empty Root",
+        "movies",
+        &empty_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, empty_root_id).await.status,
+        StatusCode::OK
+    );
+    let empty_root = app
+        .state
+        .library
+        .get_root(empty_root_id)
+        .await
+        .expect("root")
+        .expect("root");
+    assert!(
+        empty_root.root_dev.is_none(),
+        "empty first scan must not persist parent dev"
+    );
+
+    // 非空健康扫描写入盘号基线。
+    let movies_path = dir.path.join("movies");
+    let movie_file = movies_path.join("Base (2020).mkv");
+    write_file(&movie_file, b"base movie");
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Base Root",
+        "movies",
+        &movies_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let root = app
+        .state
+        .library
+        .get_root(root_id)
+        .await
+        .expect("root")
+        .expect("root");
+    let actual_dev = i64::try_from(std::fs::metadata(&movies_path).expect("metadata").dev()).ok();
+    assert!(root.root_dev.is_some());
+    assert_eq!(root.root_dev, actual_dev);
+
+    // root_dev == None 时 with_source 必须 409 mount_unverified。
+    app.state
+        .library
+        .set_root_dev(root_id, None)
+        .await
+        .expect("clear dev");
+    let item = items_in_root(&app, root_id).await.remove(0);
+    let blocked = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false})),
+        )
+        .await;
+    assert_eq!(blocked.status, StatusCode::CONFLICT, "{}", blocked.text());
+    let blocked_json = blocked.json();
+    assert_eq!(blocked_json["blocked_reason"], "mount_unverified");
+    assert!(
+        blocked_json["hr_warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("健康扫描")))
+    );
+    assert!(movie_file.exists());
+    app.state
+        .library
+        .set_root_dev(root_id, actual_dev)
+        .await
+        .expect("restore dev");
+
+    // PATCH root path 时清空 root_dev。
+    let patch_old = dir.path.join("patch-old");
+    let patch_new = dir.path.join("patch-new");
+    std::fs::create_dir_all(&patch_old).expect("patch old");
+    std::fs::create_dir_all(&patch_new).expect("patch new");
+    let patch_root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Patch Root",
+        "movies",
+        &patch_old,
+    )
+    .await;
+    app.state
+        .library
+        .set_root_dev(patch_root_id, Some(123_456))
+        .await
+        .expect("seed dev");
+    let patched = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/library/roots/{patch_root_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"path": patch_new.to_string_lossy()})),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    let patched_root = app
+        .state
+        .library
+        .get_root(patch_root_id)
+        .await
+        .expect("root")
+        .expect("root");
+    assert!(
+        patched_root.root_dev.is_none(),
+        "path change must clear root_dev"
+    );
+
+    // 空根（DB 无条目）+ 盘号不一致 + 健康见到文件：允许重建基线。
+    let rebase_path = dir.path.join("rebase");
+    write_file(&rebase_path.join("Rebase (2020).mkv"), b"rebase");
+    let rebase_root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Rebase Root",
+        "movies",
+        &rebase_path,
+    )
+    .await;
+    app.state
+        .library
+        .set_root_dev(rebase_root_id, Some(123_456))
+        .await
+        .expect("wrong dev");
+    assert_eq!(
+        scan(&app, &admin.access_token, rebase_root_id).await.status,
+        StatusCode::OK
+    );
+    let rebased = app
+        .state
+        .library
+        .get_root(rebase_root_id)
+        .await
+        .expect("root")
+        .expect("root");
+    assert_eq!(
+        rebased.root_dev,
+        i64::try_from(std::fs::metadata(&rebase_path).expect("metadata").dev()).ok()
+    );
+
+    // 已有条目且盘号不一致：不覆盖基线、跳过清理，条目保留。
+    let mismatch_path = dir.path.join("mismatch");
+    write_file(&mismatch_path.join("Mismatch (2020).mkv"), b"mismatch");
+    let mismatch_root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Mismatch Root",
+        "movies",
+        &mismatch_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, mismatch_root_id)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    app.state
+        .library
+        .set_root_dev(mismatch_root_id, Some(123_456))
+        .await
+        .expect("wrong dev");
+    assert_eq!(
+        scan(&app, &admin.access_token, mismatch_root_id)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let mismatched = app
+        .state
+        .library
+        .get_root(mismatch_root_id)
+        .await
+        .expect("root")
+        .expect("root");
+    assert_eq!(mismatched.root_dev, Some(123_456));
+    assert_eq!(items_in_root(&app, mismatch_root_id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn cp_p_restore_with_same_size_and_mtime_clears_missing_since_and_advances_updated_at() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-cp-p").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptcpp").await;
+    let dir = common::TempDir::new("cp-p-root");
+    let root_path = dir.path.join("movies");
+    let file = root_path.join("CpP (2020).mkv");
+    let keep = root_path.join("Keep CpP (2020).mkv");
+    write_file(&file, b"cp p movie bytes");
+    write_file(&keep, b"keep root non-empty");
+    let original_modified = std::fs::metadata(&file)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "CpP Movies",
+        "movies",
+        &root_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let initial = items_in_root(&app, root_id)
+        .await
+        .into_iter()
+        .find(|item| item.path.ends_with("CpP (2020).mkv"))
+        .expect("initial cp p item");
+    assert!(initial.missing_since.is_none());
+    let initial_updated = initial.updated_at;
+
+    std::fs::remove_file(&file).expect("remove");
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let missing = items_in_root(&app, root_id)
+        .await
+        .into_iter()
+        .find(|item| item.id == initial.id)
+        .expect("missing item");
+    assert!(missing.missing_since.is_some());
+    let missing_updated = missing.updated_at;
+    assert!(missing_updated > initial_updated);
+
+    // 按原 size / mtime 恢复（模拟 cp -p / rsync -a）。
+    write_file(&file, b"cp p movie bytes");
+    let restored_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .expect("open restored");
+    restored_file
+        .set_times(std::fs::FileTimes::new().set_modified(original_modified))
+        .expect("set original mtime");
+    drop(restored_file);
+    assert_eq!(
+        std::fs::metadata(&file).expect("metadata").len(),
+        b"cp p movie bytes".len() as u64
+    );
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let restored = items_in_root(&app, root_id)
+        .await
+        .into_iter()
+        .find(|item| item.id == initial.id)
+        .expect("restored item");
+    assert!(
+        restored.missing_since.is_none(),
+        "restoring with same size/mtime must clear missing_since"
+    );
+    assert!(
+        restored.updated_at > missing_updated,
+        "missing_since transition must advance updated_at"
+    );
+}
+
+#[tokio::test]
+async fn empty_shell_series_and_season_hidden_from_emby_until_episode_restored() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-shell-series").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptshell").await;
+    let dir = common::TempDir::new("shell-series-root");
+    let root_path = dir.path.join("tv");
+    let episode_one = root_path.join("Show/Season 1/Show S01E01.mkv");
+    let episode_two = root_path.join("Show/Season 1/Show S01E02.mkv");
+    let keep = root_path.join("Other/Season 1/Other S01E01.mkv");
+    write_file(&episode_one, b"episode one");
+    write_file(&episode_two, b"episode two");
+    write_file(&keep, b"keep root non-empty");
+    let root_id = create_root(&app, &admin.access_token, "Shell TV", "tvshows", &root_path).await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let items = items_in_root(&app, root_id).await;
+    let series = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Series && item.title == "Show")
+        .expect("series");
+    let season = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Season && item.title == "Season 1")
+        .expect("season");
+    let series_id = series.id;
+    let season_id = season.id;
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item.item_type == LibraryItemType::Episode)
+            .count(),
+        3
+    );
+
+    let emby_router = build_emby_app(&app.state);
+    let login = emby_request(
+        &emby_router,
+        Method::POST,
+        "/Users/AuthenticateByName",
+        None,
+        Some(&json!({"Username": "admin", "Pw": ADMIN_PASSWORD})),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let emby_token = login.json()["AccessToken"]
+        .as_str()
+        .expect("emby token")
+        .to_owned();
+    let uid = admin.user["id"].as_i64().expect("admin id");
+
+    let items_url = format!("/emby/Users/{uid}/Items?ParentId={root_id}&Recursive=true");
+    let search_url =
+        format!("/emby/Users/{uid}/Items?ParentId={root_id}&Recursive=true&SearchTerm=Show");
+    let latest_url = format!("/emby/Users/{uid}/Items/Latest?ParentId={root_id}&Limit=50");
+    let counts_url = format!("/emby/Users/{uid}/Items/Counts");
+    let seasons_url = format!("/emby/Shows/{series_id}/Seasons");
+
+    let before_items = emby_request(
+        &emby_router,
+        Method::GET,
+        &items_url,
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(before_items.status, StatusCode::OK);
+    assert!(before_items.text().contains("Show"));
+    let before_seasons = emby_request(
+        &emby_router,
+        Method::GET,
+        &seasons_url,
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(before_seasons.status, StatusCode::OK);
+    assert!(before_seasons.text().contains("Season 1"));
+    let before_counts = emby_request(
+        &emby_router,
+        Method::GET,
+        &counts_url,
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(before_counts.json()["SeriesCount"], 2);
+    assert_eq!(before_counts.json()["SeasonCount"], 2);
+    assert_eq!(before_counts.json()["EpisodeCount"], 3);
+
+    // 整剧所有集失联。
+    std::fs::remove_file(&episode_one).expect("remove ep1");
+    std::fs::remove_file(&episode_two).expect("remove ep2");
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let all_missing = items_in_root(&app, root_id).await;
+    assert_eq!(
+        all_missing
+            .iter()
+            .filter(
+                |item| item.item_type == LibraryItemType::Episode && item.missing_since.is_some()
+            )
+            .count(),
+        2
+    );
+    assert!(all_missing.iter().any(|item| item.id == series_id));
+    assert!(all_missing.iter().any(|item| item.id == season_id));
+
+    for (label, url, body_should_not_contain) in [
+        ("items", items_url.as_str(), "Show"),
+        ("search", search_url.as_str(), "Show"),
+        ("latest", latest_url.as_str(), "Show"),
+    ] {
+        let response = emby_request(&emby_router, Method::GET, url, Some(&emby_token), None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{label}: {}",
+            response.text()
+        );
+        assert!(
+            !response.text().contains(body_should_not_contain),
+            "{label} must not expose empty shell series/season"
+        );
+    }
+    let counts = emby_request(
+        &emby_router,
+        Method::GET,
+        &counts_url,
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(counts.status, StatusCode::OK);
+    assert_eq!(counts.json()["SeriesCount"], 1);
+    assert_eq!(counts.json()["SeasonCount"], 1);
+    assert_eq!(counts.json()["EpisodeCount"], 1);
+    let seasons_after = emby_request(
+        &emby_router,
+        Method::GET,
+        &seasons_url,
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        seasons_after.status,
+        StatusCode::NOT_FOUND,
+        "empty shell series must not expose seasons"
+    );
+    let detail_after = emby_request(
+        &emby_router,
+        Method::GET,
+        &format!("/emby/Users/{uid}/Items/{series_id}"),
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(detail_after.status, StatusCode::NOT_FOUND);
+
+    // 恢复一集后自动重新可见。
+    write_file(&episode_one, b"episode one restored");
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let after_items = emby_request(
+        &emby_router,
+        Method::GET,
+        &items_url,
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(after_items.status, StatusCode::OK);
+    assert!(after_items.text().contains("Show"));
+    let after_seasons = emby_request(
+        &emby_router,
+        Method::GET,
+        &seasons_url,
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(after_seasons.status, StatusCode::OK);
+    assert!(after_seasons.text().contains("Season 1"));
+    let after_counts = emby_request(
+        &emby_router,
+        Method::GET,
+        &counts_url,
+        Some(&emby_token),
+        None,
+    )
+    .await;
+    assert_eq!(after_counts.json()["SeriesCount"], 2);
+    assert_eq!(after_counts.json()["SeasonCount"], 2);
+    assert_eq!(after_counts.json()["EpisodeCount"], 2);
+}
+
+#[tokio::test]
+async fn bound_online_downloader_blocks_when_other_downloader_offline_or_duplicate_seeding() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-multi-dl").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptmulti").await;
+    let dir = common::TempDir::new("multi-dl-root");
+    let root_path = dir.path.join("movies");
+    let file = root_path.join("Multi (2020).mkv");
+    write_file(&file, b"multi downloader movie");
+
+    let mock_a = MockState::new();
+    let mock_b = MockState::new();
+    let torrent_hash = hash(0x81);
+    mock_a.push(MockTorrent::movie(
+        &torrent_hash,
+        "Multi (2020).mkv",
+        &root_path.to_string_lossy(),
+    ));
+    let base_a = spawn_qb(mock_a.clone()).await;
+    let base_b = spawn_qb(mock_b.clone()).await;
+    let downloader_a = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-primary",
+        "qbittorrent",
+        &base_a,
+    )
+    .await;
+    let _downloader_b = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-secondary",
+        "qbittorrent",
+        &base_b,
+    )
+    .await;
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Multi Movies",
+        "movies",
+        &root_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let item = items_in_root(&app, root_id).await.remove(0);
+    assert_eq!(item.downloader_id, Some(downloader_a));
+    assert_eq!(item.torrent_hash.as_deref(), Some(torrent_hash.as_str()));
+
+    // 另一已启用下载器离线：force=false 阻断并给出清晰告警。
+    mock_b.set_online(false);
+    let blocked_offline = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false})),
+        )
+        .await;
+    assert_eq!(
+        blocked_offline.status,
+        StatusCode::CONFLICT,
+        "{}",
+        blocked_offline.text()
+    );
+    let offline_json = blocked_offline.json();
+    assert_eq!(
+        offline_json["blocked_reason"],
+        "offline_downloader_unconfirmed"
+    );
+    assert!(offline_json["requires_force"].as_bool().unwrap_or(false));
+    assert!(
+        offline_json["hr_warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("qb-secondary")))
+    );
+    assert_eq!(mock_a.delete_count(), 0);
+    assert!(file.exists());
+    assert!(
+        items_in_root(&app, root_id)
+            .await
+            .iter()
+            .any(|entry| entry.id == item.id)
+    );
+
+    // 另一在线下载器重复做种同一文件：force=false 409 并列出冲突。
+    mock_b.set_online(true);
+    let mut duplicate = MockTorrent::movie(
+        &hash(0x82),
+        "Multi (2020).mkv",
+        &root_path.to_string_lossy(),
+    );
+    duplicate.id = 2;
+    mock_b.push(duplicate);
+    let blocked_duplicate = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false})),
+        )
+        .await;
+    assert_eq!(
+        blocked_duplicate.status,
+        StatusCode::CONFLICT,
+        "{}",
+        blocked_duplicate.text()
+    );
+    let duplicate_json = blocked_duplicate.json();
+    assert_eq!(duplicate_json["blocked_reason"], "ambiguous_torrent");
+    assert!(
+        duplicate_json["hr_warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("qb-secondary")))
+    );
+    assert_eq!(mock_a.delete_count(), 0);
+    assert!(file.exists());
+    assert!(
+        items_in_root(&app, root_id)
+            .await
+            .iter()
+            .any(|entry| entry.id == item.id)
+    );
+
+    // force=true 显式确认后允许删除绑定下载器种子。
+    let forced = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false, "force": true})),
+        )
+        .await;
+    assert_eq!(forced.status, StatusCode::OK, "{}", forced.text());
+    assert_eq!(forced.json()["executed"], true);
+    assert_eq!(mock_a.delete_count(), 1);
+    assert!(
+        !items_in_root(&app, root_id)
+            .await
+            .iter()
+            .any(|entry| entry.id == item.id)
+    );
+}
+
+#[tokio::test]
+async fn clean_orphans_requires_force_when_other_downloader_offline_or_duplicate_seeding() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-clean-multi").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptcleanmulti").await;
+    let dir = common::TempDir::new("clean-multi-root");
+    let root_path = dir.path.join("movies");
+    let file = root_path.join("Orphan (2020).mkv");
+    let keep = root_path.join("Keep (2020).mkv");
+    write_file(&file, b"orphan movie");
+    write_file(&keep, b"keep root non-empty");
+
+    let mock_a = MockState::new();
+    let mock_b = MockState::new();
+    let orphan_hash = hash(0xb1);
+    mock_a.push(MockTorrent::movie(
+        &orphan_hash,
+        "Orphan (2020).mkv",
+        &root_path.to_string_lossy(),
+    ));
+    let base_a = spawn_qb(mock_a.clone()).await;
+    let base_b = spawn_qb(mock_b.clone()).await;
+    let downloader_a = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-orphan-primary",
+        "qbittorrent",
+        &base_a,
+    )
+    .await;
+    let _downloader_b = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-orphan-secondary",
+        "qbittorrent",
+        &base_b,
+    )
+    .await;
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Clean Multi",
+        "movies",
+        &root_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    std::fs::remove_file(&file).expect("remove orphan file");
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let missing_item = items_in_root(&app, root_id)
+        .await
+        .into_iter()
+        .find(|item| item.missing_since.is_some())
+        .expect("missing orphan item");
+    let clean_body = json!({
+        "dry_run": false,
+        "force": false,
+        "missing_item_ids": [missing_item.id],
+        "unlinked_torrents": [{
+            "downloader_id": downloader_a,
+            "torrent_hash": orphan_hash,
+            "delete_files": true
+        }]
+    });
+
+    // 另一已启用下载器离线：未 force 阻断，不删除条目/种子。
+    mock_b.set_online(false);
+    let blocked_offline = app
+        .request(
+            Method::POST,
+            "/api/v1/library/health/orphans/clean",
+            Auth::Bearer(&admin.access_token),
+            Some(&clean_body),
+        )
+        .await;
+    assert_eq!(
+        blocked_offline.status,
+        StatusCode::CONFLICT,
+        "{}",
+        blocked_offline.text()
+    );
+    let offline_json = blocked_offline.json();
+    assert_eq!(
+        offline_json["blocked_reason"],
+        "offline_downloader_unconfirmed"
+    );
+    assert!(
+        offline_json["hr_warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("qb-orphan-secondary")))
+    );
+    assert!(mock_a.has_hash(&orphan_hash));
+    assert!(
+        items_in_root(&app, root_id)
+            .await
+            .iter()
+            .any(|item| item.id == missing_item.id)
+    );
+
+    // 另一在线下载器重复做种同一文件：未 force 409 并列出冲突。
+    mock_b.set_online(true);
+    let mut duplicate = MockTorrent::movie(
+        &hash(0xb2),
+        "Orphan (2020).mkv",
+        &root_path.to_string_lossy(),
+    );
+    duplicate.id = 2;
+    mock_b.push(duplicate);
+    let blocked_duplicate = app
+        .request(
+            Method::POST,
+            "/api/v1/library/health/orphans/clean",
+            Auth::Bearer(&admin.access_token),
+            Some(&clean_body),
+        )
+        .await;
+    assert_eq!(
+        blocked_duplicate.status,
+        StatusCode::CONFLICT,
+        "{}",
+        blocked_duplicate.text()
+    );
+    let duplicate_json = blocked_duplicate.json();
+    assert_eq!(duplicate_json["blocked_reason"], "ambiguous_torrent");
+    assert!(
+        duplicate_json["hr_warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("qb-orphan-secondary")))
+    );
+    assert!(mock_a.has_hash(&orphan_hash));
+    assert!(
+        items_in_root(&app, root_id)
+            .await
+            .iter()
+            .any(|item| item.id == missing_item.id)
+    );
+
+    // force=true 显式确认后执行清理。
+    let forced = app
+        .request(
+            Method::POST,
+            "/api/v1/library/health/orphans/clean",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "dry_run": false,
+                "force": true,
+                "missing_item_ids": [missing_item.id],
+                "unlinked_torrents": [{
+                    "downloader_id": downloader_a,
+                    "torrent_hash": orphan_hash,
+                    "delete_files": true
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(forced.status, StatusCode::OK, "{}", forced.text());
+    let forced_json = forced.json();
+    assert_eq!(forced_json["executed"], true);
+    assert_eq!(forced_json["deleted_item_ids"], json!([missing_item.id]));
+    assert!(!mock_a.has_hash(&orphan_hash));
+}
+
+#[tokio::test]
+async fn paused_and_incomplete_torrents_trigger_hr_guard_even_with_high_ratio() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-paused-hr").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptpaused").await;
+    let dir = common::TempDir::new("paused-hr-root");
+    let root_path = dir.path.join("movies");
+    let qb_file = root_path.join("QB Paused (2020).mkv");
+    let tr_file = root_path.join("TR Paused (2021).mkv");
+    write_file(&qb_file, b"qb paused movie");
+    write_file(&tr_file, b"tr paused movie");
+
+    let qb_mock = MockState::new();
+    let qb_hash = hash(0x91);
+    qb_mock.push(MockTorrent::movie(
+        &qb_hash,
+        "QB Paused (2020).mkv",
+        &root_path.to_string_lossy(),
+    ));
+    let tr_mock = MockState::new();
+    let tr_hash = hash(0x92);
+    tr_mock.push(MockTorrent::movie(
+        &tr_hash,
+        "TR Paused (2021).mkv",
+        &root_path.to_string_lossy(),
+    ));
+    let qb_base = spawn_qb(qb_mock.clone()).await;
+    let tr_base = spawn_tr(tr_mock.clone()).await;
+    create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-paused",
+        "qbittorrent",
+        &qb_base,
+    )
+    .await;
+    create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-paused",
+        "transmission",
+        &tr_base,
+    )
+    .await;
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Paused Movies",
+        "movies",
+        &root_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let items = items_in_root(&app, root_id).await;
+    let qb_item = items
+        .iter()
+        .find(|item| item.path.ends_with("QB Paused (2020).mkv"))
+        .expect("qb item");
+    let tr_item = items
+        .iter()
+        .find(|item| item.path.ends_with("TR Paused (2021).mkv"))
+        .expect("tr item");
+    assert!(qb_item.downloader_id.is_some());
+    assert!(tr_item.downloader_id.is_some());
+
+    {
+        let mut torrents = qb_mock.torrents.lock().expect("torrents");
+        let torrent = torrents.first_mut().expect("qb torrent");
+        torrent.state = "pausedDL".to_owned();
+        torrent.progress = 0.4;
+        torrent.ratio = 2.0;
+        torrent.seeding_time = 80 * 3600;
+        torrent.files[0].completed = 400;
+    }
+    {
+        let mut torrents = tr_mock.torrents.lock().expect("torrents");
+        let torrent = torrents.first_mut().expect("tr torrent");
+        torrent.state = "paused".to_owned();
+        torrent.progress = 0.4;
+        torrent.ratio = 2.0;
+        torrent.seeding_time = 80 * 3600;
+        torrent.files[0].completed = 400;
+    }
+    for item in [qb_item, tr_item] {
+        let response = app
+            .request(
+                Method::POST,
+                &format!("/api/v1/library/items/{}/delete", item.id),
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({"mode": "with_source", "dry_run": false})),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text());
+        let body = response.json();
+        assert_eq!(body["blocked_reason"], "pt_hr_guard_blocked");
+        assert!(
+            !body["hr_warnings"].as_array().expect("warnings").is_empty(),
+            "incomplete/paused torrent must emit HR warning"
+        );
+    }
+    assert_eq!(qb_mock.delete_count(), 0);
+    assert_eq!(tr_mock.delete_count(), 0);
+    assert!(qb_file.exists() && tr_file.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_single_file_replaced_with_different_inode_fails_closed() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-inode").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptinode").await;
+    let dir = common::TempDir::new("inode-root");
+    let root_path = dir.path.join("movies");
+    let target = root_path.join("Swap (2020).mkv");
+    write_file(&target, b"original inode");
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Inode Movies",
+        "movies",
+        &root_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let item = items_in_root(&app, root_id).await.remove(0);
+    assert!(item.source_dev.is_some());
+    assert!(item.source_ino.is_some());
+    let old_ino = std::fs::metadata(&target).expect("metadata").ino();
+
+    let replacement = root_path.join("Swap.replacement.tmp");
+    write_file(&replacement, b"replacement inode");
+    let new_ino = std::fs::metadata(&replacement).expect("metadata").ino();
+    assert_ne!(old_ino, new_ino);
+    std::fs::rename(&replacement, &target).expect("atomic replace");
+    assert_eq!(std::fs::metadata(&target).expect("metadata").ino(), new_ino);
+
+    let response = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": false})),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.text());
+    assert_eq!(
+        response.json()["blocked_reason"],
+        "source_identity_mismatch"
+    );
+    assert!(target.exists(), "replacement file must not be deleted");
+    assert!(
+        items_in_root(&app, root_id)
+            .await
+            .iter()
+            .any(|entry| entry.id == item.id)
+    );
+}
+
+#[tokio::test]
+async fn malicious_torrent_and_downloader_names_are_redacted_in_http_responses() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-redact-names").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptredact").await;
+    let dir = common::TempDir::new("redact-root");
+    let root_path = dir.path.join("movies");
+    let file = root_path.join("Evil (2020).mkv");
+    write_file(&file, b"evil movie");
+
+    let mock = MockState::new();
+    let bound_hash = hash(0xa1);
+    let mut evil = MockTorrent::movie(
+        &bound_hash,
+        "x /Users/alice/secret.mkv",
+        &root_path.to_string_lossy(),
+    );
+    evil.files[0].name = "Evil (2020).mkv".to_owned();
+    mock.push(evil);
+    let mut unlinked = MockTorrent::movie(
+        &hash(0xa2),
+        "file:///Users/alice/secret.mkv",
+        "/nonexistent-downloads",
+    );
+    unlinked.id = 2;
+    mock.push(unlinked);
+    let base_url = spawn_qb(mock.clone()).await;
+    create_downloader(
+        &app,
+        &admin.access_token,
+        "dl /Users/alice/secret.mkv",
+        "qbittorrent",
+        &base_url,
+    )
+    .await;
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Redact Movies",
+        "movies",
+        &root_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let item = items_in_root(&app, root_id).await.remove(0);
+    assert_eq!(item.torrent_hash.as_deref(), Some(bound_hash.as_str()));
+
+    let dry = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{}/delete", item.id),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"mode": "with_source", "dry_run": true})),
+        )
+        .await;
+    assert_eq!(dry.status, StatusCode::OK, "{}", dry.text());
+    let dry_text = dry.text();
+    for forbidden in ["/Users/", "file://", "alice", "secret.mkv"] {
+        assert!(
+            !dry_text.contains(forbidden),
+            "delete response must redact {forbidden}: {dry_text}"
+        );
+    }
+    assert!(dry_text.contains("[REDACTED]"));
+
+    let orphans = app
+        .request(
+            Method::GET,
+            "/api/v1/library/health/orphans",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(orphans.status, StatusCode::OK, "{}", orphans.text());
+    let orphans_text = orphans.text();
+    for forbidden in ["/Users/", "file://", "alice", "secret.mkv"] {
+        assert!(
+            !orphans_text.contains(forbidden),
+            "orphans response must redact {forbidden}: {orphans_text}"
+        );
+    }
+    assert!(orphans_text.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn delete_and_scan_share_per_root_lock() {
+    let _guard = SCAN_LOCK.lock().await;
+    let app = TestApp::new("pt-root-lock").await;
+    let (admin, _api_key) = app.bootstrap_admin("ptlock").await;
+    let dir = common::TempDir::new("root-lock-root");
+    let root_path = dir.path.join("movies");
+    write_file(&root_path.join("Locked (2020).mkv"), b"locked movie");
+    let root_id = create_root(
+        &app,
+        &admin.access_token,
+        "Lock Movies",
+        "movies",
+        &root_path,
+    )
+    .await;
+    assert_eq!(
+        scan(&app, &admin.access_token, root_id).await.status,
+        StatusCode::OK
+    );
+    let item = items_in_root(&app, root_id).await.remove(0);
+
+    let lock = omni_emby::library_root_scan_lock(root_id);
+    let guard = lock.lock_owned().await;
+    let blocked_scan = scan(&app, &admin.access_token, root_id).await;
+    assert_eq!(
+        blocked_scan.status,
+        StatusCode::CONFLICT,
+        "{}",
+        blocked_scan.text()
+    );
+    assert_eq!(blocked_scan.json()["code"], "library_scan_in_progress");
+
+    let delete_path = format!("/api/v1/library/items/{}/delete", item.id);
+    let delete_body = json!({"mode": "with_source", "dry_run": false});
+    let delete_request = app.request(
+        Method::POST,
+        &delete_path,
+        Auth::Bearer(&admin.access_token),
+        Some(&delete_body),
+    );
+    tokio::pin!(delete_request);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut delete_request)
+            .await
+            .is_err(),
+        "delete must wait for the per-root scan lock"
+    );
+    drop(guard);
+    let response = delete_request.await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert!(
+        !items_in_root(&app, root_id)
+            .await
+            .iter()
+            .any(|entry| entry.id == item.id)
+    );
 }

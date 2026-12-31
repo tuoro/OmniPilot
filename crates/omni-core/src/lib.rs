@@ -16,5 +16,6 @@ pub use events::{Event, EventBus, OmniEvent};
 pub use proxy::{TRUSTED_PROXIES_ENV, TrustedProxies};
 pub use redaction::{
     REDACTED, has_private_segment, is_sensitive_key, is_sensitive_text_key, normalize_key,
+    redact_embedded_paths,
 };
 pub use types::{DEFAULT_PAGE, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MediaType, Page};

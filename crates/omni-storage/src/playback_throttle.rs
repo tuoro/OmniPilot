@@ -3,6 +3,7 @@
 //! 状态表只保存崩溃恢复所需的账本（基线、目标、已确认值、待恢复种子），
 //! 不保存运行态校验结果。所有写操作均在写连接池上使用 `BEGIN IMMEDIATE` 事务。
 
+use omni_core::SpeedLimit;
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use sqlx::sqlite::SqliteRow;
@@ -75,56 +76,41 @@ pub struct PlaybackThrottleConfigPatch {
     pub downloader_ids: Option<Vec<i64>>,
 }
 
+/// 单方向账本：基线、目标、最后一次确认写入值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThrottleLedger {
+    /// 用户基线（原始值，可为禁用但非零）。
+    pub baseline: Option<SpeedLimit>,
+    /// 本次目标（下载器量化后的实际字节/秒）。
+    pub target: Option<u64>,
+    /// 最后一次确认写入的实际字节/秒。
+    pub applied: Option<u64>,
+}
+
+impl ThrottleLedger {
+    /// 是否仍占用该方向。
+    #[must_use]
+    pub fn is_occupied(&self) -> bool {
+        self.target.is_some() || self.applied.is_some()
+    }
+}
+
 /// 每下载器限速账本状态（`playback_throttle_state`）。
-///
-/// 只保存“谁占用了哪个下载器、要恢复成什么、已经写了什么、暂停了哪些种子”。
-/// 实效校验结果与时间戳属于运行态，不持久化。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybackThrottleState {
     /// 下载器主键。
     pub downloader_id: i64,
-    /// 用户当前的上传基线（原始值，可为禁用但非零）。
-    pub baseline_up_limit_bytes: Option<i64>,
-    /// 用户当前的上传基线是否启用。
-    pub baseline_up_limit_enabled: Option<bool>,
-    /// 本次希望下发的上传限速（下载器量化后的实际字节/秒）。
-    pub target_up_limit_bytes: Option<i64>,
-    /// 最后一次确认已经写进下载器的上传限速（字节/秒）。
-    pub applied_up_limit_bytes: Option<i64>,
-    /// 下载方向基线（原始值）。
-    pub baseline_dl_limit_bytes: Option<i64>,
-    /// 下载方向基线是否启用。
-    pub baseline_dl_limit_enabled: Option<bool>,
-    /// 下载方向目标限速（字节/秒）。
-    pub target_dl_limit_bytes: Option<i64>,
-    /// 下载方向已确认写入的限速（字节/秒）。
-    pub applied_dl_limit_bytes: Option<i64>,
+    /// 上传方向账本。
+    pub upload: ThrottleLedger,
+    /// 下载方向账本。
+    pub download: ThrottleLedger,
 }
 
 impl PlaybackThrottleState {
-    /// 构造一个空账本行。
-    #[must_use]
-    pub fn empty(downloader_id: i64) -> Self {
-        Self {
-            downloader_id,
-            baseline_up_limit_bytes: None,
-            baseline_up_limit_enabled: None,
-            target_up_limit_bytes: None,
-            applied_up_limit_bytes: None,
-            baseline_dl_limit_bytes: None,
-            baseline_dl_limit_enabled: None,
-            target_dl_limit_bytes: None,
-            applied_dl_limit_bytes: None,
-        }
-    }
-
-    /// 是否仍占用该下载器（任一方向或暂停集合非空）。
+    /// 是否仍占用该下载器。
     #[must_use]
     pub fn is_occupied(&self) -> bool {
-        self.target_up_limit_bytes.is_some()
-            || self.applied_up_limit_bytes.is_some()
-            || self.target_dl_limit_bytes.is_some()
-            || self.applied_dl_limit_bytes.is_some()
+        self.upload.is_occupied() || self.download.is_occupied()
     }
 }
 
@@ -134,33 +120,6 @@ const STATE_COLUMNS: &str = "downloader_id, baseline_up_limit_bytes, \
     baseline_up_limit_enabled, target_up_limit_bytes, applied_up_limit_bytes, \
     baseline_dl_limit_bytes, baseline_dl_limit_enabled, target_dl_limit_bytes, \
     applied_dl_limit_bytes";
-fn validate_kib(field: &str, value: i64) -> Result<i64, StorageError> {
-    if !(0..=MAX_THROTTLE_KIB).contains(&value) {
-        return Err(StorageError::InvalidData(format!(
-            "{field} must be between 0 and {MAX_THROTTLE_KIB}"
-        )));
-    }
-    Ok(value)
-}
-
-fn validate_safety_factor(value: f64) -> Result<f64, StorageError> {
-    if !value.is_finite() || !(1.0..=3.0).contains(&value) {
-        return Err(StorageError::InvalidData(
-            "wan_safety_factor must be between 1.0 and 3.0".to_owned(),
-        ));
-    }
-    Ok(value)
-}
-
-fn validate_cooldown(value: i64) -> Result<i64, StorageError> {
-    if !(MIN_COOLDOWN_SECS..=MAX_COOLDOWN_SECS).contains(&value) {
-        return Err(StorageError::InvalidData(format!(
-            "cooldown_secs must be between {MIN_COOLDOWN_SECS} and {MAX_COOLDOWN_SECS}"
-        )));
-    }
-    Ok(value)
-}
-
 fn validate_downloader_ids(ids: &[i64]) -> Result<Vec<i64>, StorageError> {
     if ids.len() > MAX_THROTTLE_DOWNLOADER_IDS {
         return Err(StorageError::InvalidData(format!(
@@ -181,37 +140,15 @@ fn validate_downloader_ids(ids: &[i64]) -> Result<Vec<i64>, StorageError> {
     Ok(normalized)
 }
 
-fn validate_config(config: &PlaybackThrottleConfig) -> Result<(), StorageError> {
-    validate_kib("total_upload_kib", config.total_upload_kib)?;
-    validate_safety_factor(config.wan_safety_factor)?;
-    validate_kib("min_upload_floor_kib", config.min_upload_floor_kib)?;
-    validate_kib("lan_download_limit_kib", config.lan_download_limit_kib)?;
-    if config.min_upload_floor_kib < 1 {
-        return Err(StorageError::InvalidData(
-            "min_upload_floor_kib must be at least 1".to_owned(),
-        ));
-    }
-    validate_cooldown(config.cooldown_secs)?;
-    validate_downloader_ids(&config.downloader_ids)?;
-    if config.enabled
-        && config.total_upload_kib > 0
-        && config.min_upload_floor_kib > config.total_upload_kib
-    {
-        return Err(StorageError::InvalidData(
-            "min_upload_floor_kib must not exceed total_upload_kib".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn config_from_row(row: &SqliteRow) -> Result<PlaybackThrottleConfig, StorageError> {
     let ids_json: String = row.try_get("downloader_ids_json")?;
     let downloader_ids: Vec<i64> = serde_json::from_str(&ids_json).map_err(|error| {
-        StorageError::InvalidData(format!(
+        StorageError::CorruptData(format!(
             "invalid playback_throttle_config.downloader_ids_json: {error}"
         ))
     })?;
-    let downloader_ids = validate_downloader_ids(&downloader_ids)?;
+    let downloader_ids = validate_downloader_ids(&downloader_ids)
+        .map_err(|error| StorageError::CorruptData(error.to_string()))?;
     Ok(PlaybackThrottleConfig {
         enabled: row.try_get::<i64, _>("enabled")? != 0,
         total_upload_kib: row.try_get("total_upload_kib")?,
@@ -225,20 +162,28 @@ fn config_from_row(row: &SqliteRow) -> Result<PlaybackThrottleConfig, StorageErr
 }
 
 fn state_from_row(row: &SqliteRow) -> Result<PlaybackThrottleState, StorageError> {
+    let ledger = |prefix: &str| -> Result<ThrottleLedger, StorageError> {
+        let baseline_bytes: Option<i64> =
+            row.try_get(format!("baseline_{prefix}_limit_bytes").as_str())?;
+        let baseline_enabled: Option<i64> =
+            row.try_get(format!("baseline_{prefix}_limit_enabled").as_str())?;
+        Ok(ThrottleLedger {
+            baseline: baseline_bytes.map(|bytes| SpeedLimit {
+                bytes: u64::try_from(bytes.max(0)).unwrap_or(0),
+                enabled: baseline_enabled.unwrap_or(0) != 0,
+            }),
+            target: row
+                .try_get::<Option<i64>, _>(format!("target_{prefix}_limit_bytes").as_str())?
+                .and_then(|value| u64::try_from(value).ok()),
+            applied: row
+                .try_get::<Option<i64>, _>(format!("applied_{prefix}_limit_bytes").as_str())?
+                .and_then(|value| u64::try_from(value).ok()),
+        })
+    };
     Ok(PlaybackThrottleState {
         downloader_id: row.try_get("downloader_id")?,
-        baseline_up_limit_bytes: row.try_get("baseline_up_limit_bytes")?,
-        baseline_up_limit_enabled: row
-            .try_get::<Option<i64>, _>("baseline_up_limit_enabled")?
-            .map(|value| value != 0),
-        target_up_limit_bytes: row.try_get("target_up_limit_bytes")?,
-        applied_up_limit_bytes: row.try_get("applied_up_limit_bytes")?,
-        baseline_dl_limit_bytes: row.try_get("baseline_dl_limit_bytes")?,
-        baseline_dl_limit_enabled: row
-            .try_get::<Option<i64>, _>("baseline_dl_limit_enabled")?
-            .map(|value| value != 0),
-        target_dl_limit_bytes: row.try_get("target_dl_limit_bytes")?,
-        applied_dl_limit_bytes: row.try_get("applied_dl_limit_bytes")?,
+        upload: ledger("up")?,
+        download: ledger("dl")?,
     })
 }
 
@@ -295,18 +240,19 @@ impl PlaybackThrottleRepo {
                 .unwrap_or(existing.downloader_ids),
             updated_at: existing.updated_at,
         };
-        validate_config(&merged)?;
-        for id in &merged.downloader_ids {
-            let exists: i64 =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM downloaders WHERE id = ?)")
-                    .bind(id)
-                    .fetch_one(&mut *transaction)
-                    .await?;
-            if exists == 0 {
-                transaction.rollback().await?;
-                return Err(StorageError::InvalidData(format!(
-                    "downloader_ids contains unknown downloader id {id}"
-                )));
+        if let Some(ids) = &patch.downloader_ids {
+            for id in ids {
+                let exists: i64 =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM downloaders WHERE id = ?)")
+                        .bind(id)
+                        .fetch_one(&mut *transaction)
+                        .await?;
+                if exists == 0 {
+                    transaction.rollback().await?;
+                    return Err(StorageError::InvalidData(format!(
+                        "downloader_ids contains unknown downloader id {id}"
+                    )));
+                }
             }
         }
         let ids_json = serde_json::to_string(&merged.downloader_ids).map_err(|error| {
@@ -367,14 +313,6 @@ impl PlaybackThrottleRepo {
 
     /// 整行保存账本（`BEGIN IMMEDIATE`）。这是状态表唯一的写入口。
     pub async fn save_state(&self, state: &PlaybackThrottleState) -> Result<(), StorageError> {
-        if state.baseline_up_limit_bytes.is_some_and(|value| value < 0)
-            || state.target_up_limit_bytes.is_some_and(|value| value < 0)
-            || state.applied_up_limit_bytes.is_some_and(|value| value < 0)
-        {
-            return Err(StorageError::InvalidData(
-                "throttle limit bytes must be non-negative".to_owned(),
-            ));
-        }
         let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO playback_throttle_state \
@@ -393,14 +331,49 @@ impl PlaybackThrottleRepo {
               applied_dl_limit_bytes = excluded.applied_dl_limit_bytes",
         )
         .bind(state.downloader_id)
-        .bind(state.baseline_up_limit_bytes)
-        .bind(state.baseline_up_limit_enabled.map(i64::from))
-        .bind(state.target_up_limit_bytes)
-        .bind(state.applied_up_limit_bytes)
-        .bind(state.baseline_dl_limit_bytes)
-        .bind(state.baseline_dl_limit_enabled.map(i64::from))
-        .bind(state.target_dl_limit_bytes)
-        .bind(state.applied_dl_limit_bytes)
+        .bind(
+            state
+                .upload
+                .baseline
+                .map(|limit| i64::try_from(limit.bytes).unwrap_or(i64::MAX)),
+        )
+        .bind(state.upload.baseline.map(|limit| i64::from(limit.enabled)))
+        .bind(
+            state
+                .upload
+                .target
+                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+        )
+        .bind(
+            state
+                .upload
+                .applied
+                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+        )
+        .bind(
+            state
+                .download
+                .baseline
+                .map(|limit| i64::try_from(limit.bytes).unwrap_or(i64::MAX)),
+        )
+        .bind(
+            state
+                .download
+                .baseline
+                .map(|limit| i64::from(limit.enabled)),
+        )
+        .bind(
+            state
+                .download
+                .target
+                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+        )
+        .bind(
+            state
+                .download
+                .applied
+                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+        )
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;

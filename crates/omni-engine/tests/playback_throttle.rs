@@ -17,11 +17,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use common::{Harness, spawn_router};
 use omni_clients::ScraperConfig;
-use omni_core::{PlaybackSessionTracker, is_lan_ip};
+use omni_core::{PlaybackSessionTracker, SpeedLimit, is_lan_ip};
 use omni_engine::PlaybackThrottleService;
 use omni_storage::{
     DownloaderKind, NewDownloader, PlaybackThrottleConfigPatch, PlaybackThrottleRepo,
-    PlaybackThrottleState,
+    PlaybackThrottleState, ThrottleLedger,
 };
 use serde_json::{Value, json};
 
@@ -57,6 +57,7 @@ struct QbState {
     fail_transfer_info: bool,
     fail_preferences: bool,
     fail_set_preferences: bool,
+    delay_transfer_ms: u64,
 }
 
 #[derive(Clone)]
@@ -132,6 +133,10 @@ async fn qb_preferences(State(mock): State<QbMock>) -> Response {
 }
 
 async fn qb_transfer_info(State(mock): State<QbMock>) -> Response {
+    let delay = mock.state().delay_transfer_ms;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let mut state = mock.state();
     state.requests.push("GET /api/v2/transfer/info".to_owned());
     if state.fail_transfer_info {
@@ -324,44 +329,33 @@ async fn qb_alt_enabled_during_playback_preserves_regular_and_alt_values() {
         .await
         .expect("enable");
     wan_session(&fixture, 8_000_000);
-    fixture.service.tick().await.expect("play start");
-    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
-    assert_eq!(fixture.mock.state().alt_up, 1_000 * 1024);
+    fixture.service.tick().await.expect("22:59 play start");
+    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
 
     // 23:00 用户的定时备用限速开启。
     fixture.mock.state().alt_speed = true;
     wait_check().await;
-    fixture.service.tick().await.expect("alt mode on");
-    {
-        let state = fixture.mock.state();
-        assert_eq!(state.regular_up, TARGET_UP, "regular stays ours");
-        assert_eq!(state.alt_up, 1_000 * 1024, "alt must be untouched");
-    }
+    fixture.service.tick().await.expect("23:00 alt mode on");
+    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
     let status = fixture.service.status().await.expect("status");
     assert_eq!(status.downloaders[0].alt_speed_enabled, Some(true));
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("alt_speed_enabled")
+    );
 
-    // 23:10 播放结束：常规恢复初始值，备用保持初始值。
+    // 23:10 播放结束：自然走冷却后恢复。
     fixture.tracker.clear();
-    fixture.service.restore_all().await.expect("restore");
-    let state = fixture.mock.state();
-    assert_eq!(state.regular_up, 20_000 * 1024);
-    assert_eq!(state.alt_up, 1_000 * 1024);
-    assert_eq!(state.regular_dl, 0);
-    assert_eq!(state.alt_dl, 0);
-    assert!(
-        state
-            .set_preferences
-            .iter()
-            .all(|payload| payload.get("alt_up_limit").is_none()
-                && payload.get("alt_dl_limit").is_none())
-    );
-    assert!(
-        state
-            .requests
-            .iter()
-            .all(|request| !request.contains("transfer/set")
-                && !request.contains("toggleSpeedLimitsMode"))
-    );
+    fixture.service.tick().await.expect("cooldown start");
+    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("23:10 restore after cooldown");
+    assert_four(&fixture, 20_000 * 1024, 1_000 * 1024, 0, 0);
+    assert_no_alt_writes(&fixture);
 }
 
 #[tokio::test]
@@ -374,22 +368,47 @@ async fn qb_alt_disabled_during_playback_preserves_regular_and_alt_values() {
         .await
         .expect("enable");
     wan_session(&fixture, 8_000_000);
-    fixture.service.tick().await.expect("play start");
-    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
-    assert_eq!(fixture.mock.state().alt_up, 1_000 * 1024);
+    fixture.service.tick().await.expect("22:59 play start");
+    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
 
     // 23:00 定时关闭备用限速，常规限速重新生效。
     fixture.mock.state().alt_speed = false;
     wait_check().await;
-    fixture.service.tick().await.expect("alt mode off");
-    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
-    assert_eq!(fixture.mock.state().alt_up, 1_000 * 1024);
+    fixture.service.tick().await.expect("23:00 alt mode off");
+    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
 
     fixture.tracker.clear();
-    fixture.service.restore_all().await.expect("restore");
+    fixture.service.tick().await.expect("cooldown start");
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("23:10 restore after cooldown");
+    assert_four(&fixture, 20_000 * 1024, 1_000 * 1024, 0, 0);
+    assert_no_alt_writes(&fixture);
+}
+
+fn assert_four(fixture: &Fixture, regular_up: u64, alt_up: u64, regular_dl: u64, alt_dl: u64) {
     let state = fixture.mock.state();
-    assert_eq!(state.regular_up, 20_000 * 1024);
-    assert_eq!(state.alt_up, 1_000 * 1024);
+    assert_eq!(state.regular_up, regular_up, "regular_up");
+    assert_eq!(state.alt_up, alt_up, "alt_up");
+    assert_eq!(state.regular_dl, regular_dl, "regular_dl");
+    assert_eq!(state.alt_dl, alt_dl, "alt_dl");
+}
+
+fn assert_no_alt_writes(fixture: &Fixture) {
+    let state = fixture.mock.state();
+    assert!(
+        state
+            .set_preferences
+            .iter()
+            .all(|payload| payload.get("alt_up_limit").is_none()
+                && payload.get("alt_dl_limit").is_none())
+    );
+    assert!(state.requests.iter().all(|request| {
+        !request.contains("transfer/set") && !request.contains("toggleSpeedLimitsMode")
+    }));
 }
 
 #[tokio::test]
@@ -421,6 +440,14 @@ async fn wan_and_lan_directions_are_independent_and_share_one_write() {
     lan_session(&fixture);
     wait_check().await;
     fixture.service.tick().await.expect("WAN ended");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().regular_dl, 500 * 1024);
+
+    // 仅下载方向先结束：下载保持冷却旧值，上传继续限速。
+    fixture.tracker.clear();
+    wan_session(&fixture, 8_000_000);
+    wait_check().await;
+    fixture.service.tick().await.expect("LAN ended");
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
     assert_eq!(fixture.mock.state().regular_dl, 500 * 1024);
 
@@ -495,9 +522,12 @@ async fn wan_keeps_lower_user_limit_and_only_writes_upload_direction() {
         assert_eq!(state.regular_dl, 0);
     }
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.baseline_up_limit_bytes, Some(200_000));
-    assert_eq!(stored.target_up_limit_bytes, Some(200_000));
-    assert_eq!(stored.applied_up_limit_bytes, Some(200_000));
+    assert_eq!(
+        stored.upload.baseline.map(|limit| limit.bytes),
+        Some(200_000)
+    );
+    assert_eq!(stored.upload.target, Some(200_000));
+    assert_eq!(stored.upload.applied, Some(200_000));
 }
 
 #[tokio::test]
@@ -517,8 +547,8 @@ async fn wan_applies_reserved_upload_target_and_restores_after_cooldown() {
         assert_eq!(state.set_preferences.len(), 1);
     }
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.baseline_up_limit_bytes, Some(0));
-    assert_eq!(stored.applied_up_limit_bytes, Some(TARGET_UP as i64));
+    assert_eq!(stored.upload.baseline.map(|limit| limit.bytes), Some(0));
+    assert_eq!(stored.upload.applied, Some(TARGET_UP));
 
     fixture.tracker.clear();
     fixture.service.tick().await.expect("cooldown start");
@@ -555,7 +585,10 @@ async fn external_change_during_playback_is_reapplied_and_restored_as_new_baseli
         assert_eq!(state.regular_up, TARGET_UP, "drift must be re-capped");
     }
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.baseline_up_limit_bytes, Some(20_000 * 1024));
+    assert_eq!(
+        stored.upload.baseline.map(|limit| limit.bytes),
+        Some(20_000 * 1024)
+    );
 
     fixture.tracker.clear();
     fixture.service.restore_all().await.expect("restore");
@@ -620,8 +653,8 @@ async fn crash_before_set_cleans_up_without_leaving_limit() {
     fixture.mock.state().fail_set_preferences = true;
     fixture.service.tick().await.expect("tick records failure");
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.target_up_limit_bytes, Some(TARGET_UP as i64));
-    assert_eq!(stored.applied_up_limit_bytes, None);
+    assert_eq!(stored.upload.target, Some(TARGET_UP));
+    assert_eq!(stored.upload.applied, None);
     assert_eq!(fixture.mock.state().regular_up, 0);
 
     let restarted = restart_service(&fixture);
@@ -649,8 +682,8 @@ async fn crash_after_set_before_applied_record_restores_baseline() {
     .expect("trigger");
     fixture.service.tick().await.expect("tick records failure");
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.target_up_limit_bytes, Some(TARGET_UP as i64));
-    assert_eq!(stored.applied_up_limit_bytes, None);
+    assert_eq!(stored.upload.target, Some(TARGET_UP));
+    assert_eq!(stored.upload.applied, None);
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
 
     sqlx::query("DROP TRIGGER fail_applied")
@@ -681,8 +714,8 @@ async fn crash_release_before_restore_write_retries_on_restart() {
         .await
         .expect("restore attempt");
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.target_up_limit_bytes, None);
-    assert_eq!(stored.applied_up_limit_bytes, Some(TARGET_UP as i64));
+    assert_eq!(stored.upload.target, None);
+    assert_eq!(stored.upload.applied, Some(TARGET_UP));
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
 
     fixture.mock.state().fail_set_preferences = false;
@@ -718,8 +751,8 @@ async fn crash_release_after_restore_write_clears_state_on_restart() {
         .expect("restore attempt");
     assert_eq!(fixture.mock.state().regular_up, 0);
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.target_up_limit_bytes, None);
-    assert_eq!(stored.applied_up_limit_bytes, Some(TARGET_UP as i64));
+    assert_eq!(stored.upload.target, None);
+    assert_eq!(stored.upload.applied, Some(TARGET_UP));
 
     sqlx::query("DROP TRIGGER fail_clear_applied")
         .execute(fixture.harness.db.pool())
@@ -786,12 +819,6 @@ async fn preflight_reports_qb_bypass_risks_from_one_snapshot() {
     let entry = &entries[0];
     assert!(entry.ok);
     assert_eq!(entry.alt_speed_enabled, Some(true));
-    assert!(
-        entry
-            .bypass_risks
-            .iter()
-            .any(|risk| risk == "qb_alt_speed_enabled")
-    );
     assert!(
         entry
             .bypass_risks
@@ -954,9 +981,15 @@ async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
         .await
         .expect("state")
         .expect("state row");
-    assert_eq!(stored.baseline_up_limit_bytes, Some(500_000));
-    assert_eq!(stored.baseline_up_limit_enabled, Some(false));
-    assert_eq!(stored.applied_up_limit_bytes, Some(8_739_000));
+    assert_eq!(
+        stored.upload.baseline.map(|limit| limit.bytes),
+        Some(500_000)
+    );
+    assert_eq!(
+        stored.upload.baseline.map(|limit| limit.enabled),
+        Some(false)
+    );
+    assert_eq!(stored.upload.applied, Some(8_739_000));
 
     tracker.clear();
     service.restore_all().await.expect("restore");
@@ -1088,4 +1121,492 @@ fn offline_downloader_warns_only_on_first_failure() {
             .count();
         assert_eq!(warn_count, 1, "only the first failure must warn");
     });
+}
+
+async fn add_qb_downloader(harness: &Harness, mock: QbMock, name: &str) -> (i64, SocketAddr) {
+    let addr = spawn_qb_mock(mock).await;
+    let id = harness
+        .downloaders
+        .create(&NewDownloader {
+            name: name.to_owned(),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: format!("http://{addr}"),
+            username: Some("admin".to_owned()),
+            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: false,
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("downloader creates")
+        .id;
+    (id, addr)
+}
+
+#[tokio::test]
+async fn power_loss_after_target_clear_keeps_ownership_and_restores() {
+    let fixture = setup().await;
+    let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
+    repo.save_state(&PlaybackThrottleState {
+        downloader_id: fixture.downloader_id,
+        upload: ThrottleLedger {
+            baseline: Some(SpeedLimit {
+                bytes: 0,
+                enabled: false,
+            }),
+            target: Some(TARGET_UP),
+            applied: None,
+        },
+        download: ThrottleLedger::default(),
+    })
+    .await
+    .expect("save state");
+    fixture.mock.state().regular_up = TARGET_UP;
+    fixture.mock.state().fail_set_preferences = true;
+    fixture.tracker.clear();
+    fixture
+        .service
+        .restore_all()
+        .await
+        .expect("release attempt");
+    let stored = repo_state(&fixture).await.expect("state row");
+    assert_eq!(stored.upload.target, None);
+    assert_eq!(
+        stored.upload.applied,
+        Some(TARGET_UP),
+        "release must remember the value it still owns"
+    );
+    fixture.mock.state().fail_set_preferences = false;
+    let restarted = restart_service(&fixture);
+    restarted.recover_stale_throttles().await.expect("recovery");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn timeout_after_t2_then_t3_does_not_treat_t2_as_user_value() {
+    let fixture = setup().await;
+    let t2 = TARGET_UP + 1024;
+    let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
+    repo.save_state(&PlaybackThrottleState {
+        downloader_id: fixture.downloader_id,
+        upload: ThrottleLedger {
+            baseline: Some(SpeedLimit {
+                bytes: 0,
+                enabled: false,
+            }),
+            target: Some(t2),
+            applied: Some(TARGET_UP),
+        },
+        download: ThrottleLedger::default(),
+    })
+    .await
+    .expect("save state");
+    fixture.mock.state().regular_up = t2;
+    fixture.mock.state().fail_set_preferences = true;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("T3 write fails");
+    let stored = repo_state(&fixture).await.expect("state row");
+    assert_eq!(stored.upload.applied, Some(t2), "T2 is still ours");
+    fixture.mock.state().fail_set_preferences = false;
+    let restarted = restart_service(&fixture);
+    restarted.recover_stale_throttles().await.expect("recovery");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+}
+
+#[tokio::test]
+async fn backoff_starts_when_reconcile_finishes() {
+    let fixture = setup_with_interval("finish-backoff", Duration::from_millis(50), 0, 0).await;
+    fixture.mock.state().delay_transfer_ms = 150;
+    fixture.mock.state().fail_transfer_info = true;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("slow failure");
+    let before = fixture
+        .mock
+        .requests()
+        .iter()
+        .filter(|request| request.as_str() == "GET /api/v2/transfer/info")
+        .count();
+    fixture.service.tick().await.expect("immediate skip");
+    let after = fixture
+        .mock
+        .requests()
+        .iter()
+        .filter(|request| request.as_str() == "GET /api/v2/transfer/info")
+        .count();
+    assert_eq!(before, after, "backoff must count from completion");
+}
+
+#[tokio::test]
+async fn hanging_downloader_does_not_block_other_downloader() {
+    let fixture = setup_with_interval("concurrent", Duration::from_millis(50), 0, 0).await;
+    let slow_a = QbMock::new(0, 0);
+    slow_a.state().delay_transfer_ms = 200;
+    add_qb_downloader(&fixture.harness, slow_a.clone(), "slow-a").await;
+    let slow_b = QbMock::new(0, 0);
+    slow_b.state().delay_transfer_ms = 200;
+    add_qb_downloader(&fixture.harness, slow_b.clone(), "slow-b").await;
+    let fast = QbMock::new(0, 0);
+    add_qb_downloader(&fixture.harness, fast.clone(), "fast").await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    let service = fixture.service.clone();
+    let started = std::time::Instant::now();
+    let task = tokio::spawn(async move { service.tick().await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        fast.state().regular_up,
+        TARGET_UP,
+        "fast downloader must be limited before slow ones finish"
+    );
+    task.await.expect("join").expect("tick");
+    assert_eq!(slow_a.state().regular_up, TARGET_UP);
+    assert_eq!(slow_b.state().regular_up, TARGET_UP);
+    assert!(
+        started.elapsed() < Duration::from_millis(350),
+        "two 200ms downloaders must reconcile concurrently, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn disabled_offline_backoff_does_not_retry_every_tick() {
+    let fixture = setup_with_interval("disabled-backoff", Duration::from_millis(100), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture.mock.state().fail_transfer_info = true;
+    fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            enabled: Some(false),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("disable");
+    let requests = fixture.mock.requests().len();
+    fixture.service.tick().await.expect("tick disabled 1");
+    fixture.service.tick().await.expect("tick disabled 2");
+    assert_eq!(fixture.mock.requests().len(), requests);
+}
+
+#[tokio::test]
+async fn startup_recovery_failure_gets_second_chance_on_tick() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture.tracker.clear();
+    fixture.mock.state().fail_transfer_info = true;
+    let restarted = restart_service(&fixture);
+    restarted
+        .tick()
+        .await
+        .expect("first recovery attempt records failure");
+    assert!(repo_state(&fixture).await.is_some());
+    fixture.mock.state().fail_transfer_info = false;
+    wait_check().await;
+    restarted.tick().await.expect("second recovery attempt");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn status_config_load_failure_is_not_reported_as_disabled() {
+    let fixture = setup().await;
+    sqlx::query("DROP TABLE playback_throttle_config")
+        .execute(fixture.harness.db.pool())
+        .await
+        .expect("drop config");
+    assert!(fixture.service.status().await.is_err());
+}
+
+#[tokio::test]
+async fn manual_release_survives_config_change_until_feature_toggled_off() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture.service.restore_all().await.expect("manual release");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    fixture
+        .service
+        .update_config(enabled_config(12_000, 256))
+        .await
+        .expect("config change");
+    wait_check().await;
+    fixture.service.tick().await.expect("still released");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            enabled: Some(false),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("disable");
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("re-enable");
+    fixture.service.tick().await.expect("new round applies");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+}
+
+#[tokio::test]
+async fn delete_downloader_releases_inside_service_lock() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert!(
+        fixture
+            .service
+            .delete_downloader(fixture.downloader_id)
+            .await
+            .expect("delete")
+    );
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn download_only_cooldown_restores_download_without_touching_upload() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(both_config())
+        .await
+        .expect("enable");
+    lan_session(&fixture);
+    fixture.service.tick().await.expect("apply download");
+    assert_eq!(fixture.mock.state().regular_dl, 500 * 1024);
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    fixture.tracker.clear();
+    fixture.service.tick().await.expect("cooldown start");
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    fixture.service.tick().await.expect("restore download");
+    assert_eq!(fixture.mock.state().regular_dl, 0);
+    assert_eq!(fixture.mock.state().regular_up, 0);
+}
+
+#[tokio::test]
+async fn verification_status_reports_throughput_and_recovery() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture.mock.state().up_speed = TARGET_UP * 2;
+    wait_check().await;
+    fixture.service.tick().await.expect("verify exceed");
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.observed_bps,
+        Some((TARGET_UP * 2) as i64)
+    );
+    assert_eq!(status.downloaders[0].upload.verification_ok, Some(false));
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("throughput_exceeds_limit")
+    );
+    fixture.mock.state().up_speed = 100_000;
+    wait_check().await;
+    fixture.service.tick().await.expect("verify ok");
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(status.downloaders[0].upload.verification_ok, Some(true));
+    assert_eq!(status.downloaders[0].upload.diagnostic, None);
+}
+
+#[tokio::test]
+async fn failed_preflight_entry_is_reported() {
+    let fixture = setup().await;
+    fixture.mock.state().fail_preferences = true;
+    let entries = fixture.service.preflight(None).await.expect("preflight");
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].ok);
+    assert_eq!(entries[0].error, Some("preflight_failed"));
+}
+
+#[tokio::test]
+async fn delete_downloader_referenced_by_config_allows_config_update() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            downloader_ids: Some(vec![fixture.downloader_id]),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("reference downloader");
+    assert!(
+        fixture
+            .service
+            .delete_downloader(fixture.downloader_id)
+            .await
+            .expect("delete")
+    );
+    let status = fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            enabled: Some(true),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("config update after delete");
+    assert!(status.config.downloader_ids.is_empty());
+    let error = fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            downloader_ids: Some(vec![fixture.downloader_id]),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect_err("deleted downloader cannot be referenced");
+    assert!(matches!(
+        error,
+        omni_engine::PlaybackThrottleError::Storage(omni_storage::StorageError::InvalidData(_))
+    ));
+}
+
+#[tokio::test]
+async fn offline_failure_clears_verification_and_sets_check_failed() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture.mock.state().up_speed = 100_000;
+    wait_check().await;
+    fixture.service.tick().await.expect("verify");
+    fixture.mock.state().fail_transfer_info = true;
+    wait_check().await;
+    fixture.service.tick().await.expect("failure recorded");
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(status.downloaders[0].upload.observed_bps, None);
+    assert_eq!(status.downloaders[0].upload.verification_ok, None);
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("check_failed")
+    );
+}
+
+#[tokio::test]
+async fn transmission_alt_mode_switch_during_playback_keeps_both_limits() {
+    let harness = Harness::new("transmission-alt", ScraperConfig::default()).await;
+    let mock = TrMock::new(json!({
+        "version": "4.0.6",
+        "speed-limit-up": 500,
+        "speed-limit-up-enabled": false,
+        "speed-limit-down": 800,
+        "speed-limit-down-enabled": false,
+        "alt-speed-up": 100,
+        "alt-speed-down": 200,
+        "utp-enabled": true,
+        "alt-speed-enabled": false
+    }));
+    let router = Router::new()
+        .route("/transmission/rpc", post(tr_rpc))
+        .with_state(mock.clone());
+    let addr = spawn_router(router).await;
+    harness
+        .downloaders
+        .create(&NewDownloader {
+            name: "tr-alt".to_owned(),
+            kind: DownloaderKind::Transmission,
+            base_url: format!("http://{addr}"),
+            username: Some("admin".to_owned()),
+            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: true,
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("downloader creates");
+    let tracker = PlaybackSessionTracker::new();
+    let service = PlaybackThrottleService::new(
+        PlaybackThrottleRepo::new(harness.db.pool().clone()),
+        harness.downloaders.clone(),
+        harness.http.clone(),
+        tracker.clone(),
+    )
+    .with_check_interval(Duration::from_millis(40));
+    service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
+    service.tick().await.expect("apply");
+    assert_eq!(mock.state().set_arguments.len(), 1);
+    mock.state()
+        .session
+        .as_object_mut()
+        .expect("session")
+        .insert("alt-speed-enabled".to_owned(), json!(true));
+    wait_check().await;
+    service.tick().await.expect("alt switch");
+    {
+        let state = mock.state();
+        assert_eq!(state.set_arguments.len(), 1, "alt switch must not write");
+        assert_eq!(state.session["speed-limit-up"], json!(8739));
+        assert_eq!(state.session["speed-limit-up-enabled"], json!(true));
+        assert_eq!(state.session["alt-speed-up"], json!(100));
+        assert_eq!(state.session["alt-speed-down"], json!(200));
+    }
+    tracker.clear();
+    service.restore_all().await.expect("restore");
+    {
+        let state = mock.state();
+        assert_eq!(state.session["speed-limit-up"], json!(500));
+        assert_eq!(state.session["speed-limit-up-enabled"], json!(false));
+        assert_eq!(state.session["alt-speed-up"], json!(100));
+        assert_eq!(state.session["alt-speed-down"], json!(200));
+        assert_eq!(state.session["alt-speed-enabled"], json!(true));
+    }
 }

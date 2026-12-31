@@ -267,6 +267,36 @@ fn assert_eq_status_disabled(status: &Value) {
 }
 
 #[tokio::test]
+async fn corrupt_throttle_config_returns_internal_error() {
+    let app = TestApp::new("prc-corrupt-config").await;
+    let (admin, _api_key) = app.bootstrap_admin("prc-corrupt").await;
+    sqlx::query(
+        "UPDATE playback_throttle_config SET downloader_ids_json = 'not-json' WHERE id = 1",
+    )
+    .execute(app.state.db.pool())
+    .await
+    .expect("corrupt config");
+    let _ = admin;
+    let service = omni_engine::PlaybackThrottleService::new(
+        omni_storage::PlaybackThrottleRepo::new(app.state.db.pool().clone()),
+        app.state.downloaders.clone(),
+        app.state.http.clone(),
+        omni_core::PlaybackSessionTracker::new(),
+    );
+    let error = service
+        .status()
+        .await
+        .expect_err("corrupt config must error");
+    assert!(
+        matches!(
+            error,
+            omni_engine::PlaybackThrottleError::Storage(omni_storage::StorageError::CorruptData(_))
+        ),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[tokio::test]
 async fn subscription_episode_offset_is_exposed_and_validated() {
     let app = TestApp::new("prc-offset-api").await;
     let (admin, _api_key) = app.bootstrap_admin("prc-offset").await;
@@ -375,9 +405,10 @@ mod startup_recovery {
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
     use omni_core::AppConfig;
+    use omni_core::SpeedLimit;
     use omni_server::init_state;
     use omni_storage::{
-        DownloaderKind, NewDownloader, PlaybackThrottleRepo, PlaybackThrottleState,
+        DownloaderKind, NewDownloader, PlaybackThrottleRepo, PlaybackThrottleState, ThrottleLedger,
     };
 
     use super::common::{TempDir, spawn_router};
@@ -491,14 +522,15 @@ mod startup_recovery {
         let repo = PlaybackThrottleRepo::new(state.db.pool().clone());
         repo.save_state(&PlaybackThrottleState {
             downloader_id: downloader.id,
-            baseline_up_limit_bytes: Some(512_000),
-            baseline_up_limit_enabled: Some(true),
-            target_up_limit_bytes: Some(307_200),
-            applied_up_limit_bytes: Some(307_200),
-            baseline_dl_limit_bytes: None,
-            baseline_dl_limit_enabled: None,
-            target_dl_limit_bytes: None,
-            applied_dl_limit_bytes: None,
+            upload: ThrottleLedger {
+                baseline: Some(SpeedLimit {
+                    bytes: 512_000,
+                    enabled: true,
+                }),
+                target: Some(307_200),
+                applied: Some(307_200),
+            },
+            download: ThrottleLedger::default(),
         })
         .await
         .expect("save state");

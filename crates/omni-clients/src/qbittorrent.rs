@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt as _;
+use omni_core::SpeedLimit;
 use omni_storage::{DownloadStatus, DownloaderKind, DownloaderRecord};
 use serde::Deserialize;
 use serde::Deserializer as _;
@@ -18,12 +19,11 @@ use url::Url;
 
 use crate::bencode::{parse_magnet_infohashes_checked, parse_torrent};
 use crate::downloader::{
-    AddTorrentRequest, DirectionLimitUpdate, DownloaderAddOutcome, DownloaderControlRegistry,
-    DownloaderTaskUpdate, DownloaderTorrent, GlobalTransferLimits, MAX_DOWNLOADER_TORRENTS,
-    MAX_SNAPSHOT_TIMEOUT_SECS, MAX_TORRENT_FILE_ENTRIES, QB_ALT_SPEED_ENABLED,
-    QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget, TorrentDetail,
-    TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success, normalize_hash,
-    sanitize_filename, sanitize_torrent_relative_path, status_error,
+    AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlRegistry,
+    DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS,
+    MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
+    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success,
+    normalize_hash, sanitize_filename, sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, HttpMethod};
@@ -1037,23 +1037,12 @@ impl QBittorrentClient {
     pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
         let prefs = self.fetch_preferences().await?;
         let info = self.fetch_transfer_info().await?;
-        let (upload_limit_bytes, upload_limit_enabled) = qb_preference_limit(prefs.up_limit);
-        let (download_limit_bytes, download_limit_enabled) = qb_preference_limit(prefs.dl_limit);
-        let regular = GlobalTransferLimits {
-            upload_limit_bytes,
-            upload_limit_enabled,
-            download_limit_bytes,
-            download_limit_enabled,
-        };
-        let effective_upload = qb_non_negative(info.up_rate_limit);
-        let effective_download = qb_non_negative(info.dl_rate_limit);
-        let effective = GlobalTransferLimits {
-            upload_limit_bytes: effective_upload,
-            upload_limit_enabled: effective_upload > 0,
-            download_limit_bytes: effective_download,
-            download_limit_enabled: effective_download > 0,
-        };
-        let alt_speed_enabled = Some(effective != regular);
+        let regular_up = qb_preference_limit(prefs.up_limit);
+        let regular_down = qb_preference_limit(prefs.dl_limit);
+        let effective_up = qb_non_negative(info.up_rate_limit);
+        let effective_down = qb_non_negative(info.dl_rate_limit);
+        let alt_speed_enabled =
+            Some(effective_up != regular_up.bytes || effective_down != regular_down.bytes);
         let mut bypass_risks = Vec::new();
         if prefs.limit_utp_rate == Some(false) {
             bypass_risks.push(QB_UTP_RATE_NOT_LIMITED.to_owned());
@@ -1061,14 +1050,23 @@ impl QBittorrentClient {
         if prefs.limit_tcp_overhead == Some(false) {
             bypass_risks.push(QB_TCP_OVERHEAD_NOT_LIMITED.to_owned());
         }
-        if alt_speed_enabled == Some(true) {
-            bypass_risks.push(QB_ALT_SPEED_ENABLED.to_owned());
-        }
         Ok(TransferSnapshot {
-            regular,
-            effective,
-            upload_speed_bps: qb_non_negative(info.up_info_speed),
-            download_speed_bps: qb_non_negative(info.dl_info_speed),
+            upload: DirectionSnapshot {
+                regular: regular_up,
+                effective: SpeedLimit {
+                    bytes: effective_up,
+                    enabled: effective_up > 0,
+                },
+                speed_bps: qb_non_negative(info.up_info_speed),
+            },
+            download: DirectionSnapshot {
+                regular: regular_down,
+                effective: SpeedLimit {
+                    bytes: effective_down,
+                    enabled: effective_down > 0,
+                },
+                speed_bps: qb_non_negative(info.dl_info_speed),
+            },
             bypass_risks,
             utp_rate_limited: prefs.limit_utp_rate,
             tcp_overhead_limited: prefs.limit_tcp_overhead,
@@ -1082,25 +1080,15 @@ impl QBittorrentClient {
     /// 未修改的方向不发送。
     pub async fn set_global_transfer_limits(
         &self,
-        upload: Option<DirectionLimitUpdate>,
-        download: Option<DirectionLimitUpdate>,
+        upload: Option<SpeedLimit>,
+        download: Option<SpeedLimit>,
     ) -> Result<(), ClientError> {
         let mut preferences = serde_json::Map::new();
         if let Some(update) = upload {
-            let value = if update.enabled {
-                Self::quantize_limit(update.limit_bytes)
-            } else {
-                0
-            };
-            preferences.insert("up_limit".to_owned(), json!(value));
+            preferences.insert("up_limit".to_owned(), json!(update.effective_bytes()));
         }
         if let Some(update) = download {
-            let value = if update.enabled {
-                Self::quantize_limit(update.limit_bytes)
-            } else {
-                0
-            };
-            preferences.insert("dl_limit".to_owned(), json!(value));
+            preferences.insert("dl_limit".to_owned(), json!(update.effective_bytes()));
         }
         if preferences.is_empty() {
             return Ok(());
@@ -1242,10 +1230,13 @@ fn qb_limit(limit: u64) -> String {
 }
 
 /// 负值/0 视为不限速（enabled=false, bytes=0）。
-fn qb_preference_limit(raw: Option<i64>) -> (u64, bool) {
+fn qb_preference_limit(raw: Option<i64>) -> SpeedLimit {
     match raw {
-        Some(value) if value > 0 => (value.unsigned_abs(), true),
-        _ => (0, false),
+        Some(value) if value > 0 => SpeedLimit {
+            bytes: value.unsigned_abs(),
+            enabled: true,
+        },
+        _ => SpeedLimit::default(),
     }
 }
 

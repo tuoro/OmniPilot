@@ -9,10 +9,9 @@ mod support;
 use std::collections::HashMap;
 
 use omni_clients::{
-    ClientError, DirectionLimitUpdate, DownloaderDriver, GlobalTransferLimits, HttpClient,
-    QB_ALT_SPEED_ENABLED, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED,
-    TR_ALT_SPEED_ENABLED,
+    ClientError, DownloaderDriver, HttpClient, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED,
 };
+use omni_core::SpeedLimit;
 use omni_storage::{DownloaderKind, DownloaderRecord};
 use serde_json::{Value, json};
 use support::{MockRequest, MockResponse, MockServer};
@@ -100,24 +99,25 @@ async fn qb_snapshot_uses_preferences_regular_limits_and_infers_alt_mode() {
     let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
     let snapshot = client.transfer_snapshot().await.expect("snapshot");
     assert_eq!(
-        snapshot.regular,
-        GlobalTransferLimits {
-            upload_limit_bytes: 4096,
-            upload_limit_enabled: true,
-            download_limit_bytes: 0,
-            download_limit_enabled: false,
+        snapshot.upload.regular,
+        SpeedLimit {
+            bytes: 4096,
+            enabled: true
         }
     );
-    assert_eq!(snapshot.effective.upload_limit_bytes, 2048);
-    assert_eq!(snapshot.effective.download_limit_bytes, 1024);
-    assert_eq!(snapshot.alt_speed_enabled, Some(true));
-    assert_eq!(snapshot.upload_speed_bps, 111);
-    assert_eq!(snapshot.download_speed_bps, 222);
-    assert!(
-        snapshot
-            .bypass_risks
-            .contains(&QB_ALT_SPEED_ENABLED.to_owned())
+    assert_eq!(
+        snapshot.download.regular,
+        SpeedLimit {
+            bytes: 0,
+            enabled: false
+        }
     );
+    assert_eq!(snapshot.upload.effective.bytes, 2048);
+    assert_eq!(snapshot.download.effective.bytes, 1024);
+    assert_eq!(snapshot.alt_speed_enabled, Some(true));
+    assert_eq!(snapshot.upload.speed_bps, 111);
+    assert_eq!(snapshot.download.speed_bps, 222);
+    assert!(snapshot.bypass_risks.is_empty());
     assert_eq!(
         server.paths(),
         vec![
@@ -180,12 +180,12 @@ async fn qb_set_limits_writes_regular_preferences_only_and_quantizes_1024() {
     let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
     client
         .set_global_transfer_limits(
-            Some(DirectionLimitUpdate {
-                limit_bytes: 2_000_000,
+            Some(SpeedLimit {
+                bytes: 2_000_000,
                 enabled: true,
             }),
-            Some(DirectionLimitUpdate {
-                limit_bytes: 0,
+            Some(SpeedLimit {
+                bytes: 0,
                 enabled: false,
             }),
         )
@@ -199,8 +199,8 @@ async fn qb_set_limits_writes_regular_preferences_only_and_quantizes_1024() {
     assert_eq!(writes.len(), 1);
     let form = form_map(&writes[0].body);
     let payload: Value = serde_json::from_str(&form["json"]).expect("json payload");
-    // qB 内部以 1024 字节粒度向下取整：2_000_000 -> 1953 KiB -> 1_999_872 B/s。
-    assert_eq!(payload, json!({"up_limit": 1_999_872, "dl_limit": 0}));
+    // 客户端原样写 effective_bytes（量化由引擎在算目标时做一次）。
+    assert_eq!(payload, json!({"up_limit": 2_000_000, "dl_limit": 0}));
     assert_eq!(
         client.quantize_limit(2_000_000),
         1_999_872,
@@ -221,8 +221,8 @@ async fn qb_set_limits_never_writes_alt_limits() {
     let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
     client
         .set_global_transfer_limits(
-            Some(DirectionLimitUpdate {
-                limit_bytes: 4096,
+            Some(SpeedLimit {
+                bytes: 4096,
                 enabled: true,
             }),
             None,
@@ -296,24 +296,24 @@ async fn transmission_snapshot_uses_decimal_kb_and_reports_alt_mode() {
     let client = driver(DownloaderKind::Transmission, &server.base_url());
     let snapshot = client.transfer_snapshot().await.expect("snapshot");
     assert_eq!(
-        snapshot.regular,
-        GlobalTransferLimits {
-            upload_limit_bytes: 512_000,
-            upload_limit_enabled: true,
-            download_limit_bytes: 999_000,
-            download_limit_enabled: false,
+        snapshot.upload.regular,
+        SpeedLimit {
+            bytes: 512_000,
+            enabled: true
         }
     );
-    assert_eq!(snapshot.effective.upload_limit_bytes, 100_000);
-    assert_eq!(snapshot.effective.download_limit_bytes, 200_000);
-    assert_eq!(snapshot.alt_speed_enabled, Some(true));
-    assert!(
-        snapshot
-            .bypass_risks
-            .contains(&TR_ALT_SPEED_ENABLED.to_owned())
+    assert_eq!(
+        snapshot.download.regular,
+        SpeedLimit {
+            bytes: 999_000,
+            enabled: false
+        }
     );
-    assert_eq!(snapshot.upload_speed_bps, 12345);
-    assert_eq!(snapshot.download_speed_bps, 67890);
+    assert_eq!(snapshot.upload.effective.bytes, 100_000);
+    assert_eq!(snapshot.download.effective.bytes, 200_000);
+    assert_eq!(snapshot.alt_speed_enabled, Some(true));
+    assert_eq!(snapshot.upload.speed_bps, 12345);
+    assert_eq!(snapshot.download.speed_bps, 67890);
     assert_eq!(client.quantize_limit(8_739_840), 8_739_000);
 }
 
@@ -334,12 +334,12 @@ async fn transmission_set_limits_writes_decimal_kb_and_preserves_disabled_preset
     let client = driver(DownloaderKind::Transmission, &server.base_url());
     client
         .set_global_transfer_limits(
-            Some(DirectionLimitUpdate {
-                limit_bytes: 8_739_840,
+            Some(SpeedLimit {
+                bytes: 8_739_840,
                 enabled: true,
             }),
-            Some(DirectionLimitUpdate {
-                limit_bytes: 1_500,
+            Some(SpeedLimit {
+                bytes: 1_500,
                 enabled: true,
             }),
         )
@@ -347,8 +347,8 @@ async fn transmission_set_limits_writes_decimal_kb_and_preserves_disabled_preset
         .expect("set limits");
     client
         .set_global_transfer_limits(
-            Some(DirectionLimitUpdate {
-                limit_bytes: 500_000,
+            Some(SpeedLimit {
+                bytes: 500_000,
                 enabled: false,
             }),
             None,

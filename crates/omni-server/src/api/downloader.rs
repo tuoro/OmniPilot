@@ -428,14 +428,10 @@ pub(crate) async fn delete_downloader(
     _query: EmptyQuery,
 ) -> Result<Response, ApiError> {
     let downloader_id = parse_id_path(path)?;
-    // 删除前尽力释放播放限速占用；恢复失败由服务层记 warn，不阻止删除。
-    let _ = state
-        .playback_throttle
-        .release_downloader(downloader_id)
-        .await;
+    // 同一把锁内先尽力释放播放限速再删除下载器；失败由服务层记 warn，不阻止删除。
     let removed = state
-        .downloaders
-        .delete(downloader_id)
+        .playback_throttle
+        .delete_downloader(downloader_id)
         .await
         .map_err(ApiError::internal)?;
     state.http.evict_downloader(downloader_id);

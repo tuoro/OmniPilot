@@ -2,12 +2,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use omni_core::MediaType;
+use omni_core::{MediaType, SpeedLimit};
 use omni_storage::{
     CredentialVault, Database, DownloaderKind, DownloaderPathMapping, DownloaderRepo,
     NewDownloader, NewSubscription, NewUser, PlaybackThrottleConfigPatch, PlaybackThrottleRepo,
     PlaybackThrottleState, StorageError, SubscriptionPatch, SubscriptionRepo, SubscriptionStatus,
-    UserRepo,
+    ThrottleLedger, UserRepo,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -315,45 +315,15 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
     assert_eq!(config.cooldown_secs, 45);
     assert!(config.downloader_ids.is_empty());
 
-    // 非法范围拒绝。
-    for patch in [
-        PlaybackThrottleConfigPatch {
-            wan_safety_factor: Some(0.99),
-            ..PlaybackThrottleConfigPatch::default()
-        },
-        PlaybackThrottleConfigPatch {
-            wan_safety_factor: Some(3.01),
-            ..PlaybackThrottleConfigPatch::default()
-        },
-        PlaybackThrottleConfigPatch {
-            cooldown_secs: Some(4),
-            ..PlaybackThrottleConfigPatch::default()
-        },
-        PlaybackThrottleConfigPatch {
-            cooldown_secs: Some(601),
-            ..PlaybackThrottleConfigPatch::default()
-        },
-        PlaybackThrottleConfigPatch {
-            min_upload_floor_kib: Some(0),
-            ..PlaybackThrottleConfigPatch::default()
-        },
-        PlaybackThrottleConfigPatch {
+    // 只有显式传入的下载器编号存在性由存储层校验。
+    let error = repo
+        .update_config(&PlaybackThrottleConfigPatch {
             downloader_ids: Some(vec![999_999]),
             ..PlaybackThrottleConfigPatch::default()
-        },
-        PlaybackThrottleConfigPatch {
-            enabled: Some(true),
-            total_upload_kib: Some(1_000),
-            min_upload_floor_kib: Some(2_000),
-            ..PlaybackThrottleConfigPatch::default()
-        },
-    ] {
-        let error = repo
-            .update_config(&patch)
-            .await
-            .expect_err("invalid rejected");
-        assert!(matches!(error, StorageError::InvalidData(_)), "{error:?}");
-    }
+        })
+        .await
+        .expect_err("unknown explicit downloader rejected");
+    assert!(matches!(error, StorageError::InvalidData(_)), "{error:?}");
 
     let updated = repo
         .update_config(&PlaybackThrottleConfigPatch {
@@ -372,14 +342,22 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
 
     let mut state = PlaybackThrottleState {
         downloader_id,
-        baseline_up_limit_bytes: Some(500_000),
-        baseline_up_limit_enabled: Some(true),
-        target_up_limit_bytes: Some(300_000),
-        applied_up_limit_bytes: Some(300_000),
-        baseline_dl_limit_bytes: Some(800_000),
-        baseline_dl_limit_enabled: Some(false),
-        target_dl_limit_bytes: Some(400_000),
-        applied_dl_limit_bytes: Some(400_000),
+        upload: ThrottleLedger {
+            baseline: Some(SpeedLimit {
+                bytes: 500_000,
+                enabled: true,
+            }),
+            target: Some(300_000),
+            applied: Some(300_000),
+        },
+        download: ThrottleLedger {
+            baseline: Some(SpeedLimit {
+                bytes: 800_000,
+                enabled: false,
+            }),
+            target: Some(400_000),
+            applied: Some(400_000),
+        },
     };
     repo.save_state(&state).await.expect("save state");
     let stored = repo
@@ -390,22 +368,19 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
     assert_eq!(stored, state);
     assert_eq!(repo.list_states().await.expect("list").len(), 1);
 
-    state.target_dl_limit_bytes = Some(200_000);
-    state.applied_dl_limit_bytes = Some(200_000);
+    state.download.target = Some(200_000);
+    state.download.applied = Some(200_000);
     repo.save_state(&state).await.expect("update state");
     let stored = repo
         .get_state(downloader_id)
         .await
         .expect("get state")
         .expect("exists");
-    assert_eq!(stored.target_dl_limit_bytes, Some(200_000));
-    assert_eq!(stored.baseline_dl_limit_enabled, Some(false));
-
-    state.target_up_limit_bytes = Some(-1);
-    assert!(matches!(
-        repo.save_state(&state).await,
-        Err(StorageError::InvalidData(_))
-    ));
+    assert_eq!(stored.download.target, Some(200_000));
+    assert_eq!(
+        stored.download.baseline.map(|limit| limit.enabled),
+        Some(false)
+    );
 
     assert!(repo.delete_state(downloader_id).await.expect("delete"));
     assert!(repo.get_state(downloader_id).await.expect("get").is_none());

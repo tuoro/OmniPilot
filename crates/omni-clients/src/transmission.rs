@@ -11,17 +11,18 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use omni_core::SpeedLimit;
 use omni_storage::{DownloadStatus, DownloaderKind, DownloaderRecord};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::downloader::{
-    AddTorrentRequest, DirectionLimitUpdate, DownloaderAddOutcome, DownloaderControlRegistry,
-    DownloaderTaskUpdate, DownloaderTorrent, GlobalTransferLimits, MAX_DOWNLOADER_TORRENTS,
-    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TR_ALT_SPEED_ENABLED, TorrentDetail,
-    TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success, normalize_hash,
-    sanitize_excerpt, sanitize_torrent_relative_path, status_error,
+    AddTorrentRequest, DIAG_ALT_SPEED_ENABLED, DirectionSnapshot, DownloaderAddOutcome,
+    DownloaderControlRegistry, DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS,
+    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource,
+    TransferSnapshot, endpoint_url, is_success, normalize_hash, sanitize_excerpt,
+    sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -785,24 +786,34 @@ impl TransmissionClient {
         let regular = tr_session_limits(&raw);
         let alt_enabled = raw.alt_speed_enabled == Some(true);
         let effective = if alt_enabled {
-            GlobalTransferLimits {
-                upload_limit_bytes: tr_limit_bytes_raw(raw.alt_speed_up),
-                upload_limit_enabled: tr_limit_bytes_raw(raw.alt_speed_up) > 0,
-                download_limit_bytes: tr_limit_bytes_raw(raw.alt_speed_down),
-                download_limit_enabled: tr_limit_bytes_raw(raw.alt_speed_down) > 0,
-            }
+            (
+                SpeedLimit {
+                    bytes: tr_limit_bytes_raw(raw.alt_speed_up),
+                    enabled: tr_limit_bytes_raw(raw.alt_speed_up) > 0,
+                },
+                SpeedLimit {
+                    bytes: tr_limit_bytes_raw(raw.alt_speed_down),
+                    enabled: tr_limit_bytes_raw(raw.alt_speed_down) > 0,
+                },
+            )
         } else {
-            regular
+            (regular.0, regular.1)
         };
         let mut bypass_risks = Vec::new();
         if alt_enabled {
-            bypass_risks.push(TR_ALT_SPEED_ENABLED.to_owned());
+            bypass_risks.push(DIAG_ALT_SPEED_ENABLED.to_owned());
         }
         Ok(TransferSnapshot {
-            regular,
-            effective,
-            upload_speed_bps: stats.upload_speed.max(0).unsigned_abs(),
-            download_speed_bps: stats.download_speed.max(0).unsigned_abs(),
+            upload: DirectionSnapshot {
+                regular: regular.0,
+                effective: effective.0,
+                speed_bps: stats.upload_speed.max(0).unsigned_abs(),
+            },
+            download: DirectionSnapshot {
+                regular: regular.1,
+                effective: effective.1,
+                speed_bps: stats.download_speed.max(0).unsigned_abs(),
+            },
             bypass_risks,
             utp_rate_limited: raw.utp_enabled,
             tcp_overhead_limited: None,
@@ -816,8 +827,8 @@ impl TransmissionClient {
     /// 绝不发送 `alt-speed-enabled`，也不触碰替代限速模式。
     pub async fn set_global_transfer_limits(
         &self,
-        upload: Option<DirectionLimitUpdate>,
-        download: Option<DirectionLimitUpdate>,
+        upload: Option<SpeedLimit>,
+        download: Option<SpeedLimit>,
     ) -> Result<(), ClientError> {
         let mut arguments = Map::new();
         if let Some(update) = upload {
@@ -827,7 +838,7 @@ impl TransmissionClient {
             );
             arguments.insert(
                 "speed-limit-up".to_owned(),
-                json!(tr_update_kib(update.limit_bytes)),
+                json!(tr_update_kib(update.bytes)),
             );
         }
         if let Some(update) = download {
@@ -837,7 +848,7 @@ impl TransmissionClient {
             );
             arguments.insert(
                 "speed-limit-down".to_owned(),
-                json!(tr_update_kib(update.limit_bytes)),
+                json!(tr_update_kib(update.bytes)),
             );
         }
         if arguments.is_empty() {
@@ -910,13 +921,17 @@ pub(crate) fn tr_quantize_upload_limit(bytes: u64) -> u64 {
 ///
 /// 数值与启用标志原样保留：即使 `enabled == false`，`speed-limit-up/down`
 /// 的非零预设值也绝不清零（恢复时需精确写回）。
-fn tr_session_limits(raw: &TrSessionRaw) -> GlobalTransferLimits {
-    GlobalTransferLimits {
-        upload_limit_bytes: tr_limit_bytes_raw(raw.speed_limit_up),
-        upload_limit_enabled: raw.speed_limit_up_enabled == Some(true),
-        download_limit_bytes: tr_limit_bytes_raw(raw.speed_limit_down),
-        download_limit_enabled: raw.speed_limit_down_enabled == Some(true),
-    }
+fn tr_session_limits(raw: &TrSessionRaw) -> (SpeedLimit, SpeedLimit) {
+    (
+        SpeedLimit {
+            bytes: tr_limit_bytes_raw(raw.speed_limit_up),
+            enabled: raw.speed_limit_up_enabled == Some(true),
+        },
+        SpeedLimit {
+            bytes: tr_limit_bytes_raw(raw.speed_limit_down),
+            enabled: raw.speed_limit_down_enabled == Some(true),
+        },
+    )
 }
 
 fn tr_limit_bytes_raw(value_kib: Option<i64>) -> u64 {

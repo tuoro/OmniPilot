@@ -36,6 +36,9 @@ pub enum StorageError {
     /// 持久化 JSON 或输入数据不合法。
     #[error("invalid data: {0}")]
     InvalidData(String),
+    /// 数据库中的持久化内容损坏（应按服务器内部错误处理，而不是输入校验错误）。
+    #[error("corrupt data: {0}")]
+    CorruptData(String),
     /// 密码哈希生成失败。
     #[error("password hashing failed: {0}")]
     PasswordHash(String),

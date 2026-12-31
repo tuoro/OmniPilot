@@ -81,7 +81,7 @@ pub use password::{hash_password, verify_password};
 pub use playback_throttle::{
     MAX_COOLDOWN_SECS, MAX_THROTTLE_DOWNLOADER_IDS, MAX_THROTTLE_KIB, MIN_COOLDOWN_SECS,
     PlaybackThrottleConfig, PlaybackThrottleConfigPatch, PlaybackThrottleRepo,
-    PlaybackThrottleState,
+    PlaybackThrottleState, ThrottleLedger,
 };
 pub use priority_profile::{
     MAX_PRIORITY_DESCRIPTION_CHARS, MAX_PRIORITY_NAME_CHARS, MAX_PRIORITY_PROFILES,

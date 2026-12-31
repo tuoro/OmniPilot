@@ -797,10 +797,32 @@ impl DownloaderRepo {
 
     /// 按主键删除下载器，返回是否确实删除了记录；其下载任务由外键级联删除。
     pub async fn delete(&self, id: i64) -> Result<bool, StorageError> {
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let ids_json: Option<String> = sqlx::query_scalar(
+            "SELECT downloader_ids_json FROM playback_throttle_config WHERE id = 1",
+        )
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if let Some(ids_json) = ids_json {
+            let ids: Vec<i64> = serde_json::from_str(&ids_json).map_err(|error| {
+                StorageError::CorruptData(format!(
+                    "invalid playback_throttle_config.downloader_ids_json: {error}"
+                ))
+            })?;
+            let remaining: Vec<i64> = ids.into_iter().filter(|value| *value != id).collect();
+            let remaining_json = serde_json::to_string(&remaining).map_err(|error| {
+                StorageError::CorruptData(format!("invalid downloader_ids JSON: {error}"))
+            })?;
+            sqlx::query("UPDATE playback_throttle_config SET downloader_ids_json = ? WHERE id = 1")
+                .bind(remaining_json)
+                .execute(&mut *transaction)
+                .await?;
+        }
         let result = sqlx::query("DELETE FROM downloaders WHERE id = ?")
             .bind(id)
-            .execute(self.pools.write())
+            .execute(&mut *transaction)
             .await?;
+        transaction.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 }

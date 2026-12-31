@@ -201,6 +201,17 @@ pub(crate) async fn patch_playback_throttle(
         .map(validate_safety_factor)
         .transpose()?;
     let cooldown_secs = request.cooldown_secs.map(validate_cooldown).transpose()?;
+    let current = service(&state).status().await.map_err(map_error)?.config;
+    let merged_enabled = request.enabled.unwrap_or(current.enabled);
+    let merged_total = total_upload_kib.unwrap_or(current.total_upload_kib);
+    let merged_floor = min_upload_floor_kib.unwrap_or(current.min_upload_floor_kib);
+    if merged_enabled && merged_total > 0 && merged_floor > merged_total {
+        return Err(field_error(
+            "body",
+            "min_upload_floor_kib",
+            "min_upload_floor_kib 必须不大于 total_upload_kib",
+        ));
+    }
     let downloader_ids = request
         .downloader_ids
         .as_deref()

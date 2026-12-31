@@ -10,7 +10,7 @@ CREATE TABLE playback_throttle_config (
     enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
     total_upload_kib INTEGER NOT NULL DEFAULT 0 CHECK (total_upload_kib >= 0),
     wan_safety_factor REAL NOT NULL DEFAULT 1.5 CHECK (wan_safety_factor BETWEEN 1.0 AND 3.0),
-    min_upload_floor_kib INTEGER NOT NULL DEFAULT 256 CHECK (min_upload_floor_kib >= 0),
+    min_upload_floor_kib INTEGER NOT NULL DEFAULT 256 CHECK (min_upload_floor_kib >= 1),
     lan_download_limit_kib INTEGER NOT NULL DEFAULT 0 CHECK (lan_download_limit_kib >= 0),
     cooldown_secs INTEGER NOT NULL DEFAULT 45 CHECK (cooldown_secs BETWEEN 5 AND 600),
     downloader_ids_json TEXT NOT NULL DEFAULT '[]',

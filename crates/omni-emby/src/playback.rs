@@ -4,15 +4,18 @@
 //! - 认证/限流仍使用带匿名哨兵的 [`resolve_client_ip`]；
 //! - 播放会话必须使用 fail-closed 的 [`resolve_playback_client_ip`]，可信代理缺少
 //!   转发头或内容非法时来源未知（`None`），绝不把代理自身当 LAN；
-//! - 码率估算与上报各只保留这一份。
+//! - 码率估算与流式响应包装（登记一次 + 守卫 + 拆包）各只保留这一份。
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Extension};
 use axum::http::{HeaderMap, HeaderValue};
+use axum::response::Response;
 use omni_core::{PlaybackSessionTracker, TrustedProxies};
 use omni_storage::LibraryItem;
+
+use crate::playback_stream::{PlaybackStreamGuard, wrap_playback_stream_body};
 
 /// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不信任 XFF）。
 pub const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
@@ -39,7 +42,7 @@ pub fn resolve_client_ip(
 
 /// 播放会话上报用的客户端 IP 解析（fail-closed）。
 ///
-/// 缺少 `ConnectInfo`、可信代理没有合法 `X-Forwarded-For`、整条链均为可信代理
+/// 缺少 `ConnectInfo`、可信代理没有合法 `X-Forwarded-For`、整条链无法合法走完
 /// 或最终地址为 unspecified 时返回 `None`，调用方不得登记会话或按 LAN 处理。
 #[must_use]
 pub fn resolve_playback_client_ip(
@@ -53,9 +56,7 @@ pub fn resolve_playback_client_ip(
         .iter()
         .map(HeaderValue::as_bytes)
         .collect();
-    trusted
-        .resolve_client_ip_strict(address.ip(), &forwarded)
-        .filter(|ip| !ip.is_unspecified())
+    trusted.resolve_client_ip_strict(address.ip(), &forwarded)
 }
 
 /// 由文件大小与时长估算码率（bps）；字段缺失或非法时返回 `None`。
@@ -75,51 +76,37 @@ pub fn estimate_bitrate_bps(item: &LibraryItem) -> Option<u64> {
     }
 }
 
-/// 播放上报模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaybackReportMode {
-    /// 创建或续期会话（真实播放流开始、Emby 进度上报）。
-    CreateOrRefresh,
-    /// 只续期已存在的精确会话键，不创建新会话（ABS 进度、Subsonic `submission=false`）。
-    RefreshOnly,
-}
-
-/// 轻量上报活跃播放会话；未注入注册表、来源 IP 未知或为 unspecified 时静默跳过。
+/// 处理播放流响应：注册表或来源 IP 缺失时原样返回；否则登记一次会话、建立
+/// 只在数据流出时续期的守卫，并包装响应体。
 ///
-/// 返回是否实际写入/续期了会话。
-pub fn report_playback(
+/// `unspecified` 已由 [`resolve_playback_client_ip`] 在严格解析中过滤，这里不再
+/// 重复判断。
+pub fn wrap_playback_response(
+    response: Response,
     tracker: Option<&Arc<PlaybackSessionTracker>>,
     session_key: &str,
     client_ip: Option<IpAddr>,
     bitrate_bps: Option<u64>,
-    mode: PlaybackReportMode,
-) -> bool {
-    let Some(tracker) = tracker else {
-        return false;
+) -> Response {
+    let (Some(tracker), Some(ip)) = (tracker, client_ip) else {
+        return response;
     };
-    let Some(ip) = client_ip else {
-        return false;
-    };
-    if ip.is_unspecified() {
-        return false;
-    }
-    match mode {
-        PlaybackReportMode::CreateOrRefresh => {
-            tracker.report(session_key.to_owned(), ip, bitrate_bps);
-            true
-        }
-        PlaybackReportMode::RefreshOnly => tracker.refresh(session_key, ip, bitrate_bps),
-    }
+    let guard = PlaybackStreamGuard::new(Arc::clone(tracker), session_key, ip, bitrate_bps);
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, wrap_playback_stream_body(body, guard))
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
 
+    use axum::body::Body;
     use axum::extract::ConnectInfo;
-    use axum::http::HeaderMap;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::Response;
 
-    use super::{PlaybackReportMode, report_playback, resolve_playback_client_ip};
+    use super::{resolve_playback_client_ip, wrap_playback_response};
     use omni_core::{PlaybackSessionTracker, TrustedProxies};
 
     fn peer(ip: [u8; 4]) -> Option<axum::Extension<ConnectInfo<SocketAddr>>> {
@@ -136,13 +123,13 @@ mod tests {
             None,
             "trusted proxy without XFF is unknown"
         );
-        for bad in ["not-an-ip", "10.0.0.9", "0.0.0.0", "203.0.113.10, bad"] {
+        for bad in ["not-an-ip", "0.0.0.0", "203.0.113.10, bad", "bad, 10.0.0.9"] {
             let mut headers = HeaderMap::new();
             headers.insert("x-forwarded-for", bad.parse().expect("header"));
             assert_eq!(
                 resolve_playback_client_ip(proxy, &headers, &trusted),
                 None,
-                "invalid or proxy-only XFF must be unknown: {bad}"
+                "invalid XFF must be unknown: {bad}"
             );
         }
         let mut headers = HeaderMap::new();
@@ -166,38 +153,51 @@ mod tests {
     }
 
     #[test]
-    fn refresh_only_report_never_creates_a_session() {
-        let tracker = std::sync::Arc::new(PlaybackSessionTracker::new());
+    fn all_trusted_lan_proxy_chain_resolves_lan_client() {
+        let trusted = TrustedProxies::parse("192.168.0.0/16").expect("trusted");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "192.168.1.50".parse().expect("header"));
+        let ip = resolve_playback_client_ip(peer([192, 168, 0, 5]), &headers, &trusted)
+            .expect("LAN client resolves");
+        assert_eq!(ip, "192.168.1.50".parse::<std::net::IpAddr>().expect("ip"));
+        assert!(omni_core::is_lan_ip(ip));
+        let tracker = Arc::new(PlaybackSessionTracker::new());
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::empty())
+            .expect("response");
+        let _ = wrap_playback_response(response, Some(&tracker), "emby:1", Some(ip), None);
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(snapshot[0].is_lan, "LAN playback must register as LAN");
+    }
+
+    #[test]
+    fn wrap_playback_response_registers_once_and_wraps_only_when_tracker_and_ip_exist() {
+        let tracker = Arc::new(PlaybackSessionTracker::new());
         let ip: std::net::IpAddr = "203.0.113.10".parse().expect("ip");
-        assert!(!report_playback(
-            Some(&tracker),
-            "abs:1",
-            Some(ip),
-            None,
-            PlaybackReportMode::RefreshOnly
-        ));
-        assert!(tracker.is_empty());
-        assert!(report_playback(
-            Some(&tracker),
-            "abs:1",
-            Some(ip),
-            None,
-            PlaybackReportMode::CreateOrRefresh
-        ));
-        assert_eq!(tracker.len(), 1);
-        assert!(report_playback(
-            Some(&tracker),
-            "abs:1",
-            Some(ip),
-            Some(123),
-            PlaybackReportMode::RefreshOnly
-        ));
-        assert!(!report_playback(
-            Some(&tracker),
-            "abs:1",
-            None,
-            None,
-            PlaybackReportMode::CreateOrRefresh
-        ));
+        let response = || {
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::empty())
+                .expect("response")
+        };
+
+        let untouched = wrap_playback_response(response(), None, "abs:1", Some(ip), Some(42));
+        assert_eq!(untouched.status(), StatusCode::OK);
+        let untouched = wrap_playback_response(response(), Some(&tracker), "abs:1", None, Some(42));
+        assert_eq!(untouched.status(), StatusCode::OK);
+        assert!(
+            tracker.is_empty(),
+            "missing tracker or IP leaves response untouched"
+        );
+
+        let wrapped =
+            wrap_playback_response(response(), Some(&tracker), "abs:1", Some(ip), Some(42));
+        assert_eq!(wrapped.status(), StatusCode::OK);
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.len(), 1, "wrapping registers exactly once");
+        assert_eq!(snapshot[0].session_key, "abs:1");
+        assert_eq!(snapshot[0].bitrate_bps, Some(42));
     }
 }

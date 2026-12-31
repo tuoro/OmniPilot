@@ -21,7 +21,8 @@ use omni_core::PlaybackSessionTracker;
 /// 生产环境流式响应续期节流间隔（30 秒）。
 pub const PLAYBACK_STREAM_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// 单个流式响应的播放会话保活守卫：只在有数据流出时续期，不负责结束会话。
+/// 单个流式响应的播放会话保活守卫：构造时登记一次会话，之后只在有数据流出时
+/// 续期，不负责结束会话。
 pub struct PlaybackStreamGuard {
     tracker: Arc<PlaybackSessionTracker>,
     session_key: String,
@@ -32,7 +33,8 @@ pub struct PlaybackStreamGuard {
 }
 
 impl PlaybackStreamGuard {
-    /// 创建守卫；续期间隔默认取 30 秒与 TTL/3 的较小值（短 TTL 测试自动适配）。
+    /// 创建守卫并登记一次会话；续期间隔默认取 30 秒与 TTL/3 的较小值
+    /// （短 TTL 测试自动适配）。
     #[must_use]
     pub fn new(
         tracker: Arc<PlaybackSessionTracker>,
@@ -40,12 +42,14 @@ impl PlaybackStreamGuard {
         client_ip: IpAddr,
         bitrate_bps: Option<u64>,
     ) -> Self {
+        let session_key = session_key.into();
+        tracker.report(session_key.clone(), client_ip, bitrate_bps);
         let refresh_interval = PLAYBACK_STREAM_REFRESH_INTERVAL
             .min(tracker.ttl() / 3)
             .max(Duration::from_millis(1));
         Self {
             tracker,
-            session_key: session_key.into(),
+            session_key,
             client_ip,
             bitrate_bps,
             last_refresh: Instant::now(),
@@ -116,7 +120,6 @@ mod tests {
         ));
         let ip: IpAddr = "203.0.113.10".parse().expect("ip");
         let key = "subsonic:1:7";
-        tracker.report(key, ip, None);
         let guard = PlaybackStreamGuard::new(Arc::clone(&tracker), key, ip, None);
         let body = Body::from_stream(chunk_stream(b"x", 10, Duration::from_millis(60)));
         let body = wrap_playback_stream_body(body, guard);
@@ -150,7 +153,6 @@ mod tests {
             8,
         ));
         let ip: IpAddr = "203.0.113.10".parse().expect("ip");
-        tracker.report("abs:1", ip, None);
         let guard = PlaybackStreamGuard::new(Arc::clone(&tracker), "abs:1", ip, None);
         let body = Body::from_stream(chunk_stream(b"y", 2, Duration::from_millis(1)));
         let body = wrap_playback_stream_body(body, guard);
@@ -171,7 +173,6 @@ mod tests {
             8,
         ));
         let ip: IpAddr = "203.0.113.10".parse().expect("ip");
-        tracker.report("subsonic:1::203.0.113.10", ip, None);
         let guard =
             PlaybackStreamGuard::new(Arc::clone(&tracker), "subsonic:1::203.0.113.10", ip, None)
                 .with_refresh_interval(Duration::from_millis(10));

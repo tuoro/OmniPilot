@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
@@ -19,10 +18,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use omni_emby::{
     CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverEmbeddedRead, CoverImageRead,
-    CoverSourceStamp, EmbyError, PlaybackReportMode, PlaybackStreamGuard, build_stream_response,
-    cached_bytes_body, estimate_bitrate_bps, if_none_match_matches, open_contained_file,
-    read_contained_image_candidate, read_embedded_cover_candidate, report_playback,
-    resolve_client_ip, resolve_playback_client_ip, sniff_image_mime, wrap_playback_stream_body,
+    CoverSourceStamp, EmbyError, build_stream_response, cached_bytes_body, estimate_bitrate_bps,
+    if_none_match_matches, open_contained_file, read_contained_image_candidate,
+    read_embedded_cover_candidate, resolve_client_ip, resolve_playback_client_ip, sniff_image_mime,
+    wrap_playback_response,
 };
 use omni_storage::{
     AudiobookProgress, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
@@ -1078,22 +1077,16 @@ async fn item_file(
         HeaderValue::from_static("nosniff"),
     );
     if method != Method::HEAD && response.status().is_success() {
-        if let Some(ip) = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies) {
-            let session_key = abs_playback_session_key(&auth);
-            let bitrate = estimate_bitrate_bps(&item);
-            report_playback(
-                state.playback_sessions.as_ref(),
-                &session_key,
-                Some(ip),
-                bitrate,
-                PlaybackReportMode::CreateOrRefresh,
-            );
-            if let Some(tracker) = state.playback_sessions.as_ref() {
-                let guard = PlaybackStreamGuard::new(Arc::clone(tracker), session_key, ip, bitrate);
-                let (parts, body) = response.into_parts();
-                response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
-            }
-        }
+        let session_key = abs_playback_session_key(&auth);
+        let bitrate = estimate_bitrate_bps(&item);
+        let ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
+        response = wrap_playback_response(
+            response,
+            state.playback_sessions.as_ref(),
+            &session_key,
+            ip,
+            bitrate,
+        );
     }
     Ok(response)
 }
@@ -1147,15 +1140,9 @@ async fn me_progress_patch(
         let session_key = abs_playback_session_key(&auth);
         if stored.is_finished {
             tracker.end(&session_key);
-        } else {
-            let ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
-            report_playback(
-                state.playback_sessions.as_ref(),
-                &session_key,
-                ip,
-                estimate_bitrate_bps(&item),
-                PlaybackReportMode::RefreshOnly,
-            );
+        } else if let Some(ip) = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies)
+        {
+            tracker.refresh(&session_key, ip, estimate_bitrate_bps(&item));
         }
     }
     Ok(Json(progress_json(&stored)))

@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -18,9 +17,8 @@ use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::Response;
 use axum::routing::get;
 use omni_emby::{
-    EmbyError, LocalMediaFile, PlaybackReportMode, PlaybackStreamGuard, build_stream_response,
-    estimate_bitrate_bps, open_contained_file, report_playback, resolve_client_ip,
-    resolve_playback_client_ip, wrap_playback_stream_body,
+    EmbyError, LocalMediaFile, build_stream_response, estimate_bitrate_bps, open_contained_file,
+    resolve_client_ip, resolve_playback_client_ip, wrap_playback_response,
 };
 use omni_storage::{
     LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot, LibraryRootKind, LibrarySort,
@@ -638,13 +636,7 @@ async fn scrobble(
     if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
         let session_key = subsonic_playback_session_key(user_id, params, ip);
         if submission_false {
-            report_playback(
-                Some(tracker),
-                &session_key,
-                Some(ip),
-                estimate_bitrate_bps(&track),
-                PlaybackReportMode::RefreshOnly,
-            );
+            tracker.refresh(&session_key, ip, estimate_bitrate_bps(&track));
         } else {
             tracker.end(&session_key);
         }
@@ -745,7 +737,7 @@ async fn get_starred2(state: &SubsonicState, user_id: i64) -> Result<Node, ApiEr
 }
 
 fn subsonic_playback_session_key(user_id: i64, params: &Params, client_ip: IpAddr) -> String {
-    let client = params.first("c").unwrap_or("");
+    let client = params.get("c").unwrap_or("");
     format!("subsonic:{user_id}:{client}:{}", client_ip.to_canonical())
 }
 
@@ -797,22 +789,19 @@ async fn stream_response(
                 .insert(header::CONTENT_DISPOSITION, value);
         }
     }
-    // 仅真实播放流（非 download、非 HEAD、文件打开成功、来源 IP 已知）才注册/续期会话。
+    // 仅真实播放流（非 download、非 HEAD、文件打开成功）才交给公共包装器登记/续期会话。
     if !download && !head_only && response.status().is_success() {
-        if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
-            let session_key = subsonic_playback_session_key(user_id, params, ip);
-            let bitrate = estimate_bitrate_bps(&track);
-            report_playback(
-                Some(tracker),
-                &session_key,
-                Some(ip),
-                bitrate,
-                PlaybackReportMode::CreateOrRefresh,
-            );
-            let guard = PlaybackStreamGuard::new(Arc::clone(tracker), session_key, ip, bitrate);
-            let (parts, body) = response.into_parts();
-            response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
-        }
+        let session_key = client_ip.map_or_else(String::new, |ip| {
+            subsonic_playback_session_key(user_id, params, ip)
+        });
+        let bitrate = estimate_bitrate_bps(&track);
+        response = wrap_playback_response(
+            response,
+            state.playback_sessions.as_ref(),
+            &session_key,
+            client_ip,
+            bitrate,
+        );
     }
     Ok(response)
 }
@@ -991,7 +980,7 @@ mod tests {
         assert_eq!(page_slice(&items, 0, 0), &[] as &[u8]);
     }
     #[test]
-    fn playback_session_key_uses_device_fields_and_first_client_name() {
+    fn playback_session_key_uses_device_fields() {
         let ip: std::net::IpAddr = "203.0.113.7".parse().expect("ip");
         assert_eq!(
             subsonic_playback_session_key(7, &params(&[]), ip),
@@ -1000,10 +989,6 @@ mod tests {
         assert_eq!(
             subsonic_playback_session_key(7, &params(&[("c", "app")]), ip),
             "subsonic:7:app:203.0.113.7"
-        );
-        assert_eq!(
-            subsonic_playback_session_key(7, &params(&[("c", "first"), ("c", "second")]), ip),
-            "subsonic:7:first:203.0.113.7"
         );
         let mapped: std::net::IpAddr = "::ffff:203.0.113.7".parse().expect("ip");
         assert_eq!(

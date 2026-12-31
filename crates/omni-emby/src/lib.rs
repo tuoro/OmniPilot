@@ -47,8 +47,8 @@ pub use nfo::{
     MAX_NFO_BYTES, NfoKind, NfoMetadata, parse_nfo_bytes, read_nfo_file, read_nfo_file_contained,
 };
 pub use playback::{
-    ANONYMOUS_CLIENT_IP, PlaybackReportMode, estimate_bitrate_bps, report_playback,
-    resolve_client_ip, resolve_playback_client_ip,
+    ANONYMOUS_CLIENT_IP, estimate_bitrate_bps, resolve_client_ip, resolve_playback_client_ip,
+    wrap_playback_response,
 };
 pub use playback_stream::{
     PLAYBACK_STREAM_REFRESH_INTERVAL, PlaybackStreamGuard, wrap_playback_stream_body,

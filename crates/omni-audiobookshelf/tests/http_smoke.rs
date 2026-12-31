@@ -2138,7 +2138,7 @@ async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
     assert_eq!(invalid.status(), StatusCode::NOT_FOUND);
     assert!(tracker.is_empty(), "invalid ino must not register session");
 
-    for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9"), Some("0.0.0.0")] {
+    for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9, bad"), Some("0.0.0.0")] {
         let response = send_with_peer(
             &h.router,
             Method::GET,
@@ -2177,6 +2177,23 @@ async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
     assert!(
         tracker.is_empty(),
         "HEAD must not register a playback session"
+    );
+
+    let progress_without_stream = send_with_peer(
+        &h.router,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", h.single_id),
+        Some(&auth),
+        Some(br#"{"currentTime": 1.0}"#.to_vec()),
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(progress_without_stream.status(), StatusCode::OK);
+    assert!(
+        tracker.is_empty(),
+        "ABS progress refresh must not create a playback session"
     );
 
     // 可信反代 + XFF 公网 → WAN 会话；Range 分段响应后保留会话。

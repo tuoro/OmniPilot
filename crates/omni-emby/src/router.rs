@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path as FsPath, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 
 use axum::Json;
@@ -34,10 +35,8 @@ use serde_json::{Map, Value, json};
 #[cfg(test)]
 use crate::playback::ANONYMOUS_CLIENT_IP;
 use crate::playback::{
-    PlaybackReportMode, estimate_bitrate_bps, report_playback, resolve_client_ip,
-    resolve_playback_client_ip,
+    estimate_bitrate_bps, resolve_client_ip, resolve_playback_client_ip, wrap_playback_response,
 };
-use crate::playback_stream::{PlaybackStreamGuard, wrap_playback_stream_body};
 use crate::stream::{
     build_stream_response, open_contained_file, permit_bytes_body, read_contained_bounded,
     resolve_strm_target, sniff_image_mime,
@@ -2006,22 +2005,15 @@ async fn stream_item(
         Some(permit),
     );
     if !head_only && response.status().is_success() {
-        if let Some(ip) = client_ip {
-            let session_key = playback_session_key(auth);
-            let bitrate = estimate_bitrate_bps(&item);
-            report_playback(
-                state.playback_sessions.as_ref(),
-                &session_key,
-                Some(ip),
-                bitrate,
-                PlaybackReportMode::CreateOrRefresh,
-            );
-            if let Some(tracker) = state.playback_sessions.as_ref() {
-                let guard = PlaybackStreamGuard::new(Arc::clone(tracker), session_key, ip, bitrate);
-                let (parts, body) = response.into_parts();
-                response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
-            }
-        }
+        let session_key = playback_session_key(auth);
+        let bitrate = estimate_bitrate_bps(&item);
+        response = wrap_playback_response(
+            response,
+            state.playback_sessions.as_ref(),
+            &session_key,
+            client_ip,
+            bitrate,
+        );
     }
     Ok(response)
 }
@@ -2653,14 +2645,8 @@ async fn report_progress(
         if let Some(tracker) = state.playback_sessions.as_ref() {
             tracker.end(&playback_session_key(auth));
         }
-    } else {
-        report_playback(
-            state.playback_sessions.as_ref(),
-            &playback_session_key(auth),
-            client_ip,
-            estimate_bitrate_bps(&item),
-            PlaybackReportMode::CreateOrRefresh,
-        );
+    } else if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
+        tracker.report(playback_session_key(auth), ip, estimate_bitrate_bps(&item));
     }
     let position = report.position_ticks.unwrap_or(0).max(0);
     if stopped {
@@ -3994,7 +3980,7 @@ mod tests {
             .as_str()
             .expect("user id")
             .to_owned();
-        for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9"), Some("0.0.0.0")] {
+        for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9, bad"), Some("0.0.0.0")] {
             let request = emby_request(
                 Method::GET,
                 &format!("/Videos/{item_id}/stream"),

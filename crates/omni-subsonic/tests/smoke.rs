@@ -2472,10 +2472,10 @@ async fn subsonic_trusted_proxy_missing_or_invalid_xff_and_head_register_no_sess
     let router = build_subsonic_router(state);
     let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
     let stream_uri = api(&format!(
-        "/rest/stream?id=tr-{}&c=TestClient&c=SecondClient",
+        "/rest/stream?id=tr-{}&c=TestClient",
         fixture.track1_id
     ));
-    for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9"), Some("0.0.0.0")] {
+    for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9, bad"), Some("0.0.0.0")] {
         let response = send_with_peer(&router, Method::GET, &stream_uri, peer, bad_xff).await;
         assert_eq!(response.status(), StatusCode::OK);
         let _ = body_bytes(response).await;

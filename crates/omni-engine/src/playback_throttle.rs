@@ -196,37 +196,32 @@ fn plan_direction(
 
 #[derive(Debug, Default)]
 struct Cooldown {
-    last_value: Option<u64>,
-    last_needed_at: Option<Instant>,
+    held: Option<(u64, Instant)>,
 }
 
 impl Cooldown {
     fn desired(&mut self, desired: Option<u64>, now: Instant, cooldown: Duration) -> Option<u64> {
         if let Some(value) = desired {
-            self.last_value = Some(value);
-            self.last_needed_at = Some(now);
+            self.held = Some((value, now));
             return Some(value);
         }
-        if let (Some(value), Some(at)) = (self.last_value, self.last_needed_at) {
+        if let Some((value, at)) = self.held {
             if now.saturating_duration_since(at) < cooldown {
                 return Some(value);
             }
         }
-        self.last_value = None;
-        self.last_needed_at = None;
+        self.held = None;
         None
     }
 
     fn remaining(&self, now: Instant, cooldown: Duration) -> Option<u64> {
-        let at = self.last_needed_at?;
-        self.last_value?;
+        let (_, at) = self.held?;
         let remaining = cooldown.saturating_sub(now.saturating_duration_since(at));
         (!remaining.is_zero()).then(|| remaining.as_secs().max(1))
     }
 
     fn clear(&mut self) {
-        self.last_value = None;
-        self.last_needed_at = None;
+        self.held = None;
     }
 }
 
@@ -613,24 +608,15 @@ impl Inner {
     async fn evaluate_locked(&self) -> Result<(), PlaybackThrottleError> {
         let now = Instant::now();
         let config = self.config().await?;
-        let (has_states, manual_release) = {
-            let runtime = self.runtime_lock();
-            (runtime.has_states, runtime.manual_release)
-        };
         let snapshots = self.sessions.snapshot();
-        let target = if !config.enabled {
+        let (has_states, manual_release) = {
             let mut runtime = self.runtime_lock();
-            runtime.manual_release = false;
-            runtime.upload_cooldown.clear();
-            runtime.download_cooldown.clear();
-            Target::default()
-        } else if manual_release {
-            let mut runtime = self.runtime_lock();
-            if snapshots.is_empty() {
+            if runtime.manual_release && snapshots.is_empty() {
                 runtime.manual_release = false;
             }
-            runtime.upload_cooldown.clear();
-            runtime.download_cooldown.clear();
+            (runtime.has_states, runtime.manual_release)
+        };
+        let target = if !config.enabled || manual_release {
             Target::default()
         } else {
             let (wan_sessions, lan_sessions, wan_total) = summarize_sessions(&snapshots);
@@ -705,19 +691,14 @@ impl Inner {
                 .set_global_transfer_limits(up_plan.write, dl_plan.write)
                 .await
                 .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
-            if final_state.is_occupied() {
-                if final_state != intent {
-                    self.repo.save_state(&final_state).await?;
-                }
-            } else if state.is_some() {
-                self.repo.delete_state(record.id).await?;
-            }
-        } else if final_state.is_occupied() {
-            if state != Some(&final_state) {
+        }
+        let stored = if has_write { Some(&intent) } else { state };
+        if final_state.is_occupied() {
+            if stored != Some(&final_state) {
                 self.repo.save_state(&final_state).await?;
                 self.runtime_lock().has_states = true;
             }
-        } else if state.is_some() {
+        } else if stored.is_some() {
             self.repo.delete_state(record.id).await?;
         }
         let mut runtime = self.runtime_lock();

@@ -2,16 +2,18 @@
 //!
 //! 与「整理转移 / Watcher」解耦：不移动、不重命名任何视频文件，只在已配置且
 //! 启用的媒体库根目录（电影 / 剧集）或监控目录目标目录内生成 NFO、海报与背景图。
-//! 所有路径都经过词法校验、根目录 containment 与逐段符号链接校验；写文件采用
-//! 同目录 `create_new` 临时文件 + `sync_all` + 原子 `rename`，绝不跟随符号链接
-//! 覆盖根目录之外的文件。
+//! 所有路径都经过词法校验、根目录 containment 与逐段符号链接校验；Unix 下写文件
+//! 以允许根目录 fd 为锚点逐段 `openat(O_NOFOLLOW)` 到父目录，在同目录临时文件
+//! 完成 `sync_all` 后经 `statat(SYMLINK_NOFOLLOW)` 校验再 `renameat` 原子替换，
+//! 非 Unix 平台采用同目录 `create_new` 临时文件 + `sync_all` + 原子 `rename`
+//! 回退路径，绝不跟随符号链接覆盖根目录之外的文件。
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -20,6 +22,7 @@ use omni_core::MediaType;
 use omni_meta::{CustomWordRules, MetaInfo, recognize_path};
 use omni_storage::{LibraryRepo, LibraryRoot, LibraryRootKind, StorageError, WatchDirectoryRepo};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::nfo;
 
@@ -29,8 +32,12 @@ pub const DEFAULT_SCRAPE_LIMIT: usize = 200;
 pub const MAX_SCRAPE_LIMIT: usize = 500;
 /// 目录遍历最大深度。
 pub const MAX_SCRAPE_DEPTH: usize = 16;
-/// 单次刮削任务的最大并发单元数。
+/// 单次刮削任务内并行处理的单元数。
 pub const MAX_SCRAPE_CONCURRENCY: usize = 4;
+/// 同时运行的刮削任务上限（HTTP 与 MCP 共享同一门闩）。
+pub const MAX_SCRAPE_TASKS: usize = 2;
+/// 单次遍历扫描的文件硬上限（防止超大目录 DoS）。
+pub const MAX_SCRAPE_SCAN_FILES: usize = 10_000;
 /// 单张海报 / 背景图响应体上限（16 MiB）。
 pub const MAX_ARTWORK_BYTES: usize = 16 * 1024 * 1024;
 
@@ -57,6 +64,9 @@ pub enum ScrapeError {
     /// 目标不存在（HTTP 404）。
     #[error("{0}")]
     NotFound(String),
+    /// 并发刮削任务已达上限（HTTP 429）。
+    #[error("刮削任务正忙（最多 2 个并发任务），请稍后再试")]
+    Busy,
     /// 存储层错误。
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
@@ -84,7 +94,8 @@ pub struct ScrapeOptions {
     pub download_artwork: bool,
     /// 是否仅预览而不写盘。
     pub dry_run: bool,
-    /// 单次最多处理的视频文件数（1..=500）。
+    /// 单次最多处理的待刮削工作条目数（1..=500）；非 `dry_run` 下已完全具备
+    /// NFO / 图片而直接跳过的条目计入 `total_scanned` 与 `skipped`，但不消耗该配额。
     pub limit: usize,
 }
 
@@ -142,7 +153,7 @@ pub struct ScrapeReport {
     pub root_id: Option<i64>,
     /// 相对根目录路径或规范展示名（绝不返回宿主机绝对路径）。
     pub target_path: String,
-    /// 本次扫描并处理的视频文件总数。
+    /// 本次扫描并纳入报告的条目总数（含直接跳过的完整条目）。
     pub total_scanned: usize,
     /// 状态为 `scraped` 的条目数。
     pub scraped: usize,
@@ -152,11 +163,11 @@ pub struct ScrapeReport {
     pub failed: usize,
     /// 实际写入的 NFO 数量（含 `tvshow.nfo`）。
     pub nfo_written_count: usize,
-    /// 实际写入的图片数量（海报 + 背景图）。
+    /// 本次实际写入的唯一目标图片文件数（海报 + 背景图，按目标路径去重）。
     pub artwork_written_count: usize,
     /// 是否触发了 Emby 增量扫描。
     pub rescanned: bool,
-    /// 是否触达 `limit` 上限而截断。
+    /// 是否因待刮项超过 `limit` 或触达遍历文件硬上限而截断。
     pub truncated: bool,
     /// 条目结果列表。
     pub items: Vec<ScrapeItemReport>,
@@ -170,6 +181,7 @@ pub struct ScrapeService {
     scraper: MediaScraper,
     http: HttpClient,
     artwork_allow_private: Arc<AtomicBool>,
+    task_permits: Arc<Semaphore>,
 }
 
 impl fmt::Debug for ScrapeService {
@@ -203,6 +215,7 @@ impl ScrapeService {
             scraper,
             http,
             artwork_allow_private: Arc::new(AtomicBool::new(env_allow)),
+            task_permits: Arc::new(Semaphore::new(MAX_SCRAPE_TASKS)),
         }
     }
 
@@ -220,6 +233,13 @@ impl ScrapeService {
         self.artwork_allow_private.store(allow, Ordering::SeqCst);
     }
 
+    fn acquire_task_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ScrapeError> {
+        self.task_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ScrapeError::Busy)
+    }
+
     /// 原地刮削指定路径（必须在已配置且启用的影视媒体库根目录或监控目标目录内）。
     ///
     /// # Errors
@@ -227,12 +247,14 @@ impl ScrapeService {
     /// - [`ScrapeError::InvalidInput`]：路径不合法、选项非法或 `tmdb_id` 作用范围不唯一；
     /// - [`ScrapeError::Forbidden`]：越出允许根目录或路径链包含符号链接；
     /// - [`ScrapeError::NotFound`]：目标路径不存在；
+    /// - [`ScrapeError::Busy`]：同时运行的刮削任务已达上限；
     /// - [`ScrapeError::Storage`]：读取根目录配置失败。
     pub async fn scrape_path(
         &self,
         path: &str,
         options: ScrapeOptions,
     ) -> Result<ScrapeReport, ScrapeError> {
+        let _permit = self.acquire_task_permit()?;
         let options = validate_options(options)?;
         let resolved = self.resolve_target(path).await?;
         self.scrape_resolved(resolved, options).await
@@ -246,14 +268,15 @@ impl ScrapeService {
     ///
     /// 除 [`ScrapeError::InvalidInput`] / [`ScrapeError::Forbidden`] /
     /// [`ScrapeError::Storage`] 外，根目录不存在返回 [`ScrapeError::NotFound`]，
-    /// 音乐 / 有声书库返回 [`ScrapeError::InvalidInput`]，扫描失败返回
-    /// [`ScrapeError::Emby`]。
+    /// 音乐 / 有声书库返回 [`ScrapeError::InvalidInput`]，并发饱和返回
+    /// [`ScrapeError::Busy`]，扫描失败返回 [`ScrapeError::Emby`]。
     pub async fn scrape_library_root(
         &self,
         root_id: i64,
         options: ScrapeOptions,
         rescan_after: bool,
     ) -> Result<ScrapeReport, ScrapeError> {
+        let _permit = self.acquire_task_permit()?;
         let options = validate_options(options)?;
         let root = self
             .library
@@ -302,12 +325,19 @@ impl ScrapeService {
     ) -> Result<ScrapeReport, ScrapeError> {
         let target = resolved.target.clone();
         let root_path = resolved.root.path.clone();
-        let limit = options.limit;
-        let (paths, truncated) = tokio::task::spawn_blocking(move || {
-            collect_video_candidates(&target, &root_path, limit)
-        })
-        .await
-        .map_err(|error| ScrapeError::Internal(format!("扫描任务失败: {error}")))??;
+        let (paths, scan_truncated) =
+            tokio::task::spawn_blocking(move || collect_video_candidates(&target, &root_path))
+                .await
+                .map_err(|error| ScrapeError::Internal(format!("扫描任务失败: {error}")))??;
+
+        if options.tmdb_id.is_some() && scan_truncated {
+            return Err(ScrapeError::InvalidInput {
+                field: "tmdb_id",
+                message: format!(
+                    "指定 tmdb_id 时需要遍历完整目标目录，但目录超过 {MAX_SCRAPE_SCAN_FILES} 个文件的安全上限"
+                ),
+            });
+        }
 
         let mut candidates = Vec::with_capacity(paths.len());
         for path in paths {
@@ -315,23 +345,52 @@ impl ScrapeService {
                 candidates.push(candidate);
             }
         }
-        validate_tmdb_scope(&options, &candidates)?;
 
-        let units = build_units(candidates);
+        if options.tmdb_id.is_some() {
+            validate_tmdb_scope(&options, &candidates)?;
+        }
+
+        let mut truncated = scan_truncated;
+        let mut selected: Vec<Candidate> = Vec::new();
+        let mut skipped_items: Vec<ScrapeItemReport> = Vec::new();
+        let mut pending_count = 0_usize;
+        for candidate in candidates {
+            if !options.dry_run && candidate_is_complete(&resolved.root, &candidate, &options) {
+                skipped_items.push(complete_item(&candidate, &options));
+                continue;
+            }
+            if pending_count >= options.limit {
+                truncated = true;
+                continue;
+            }
+            pending_count += 1;
+            selected.push(candidate);
+        }
+
+        let units = build_units(selected);
         let root = &resolved.root;
         let option_ref = &options;
+        let coordinator = Arc::new(ArtworkCoordinator::default());
         let batches: Vec<Vec<ScrapeItemReport>> = futures_util::stream::iter(units)
-            .map(|unit| async move { self.process_unit(root, unit, option_ref).await })
+            .map(|unit| {
+                let coordinator = Arc::clone(&coordinator);
+                async move {
+                    self.process_unit(root, unit, option_ref, &coordinator)
+                        .await
+                }
+            })
             .buffer_unordered(MAX_SCRAPE_CONCURRENCY)
             .collect()
             .await;
-        let items: Vec<ScrapeItemReport> = batches.into_iter().flatten().collect();
+        let mut items = skipped_items;
+        items.extend(batches.into_iter().flatten());
         Ok(build_report(
             options.dry_run,
             root,
             resolved.target_path,
             truncated,
             items,
+            coordinator.written_count(),
         ))
     }
 
@@ -340,17 +399,21 @@ impl ScrapeService {
         root: &AllowedRoot,
         unit: WorkUnit,
         options: &ScrapeOptions,
+        coordinator: &ArtworkCoordinator,
     ) -> Vec<ScrapeItemReport> {
         match unit {
             WorkUnit::Movie(candidate) => {
-                vec![self.process_movie(root, *candidate, options).await]
+                vec![
+                    self.process_movie(root, *candidate, options, coordinator)
+                        .await,
+                ]
             }
             WorkUnit::Show {
                 show_dir,
                 show_meta,
                 episodes,
             } => {
-                self.process_show(root, show_dir, *show_meta, episodes, options)
+                self.process_show(root, show_dir, *show_meta, episodes, options, coordinator)
                     .await
             }
         }
@@ -402,11 +465,49 @@ impl ScrapeService {
         }
     }
 
+    async fn write_artwork(
+        &self,
+        root: &AllowedRoot,
+        plan: Option<(String, PathBuf)>,
+        label: &str,
+        coordinator: &ArtworkCoordinator,
+        errors: &mut Vec<String>,
+    ) -> bool {
+        let Some((raw, path)) = plan else {
+            return false;
+        };
+        let flight = coordinator.flight(&path);
+        let mut state = flight.lock().await;
+        if let Some(result) = state.as_ref() {
+            if let Err(message) = result {
+                errors.push(message.clone());
+            }
+            return false;
+        }
+        let result = match self.download_artwork(&raw).await {
+            Ok(bytes) => match self.write_file(&root.path, &path, &bytes).await {
+                Ok(()) => {
+                    coordinator.mark_written(&path);
+                    Ok(())
+                }
+                Err(error) => Err(format!("写入{label}失败: {error}")),
+            },
+            Err(error) => Err(format!("{label}下载失败: {error}")),
+        };
+        let written = result.is_ok();
+        if let Err(message) = &result {
+            errors.push(message.clone());
+        }
+        *state = Some(result);
+        written
+    }
+
     async fn process_movie(
         &self,
         root: &AllowedRoot,
         candidate: Candidate,
         options: &ScrapeOptions,
+        coordinator: &ArtworkCoordinator,
     ) -> ScrapeItemReport {
         let mut item = base_item(&candidate, MediaType::Movie, None, None);
         let (media, media_error) = self
@@ -470,23 +571,17 @@ impl ScrapeService {
                 Err(error) => errors.push(format!("写入 NFO 失败: {error}")),
             }
         }
-        if let Some((raw, path)) = poster_plan {
-            match self.download_artwork(&raw).await {
-                Ok(bytes) => match self.write_file(&root.path, &path, &bytes).await {
-                    Ok(()) => item.poster_written = true,
-                    Err(error) => errors.push(format!("写入海报失败: {error}")),
-                },
-                Err(error) => errors.push(format!("海报下载失败: {error}")),
-            }
+        if self
+            .write_artwork(root, poster_plan, "海报", coordinator, &mut errors)
+            .await
+        {
+            item.poster_written = true;
         }
-        if let Some((raw, path)) = fanart_plan {
-            match self.download_artwork(&raw).await {
-                Ok(bytes) => match self.write_file(&root.path, &path, &bytes).await {
-                    Ok(()) => item.fanart_written = true,
-                    Err(error) => errors.push(format!("写入背景图失败: {error}")),
-                },
-                Err(error) => errors.push(format!("背景图下载失败: {error}")),
-            }
+        if self
+            .write_artwork(root, fanart_plan, "背景图", coordinator, &mut errors)
+            .await
+        {
+            item.fanart_written = true;
         }
         finish_item(&mut item, &errors, false);
         item
@@ -495,10 +590,11 @@ impl ScrapeService {
     async fn process_show(
         &self,
         root: &AllowedRoot,
-        show_dir: PathBuf,
+        show_dir: Option<PathBuf>,
         show_meta: MetaInfo,
         episodes: Vec<Candidate>,
         options: &ScrapeOptions,
+        coordinator: &ArtworkCoordinator,
     ) -> Vec<ScrapeItemReport> {
         let (media, media_error) = self
             .fetch_media(&show_meta, MediaType::Tv, options.tmdb_id)
@@ -527,50 +623,60 @@ impl ScrapeService {
         }
 
         let mut show_errors: Vec<String> = Vec::new();
-        if let Err(error) = check_directory_target(&root.path, &show_dir) {
-            show_errors.push(error);
+        let show_level_dir = show_dir.as_deref().filter(|dir| *dir != root.path);
+        if let Some(show_dir) = show_level_dir {
+            if let Err(error) = check_directory_target(&root.path, show_dir) {
+                show_errors.push(error);
+            }
         }
         let show_dir_safe = show_errors.is_empty();
-        let tvshow_path = nfo::tvshow_nfo_path(&show_dir);
-        let (poster_path, fanart_path) = nfo::artwork_paths(&show_dir);
+        let tvshow_path = show_level_dir.map(nfo::tvshow_nfo_path);
+        let poster_path = show_level_dir.map(|dir| nfo::artwork_paths(dir).0);
+        let fanart_path = show_level_dir.map(|dir| nfo::artwork_paths(dir).1);
         let mut write_tvshow = false;
         let mut tvshow_bytes: Option<Vec<u8>> = None;
         let mut poster_plan = None;
         let mut fanart_plan = None;
         if show_dir_safe {
-            match check_output_target(&root.path, &tvshow_path) {
-                Ok(exists) => {
-                    if options.overwrite_nfo || !exists {
-                        match nfo::build_tvshow_nfo_xml(&show_meta, media.as_ref()) {
-                            Ok(bytes) => {
-                                write_tvshow = true;
-                                tvshow_bytes = Some(bytes);
+            if let Some(tvshow_path) = tvshow_path.as_deref() {
+                match check_output_target(&root.path, tvshow_path) {
+                    Ok(exists) => {
+                        if options.overwrite_nfo || !exists {
+                            match nfo::build_tvshow_nfo_xml(&show_meta, media.as_ref()) {
+                                Ok(bytes) => {
+                                    write_tvshow = true;
+                                    tvshow_bytes = Some(bytes);
+                                }
+                                Err(error) => show_errors.push(format!(
+                                    "生成 tvshow.nfo 失败: {}",
+                                    sanitize_error(&error.to_string())
+                                )),
                             }
-                            Err(error) => show_errors.push(format!(
-                                "生成 tvshow.nfo 失败: {}",
-                                sanitize_error(&error.to_string())
-                            )),
                         }
                     }
+                    Err(error) => show_errors.push(format!("tvshow.nfo 目标不安全: {error}")),
                 }
-                Err(error) => show_errors.push(format!("tvshow.nfo 目标不安全: {error}")),
             }
-            poster_plan = plan_artwork(
-                root,
-                options,
-                &poster_path,
-                media_artwork_url(media.as_ref(), true),
-                "海报",
-                &mut show_errors,
-            );
-            fanart_plan = plan_artwork(
-                root,
-                options,
-                &fanart_path,
-                media_artwork_url(media.as_ref(), false),
-                "背景图",
-                &mut show_errors,
-            );
+            if let Some(poster_path) = poster_path.as_deref() {
+                poster_plan = plan_artwork(
+                    root,
+                    options,
+                    poster_path,
+                    media_artwork_url(media.as_ref(), true),
+                    "海报",
+                    &mut show_errors,
+                );
+            }
+            if let Some(fanart_path) = fanart_path.as_deref() {
+                fanart_plan = plan_artwork(
+                    root,
+                    options,
+                    fanart_path,
+                    media_artwork_url(media.as_ref(), false),
+                    "背景图",
+                    &mut show_errors,
+                );
+            }
         }
 
         let mut tvshow_written = false;
@@ -578,30 +684,26 @@ impl ScrapeService {
         let mut fanart_written = false;
         if !options.dry_run {
             if write_tvshow {
-                if let Some(bytes) = tvshow_bytes.as_deref() {
-                    match self.write_file(&root.path, &tvshow_path, bytes).await {
+                if let (Some(tvshow_path), Some(bytes)) =
+                    (tvshow_path.as_deref(), tvshow_bytes.as_deref())
+                {
+                    match self.write_file(&root.path, tvshow_path, bytes).await {
                         Ok(()) => tvshow_written = true,
                         Err(error) => show_errors.push(format!("写入 tvshow.nfo 失败: {error}")),
                     }
                 }
             }
-            if let Some((raw, path)) = poster_plan {
-                match self.download_artwork(&raw).await {
-                    Ok(bytes) => match self.write_file(&root.path, &path, &bytes).await {
-                        Ok(()) => poster_written = true,
-                        Err(error) => show_errors.push(format!("写入海报失败: {error}")),
-                    },
-                    Err(error) => show_errors.push(format!("海报下载失败: {error}")),
-                }
+            if self
+                .write_artwork(root, poster_plan, "海报", coordinator, &mut show_errors)
+                .await
+            {
+                poster_written = true;
             }
-            if let Some((raw, path)) = fanart_plan {
-                match self.download_artwork(&raw).await {
-                    Ok(bytes) => match self.write_file(&root.path, &path, &bytes).await {
-                        Ok(()) => fanart_written = true,
-                        Err(error) => show_errors.push(format!("写入背景图失败: {error}")),
-                    },
-                    Err(error) => show_errors.push(format!("背景图下载失败: {error}")),
-                }
+            if self
+                .write_artwork(root, fanart_plan, "背景图", coordinator, &mut show_errors)
+                .await
+            {
+                fanart_written = true;
             }
         }
 
@@ -692,7 +794,7 @@ impl ScrapeService {
         if bytes.len() > MAX_ARTWORK_BYTES {
             return Err("图片响应超过 16 MiB 上限".to_owned());
         }
-        if sniff_image(&bytes).is_none() {
+        if validate_image(&bytes).is_none() {
             return Err("图片内容不是有效的 JPEG/PNG/WebP".to_owned());
         }
         Ok(bytes)
@@ -833,10 +935,68 @@ struct Candidate {
 enum WorkUnit {
     Movie(Box<Candidate>),
     Show {
-        show_dir: PathBuf,
+        show_dir: Option<PathBuf>,
         show_meta: Box<MetaInfo>,
         episodes: Vec<Candidate>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ShowKey {
+    Directory(PathBuf),
+    DirectEpisode(PathBuf),
+}
+
+#[derive(Default)]
+struct ArtworkCoordinator {
+    flights: Mutex<std::collections::HashMap<PathBuf, ArtworkFlight>>,
+    written: Mutex<HashSet<PathBuf>>,
+}
+
+type ArtworkFlight = Arc<tokio::sync::Mutex<Option<Result<(), String>>>>;
+
+impl ArtworkCoordinator {
+    fn flight(&self, target: &Path) -> ArtworkFlight {
+        let key = normalize_target_key(target);
+        let mut flights = self
+            .flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            flights
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
+    }
+
+    fn mark_written(&self, target: &Path) {
+        let key = normalize_target_key(target);
+        let mut written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        written.insert(key);
+    }
+
+    fn written_count(&self) -> usize {
+        self.written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+fn normalize_target_key(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    normalized
 }
 
 enum RootMatch {
@@ -1051,7 +1211,6 @@ fn resolve_within_root(raw: &Path, root: &Path) -> RootMatch {
 fn collect_video_candidates(
     target: &Path,
     root: &Path,
-    limit: usize,
 ) -> Result<(Vec<PathBuf>, bool), ScrapeError> {
     let metadata = std::fs::symlink_metadata(target).map_err(|error| {
         ScrapeError::NotFound(format!("目标路径不存在或无法访问（{:?}）", error.kind()))
@@ -1087,7 +1246,8 @@ fn collect_video_candidates(
     }
     let mut output = Vec::new();
     let mut truncated = false;
-    walk_video_dir(target, 0, limit, &mut output, &mut truncated);
+    let mut scanned_files = 0_usize;
+    walk_video_dir(target, 0, &mut scanned_files, &mut output, &mut truncated);
     output.sort();
     Ok((output, truncated))
 }
@@ -1095,7 +1255,7 @@ fn collect_video_candidates(
 fn walk_video_dir(
     directory: &Path,
     depth: usize,
-    limit: usize,
+    scanned_files: &mut usize,
     output: &mut Vec<PathBuf>,
     truncated: &mut bool,
 ) {
@@ -1103,17 +1263,27 @@ fn walk_video_dir(
         return;
     }
     let Ok(entries) = std::fs::read_dir(directory) else {
+        *truncated = true;
         return;
     };
-    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-    entries.sort_by_key(|entry| entry.file_name());
+    let mut collected = Vec::new();
     for entry in entries {
+        match entry {
+            Ok(entry) => collected.push(entry),
+            Err(_) => *truncated = true,
+        }
+    }
+    collected.sort_by_key(|entry| entry.file_name());
+    for entry in collected {
         if *truncated {
             return;
         }
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
-            Err(_) => continue,
+            Err(_) => {
+                *truncated = true;
+                continue;
+            }
         };
         if file_type.is_symlink() {
             continue;
@@ -1121,14 +1291,22 @@ fn walk_video_dir(
         let path = entry.path();
         if file_type.is_dir() {
             if depth < MAX_SCRAPE_DEPTH {
-                walk_video_dir(&path, depth + 1, limit, output, truncated);
+                walk_video_dir(&path, depth + 1, scanned_files, output, truncated);
+            } else {
+                *truncated = true;
             }
             continue;
         }
         if !file_type.is_file() {
             continue;
         }
+        if *scanned_files >= MAX_SCRAPE_SCAN_FILES {
+            *truncated = true;
+            return;
+        }
+        *scanned_files += 1;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            *truncated = true;
             continue;
         };
         if !crate::transfer::is_media_file_name(&name) {
@@ -1136,14 +1314,13 @@ fn walk_video_dir(
         }
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(_) => continue,
+            Err(_) => {
+                *truncated = true;
+                continue;
+            }
         };
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             continue;
-        }
-        if output.len() >= limit {
-            *truncated = true;
-            return;
         }
         output.push(path);
     }
@@ -1191,33 +1368,40 @@ fn build_candidate(
     let episode = video_meta.begin_episode;
     let root_path = &resolved.root.path;
     let show_dir = match parent {
-        Some(parent) => {
+        Some(parent) if parent != *root_path => {
             if is_season_directory(&parent) {
                 match parent.parent() {
                     Some(grand) if grand != root_path && grand.starts_with(root_path) => {
-                        grand.to_path_buf()
+                        Some(grand.to_path_buf())
                     }
-                    _ => parent,
+                    _ => Some(parent),
                 }
             } else {
-                parent
+                Some(parent)
             }
         }
-        None => root_path.clone(),
+        _ => None,
     };
-    if show_dir != *root_path && !show_dir.starts_with(root_path) {
-        return Err(ScrapeError::Forbidden(
-            "剧集目录越出允许根目录，已拒绝".to_owned(),
-        ));
+    if let Some(show_dir) = show_dir.as_deref() {
+        if show_dir == root_path || !show_dir.starts_with(root_path) {
+            return Err(ScrapeError::Forbidden(
+                "剧集目录越出允许根目录，已拒绝".to_owned(),
+            ));
+        }
     }
-    let show_relative = show_dir
-        .strip_prefix(root_path)
-        .map(path_to_slash)
-        .unwrap_or_default();
-    let mut show_meta = if show_relative.is_empty() {
-        video_meta.clone()
-    } else {
-        recognize_path(&show_relative, &CustomWordRules::empty())
+    let mut show_meta = match show_dir.as_deref() {
+        Some(show_dir) => {
+            let show_relative = show_dir
+                .strip_prefix(root_path)
+                .map(path_to_slash)
+                .unwrap_or_default();
+            if show_relative.is_empty() {
+                video_meta.clone()
+            } else {
+                recognize_path(&show_relative, &CustomWordRules::empty())
+            }
+        }
+        None => video_meta.clone(),
     };
     show_meta.media_type = MediaType::Tv;
     Ok(Some(Candidate {
@@ -1227,7 +1411,7 @@ fn build_candidate(
         media_type,
         season,
         episode,
-        show_dir: Some(show_dir),
+        show_dir,
         show_meta: Some(show_meta),
     }))
 }
@@ -1292,6 +1476,8 @@ fn validate_tmdb_scope(
         for candidate in candidates {
             if let Some(show_dir) = candidate.show_dir.as_deref() {
                 shows.insert(show_dir);
+            } else {
+                shows.insert(candidate.path.as_path());
             }
         }
         if shows.len() > 1 {
@@ -1304,31 +1490,102 @@ fn validate_tmdb_scope(
     Ok(())
 }
 
+fn nfo_satisfied(root: &Path, target: &Path, options: &ScrapeOptions) -> bool {
+    !options.overwrite_nfo && matches!(check_output_target(root, target), Ok(true))
+}
+
+fn artwork_satisfied(root: &Path, target: &Path, options: &ScrapeOptions) -> bool {
+    if !options.download_artwork {
+        return true;
+    }
+    if options.overwrite_artwork {
+        return false;
+    }
+    matches!(check_output_target(root, target), Ok(true))
+}
+
+fn candidate_is_complete(
+    root: &AllowedRoot,
+    candidate: &Candidate,
+    options: &ScrapeOptions,
+) -> bool {
+    if options.dry_run {
+        return false;
+    }
+    let nfo_path = nfo::nfo_path_for(&candidate.path);
+    if !nfo_satisfied(&root.path, &nfo_path, options) {
+        return false;
+    }
+    if candidate.media_type == MediaType::Movie {
+        let directory = candidate
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.path.clone());
+        let (poster_path, fanart_path) = nfo::artwork_paths(&directory);
+        return artwork_satisfied(&root.path, &poster_path, options)
+            && artwork_satisfied(&root.path, &fanart_path, options);
+    }
+    if let Some(show_dir) = candidate
+        .show_dir
+        .as_deref()
+        .filter(|dir| *dir != root.path)
+    {
+        let tvshow_path = nfo::tvshow_nfo_path(show_dir);
+        if !nfo_satisfied(&root.path, &tvshow_path, options) {
+            return false;
+        }
+        let (poster_path, fanart_path) = nfo::artwork_paths(show_dir);
+        if !artwork_satisfied(&root.path, &poster_path, options)
+            || !artwork_satisfied(&root.path, &fanart_path, options)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn complete_item(candidate: &Candidate, options: &ScrapeOptions) -> ScrapeItemReport {
+    let (media_type, season, episode) = if candidate.media_type == MediaType::Movie {
+        (MediaType::Movie, None, None)
+    } else {
+        (MediaType::Tv, candidate.season, candidate.episode)
+    };
+    let meta = if candidate.media_type == MediaType::Movie {
+        &candidate.meta
+    } else {
+        candidate.show_meta.as_ref().unwrap_or(&candidate.meta)
+    };
+    let mut item = base_item(candidate, media_type, season, episode);
+    item.title = Some(report_title(meta, None));
+    item.year = report_year(meta, None);
+    item.tmdb_id = options.tmdb_id;
+    item
+}
+
 fn build_units(candidates: Vec<Candidate>) -> Vec<WorkUnit> {
     let mut units = Vec::new();
-    let mut shows: BTreeMap<PathBuf, (MetaInfo, Vec<Candidate>)> = BTreeMap::new();
+    let mut shows: BTreeMap<ShowKey, (Option<PathBuf>, MetaInfo, Vec<Candidate>)> = BTreeMap::new();
     for candidate in candidates {
         if candidate.media_type == MediaType::Movie {
             units.push(WorkUnit::Movie(Box::new(candidate)));
             continue;
         }
-        let show_dir = candidate.show_dir.clone().unwrap_or_else(|| {
-            candidate
-                .path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default()
-        });
+        let show_dir = candidate.show_dir.clone();
+        let key = match show_dir.as_ref() {
+            Some(dir) => ShowKey::Directory(dir.clone()),
+            None => ShowKey::DirectEpisode(candidate.path.clone()),
+        };
         let show_meta = candidate
             .show_meta
             .clone()
             .unwrap_or_else(|| candidate.meta.clone());
         let entry = shows
-            .entry(show_dir)
-            .or_insert_with(|| (show_meta, Vec::new()));
-        entry.1.push(candidate);
+            .entry(key)
+            .or_insert_with(|| (show_dir, show_meta, Vec::new()));
+        entry.2.push(candidate);
     }
-    for (show_dir, (show_meta, mut episodes)) in shows {
+    for (_, (show_dir, show_meta, mut episodes)) in shows {
         episodes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         units.push(WorkUnit::Show {
             show_dir,
@@ -1548,10 +1805,163 @@ fn check_directory_target(root_path: &Path, directory: &Path) -> Result<(), Stri
 }
 
 fn write_file_sync(root_path: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let _ = check_output_target(root_path, target)?;
-    write_atomic(target, bytes).map_err(|error| format!("{:?}", error.kind()))
+    #[cfg(unix)]
+    {
+        write_file_fd_relative(root_path, target, bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = check_output_target(root_path, target)?;
+        write_atomic(target, bytes).map_err(|error| format!("{:?}", error.kind()))
+    }
 }
 
+/// Unix 下以允许根目录 fd 为锚点逐段 `openat(O_NOFOLLOW)` 到达父目录，
+/// 在 `parent_fd` 上创建同目录临时文件、写入并 `sync_all`，再以 `statat`
+/// 校验目标不是符号链接/目录后 `renameat` 原子替换。整个写入过程不重新解析
+/// 任何父目录路径，因此不存在“检查路径 → 写盘”期间父目录被替换为符号链接的
+/// TOCTOU 竞态窗口。
+#[cfg(unix)]
+fn write_file_fd_relative(root_path: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::OwnedFd;
+
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
+    fn c_name(bytes: &[u8]) -> Result<CString, String> {
+        CString::new(bytes).map_err(|_| "目标路径包含非法 NUL 字节".to_owned())
+    }
+
+    fn map_dir_error(error: rustix::io::Errno, label: &str) -> String {
+        match error {
+            rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => {
+                format!("{label}包含符号链接或不是目录，已拒绝写入")
+            }
+            rustix::io::Errno::NOENT => format!("{label}不存在，已拒绝写入"),
+            other => format!(
+                "{label}不可访问（{:?}）",
+                std::io::Error::from(other).kind()
+            ),
+        }
+    }
+
+    fn check_existing_target(parent_fd: &OwnedFd, target_name: &CString) -> Result<(), String> {
+        match rustix::fs::statat(parent_fd, target_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                let file_type = FileType::from_raw_mode(stat.st_mode);
+                if file_type.is_symlink() {
+                    return Err("目标路径包含符号链接，已拒绝写入".to_owned());
+                }
+                if !file_type.is_file() {
+                    return Err("目标已存在且不是普通文件，已拒绝写入".to_owned());
+                }
+                Ok(())
+            }
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(format!(
+                "目标路径不可访问（{:?}）",
+                std::io::Error::from(error).kind()
+            )),
+        }
+    }
+
+    fn finish_temp_file(
+        file: std::fs::File,
+        parent_fd: &OwnedFd,
+        tmp_name: &CString,
+        target_name: &CString,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let mut file = file;
+        file.write_all(bytes)
+            .map_err(|error| format!("写入临时文件失败（{:?}）", error.kind()))?;
+        file.sync_all()
+            .map_err(|error| format!("同步临时文件失败（{:?}）", error.kind()))?;
+        drop(file);
+        check_existing_target(parent_fd, target_name)?;
+        rustix::fs::renameat(
+            parent_fd,
+            tmp_name.as_c_str(),
+            parent_fd,
+            target_name.as_c_str(),
+        )
+        .map_err(|error| {
+            format!(
+                "替换目标文件失败（{:?}）",
+                std::io::Error::from(error).kind()
+            )
+        })
+    }
+
+    let relative = target
+        .strip_prefix(root_path)
+        .map_err(|_| "目标路径越出允许根目录，已拒绝写入".to_owned())?;
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            _ => return Err("目标路径包含非法路径段，已拒绝写入".to_owned()),
+        }
+    }
+    let (target_name, directories) = parts
+        .split_last()
+        .ok_or_else(|| "目标路径无效".to_owned())?;
+    let target_name = c_name(target_name.as_bytes())?;
+    let root_name = c_name(root_path.as_os_str().as_bytes())?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent_fd = rustix::fs::openat(
+        rustix::fs::CWD,
+        root_name.as_c_str(),
+        dir_flags,
+        Mode::empty(),
+    )
+    .map_err(|error| map_dir_error(error, "根目录"))?;
+    for directory in directories {
+        let name = c_name(directory.as_bytes())?;
+        parent_fd = rustix::fs::openat(&parent_fd, name.as_c_str(), dir_flags, Mode::empty())
+            .map_err(|error| map_dir_error(error, "目标父目录"))?;
+    }
+    check_existing_target(&parent_fd, &target_name)?;
+
+    let create_flags =
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut created: Option<(std::fs::File, CString)> = None;
+    for _ in 0..32 {
+        let name = temp_file_name();
+        let name_c = CString::new(name).map_err(|_| "临时文件名非法".to_owned())?;
+        match rustix::fs::openat(
+            &parent_fd,
+            name_c.as_c_str(),
+            create_flags,
+            Mode::from_raw_mode(0o644),
+        ) {
+            Ok(fd) => {
+                created = Some((std::fs::File::from(fd), name_c));
+                break;
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => {
+                return Err(format!(
+                    "创建临时文件失败（{:?}）",
+                    std::io::Error::from(error).kind()
+                ));
+            }
+        }
+    }
+    let Some((file, tmp_name)) = created else {
+        return Err("无法分配临时文件".to_owned());
+    };
+    match finish_temp_file(file, &parent_fd, &tmp_name, &target_name, bytes) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = rustix::fs::unlinkat(&parent_fd, tmp_name.as_c_str(), AtFlags::empty());
+            Err(error)
+        }
+    }
+}
+
+#[cfg(not(unix))]
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
@@ -1583,10 +1993,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
 struct TempFileGuard {
     path: Option<PathBuf>,
 }
 
+#[cfg(not(unix))]
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
@@ -1597,6 +2009,7 @@ impl TempFileGuard {
     }
 }
 
+#[cfg(not(unix))]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
@@ -1605,9 +2018,10 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[cfg(not(unix))]
 fn create_temp_file(directory: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
     for _ in 0..32 {
-        let tmp = temp_path(directory);
+        let tmp = directory.join(temp_file_name());
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1624,7 +2038,7 @@ fn create_temp_file(directory: &Path) -> std::io::Result<(std::fs::File, PathBuf
     ))
 }
 
-fn temp_path(directory: &Path) -> PathBuf {
+fn temp_file_name() -> String {
     let mut bytes = [0_u8; 12];
     if getrandom::fill(&mut bytes).is_err() {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1642,9 +2056,10 @@ fn temp_path(directory: &Path) -> PathBuf {
         name.push(HEX[usize::from(byte >> 4)] as char);
         name.push(HEX[usize::from(byte & 0x0f)] as char);
     }
-    directory.join(name)
+    name
 }
 
+#[cfg(not(unix))]
 fn rename_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
@@ -1666,17 +2081,320 @@ fn rename_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return Some("jpeg");
+fn validate_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return validate_jpeg(bytes).then_some("jpeg");
     }
-    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
-        return Some("png");
+    if bytes.starts_with(PNG_SIGNATURE) {
+        return validate_png(bytes).then_some("png");
     }
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("webp");
+        return validate_webp(bytes).then_some("webp");
     }
     None
+}
+
+fn is_sof_marker(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+    )
+}
+
+fn validate_jpeg(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+    let mut pos = 2_usize;
+    let mut saw_sof = false;
+    let mut saw_sos = false;
+    let mut saw_eoi = false;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return false;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            0xD9 => {
+                saw_eoi = true;
+                break;
+            }
+            0x00 | 0xD8 => return false,
+            0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        if pos + 2 > bytes.len() {
+            return false;
+        }
+        let length = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if length < 2 {
+            return false;
+        }
+        let Some(segment_end) = pos.checked_add(length) else {
+            return false;
+        };
+        if segment_end > bytes.len() {
+            return false;
+        }
+        let payload = &bytes[pos + 2..segment_end];
+        pos = segment_end;
+        if is_sof_marker(marker) {
+            if payload.len() < 6 {
+                return false;
+            }
+            let height = usize::from(u16::from_be_bytes([payload[1], payload[2]]));
+            let width = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+            let components = usize::from(payload[5]);
+            if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                return false;
+            }
+            if components == 0 || payload.len() < 6 + 3 * components {
+                return false;
+            }
+            saw_sof = true;
+        } else if marker == 0xDA {
+            if payload.is_empty() {
+                return false;
+            }
+            let components = usize::from(payload[0]);
+            if components == 0 || payload.len() != 1 + components * 2 + 3 {
+                return false;
+            }
+            saw_sos = true;
+            loop {
+                if pos >= bytes.len() {
+                    return false;
+                }
+                if bytes[pos] != 0xFF {
+                    pos += 1;
+                    continue;
+                }
+                if pos + 1 >= bytes.len() {
+                    return false;
+                }
+                match bytes[pos + 1] {
+                    0x00 => pos += 2,
+                    0xFF => pos += 1,
+                    0xD0..=0xD7 => pos += 2,
+                    0xD9 => {
+                        pos += 2;
+                        saw_eoi = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if saw_eoi {
+                break;
+            }
+        }
+    }
+    if !saw_eoi || !saw_sof || !saw_sos {
+        return false;
+    }
+    bytes[pos..].iter().all(u8::is_ascii_whitespace)
+}
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0_u32; 256];
+    let mut index = 0_usize;
+    while index < 256 {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if value & 1 == 1 {
+                value = (value >> 1) ^ 0xEDB8_8320;
+            } else {
+                value >>= 1;
+            }
+            bit += 1;
+        }
+        table[index] = value;
+        index += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = crc32_table();
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        let index = usize::try_from((crc ^ u32::from(byte)) & 0xFF).unwrap_or(0);
+        crc = CRC32_TABLE[index] ^ (crc >> 8);
+    }
+    !crc
+}
+
+fn validate_png(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return false;
+    }
+    let mut pos = 8_usize;
+    let mut saw_ihdr = false;
+    let mut saw_iend = false;
+    while pos < bytes.len() {
+        if pos + 12 > bytes.len() {
+            return false;
+        }
+        let length =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(length) else {
+            return false;
+        };
+        let Some(crc_end) = data_end.checked_add(4) else {
+            return false;
+        };
+        if crc_end > bytes.len() {
+            return false;
+        }
+        let expected_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        if png_crc32(&bytes[pos + 4..data_end]) != expected_crc {
+            return false;
+        }
+        let payload = &bytes[data_start..data_end];
+        if !saw_ihdr {
+            if chunk_type != b"IHDR" || length != 13 {
+                return false;
+            }
+            let width =
+                u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let height =
+                u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+            if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                return false;
+            }
+            let bit_depth = payload[8];
+            let color_type = payload[9];
+            if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
+                return false;
+            }
+            if !matches!(color_type, 0 | 2 | 3 | 4 | 6) {
+                return false;
+            }
+            if payload[10] != 0 || payload[11] != 0 || payload[12] > 1 {
+                return false;
+            }
+            saw_ihdr = true;
+        } else if chunk_type == b"IHDR" {
+            return false;
+        }
+        if chunk_type == b"IEND" {
+            if length != 0 || crc_end != bytes.len() {
+                return false;
+            }
+            saw_iend = true;
+            pos = crc_end;
+            break;
+        }
+        pos = crc_end;
+    }
+    saw_ihdr && saw_iend && pos == bytes.len()
+}
+
+fn validate_vp8_payload(payload: &[u8]) -> bool {
+    if payload.len() < 10 {
+        return false;
+    }
+    if payload[0] & 1 != 0 || payload[3..6] != [0x9D, 0x01, 0x2A] {
+        return false;
+    }
+    let width = usize::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+    let height = usize::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+    width > 0 && height > 0 && width <= 16_384 && height <= 16_384
+}
+
+fn validate_vp8l_payload(payload: &[u8]) -> bool {
+    if payload.len() < 5 || payload[0] != 0x2F {
+        return false;
+    }
+    let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let width = usize::try_from(bits & 0x3FFF).unwrap_or(0) + 1;
+    let height = usize::try_from((bits >> 14) & 0x3FFF).unwrap_or(0) + 1;
+    let version = (bits >> 29) & 0x07;
+    version == 0 && width > 0 && height > 0 && width <= 16_384 && height <= 16_384
+}
+
+fn validate_vp8x_payload(payload: &[u8]) -> bool {
+    if payload.len() != 10 || payload[1..4] != [0, 0, 0] {
+        return false;
+    }
+    let width = 1
+        + usize::from(payload[4])
+        + (usize::from(payload[5]) << 8)
+        + (usize::from(payload[6]) << 16);
+    let height = 1
+        + usize::from(payload[7])
+        + (usize::from(payload[8]) << 8)
+        + (usize::from(payload[9]) << 16);
+    width > 0 && height > 0 && width <= 16_384 && height <= 16_384
+}
+
+fn validate_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if riff_size.checked_add(8) != Some(bytes.len()) {
+        return false;
+    }
+    let mut pos = 12_usize;
+    let mut chunks = 0_usize;
+    while pos < bytes.len() {
+        if pos + 8 > bytes.len() {
+            return false;
+        }
+        let fourcc = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(size) else {
+            return false;
+        };
+        if data_end > bytes.len() {
+            return false;
+        }
+        let Some(padded_end) = data_end.checked_add(size & 1) else {
+            return false;
+        };
+        if padded_end > bytes.len() {
+            return false;
+        }
+        let payload = &bytes[data_start..data_end];
+        let valid = match fourcc {
+            b"VP8 " => validate_vp8_payload(payload),
+            b"VP8L" => validate_vp8l_payload(payload),
+            b"VP8X" => validate_vp8x_payload(payload),
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+        chunks += 1;
+        pos = padded_end;
+    }
+    chunks > 0 && pos == bytes.len()
 }
 
 fn is_season_directory(path: &Path) -> bool {
@@ -1756,6 +2474,7 @@ fn build_report(
     target_path: String,
     truncated: bool,
     items: Vec<ScrapeItemReport>,
+    artwork_written_count: usize,
 ) -> ScrapeReport {
     let mut items = items;
     items.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -1765,10 +2484,6 @@ fn build_report(
     let nfo_written_count = items
         .iter()
         .map(|item| usize::from(item.nfo_written) + usize::from(item.tvshow_nfo_written))
-        .sum();
-    let artwork_written_count = items
-        .iter()
-        .map(|item| usize::from(item.poster_written) + usize::from(item.fanart_written))
         .sum();
     ScrapeReport {
         dry_run,
@@ -1788,16 +2503,127 @@ fn build_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{season_dir_number, sniff_image};
+    use super::{season_dir_number, validate_image};
+
+    const VALID_JPEG: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01,
+        0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x12, 0x34,
+        0xFF, 0x00, 0x56, 0xFF, 0xD9,
+    ];
+    const VALID_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+        0x60, 0x60, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0xF6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    const VALID_WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x12, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4C, 0x05, 0x00, 0x00, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
 
     #[test]
-    fn image_magic_sniff_accepts_only_jpeg_png_webp() {
-        assert_eq!(sniff_image(b"\xFF\xD8\xFF\xE0jpeg"), Some("jpeg"));
-        assert_eq!(sniff_image(b"\x89PNG\r\n\x1A\nrest"), Some("png"));
-        assert_eq!(sniff_image(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some("webp"));
-        assert_eq!(sniff_image(b"<html><body>nope</body></html>"), None);
-        assert_eq!(sniff_image(b"GIF89a"), None);
-        assert_eq!(sniff_image(b""), None);
+    fn image_validator_accepts_minimal_valid_containers() {
+        assert_eq!(validate_image(VALID_JPEG), Some("jpeg"));
+        assert_eq!(validate_image(VALID_PNG), Some("png"));
+        assert_eq!(validate_image(VALID_WEBP), Some("webp"));
+        let mut jpeg_ws = VALID_JPEG.to_vec();
+        jpeg_ws.extend_from_slice(b" \r\n\t");
+        assert_eq!(validate_image(&jpeg_ws), Some("jpeg"));
+    }
+
+    #[test]
+    fn image_validator_rejects_polyglots_truncation_and_trailing_payloads() {
+        assert_eq!(validate_image(b"<html><body>nope</body></html>"), None);
+        assert_eq!(validate_image(b"GIF89a"), None);
+        assert_eq!(validate_image(b""), None);
+        assert_eq!(
+            validate_image(b"\xFF\xD8\xFF<html><script>alert(1)</script>"),
+            None
+        );
+
+        for len in [0, 1, 2, 3, 4, 10, VALID_JPEG.len() - 1] {
+            assert_eq!(validate_image(&VALID_JPEG[..len]), None, "jpeg len {len}");
+        }
+        for len in [0, 8, 20, VALID_PNG.len() - 1] {
+            assert_eq!(validate_image(&VALID_PNG[..len]), None, "png len {len}");
+        }
+        for len in [0, 12, 16, VALID_WEBP.len() - 1] {
+            assert_eq!(validate_image(&VALID_WEBP[..len]), None, "webp len {len}");
+        }
+
+        for valid in [VALID_JPEG, VALID_PNG, VALID_WEBP] {
+            let mut trailing = valid.to_vec();
+            trailing.extend_from_slice(b"<html><script>alert(1)</script>");
+            assert_eq!(validate_image(&trailing), None);
+        }
+
+        let mut bad_png_crc = VALID_PNG.to_vec();
+        bad_png_crc[29] ^= 0xFF;
+        assert_eq!(validate_image(&bad_png_crc), None);
+        let mut bad_png_len = VALID_PNG.to_vec();
+        bad_png_len[11] = 0x7F;
+        assert_eq!(validate_image(&bad_png_len), None);
+        let mut bad_png_tail = VALID_PNG.to_vec();
+        bad_png_tail.push(b' ');
+        assert_eq!(validate_image(&bad_png_tail), None);
+
+        let mut bad_webp_size = VALID_WEBP.to_vec();
+        bad_webp_size[4] = 0x13;
+        assert_eq!(validate_image(&bad_webp_size), None);
+        let mut bad_webp_chunk = VALID_WEBP.to_vec();
+        bad_webp_chunk[12..16].copy_from_slice(b"JUNK");
+        assert_eq!(validate_image(&bad_webp_chunk), None);
+        let mut bad_webp_tail = VALID_WEBP.to_vec();
+        bad_webp_tail.push(0);
+        assert_eq!(validate_image(&bad_webp_tail), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_fd_relative_write_rejects_symlink_chain_and_target() {
+        use std::os::unix::fs::symlink;
+
+        use super::write_file_sync;
+
+        let base = std::env::temp_dir().join(format!(
+            "omnipilot-scrape-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("ok")).expect("root creates");
+        std::fs::create_dir_all(&outside).expect("outside creates");
+
+        let target = root.join("ok/poster.jpg");
+        write_file_sync(&root, &target, b"first").expect("write succeeds");
+        write_file_sync(&root, &target, b"second").expect("replace succeeds");
+        assert_eq!(std::fs::read(&target).expect("target reads"), b"second");
+
+        symlink(&outside, root.join("link")).expect("parent symlink creates");
+        let error = write_file_sync(&root, &root.join("link/poster.jpg"), b"evil")
+            .expect_err("symlink parent rejected");
+        assert!(
+            error.contains("符号链接") || error.contains("不是目录"),
+            "unexpected error: {error}"
+        );
+        assert!(!outside.join("poster.jpg").exists());
+
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"keep").expect("secret writes");
+        let linked_target = root.join("ok/linked.jpg");
+        symlink(&secret, &linked_target).expect("target symlink creates");
+        let error = write_file_sync(&root, &linked_target, b"overwrite")
+            .expect_err("symlink target rejected");
+        assert!(error.contains("符号链接"), "unexpected error: {error}");
+        assert_eq!(std::fs::read(&secret).expect("secret reads"), b"keep");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

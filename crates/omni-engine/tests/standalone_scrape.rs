@@ -24,14 +24,37 @@ use omni_storage::{
 };
 use serde_json::{Value, json};
 
-const JPEG_BYTES: &[u8] = b"\xFF\xD8\xFF\xE0mock-jpeg-poster";
-const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1A\nmock-png-fanart";
+const JPEG_BYTES: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+    0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x12, 0x34, 0xFF, 0x00, 0x56,
+    0xFF, 0xD9,
+];
+const PNG_BYTES: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x60, 0x60, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0x01, 0xF6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
 
 #[derive(Clone)]
 struct Mock {
     base: String,
     poster_hits: Arc<AtomicUsize>,
     fanart_hits: Arc<AtomicUsize>,
+    tmdb_hits: Arc<AtomicUsize>,
+    detail_entered: Arc<AtomicUsize>,
+    detail_gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+async fn hold_detail_gate(mock: &Mock) {
+    if let Some(gate) = &mock.detail_gate {
+        mock.detail_entered.fetch_add(1, Ordering::SeqCst);
+        if let Ok(permit) = gate.acquire().await {
+            permit.forget();
+        }
+    }
 }
 
 fn movie_json(
@@ -76,6 +99,7 @@ fn tv_json(id: u64, base: &str) -> Value {
 }
 
 async fn mock_search_movie(State(mock): State<Mock>) -> Json<Value> {
+    mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
     let result = movie_json(
         550,
         "Fight Club",
@@ -94,6 +118,7 @@ async fn mock_search_movie(State(mock): State<Mock>) -> Json<Value> {
 }
 
 async fn mock_search_tv(State(mock): State<Mock>) -> Json<Value> {
+    mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "page": 1,
         "total_pages": 1,
@@ -103,6 +128,8 @@ async fn mock_search_tv(State(mock): State<Mock>) -> Json<Value> {
 }
 
 async fn mock_movie(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) -> Response {
+    mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
+    hold_detail_gate(&mock).await;
     let poster = Some(format!("{}/poster.jpg", mock.base));
     let backdrop = Some(format!("{}/fanart.jpg", mock.base));
     let value = match id.as_str() {
@@ -133,12 +160,49 @@ async fn mock_movie(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) ->
             Some(format!("{}/html.jpg", mock.base)),
             backdrop,
         ),
+        "778" => movie_json(
+            778,
+            "Polyglot Poster",
+            "Polyglot Poster Original",
+            "2020-01-01",
+            &mock.base,
+            Some(format!("{}/polyglot.jpg", mock.base)),
+            backdrop,
+        ),
+        "779" => movie_json(
+            779,
+            "Truncated Poster",
+            "Truncated Poster Original",
+            "2020-01-01",
+            &mock.base,
+            Some(format!("{}/truncated.jpg", mock.base)),
+            backdrop,
+        ),
+        "780" => movie_json(
+            780,
+            "Trailing Poster",
+            "Trailing Poster Original",
+            "2020-01-01",
+            &mock.base,
+            Some(format!("{}/trailing.png", mock.base)),
+            backdrop,
+        ),
+        "781" => movie_json(
+            781,
+            "Truncated Png Poster",
+            "Truncated Png Poster Original",
+            "2020-01-01",
+            &mock.base,
+            Some(format!("{}/truncated.png", mock.base)),
+            backdrop,
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     Json(value).into_response()
 }
 
 async fn mock_tv(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) -> Response {
+    mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
     if id != "1396" {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -159,7 +223,33 @@ async fn mock_html() -> Response {
     Bytes::from_static(b"<html><body>not an image</body></html>").into_response()
 }
 
+async fn mock_polyglot() -> Response {
+    Bytes::from_static(b"\xFF\xD8\xFF<html><script>alert(1)</script>").into_response()
+}
+
+async fn mock_truncated_jpeg() -> Response {
+    Bytes::from_static(&JPEG_BYTES[..JPEG_BYTES.len() - 2]).into_response()
+}
+
+async fn mock_trailing_png() -> Response {
+    let mut bytes = PNG_BYTES.to_vec();
+    bytes.extend_from_slice(b"<html><script>alert(1)</script>");
+    Bytes::from(bytes).into_response()
+}
+
+async fn mock_truncated_png() -> Response {
+    Bytes::from_static(&PNG_BYTES[..PNG_BYTES.len() - 4]).into_response()
+}
+
 async fn spawn_mock() -> (SocketAddr, Mock) {
+    spawn_mock_with_gate(false).await
+}
+
+async fn spawn_gated_mock() -> (SocketAddr, Mock) {
+    spawn_mock_with_gate(true).await
+}
+
+async fn spawn_mock_with_gate(gated: bool) -> (SocketAddr, Mock) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("mock listener binds");
@@ -168,6 +258,9 @@ async fn spawn_mock() -> (SocketAddr, Mock) {
         base: format!("http://{addr}"),
         poster_hits: Arc::new(AtomicUsize::new(0)),
         fanart_hits: Arc::new(AtomicUsize::new(0)),
+        tmdb_hits: Arc::new(AtomicUsize::new(0)),
+        detail_entered: Arc::new(AtomicUsize::new(0)),
+        detail_gate: gated.then(|| Arc::new(tokio::sync::Semaphore::new(0))),
     };
     let router = Router::new()
         .route("/search/movie", get(mock_search_movie))
@@ -177,6 +270,10 @@ async fn spawn_mock() -> (SocketAddr, Mock) {
         .route("/poster.jpg", get(mock_poster))
         .route("/fanart.jpg", get(mock_fanart))
         .route("/html.jpg", get(mock_html))
+        .route("/polyglot.jpg", get(mock_polyglot))
+        .route("/truncated.jpg", get(mock_truncated_jpeg))
+        .route("/trailing.png", get(mock_trailing_png))
+        .route("/truncated.png", get(mock_truncated_png))
         .with_state(mock.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
@@ -198,7 +295,17 @@ fn scraper_config(addr: SocketAddr) -> ScraperConfig {
 }
 
 async fn setup(label: &str) -> (HarnessHolder, Mock, LibraryRepo, ScrapeService) {
-    let (addr, mock) = spawn_mock().await;
+    setup_with_mock(label, spawn_mock().await).await
+}
+
+async fn setup_gated(label: &str) -> (HarnessHolder, Mock, LibraryRepo, ScrapeService) {
+    setup_with_mock(label, spawn_gated_mock().await).await
+}
+
+async fn setup_with_mock(
+    label: &str,
+    (addr, mock): (SocketAddr, Mock),
+) -> (HarnessHolder, Mock, LibraryRepo, ScrapeService) {
     let harness = Harness::new(label, scraper_config(addr)).await;
     let library = LibraryRepo::new(harness.db.pool().clone());
     let service = ScrapeService::new(
@@ -916,4 +1023,580 @@ async fn limit_truncates_and_invalid_options_are_rejected() {
         .await
         .expect_err("music media type rejected");
     assert!(matches!(error, ScrapeError::InvalidInput { .. }));
+}
+
+#[tokio::test]
+async fn concurrent_scrapes_are_capped_at_two_tasks() {
+    let (harness, mock, library, service) = setup_gated("scrape-concurrency").await;
+    let root = root_dir(&harness, "movies");
+    create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    let mut paths = Vec::new();
+    for index in 0..3 {
+        let file = root.join(format!("Movie {index} (1999).mkv"));
+        write_file(&file, b"v");
+        paths.push(path_str(&file));
+    }
+
+    let first = {
+        let service = service.clone();
+        let path = paths[0].clone();
+        tokio::spawn(async move {
+            service
+                .scrape_path(
+                    &path,
+                    ScrapeOptions {
+                        tmdb_id: Some(550),
+                        media_type: Some(MediaType::Movie),
+                        download_artwork: false,
+                        ..ScrapeOptions::default()
+                    },
+                )
+                .await
+        })
+    };
+    let second = {
+        let service = service.clone();
+        let path = paths[1].clone();
+        tokio::spawn(async move {
+            service
+                .scrape_path(
+                    &path,
+                    ScrapeOptions {
+                        tmdb_id: Some(603),
+                        media_type: Some(MediaType::Movie),
+                        download_artwork: false,
+                        ..ScrapeOptions::default()
+                    },
+                )
+                .await
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mock.detail_entered.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("two tasks enter TMDB detail");
+
+    let busy = service
+        .scrape_path(
+            &paths[2],
+            ScrapeOptions {
+                tmdb_id: Some(550),
+                media_type: Some(MediaType::Movie),
+                download_artwork: false,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect_err("third task rejected");
+    assert!(matches!(busy, ScrapeError::Busy), "unexpected: {busy:?}");
+
+    mock.detail_gate
+        .as_ref()
+        .expect("gated mock has a gate")
+        .add_permits(2);
+    first
+        .await
+        .expect("first joins")
+        .expect("first task succeeds");
+    second
+        .await
+        .expect("second joins")
+        .expect("second task succeeds");
+    assert_eq!(mock.detail_entered.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn complete_outputs_skip_without_network_and_missing_poster_still_fetches() {
+    let (harness, mock, library, service) = setup("scrape-skip-complete").await;
+    let root = root_dir(&harness, "movies");
+    create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    let movie = root.join("Fight Club (1999).mkv");
+    write_file(&movie, b"v");
+    let nfo = root.join("Fight Club (1999).nfo");
+    write_file(&nfo, b"OLD-NFO");
+    write_file(&root.join("poster.jpg"), JPEG_BYTES);
+    write_file(&root.join("fanart.jpg"), PNG_BYTES);
+
+    let report = service
+        .scrape_path(&path_str(&movie), ScrapeOptions::default())
+        .await
+        .expect("complete entry skips");
+    assert_eq!(report.total_scanned, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.scraped, 0);
+    assert_eq!(report.nfo_written_count, 0);
+    assert_eq!(report.artwork_written_count, 0);
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.poster_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.fanart_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&nfo).expect("old nfo"), b"OLD-NFO");
+
+    std::fs::remove_file(root.join("poster.jpg")).expect("poster removed");
+    let report = service
+        .scrape_path(&path_str(&movie), ScrapeOptions::default())
+        .await
+        .expect("missing poster triggers fetch");
+    assert_eq!(report.scraped, 1);
+    assert_eq!(report.nfo_written_count, 0);
+    assert_eq!(report.artwork_written_count, 1);
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.poster_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.fanart_hits.load(Ordering::SeqCst), 0);
+    let item = &report.items[0];
+    assert_eq!(item.status, "scraped");
+    assert!(!item.nfo_written);
+    assert!(item.poster_written);
+    assert!(!item.fanart_written);
+    assert_eq!(std::fs::read(&nfo).expect("old nfo untouched"), b"OLD-NFO");
+    assert_eq!(
+        std::fs::read(root.join("fanart.jpg")).expect("old fanart untouched"),
+        PNG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(root.join("poster.jpg")).expect("poster written"),
+        JPEG_BYTES
+    );
+}
+
+#[tokio::test]
+async fn same_directory_movies_deduplicate_artwork_and_count_unique_files() {
+    let (harness, mock, library, service) = setup("scrape-artwork-dedup").await;
+    let root = root_dir(&harness, "movies");
+    create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    write_file(&root.join("Fight Club (1999).mkv"), b"a");
+    write_file(&root.join("Matrix (1999).mkv"), b"b");
+
+    let report = service
+        .scrape_path(&path_str(&root), ScrapeOptions::default())
+        .await
+        .expect("scrapes same directory");
+    assert_eq!(report.total_scanned, 2);
+    assert_eq!(report.scraped, 2);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.nfo_written_count, 2);
+    assert_eq!(report.artwork_written_count, 2);
+    assert_eq!(mock.poster_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.fanart_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .filter(|item| item.poster_written)
+            .count(),
+        1
+    );
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .filter(|item| item.fanart_written)
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(root.join("poster.jpg")).expect("poster written"),
+        JPEG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(root.join("fanart.jpg")).expect("fanart written"),
+        PNG_BYTES
+    );
+}
+
+#[tokio::test]
+async fn tv_files_directly_in_root_skip_show_level_outputs_and_are_independent_units() {
+    let (harness, _mock, library, service) = setup("scrape-tv-direct-root").await;
+    let root = root_dir(&harness, "tv-direct");
+    create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    write_file(&root.join("Show A S01E01.mkv"), b"a");
+    write_file(&root.join("Show B S01E01.mkv"), b"b");
+
+    let report = service
+        .scrape_path(&path_str(&root), ScrapeOptions::default())
+        .await
+        .expect("direct episodes scrape");
+    assert_eq!(report.total_scanned, 2);
+    assert_eq!(report.scraped, 2);
+    assert_eq!(report.nfo_written_count, 2);
+    assert_eq!(report.artwork_written_count, 0);
+    assert!(!root.join("tvshow.nfo").exists());
+    assert!(!root.join("poster.jpg").exists());
+    assert!(!root.join("fanart.jpg").exists());
+    assert!(root.join("Show A S01E01.nfo").is_file());
+    assert!(root.join("Show B S01E01.nfo").is_file());
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|item| !item.tvshow_nfo_written && !item.poster_written && !item.fanart_written)
+    );
+
+    let scope_root = root_dir(&harness, "tv-direct-scope");
+    create_root(
+        &library,
+        "TV Scope",
+        LibraryRootKind::TvShows,
+        &scope_root,
+        true,
+    )
+    .await;
+    write_file(&scope_root.join("Show A S01E01.mkv"), b"a");
+    write_file(&scope_root.join("Show B S01E01.mkv"), b"b");
+    let error = service
+        .scrape_path(
+            &path_str(&scope_root),
+            ScrapeOptions {
+                tmdb_id: Some(1396),
+                limit: 1,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect_err("multiple direct episodes rejected");
+    match error {
+        ScrapeError::InvalidInput { field, .. } => assert_eq!(field, "tmdb_id"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!scope_root.join("tvshow.nfo").exists());
+    assert!(!scope_root.join("poster.jpg").exists());
+    assert!(!scope_root.join("fanart.jpg").exists());
+    assert!(!scope_root.join("Show A S01E01.nfo").exists());
+    assert!(!scope_root.join("Show B S01E01.nfo").exists());
+
+    let single_root = root_dir(&harness, "tv-direct-single");
+    create_root(
+        &library,
+        "TV Single",
+        LibraryRootKind::TvShows,
+        &single_root,
+        true,
+    )
+    .await;
+    write_file(&single_root.join("Show C S01E01.mkv"), b"c");
+    let single = service
+        .scrape_path(
+            &path_str(&single_root),
+            ScrapeOptions {
+                tmdb_id: Some(1396),
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect("single direct episode succeeds");
+    assert_eq!(single.scraped, 1);
+    assert_eq!(single.nfo_written_count, 1);
+    assert_eq!(single.artwork_written_count, 0);
+    assert!(!single_root.join("tvshow.nfo").exists());
+    assert!(!single_root.join("poster.jpg").exists());
+    assert!(!single_root.join("fanart.jpg").exists());
+    assert!(single_root.join("Show C S01E01.nfo").is_file());
+}
+
+#[tokio::test]
+async fn tmdb_id_scope_is_validated_before_limit_and_writes() {
+    let (harness, mock, library, service) = setup("scrape-tmdb-limit").await;
+    let root = root_dir(&harness, "movies");
+    create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    write_file(&root.join("Movie A (1999).mkv"), b"a");
+    write_file(&root.join("Movie B (2000).mkv"), b"b");
+
+    let error = service
+        .scrape_path(
+            &path_str(&root),
+            ScrapeOptions {
+                tmdb_id: Some(550),
+                limit: 1,
+                download_artwork: false,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect_err("two movies rejected before limit");
+    match error {
+        ScrapeError::InvalidInput { field, .. } => assert_eq!(field, "tmdb_id"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!root.join("Movie A (1999).nfo").exists());
+    assert!(!root.join("Movie B (2000).nfo").exists());
+    assert!(!root.join("poster.jpg").exists());
+    assert!(!root.join("fanart.jpg").exists());
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 0);
+
+    let tv_root = root_dir(&harness, "tv-limit");
+    create_root(&library, "TV", LibraryRootKind::TvShows, &tv_root, true).await;
+    write_file(&tv_root.join("Show A/Season 01/Show A S01E01.mkv"), b"a");
+    write_file(&tv_root.join("Show B/Season 01/Show B S01E01.mkv"), b"b");
+    let error = service
+        .scrape_path(
+            &path_str(&tv_root),
+            ScrapeOptions {
+                tmdb_id: Some(1396),
+                limit: 1,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect_err("two shows rejected before limit");
+    match error {
+        ScrapeError::InvalidInput { field, .. } => assert_eq!(field, "tmdb_id"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!tv_root.join("Show A/tvshow.nfo").exists());
+    assert!(!tv_root.join("Show B/tvshow.nfo").exists());
+    assert!(!tv_root.join("Show A/Season 01/Show A S01E01.nfo").exists());
+    assert!(!tv_root.join("Show B/Season 01/Show B S01E01.nfo").exists());
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn mixed_directory_limit_skips_complete_entries_without_starvation() {
+    let (harness, mock, library, service) = setup("scrape-mixed-limit").await;
+    let root = root_dir(&harness, "movies-mixed");
+    create_root(
+        &library,
+        "Movies Mixed",
+        LibraryRootKind::Movies,
+        &root,
+        true,
+    )
+    .await;
+    for name in ["Complete A (1999)", "Complete B (2000)"] {
+        let dir = root.join(name);
+        write_file(&dir.join(format!("{name}.mkv")), b"v");
+        write_file(&dir.join(format!("{name}.nfo")), b"EXISTING");
+        write_file(&dir.join("poster.jpg"), JPEG_BYTES);
+        write_file(&dir.join("fanart.jpg"), PNG_BYTES);
+    }
+    let pending_dir = root.join("Pending C (2001)");
+    write_file(&pending_dir.join("Pending C (2001).mkv"), b"v");
+
+    let report = service
+        .scrape_path(
+            &path_str(&root),
+            ScrapeOptions {
+                limit: 1,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect("mixed directory scrapes");
+    assert_eq!(report.total_scanned, 3);
+    assert_eq!(report.skipped, 2);
+    assert_eq!(report.scraped, 1);
+    assert_eq!(report.failed, 0);
+    assert!(!report.truncated);
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.poster_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.fanart_hits.load(Ordering::SeqCst), 1);
+    assert!(pending_dir.join("Pending C (2001).nfo").is_file());
+    assert!(pending_dir.join("poster.jpg").is_file());
+    assert!(pending_dir.join("fanart.jpg").is_file());
+    assert_eq!(
+        std::fs::read(root.join("Complete A (1999)/Complete A (1999).nfo")).expect("old nfo"),
+        b"EXISTING"
+    );
+
+    let truncated_root = root_dir(&harness, "movies-mixed-truncated");
+    create_root(
+        &library,
+        "Movies Mixed Truncated",
+        LibraryRootKind::Movies,
+        &truncated_root,
+        true,
+    )
+    .await;
+    for name in ["Complete A (1999)", "Complete B (2000)"] {
+        let dir = truncated_root.join(name);
+        write_file(&dir.join(format!("{name}.mkv")), b"v");
+        write_file(&dir.join(format!("{name}.nfo")), b"EXISTING");
+        write_file(&dir.join("poster.jpg"), JPEG_BYTES);
+        write_file(&dir.join("fanart.jpg"), PNG_BYTES);
+    }
+    let pending_c = truncated_root.join("Pending C (2001)");
+    let pending_d = truncated_root.join("Pending D (2002)");
+    write_file(&pending_c.join("Pending C (2001).mkv"), b"v");
+    write_file(&pending_d.join("Pending D (2002).mkv"), b"v");
+    let report = service
+        .scrape_path(
+            &path_str(&truncated_root),
+            ScrapeOptions {
+                limit: 1,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect("mixed directory with extra pending scrapes");
+    assert_eq!(report.total_scanned, 3);
+    assert_eq!(report.skipped, 2);
+    assert_eq!(report.scraped, 1);
+    assert!(report.truncated);
+    assert!(pending_c.join("Pending C (2001).nfo").is_file());
+    assert!(!pending_d.join("Pending D (2002).nfo").exists());
+}
+
+#[tokio::test]
+async fn polyglot_truncated_and_trailing_artwork_are_rejected_without_writing() {
+    let (harness, _mock, library, service) = setup("scrape-image-containers").await;
+    let root = root_dir(&harness, "movies");
+    create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    for (id, dir_name) in [
+        (778, "Polyglot (2020)"),
+        (779, "Truncated (2020)"),
+        (780, "Trailing (2020)"),
+        (781, "Truncated Png (2020)"),
+    ] {
+        let dir = root.join(dir_name);
+        let movie = dir.join(format!("{dir_name}.mkv"));
+        write_file(&movie, b"v");
+        let report = service
+            .scrape_path(
+                &path_str(&movie),
+                ScrapeOptions {
+                    tmdb_id: Some(id),
+                    media_type: Some(MediaType::Movie),
+                    ..ScrapeOptions::default()
+                },
+            )
+            .await
+            .expect("reports artwork failure");
+        assert_eq!(report.failed, 1, "{dir_name}");
+        let item = &report.items[0];
+        assert_eq!(item.status, "failed");
+        assert!(!item.poster_written);
+        assert!(
+            item.error.as_deref().unwrap_or_default().contains("图片"),
+            "{dir_name}: {:?}",
+            item.error
+        );
+        assert!(!dir.join("poster.jpg").exists(), "{dir_name}");
+    }
+}
+
+#[tokio::test]
+async fn tmdb_id_rejects_truncated_traversal_hard_cap() {
+    let (harness, mock, library, service) = setup("scrape-hard-cap").await;
+    let root = root_dir(&harness, "movies-hard-cap");
+    create_root(
+        &library,
+        "Movies Hard Cap",
+        LibraryRootKind::Movies,
+        &root,
+        true,
+    )
+    .await;
+    for index in 0..=omni_engine::MAX_SCRAPE_SCAN_FILES {
+        write_file(&root.join(format!("File {index:05}.mkv")), b"v");
+    }
+
+    let error = service
+        .scrape_path(
+            &path_str(&root),
+            ScrapeOptions {
+                tmdb_id: Some(550),
+                download_artwork: false,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect_err("hard cap traversal rejected with tmdb_id");
+    match error {
+        ScrapeError::InvalidInput { field, .. } => assert_eq!(field, "tmdb_id"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 0);
+    assert!(!root.join("File 00000.nfo").exists());
+    assert!(!root.join("poster.jpg").exists());
+}
+
+#[tokio::test]
+async fn overwrite_nfo_alone_forces_rewrite_when_artwork_is_complete() {
+    let (harness, mock, library, service) = setup("scrape-overwrite-nfo").await;
+    let root = root_dir(&harness, "movies-overwrite-nfo");
+    create_root(
+        &library,
+        "Movies Overwrite NFO",
+        LibraryRootKind::Movies,
+        &root,
+        true,
+    )
+    .await;
+    let movie = root.join("Fight Club (1999).mkv");
+    write_file(&movie, b"v");
+    let nfo = root.join("Fight Club (1999).nfo");
+    write_file(&nfo, b"OLD-NFO");
+    write_file(&root.join("poster.jpg"), JPEG_BYTES);
+    write_file(&root.join("fanart.jpg"), PNG_BYTES);
+
+    let report = service
+        .scrape_path(
+            &path_str(&movie),
+            ScrapeOptions {
+                overwrite_nfo: true,
+                download_artwork: false,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect("overwrite_nfo forces scrape");
+    assert_eq!(report.scraped, 1);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.nfo_written_count, 1);
+    assert_eq!(report.artwork_written_count, 0);
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+    assert!(report.items[0].nfo_written);
+    let content = std::fs::read_to_string(&nfo).expect("nfo reads");
+    assert_ne!(content, "OLD-NFO");
+    assert!(content.contains("Fight Club"));
+    assert_eq!(
+        std::fs::read(root.join("poster.jpg")).expect("poster untouched"),
+        JPEG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(root.join("fanart.jpg")).expect("fanart untouched"),
+        PNG_BYTES
+    );
+}
+
+#[tokio::test]
+async fn tmdb_id_scope_rejects_files_beyond_depth_limit() {
+    let (harness, mock, library, service) = setup("scrape-depth-cap").await;
+    let root = root_dir(&harness, "movies-depth");
+    create_root(
+        &library,
+        "Movies Depth",
+        LibraryRootKind::Movies,
+        &root,
+        true,
+    )
+    .await;
+    write_file(&root.join("Top (1999).mkv"), b"a");
+    let mut deep = root.clone();
+    for index in 0..17 {
+        deep = deep.join(format!("Level {index:02}"));
+    }
+    write_file(&deep.join("Deep (2000).mkv"), b"b");
+
+    let error = service
+        .scrape_path(
+            &path_str(&root),
+            ScrapeOptions {
+                tmdb_id: Some(550),
+                limit: 1,
+                download_artwork: false,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect_err("depth truncation rejected with tmdb_id");
+    match error {
+        ScrapeError::InvalidInput { field, .. } => assert_eq!(field, "tmdb_id"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 0);
+    assert!(!root.join("Top (1999).nfo").exists());
+    assert!(!root.join("poster.jpg").exists());
 }

@@ -1,7 +1,8 @@
 //! 独立原地影视刮削 API（`/api/v1/scrape/*` 与 `/api/v1/library/roots/{id}/scrape`）。
 //!
 //! 全部端点要求超级管理员鉴权（仅接受 Bearer / `X-API-Key`，不接受资源 Cookie），
-//! 并由独立并发信号量限制同时运行的刮削任务数量，超出返回 429。
+//! 并发上限由共享的 `ScrapeService` 内置 2 并发门闩统一控制（HTTP 与 MCP 共用），
+//! 饱和时返回 429。
 
 use axum::Json;
 use axum::body::Bytes;
@@ -81,11 +82,6 @@ pub(crate) async fn scrape_path(
     payload: Result<Json<ScrapePathRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = payload.map_err(|_| body_rejection())?;
-    let _permit = state
-        .scrape_semaphore
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::rate_limited("刮削任务正忙，请稍后再试", Some(1)))?;
     let options = ScrapeOptions {
         media_type: request.media_type,
         tmdb_id: request.tmdb_id,
@@ -116,11 +112,6 @@ pub(crate) async fn scrape_library_root(
     } else {
         serde_json::from_slice::<LibraryRootScrapeRequest>(&body).map_err(|_| body_rejection())?
     };
-    let _permit = state
-        .scrape_semaphore
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::rate_limited("刮削任务正忙，请稍后再试", Some(1)))?;
     let options = ScrapeOptions {
         media_type: None,
         tmdb_id: None,
@@ -147,6 +138,7 @@ fn map_scrape_error(error: ScrapeError) -> ApiError {
         ),
         ScrapeError::Forbidden(message) => ApiError::forbidden(message),
         ScrapeError::NotFound(message) => ApiError::not_found(message),
+        ScrapeError::Busy => ApiError::rate_limited("刮削任务正忙，请稍后再试", Some(1)),
         ScrapeError::Storage(error) => match error {
             StorageError::Conflict(message) => ApiError::conflict("library_root_conflict", message),
             StorageError::NotFound(message) => ApiError::not_found(message),

@@ -5,10 +5,10 @@ use std::str::FromStr;
 use omni_clients::{MediaScraper, MediaSources};
 use omni_core::{MediaType, has_private_segment, is_sensitive_key, normalize_key};
 use omni_engine::{
-    DownloadService, LiveDownloadQuery, MediaSearchQuery, PriorityProfileRules, ResourceFilter,
-    ScrapeOptions, ScrapeService, SearchEngine, SearchQuery, SearchSort, SearchSortBy, SortOrder,
-    SubmitDownloadInput, SubscriptionService, filter_and_sort, parse_hdr_format_list,
-    parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
+    DownloadService, LiveDownloadQuery, MAX_SCRAPE_TASKS, MediaSearchQuery, PriorityProfileRules,
+    ResourceFilter, ScrapeError, ScrapeOptions, ScrapeService, SearchEngine, SearchQuery,
+    SearchSort, SearchSortBy, SortOrder, SubmitDownloadInput, SubscriptionService, filter_and_sort,
+    parse_hdr_format_list, parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
     parse_video_source_list,
 };
 use omni_music::{MusicSearchKind, MusicService};
@@ -803,6 +803,34 @@ fn serialize_sanitized<T: serde::Serialize>(value: &T) -> Result<Value, ToolErro
     Ok(sanitize_tool_output(encoded))
 }
 
+/// 刮削报告专用序列化：`target_path` 已由服务层保证为相对路径或展示名，不走
+/// 通用路径键的一刀切替换，但仍对字段值执行凭据与宿主机绝对路径扫描脱敏；
+/// 其余字段继续沿用 [`sanitize_tool_output`] 的严格规则。
+fn serialize_scrape_report<T: serde::Serialize>(
+    report: &T,
+    target_path: &str,
+) -> Result<Value, ToolError> {
+    let encoded = serde_json::to_value(report)
+        .map_err(|error| ToolError::Execution(format!("failed to serialize result: {error}")))?;
+    let mut sanitized = sanitize_tool_output(encoded);
+    if let Value::Object(map) = &mut sanitized {
+        map.insert(
+            "target_path".to_owned(),
+            Value::String(sanitize_string(target_path)),
+        );
+    }
+    Ok(sanitized)
+}
+
+fn map_scrape_tool_error(error: ScrapeError) -> ToolError {
+    match error {
+        ScrapeError::Busy => ToolError::Execution(format!(
+            "刮削并发受限：最多允许 {MAX_SCRAPE_TASKS} 个任务同时运行，请稍后再试"
+        )),
+        other => ToolError::Execution(truncate_text(&other.to_string(), 512)),
+    }
+}
+
 async fn recognize_media(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
     #[derive(Debug, Deserialize, Default)]
     #[serde(deny_unknown_fields)]
@@ -1529,8 +1557,8 @@ async fn scrape_path(ctx: &McpContext, args: &Value) -> Result<Value, ToolError>
         .scrape
         .scrape_path(&args.path, options)
         .await
-        .map_err(|error| ToolError::Execution(truncate_text(&error.to_string(), 512)))?;
-    serialize_sanitized(&report)
+        .map_err(map_scrape_tool_error)?;
+    serialize_scrape_report(&report, &report.target_path)
 }
 
 async fn scrape_library_root(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
@@ -1569,8 +1597,8 @@ async fn scrape_library_root(ctx: &McpContext, args: &Value) -> Result<Value, To
         .scrape
         .scrape_library_root(args.root_id, options, args.rescan_after)
         .await
-        .map_err(|error| ToolError::Execution(truncate_text(&error.to_string(), 512)))?;
-    serialize_sanitized(&report)
+        .map_err(map_scrape_tool_error)?;
+    serialize_scrape_report(&report, &report.target_path)
 }
 
 /// 执行内置工具；调用方已完成 Scope/超管权限校验。

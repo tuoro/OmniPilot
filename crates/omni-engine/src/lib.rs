@@ -22,7 +22,8 @@ pub use nfo::{
 };
 pub use scrape::{
     DEFAULT_SCRAPE_LIMIT, MAX_ARTWORK_BYTES, MAX_SCRAPE_CONCURRENCY, MAX_SCRAPE_DEPTH,
-    MAX_SCRAPE_LIMIT, ScrapeError, ScrapeItemReport, ScrapeOptions, ScrapeReport, ScrapeService,
+    MAX_SCRAPE_LIMIT, MAX_SCRAPE_SCAN_FILES, MAX_SCRAPE_TASKS, ScrapeError, ScrapeItemReport,
+    ScrapeOptions, ScrapeReport, ScrapeService,
 };
 pub use search::{
     CustomScoreRule, HDR_FORMAT_WHITELIST, MAX_CUSTOM_RULES, MAX_FILTER_KEYWORDS,

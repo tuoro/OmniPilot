@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -20,8 +21,19 @@ use common::{Auth, Session, TestApp};
 use omni_storage::{LibraryItemFilter, LibraryItemType};
 use serde_json::{Value, json};
 
-const JPEG_BYTES: &[u8] = b"\xFF\xD8\xFF\xE0mock-jpeg-poster";
-const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1A\nmock-png-fanart";
+const JPEG_BYTES: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+    0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x12, 0x34, 0xFF, 0x00, 0x56,
+    0xFF, 0xD9,
+];
+const PNG_BYTES: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x60, 0x60, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0x01, 0xF6, 0x17, 0x38, 0x55, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
 
 struct TestDir(PathBuf);
 
@@ -53,6 +65,18 @@ struct Mock {
     base: String,
     poster_hits: Arc<AtomicUsize>,
     fanart_hits: Arc<AtomicUsize>,
+    tmdb_hits: Arc<AtomicUsize>,
+    detail_entered: Arc<AtomicUsize>,
+    detail_gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+async fn hold_detail_gate(mock: &Mock) {
+    if let Some(gate) = &mock.detail_gate {
+        mock.detail_entered.fetch_add(1, Ordering::SeqCst);
+        if let Ok(permit) = gate.acquire().await {
+            permit.forget();
+        }
+    }
 }
 
 fn movie_json(
@@ -96,6 +120,7 @@ fn tv_json(id: u64, base: &str) -> Value {
 }
 
 async fn mock_search_movie(State(mock): State<Mock>) -> Json<Value> {
+    mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
     let result = movie_json(
         550,
         "Fight Club",
@@ -113,6 +138,7 @@ async fn mock_search_movie(State(mock): State<Mock>) -> Json<Value> {
 }
 
 async fn mock_search_tv(State(mock): State<Mock>) -> Json<Value> {
+    mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "page": 1,
         "total_pages": 1,
@@ -122,6 +148,8 @@ async fn mock_search_tv(State(mock): State<Mock>) -> Json<Value> {
 }
 
 async fn mock_movie(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) -> Response {
+    mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
+    hold_detail_gate(&mock).await;
     let poster = Some(format!("{}/poster.jpg", mock.base));
     let backdrop = Some(format!("{}/fanart.jpg", mock.base));
     let value = match id.as_str() {
@@ -147,6 +175,7 @@ async fn mock_movie(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) ->
 }
 
 async fn mock_tv(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) -> Response {
+    mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
     if id != "1396" {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -164,6 +193,14 @@ async fn mock_fanart(State(mock): State<Mock>) -> Response {
 }
 
 async fn spawn_mock_with_addr() -> (SocketAddr, Mock) {
+    spawn_mock_with_gate(false).await
+}
+
+async fn spawn_gated_mock_with_addr() -> (SocketAddr, Mock) {
+    spawn_mock_with_gate(true).await
+}
+
+async fn spawn_mock_with_gate(gated: bool) -> (SocketAddr, Mock) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("mock listener binds");
@@ -172,6 +209,9 @@ async fn spawn_mock_with_addr() -> (SocketAddr, Mock) {
         base: format!("http://{addr}"),
         poster_hits: Arc::new(AtomicUsize::new(0)),
         fanart_hits: Arc::new(AtomicUsize::new(0)),
+        tmdb_hits: Arc::new(AtomicUsize::new(0)),
+        detail_entered: Arc::new(AtomicUsize::new(0)),
+        detail_gate: gated.then(|| Arc::new(tokio::sync::Semaphore::new(0))),
     };
     let router = Router::new()
         .route("/search/movie", get(mock_search_movie))
@@ -653,6 +693,12 @@ async fn mcp_scrape_path_and_library_root_closed_loop() {
         .expect("scrape_path text");
     let path_report: Value = serde_json::from_str(path_text).expect("scrape_path report json");
     assert_eq!(path_report["root_id"], root_id);
+    assert_eq!(path_report["target_path"], "Fight Club (1999).mkv");
+    assert_ne!(path_report["target_path"], omni_core::REDACTED);
+    let path_target = path_report["target_path"]
+        .as_str()
+        .expect("target_path is string");
+    assert!(!path_target.contains(&*dir.path().to_string_lossy()));
     assert_eq!(path_report["items"][0]["status"], "scraped");
     assert_eq!(path_report["items"][0]["title"], "Fight Club");
     assert_eq!(path_report["items"][0]["nfo_written"], true);
@@ -683,6 +729,12 @@ async fn mcp_scrape_path_and_library_root_closed_loop() {
     let root_report: Value =
         serde_json::from_str(root_text).expect("scrape_library_root report json");
     assert_eq!(root_report["root_id"], root_id);
+    assert_eq!(root_report["target_path"], "Movies");
+    assert_ne!(root_report["target_path"], omni_core::REDACTED);
+    let root_target = root_report["target_path"]
+        .as_str()
+        .expect("root target_path is string");
+    assert!(!root_target.contains(&*dir.path().to_string_lossy()));
     assert_eq!(root_report["total_scanned"], 2);
     assert_eq!(root_report["scraped"], 1);
     assert_eq!(root_report["skipped"], 1);
@@ -805,4 +857,176 @@ fn build_mkv_fixture() -> Vec<u8> {
     out.extend(segment);
     out.extend(ebml(&[0xEC], &[0u8; 64]));
     out
+}
+
+#[tokio::test]
+async fn http_scrape_saturation_returns_429() {
+    let (mock_addr, mock) = spawn_gated_mock_with_addr().await;
+    let app = Arc::new(TestApp::new("scrape-api-busy-http").await);
+    app.state.scrape.set_allow_private_artwork_for_tests(true);
+    let (admin, _api_key) = app.bootstrap_admin("scrape-api-busy-http").await;
+    configure_tmdb(&app, &admin, mock_addr).await;
+
+    let dir = TestDir::new("busy-http-root");
+    let mut files = Vec::new();
+    for index in 0..3 {
+        let file = dir.path().join(format!("Movie {index} (1999).mkv"));
+        write_file(&file, b"video");
+        files.push(file);
+    }
+    let _root_id = create_library_root(&app, &admin, "Movies", "movies", dir.path()).await;
+    let admin_token = admin.access_token.clone();
+    let body = |file: &Path, tmdb_id: i64| {
+        json!({
+            "path": file.to_string_lossy(),
+            "tmdb_id": tmdb_id,
+            "media_type": "movie",
+            "download_artwork": false
+        })
+    };
+
+    let first = {
+        let app = Arc::clone(&app);
+        let token = admin_token.clone();
+        let body = body(&files[0], 550);
+        tokio::spawn(async move {
+            app.request(
+                Method::POST,
+                "/api/v1/scrape/path",
+                Auth::Bearer(&token),
+                Some(&body),
+            )
+            .await
+        })
+    };
+    let second = {
+        let app = Arc::clone(&app);
+        let token = admin_token.clone();
+        let body = body(&files[1], 603);
+        tokio::spawn(async move {
+            app.request(
+                Method::POST,
+                "/api/v1/scrape/path",
+                Auth::Bearer(&token),
+                Some(&body),
+            )
+            .await
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mock.detail_entered.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("two HTTP tasks enter TMDB detail");
+
+    let busy = app
+        .request(
+            Method::POST,
+            "/api/v1/scrape/path",
+            Auth::Bearer(&admin_token),
+            Some(&body(&files[2], 550)),
+        )
+        .await;
+    assert_eq!(
+        busy.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        busy.text()
+    );
+
+    mock.detail_gate
+        .as_ref()
+        .expect("gated mock has a gate")
+        .add_permits(2);
+    let first = first.await.expect("first joins");
+    let second = second.await.expect("second joins");
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn mcp_scrape_concurrency_is_capped_at_two_tasks() {
+    let (mock_addr, mock) = spawn_gated_mock_with_addr().await;
+    let app = Arc::new(TestApp::new("scrape-api-busy-mcp").await);
+    app.state.scrape.set_allow_private_artwork_for_tests(true);
+    let (admin, _api_key) = app.bootstrap_admin("scrape-api-busy-mcp").await;
+    configure_tmdb(&app, &admin, mock_addr).await;
+
+    let dir = TestDir::new("busy-mcp-root");
+    let mut files = Vec::new();
+    for index in 0..3 {
+        let file = dir.path().join(format!("Movie {index} (1999).mkv"));
+        write_file(&file, b"video");
+        files.push(file);
+    }
+    let _root_id = create_library_root(&app, &admin, "Movies", "movies", dir.path()).await;
+    let raw_key = create_mcp_key(&app, &admin, Some(vec!["scrape:write"])).await;
+    mcp_initialize(&app, &raw_key).await;
+    let call = |file: &Path, id: u64, tmdb_id: i64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "scrape_path",
+                "arguments": {
+                    "path": file.to_string_lossy(),
+                    "tmdb_id": tmdb_id,
+                    "media_type": "movie",
+                    "download_artwork": false
+                }
+            }
+        })
+    };
+
+    let first = {
+        let app = Arc::clone(&app);
+        let key = raw_key.clone();
+        let body = call(&files[0], 21, 550);
+        tokio::spawn(async move { mcp_request(&app, Auth::Bearer(&key), body).await })
+    };
+    let second = {
+        let app = Arc::clone(&app);
+        let key = raw_key.clone();
+        let body = call(&files[1], 22, 603);
+        tokio::spawn(async move { mcp_request(&app, Auth::Bearer(&key), body).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mock.detail_entered.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("two MCP tasks enter TMDB detail");
+
+    let busy = mcp_request(&app, Auth::Bearer(&raw_key), call(&files[2], 23, 550)).await;
+    assert_eq!(busy.status, StatusCode::OK, "{}", busy.text());
+    let busy_json = busy.json();
+    assert_eq!(
+        busy_json["result"]["isError"], true,
+        "third MCP call must be rejected: {busy_json}"
+    );
+    let busy_message = busy_json["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        busy_message.contains("并发"),
+        "unclear busy message: {busy_message}"
+    );
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 2);
+
+    mock.detail_gate
+        .as_ref()
+        .expect("gated mock has a gate")
+        .add_permits(2);
+    let first = first.await.expect("first joins").json();
+    let second = second.await.expect("second joins").json();
+    assert_eq!(first["result"]["isError"], false, "{first}");
+    assert_eq!(second["result"]["isError"], false, "{second}");
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 2);
 }

@@ -85,7 +85,6 @@ interface SearchLane {
   name: string
   siteId: number | null
   status: 'running' | 'done' | 'failed'
-  elapsedMs: number
   count: number
   errorCode: string
   startedAt: number
@@ -311,11 +310,6 @@ function stopTickIfIdle(): void {
   if (!hasRunningLane()) stopTick()
 }
 
-function laneElapsed(lane: SearchLane): number {
-  if (lane.status === 'running') return Math.max(0, Math.round(now.value - lane.startedAt))
-  return lane.elapsedMs
-}
-
 function laneProgress(lane: SearchLane): number {
   if (lane.status === 'done' || lane.status === 'failed') return 1
   const elapsed = Math.max(0, now.value - lane.startedAt)
@@ -323,10 +317,8 @@ function laneProgress(lane: SearchLane): number {
 }
 
 function laneStatusText(lane: SearchLane): string {
-  if (lane.status === 'running') {
-    return lane.retrying ? `重试中 · ${laneElapsed(lane)} ms` : `${laneElapsed(lane)} ms`
-  }
-  if (lane.status === 'done') return `${lane.elapsedMs} ms · ${lane.count} 条`
+  if (lane.status === 'running') return lane.retrying ? '重试中' : '搜索中'
+  if (lane.status === 'done') return `${lane.count} 条`
   return siteErrorLabel(lane.errorCode)
 }
 
@@ -394,7 +386,6 @@ function laneForSite(name: string): SearchLane {
     name,
     siteId: site?.id ?? null,
     status: 'running',
-    elapsedMs: 0,
     count: 0,
     errorCode: '',
     startedAt: performance.now(),
@@ -425,7 +416,6 @@ function handleStart(searchId: string, total: number): void {
       name: site?.name ?? '',
       siteId: site?.id ?? null,
       status: 'running',
-      elapsedMs: 0,
       count: 0,
       errorCode: '',
       startedAt: performance.now(),
@@ -437,13 +427,12 @@ function handleStart(searchId: string, total: number): void {
   ensureTick()
 }
 
-function handleSite(siteName: string | null, elapsedMs: number, rawCount: number, error: string | null): void {
+function handleSite(siteName: string | null, rawCount: number, error: string | null): void {
   const name = siteName?.trim() || '未知站点'
   const lane = laneForSite(name)
   if (lane.siteId === null) {
     lane.siteId = enabledSites.value.find((entry) => entry.name === name)?.id ?? null
   }
-  lane.elapsedMs = elapsedMs
   lane.count = rawCount
   lane.retrying = false
   if (error) {
@@ -517,7 +506,7 @@ function handleStreamEvent(event: NonNullable<ReturnType<typeof parseSearchStrea
     return
   }
   if (event.type === 'site') {
-    handleSite(event.page.site_name, event.elapsed_ms, event.raw_count, event.page.error)
+    handleSite(event.page.site_name, event.raw_count, event.page.error)
     return
   }
   if (event.type === 'result') {
@@ -876,7 +865,6 @@ async function retryLane(lane: SearchLane): Promise<void> {
   lane.status = 'running'
   lane.retrying = true
   lane.startedAt = performance.now()
-  lane.elapsedMs = 0
   lane.count = 0
   lane.errorCode = ''
   ensureTick()
@@ -914,7 +902,6 @@ async function retryLane(lane: SearchLane): Promise<void> {
     if (parsed.type === 'site') {
       siteSeen = true
       siteError = parsed.page.error
-      lane.elapsedMs = parsed.elapsed_ms
       lane.count = parsed.raw_count
       if (parsed.page.error) {
         lane.status = 'failed'
@@ -938,7 +925,6 @@ async function retryLane(lane: SearchLane): Promise<void> {
         lane.status = 'done'
         lane.errorCode = ''
         if (!siteSeen) {
-          lane.elapsedMs = 0
           lane.count = parsed.results.length
         }
       }

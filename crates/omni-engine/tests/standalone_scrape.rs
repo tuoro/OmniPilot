@@ -18,9 +18,10 @@ use axum::routing::get;
 use common::Harness;
 use omni_clients::{ScraperConfig, TmdbConfig};
 use omni_core::MediaType;
-use omni_engine::{ScrapeError, ScrapeOptions, ScrapeService};
+use omni_engine::{IdentifyRequest, ScrapeError, ScrapeOptions, ScrapeService, ScrapeStorageMode};
 use omni_storage::{
-    LibraryRepo, LibraryRoot, LibraryRootKind, NewLibraryRoot, OverwriteMode, TransferMode,
+    LibraryItemFilter, LibraryItemType, LibraryRepo, LibraryRoot, LibraryRootKind, NewLibraryItem,
+    NewLibraryRoot, OverwriteMode, TransferMode,
 };
 use serde_json::{Value, json};
 
@@ -142,6 +143,15 @@ async fn mock_movie(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) ->
             poster,
             backdrop,
         ),
+        "555" => movie_json(
+            555,
+            "Locked Film",
+            "Locked Film Original",
+            "2020-01-01",
+            &mock.base,
+            Some(format!("{}/locked-poster.png", mock.base)),
+            Some(format!("{}/locked-fanart.jpg", mock.base)),
+        ),
         "603" => movie_json(
             603,
             "The Matrix",
@@ -203,10 +213,33 @@ async fn mock_movie(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) ->
 
 async fn mock_tv(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) -> Response {
     mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
-    if id != "1396" {
-        return StatusCode::NOT_FOUND.into_response();
+    match id.as_str() {
+        "1396" => Json(tv_json(1396, &mock.base)).into_response(),
+        "550" => Json(json!({
+            "id": 550,
+            "name": "Locked Show",
+            "original_name": "Locked Show Original",
+            "first_air_date": "2020-01-01",
+            "overview": "Locked show overview",
+            "poster_path": format!("{}/locked-poster.png", mock.base),
+            "backdrop_path": format!("{}/locked-fanart.jpg", mock.base),
+            "vote_average": 7.5,
+            "genres": [{"id": 18, "name": "Drama"}],
+            "number_of_seasons": 1,
+            "number_of_episodes": 1,
+            "status": "Ended"
+        }))
+        .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
-    Json(tv_json(1396, &mock.base)).into_response()
+}
+
+async fn mock_locked_poster() -> Response {
+    Bytes::from_static(PNG_BYTES).into_response()
+}
+
+async fn mock_locked_fanart() -> Response {
+    Bytes::from_static(JPEG_BYTES).into_response()
 }
 
 async fn mock_poster(State(mock): State<Mock>) -> Response {
@@ -269,6 +302,8 @@ async fn spawn_mock_with_gate(gated: bool) -> (SocketAddr, Mock) {
         .route("/tv/{id}", get(mock_tv))
         .route("/poster.jpg", get(mock_poster))
         .route("/fanart.jpg", get(mock_fanart))
+        .route("/locked-poster.png", get(mock_locked_poster))
+        .route("/locked-fanart.jpg", get(mock_locked_fanart))
         .route("/html.jpg", get(mock_html))
         .route("/polyglot.jpg", get(mock_polyglot))
         .route("/truncated.jpg", get(mock_truncated_jpeg))
@@ -314,7 +349,8 @@ async fn setup_with_mock(
         harness.scraper.clone(),
         harness.http.clone(),
     )
-    .with_private_artwork_for_tests();
+    .with_private_artwork_for_tests()
+    .with_managed_media_dir(harness.dir.path.join("media"));
     (HarnessHolder(harness), mock, library, service)
 }
 
@@ -365,6 +401,13 @@ fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn sidecar_options() -> ScrapeOptions {
+    ScrapeOptions {
+        storage_mode: ScrapeStorageMode::Sidecar,
+        ..ScrapeOptions::default()
+    }
+}
+
 #[tokio::test]
 async fn movie_scrape_writes_nfo_poster_and_fanart() {
     let (harness, mock, library, service) = setup("scrape-movie").await;
@@ -374,7 +417,7 @@ async fn movie_scrape_writes_nfo_poster_and_fanart() {
     write_file(&movie, b"video-bytes");
 
     let report = service
-        .scrape_path(&path_str(&movie), ScrapeOptions::default())
+        .scrape_path(&path_str(&movie), sidecar_options())
         .await
         .expect("movie scrapes");
     assert!(!report.dry_run);
@@ -431,6 +474,174 @@ fn assert_eq_none(value: &Option<String>) {
 }
 
 #[tokio::test]
+async fn managed_movie_scrape_writes_db_and_managed_artwork_without_touching_source() {
+    let (harness, mock, library, service) = setup("scrape-managed-movie").await;
+    let root = root_dir(&harness, "movies");
+    let root_record = create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    let movie = root.join("Fight Club (1999).mkv");
+    write_file(&movie, b"video-bytes");
+    let before: Vec<String> = std::fs::read_dir(&root)
+        .expect("source dir readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+
+    // 默认 ScrapeOptions 即 managed：零污染源目录。
+    let report = service
+        .scrape_path(&path_str(&movie), ScrapeOptions::default())
+        .await
+        .expect("managed movie scrapes");
+    assert!(!report.dry_run);
+    assert_eq!(report.root_id, Some(root_record.id));
+    assert_eq!(report.nfo_written_count, 0);
+    assert_eq!(report.artwork_written_count, 2);
+    assert!(!report.rescanned);
+    let item_report = &report.items[0];
+    assert_eq!(item_report.status, "scraped");
+    assert_eq!(item_report.title.as_deref(), Some("Fight Club"));
+    assert_eq!(item_report.tmdb_id, Some(550));
+    assert!(!item_report.nfo_written);
+    assert!(!item_report.tvshow_nfo_written);
+    assert!(item_report.poster_written);
+    assert!(item_report.fanart_written);
+    assert!(item_report.metadata_written);
+    assert!(item_report.error.is_none());
+
+    let after: Vec<String> = std::fs::read_dir(&root)
+        .expect("source dir readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(before, after, "managed mode must not write into source dir");
+    assert!(!root.join("Fight Club (1999).nfo").exists());
+    assert!(!root.join("poster.jpg").exists());
+    assert!(!root.join("fanart.jpg").exists());
+
+    let items = library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_record.id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items");
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.item_type, LibraryItemType::Movie);
+    assert_eq!(item.title, "Fight Club");
+    assert!(
+        item.overview
+            .as_deref()
+            .is_some_and(|overview| overview.contains("overview with"))
+    );
+    assert_eq!(item.tmdb_id.as_deref(), Some("550"));
+    assert!(item.metadata_locked);
+    let managed_dir = harness.dir.path.join("media");
+    let expected_poster = managed_dir
+        .join("artwork")
+        .join(item.id.to_string())
+        .join("poster.jpg");
+    let expected_backdrop = managed_dir
+        .join("artwork")
+        .join(item.id.to_string())
+        .join("fanart.jpg");
+    assert_eq!(
+        item.poster_path.as_deref(),
+        Some(expected_poster.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        item.backdrop_path.as_deref(),
+        Some(expected_backdrop.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        std::fs::read(&expected_poster).expect("managed poster"),
+        JPEG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(&expected_backdrop).expect("managed fanart"),
+        PNG_BYTES
+    );
+    assert_eq!(mock.poster_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.fanart_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn managed_tv_scrape_builds_virtual_tmdb_hierarchy_and_skips_second_run() {
+    let (harness, _mock, library, service) = setup("scrape-managed-tv").await;
+    let root = root_dir(&harness, "tv");
+    let root_record = create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    let show_dir = root.join("Breaking Bad (2008)");
+    let episode = show_dir.join("Season 01/Breaking Bad S01E01.mkv");
+    write_file(&episode, b"video-bytes");
+
+    let report = service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("managed tv scrapes");
+    assert_eq!(report.nfo_written_count, 0);
+    assert!(report.items.iter().all(|item| item.metadata_written));
+    assert!(!show_dir.join("tvshow.nfo").exists());
+    assert!(!show_dir.join("poster.jpg").exists());
+    assert!(!show_dir.join("Season 01/Breaking Bad S01E01.nfo").exists());
+
+    let items = library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_record.id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items");
+    let series = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Series)
+        .expect("virtual series");
+    assert_eq!(series.path, "virtual://series/tmdb/1396");
+    assert_eq!(series.tmdb_id.as_deref(), Some("1396"));
+    assert!(!series.metadata_locked);
+    let season = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Season)
+        .expect("virtual season");
+    assert_eq!(season.path, "virtual://season/tmdb/1396/1");
+    assert_eq!(season.parent_id, Some(series.id));
+    let episode_item = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Episode)
+        .expect("episode");
+    assert_eq!(episode_item.parent_id, Some(season.id));
+    assert_eq!(episode_item.tmdb_id.as_deref(), Some("1396"));
+    assert_eq!(episode_item.season_number, Some(1));
+    assert_eq!(episode_item.episode_number, Some(1));
+    assert!(episode_item.metadata_locked);
+    let managed_dir = harness.dir.path.join("media");
+    for (item, file) in [(&series, "poster.jpg"), (&episode_item, "poster.jpg")] {
+        let path = managed_dir
+            .join("artwork")
+            .join(item.id.to_string())
+            .join(file);
+        assert!(path.is_file(), "managed artwork missing: {path:?}");
+    }
+
+    // 第二次运行：已锁定且封面完整 → 跳过，不重复请求。
+    let second = service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("second managed scrape");
+    assert_eq!(second.scraped, 0);
+    assert_eq!(second.skipped, 1);
+    assert_eq!(second.failed, 0);
+}
+
+#[tokio::test]
 async fn tv_season_scrape_writes_tvshow_nfo_once_and_show_artwork() {
     let (harness, mock, library, service) = setup("scrape-tv").await;
     let root = root_dir(&harness, "tv");
@@ -442,7 +653,7 @@ async fn tv_season_scrape_writes_tvshow_nfo_once_and_show_artwork() {
     write_file(&season.join("Breaking Bad S01E02.mkv"), b"ep2");
 
     let report = service
-        .scrape_path(&path_str(&root), ScrapeOptions::default())
+        .scrape_path(&path_str(&root), sidecar_options())
         .await
         .expect("tv scrapes");
     assert_eq!(report.root_id, Some(root_record.id));
@@ -532,7 +743,7 @@ async fn season_dir_directly_under_root_does_not_escape_root() {
     write_file(&season.join("Show S01E01.mkv"), b"ep1");
 
     let report = service
-        .scrape_path(&path_str(&root), ScrapeOptions::default())
+        .scrape_path(&path_str(&root), sidecar_options())
         .await
         .expect("tv scrapes");
     assert_eq!(report.total_scanned, 1);
@@ -556,8 +767,9 @@ async fn dry_run_returns_full_preview_without_writing_anything() {
         .scrape_path(
             &path_str(&movie),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 dry_run: true,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -596,7 +808,7 @@ async fn overwrite_flags_control_existing_nfo_and_artwork() {
     write_file(&root.join("fanart.jpg"), b"OLD-FANART");
 
     let skipped = service
-        .scrape_path(&path_str(&movie), ScrapeOptions::default())
+        .scrape_path(&path_str(&movie), sidecar_options())
         .await
         .expect("skip existing");
     assert_eq!(skipped.skipped, 1);
@@ -622,9 +834,10 @@ async fn overwrite_flags_control_existing_nfo_and_artwork() {
         .scrape_path(
             &path_str(&movie),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 overwrite_nfo: true,
                 overwrite_artwork: true,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -670,8 +883,9 @@ async fn tmdb_id_correction_works_for_single_movie_and_rejects_multiple_movies_o
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(603),
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -687,9 +901,10 @@ async fn tmdb_id_correction_works_for_single_movie_and_rejects_multiple_movies_o
         .scrape_path(
             &path_str(&file_b),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(603),
                 media_type: Some(MediaType::Movie),
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -707,8 +922,9 @@ async fn tmdb_id_correction_works_for_single_movie_and_rejects_multiple_movies_o
         .scrape_path(
             &path_str(&file_b),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(0),
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -726,8 +942,9 @@ async fn tmdb_id_correction_works_for_single_movie_and_rejects_multiple_movies_o
         .scrape_path(
             &path_str(&tv_root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(1396),
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -744,8 +961,9 @@ async fn tmdb_id_correction_works_for_single_movie_and_rejects_multiple_movies_o
         .scrape_path(
             &path_str(&single_show),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(1396),
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -773,7 +991,7 @@ async fn symlink_targets_and_preplanted_symlink_outputs_are_rejected() {
     let link_video = root.join("Link (1999).mkv");
     symlink(&outside_video, &link_video).expect("symlink video");
     let error = service
-        .scrape_path(&path_str(&link_video), ScrapeOptions::default())
+        .scrape_path(&path_str(&link_video), sidecar_options())
         .await
         .expect_err("symlink video rejected");
     assert!(matches!(error, ScrapeError::Forbidden(_)));
@@ -784,7 +1002,7 @@ async fn symlink_targets_and_preplanted_symlink_outputs_are_rejected() {
     write_file(&linked_show.join("Season 01/Outside S01E01.mkv"), b"ep");
     symlink(&linked_show, root.join("Linked Show")).expect("symlink show");
     let scan = service
-        .scrape_path(&path_str(&root), ScrapeOptions::default())
+        .scrape_path(&path_str(&root), sidecar_options())
         .await
         .expect("directory scan skips symlink dir");
     assert_eq!(scan.total_scanned, 0);
@@ -798,7 +1016,7 @@ async fn symlink_targets_and_preplanted_symlink_outputs_are_rejected() {
     let linked_nfo = nfo_dir.join("Symlink NFO (1999).nfo");
     symlink(&outside_nfo, &linked_nfo).expect("symlink nfo");
     let report = service
-        .scrape_path(&path_str(&nfo_dir), ScrapeOptions::default())
+        .scrape_path(&path_str(&nfo_dir), sidecar_options())
         .await
         .expect("scrape reports failure");
     assert_eq!(report.failed, 1);
@@ -829,7 +1047,7 @@ async fn symlink_targets_and_preplanted_symlink_outputs_are_rejected() {
     let linked_poster = poster_dir.join("poster.jpg");
     symlink(&outside_poster, &linked_poster).expect("symlink poster");
     let report = service
-        .scrape_path(&path_str(&poster_dir), ScrapeOptions::default())
+        .scrape_path(&path_str(&poster_dir), sidecar_options())
         .await
         .expect("scrape reports failure");
     assert_eq!(report.failed, 1);
@@ -861,9 +1079,10 @@ async fn html_poster_response_is_rejected_without_writing() {
         .scrape_path(
             &path_str(&movie),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(777),
                 media_type: Some(MediaType::Movie),
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -894,7 +1113,7 @@ async fn path_validation_watch_targets_disabled_and_music_roots() {
         "//server/share/movie.mkv".to_owned(),
     ] {
         let error = service
-            .scrape_path(&bad, ScrapeOptions::default())
+            .scrape_path(&bad, sidecar_options())
             .await
             .expect_err("invalid path rejected");
         assert!(
@@ -906,7 +1125,7 @@ async fn path_validation_watch_targets_disabled_and_music_roots() {
     let outside = harness.root().join("outside.mkv");
     write_file(&outside, b"v");
     let error = service
-        .scrape_path(&path_str(&outside), ScrapeOptions::default())
+        .scrape_path(&path_str(&outside), sidecar_options())
         .await
         .expect_err("outside rejected");
     assert!(matches!(error, ScrapeError::Forbidden(_)));
@@ -923,7 +1142,7 @@ async fn path_validation_watch_targets_disabled_and_music_roots() {
     let disabled_movie = disabled.join("Fight Club (1999).mkv");
     write_file(&disabled_movie, b"v");
     let error = service
-        .scrape_path(&path_str(&disabled_movie), ScrapeOptions::default())
+        .scrape_path(&path_str(&disabled_movie), sidecar_options())
         .await
         .expect_err("disabled root rejected");
     assert!(matches!(error, ScrapeError::Forbidden(_)));
@@ -933,7 +1152,7 @@ async fn path_validation_watch_targets_disabled_and_music_roots() {
     let music_file = music.join("Fight Club (1999).mkv");
     write_file(&music_file, b"v");
     let error = service
-        .scrape_path(&path_str(&music_file), ScrapeOptions::default())
+        .scrape_path(&path_str(&music_file), sidecar_options())
         .await
         .expect_err("music root rejected");
     assert!(matches!(error, ScrapeError::Forbidden(_)));
@@ -956,7 +1175,7 @@ async fn path_validation_watch_targets_disabled_and_music_roots() {
         )
         .await;
     let report = service
-        .scrape_path(&path_str(&watch_movie), ScrapeOptions::default())
+        .scrape_path(&path_str(&watch_movie), sidecar_options())
         .await
         .expect("watch target allowed");
     assert_eq!(report.root_id, None);
@@ -978,9 +1197,10 @@ async fn limit_truncates_and_invalid_options_are_rejected() {
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 limit: 2,
                 download_artwork: false,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -994,8 +1214,9 @@ async fn limit_truncates_and_invalid_options_are_rejected() {
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 limit: 0,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1005,8 +1226,9 @@ async fn limit_truncates_and_invalid_options_are_rejected() {
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 limit: 501,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1016,8 +1238,9 @@ async fn limit_truncates_and_invalid_options_are_rejected() {
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 media_type: Some(MediaType::Music),
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1045,10 +1268,11 @@ async fn concurrent_scrapes_are_capped_at_two_tasks() {
                 .scrape_path(
                     &path,
                     ScrapeOptions {
+                        storage_mode: ScrapeStorageMode::Sidecar,
                         tmdb_id: Some(550),
                         media_type: Some(MediaType::Movie),
                         download_artwork: false,
-                        ..ScrapeOptions::default()
+                        ..sidecar_options()
                     },
                 )
                 .await
@@ -1062,10 +1286,11 @@ async fn concurrent_scrapes_are_capped_at_two_tasks() {
                 .scrape_path(
                     &path,
                     ScrapeOptions {
+                        storage_mode: ScrapeStorageMode::Sidecar,
                         tmdb_id: Some(603),
                         media_type: Some(MediaType::Movie),
                         download_artwork: false,
-                        ..ScrapeOptions::default()
+                        ..sidecar_options()
                     },
                 )
                 .await
@@ -1084,10 +1309,11 @@ async fn concurrent_scrapes_are_capped_at_two_tasks() {
         .scrape_path(
             &paths[2],
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(550),
                 media_type: Some(MediaType::Movie),
                 download_artwork: false,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1122,7 +1348,7 @@ async fn complete_outputs_skip_without_network_and_missing_poster_still_fetches(
     write_file(&root.join("fanart.jpg"), PNG_BYTES);
 
     let report = service
-        .scrape_path(&path_str(&movie), ScrapeOptions::default())
+        .scrape_path(&path_str(&movie), sidecar_options())
         .await
         .expect("complete entry skips");
     assert_eq!(report.total_scanned, 1);
@@ -1137,7 +1363,7 @@ async fn complete_outputs_skip_without_network_and_missing_poster_still_fetches(
 
     std::fs::remove_file(root.join("poster.jpg")).expect("poster removed");
     let report = service
-        .scrape_path(&path_str(&movie), ScrapeOptions::default())
+        .scrape_path(&path_str(&movie), sidecar_options())
         .await
         .expect("missing poster triggers fetch");
     assert_eq!(report.scraped, 1);
@@ -1171,7 +1397,7 @@ async fn same_directory_movies_deduplicate_artwork_and_count_unique_files() {
     write_file(&root.join("Matrix (1999).mkv"), b"b");
 
     let report = service
-        .scrape_path(&path_str(&root), ScrapeOptions::default())
+        .scrape_path(&path_str(&root), sidecar_options())
         .await
         .expect("scrapes same directory");
     assert_eq!(report.total_scanned, 2);
@@ -1216,7 +1442,7 @@ async fn tv_files_directly_in_root_skip_show_level_outputs_and_are_independent_u
     write_file(&root.join("Show B S01E01.mkv"), b"b");
 
     let report = service
-        .scrape_path(&path_str(&root), ScrapeOptions::default())
+        .scrape_path(&path_str(&root), sidecar_options())
         .await
         .expect("direct episodes scrape");
     assert_eq!(report.total_scanned, 2);
@@ -1250,9 +1476,10 @@ async fn tv_files_directly_in_root_skip_show_level_outputs_and_are_independent_u
         .scrape_path(
             &path_str(&scope_root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(1396),
                 limit: 1,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1281,8 +1508,9 @@ async fn tv_files_directly_in_root_skip_show_level_outputs_and_are_independent_u
         .scrape_path(
             &path_str(&single_root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(1396),
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1308,10 +1536,11 @@ async fn tmdb_id_scope_is_validated_before_limit_and_writes() {
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(550),
                 limit: 1,
                 download_artwork: false,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1334,9 +1563,10 @@ async fn tmdb_id_scope_is_validated_before_limit_and_writes() {
         .scrape_path(
             &path_str(&tv_root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(1396),
                 limit: 1,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1378,8 +1608,9 @@ async fn mixed_directory_limit_skips_complete_entries_without_starvation() {
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 limit: 1,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1424,8 +1655,9 @@ async fn mixed_directory_limit_skips_complete_entries_without_starvation() {
         .scrape_path(
             &path_str(&truncated_root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 limit: 1,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1456,9 +1688,10 @@ async fn polyglot_truncated_and_trailing_artwork_are_rejected_without_writing() 
             .scrape_path(
                 &path_str(&movie),
                 ScrapeOptions {
+                    storage_mode: ScrapeStorageMode::Sidecar,
                     tmdb_id: Some(id),
                     media_type: Some(MediaType::Movie),
-                    ..ScrapeOptions::default()
+                    ..sidecar_options()
                 },
             )
             .await
@@ -1496,9 +1729,10 @@ async fn tmdb_id_rejects_truncated_traversal_hard_cap() {
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(550),
                 download_artwork: false,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1535,9 +1769,10 @@ async fn overwrite_nfo_alone_forces_rewrite_when_artwork_is_complete() {
         .scrape_path(
             &path_str(&movie),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 overwrite_nfo: true,
                 download_artwork: false,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1584,10 +1819,11 @@ async fn tmdb_id_scope_rejects_files_beyond_depth_limit() {
         .scrape_path(
             &path_str(&root),
             ScrapeOptions {
+                storage_mode: ScrapeStorageMode::Sidecar,
                 tmdb_id: Some(550),
                 limit: 1,
                 download_artwork: false,
-                ..ScrapeOptions::default()
+                ..sidecar_options()
             },
         )
         .await
@@ -1599,4 +1835,690 @@ async fn tmdb_id_scope_rejects_files_beyond_depth_limit() {
     assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 0);
     assert!(!root.join("Top (1999).nfo").exists());
     assert!(!root.join("poster.jpg").exists());
+}
+
+async fn root_items(library: &LibraryRepo, root_id: i64) -> Vec<omni_storage::LibraryItem> {
+    library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items")
+}
+
+#[tokio::test]
+async fn locked_episode_default_scrape_preserves_hierarchy_and_uses_locked_tmdb_artwork() {
+    let (harness, mock, library, service) = setup("scrape-locked-episode").await;
+    let root = root_dir(&harness, "tv-locked");
+    let root_record = create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    let show_dir = root.join("Wrong Show (2020)");
+    let episode_path = show_dir.join("Season 02/Wrong Show S02E03.mkv");
+    write_file(&episode_path, b"video-bytes");
+
+    // 手工识别结果：tmdb 550、Season 7 / Episode 5、锁定；文件名会被识别成另一部剧（1396）。
+    let mut series = NewLibraryItem::new(
+        root_record.id,
+        LibraryItemType::Series,
+        "Locked Show",
+        "virtual://series/tmdb/550",
+    );
+    series.tmdb_id = Some("550".to_owned());
+    series.metadata_locked = true;
+    let series = library.upsert_item(&series).await.expect("series inserts");
+    let mut season = NewLibraryItem::new(
+        root_record.id,
+        LibraryItemType::Season,
+        "Season 7",
+        "virtual://season/tmdb/550/7",
+    );
+    season.parent_id = Some(series.id);
+    season.season_number = Some(7);
+    season.tmdb_id = Some("550".to_owned());
+    season.metadata_locked = true;
+    let season = library.upsert_item(&season).await.expect("season inserts");
+    let canonical = std::fs::canonicalize(&episode_path).expect("episode canonicalizes");
+    let mut episode = NewLibraryItem::new(
+        root_record.id,
+        LibraryItemType::Episode,
+        "Locked Episode",
+        canonical.to_string_lossy().into_owned(),
+    );
+    episode.parent_id = Some(season.id);
+    episode.season_number = Some(7);
+    episode.episode_number = Some(5);
+    episode.tmdb_id = Some("550".to_owned());
+    episode.metadata_locked = true;
+    let episode = library
+        .upsert_item(&episode)
+        .await
+        .expect("episode inserts");
+
+    let report = service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("locked episode scrapes");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+    assert_eq!(report.items.len(), 1);
+    assert!(report.items[0].metadata_written);
+
+    let after = library
+        .get_item(episode.id)
+        .await
+        .expect("get episode")
+        .expect("episode exists");
+    assert_eq!(
+        after.parent_id,
+        Some(season.id),
+        "must not reparent locked episode"
+    );
+    assert_eq!(after.season_number, Some(7));
+    assert_eq!(after.episode_number, Some(5));
+    assert_eq!(after.title, "Locked Episode");
+    assert_eq!(after.tmdb_id.as_deref(), Some("550"));
+    assert!(after.metadata_locked);
+
+    // 文件名识别出的 1396 不得建立虚拟层级或写入封面。
+    assert!(
+        library
+            .find_item_by_path(root_record.id, "virtual://series/tmdb/1396")
+            .await
+            .expect("query")
+            .is_none()
+    );
+    assert!(
+        library
+            .find_item_by_path(root_record.id, "virtual://season/tmdb/1396/2")
+            .await
+            .expect("query")
+            .is_none()
+    );
+
+    // 缺失封面只能来自锁定条目自己的 tmdb_id=550（PNG 海报 / JPEG 背景），不是 1396 的图。
+    let managed = harness.dir.path.join("media");
+    let artwork = |id: i64, name: &str| managed.join("artwork").join(id.to_string()).join(name);
+    assert_eq!(
+        std::fs::read(artwork(episode.id, "poster.jpg")).expect("locked episode poster"),
+        PNG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(artwork(episode.id, "fanart.jpg")).expect("locked episode fanart"),
+        JPEG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(artwork(series.id, "poster.jpg")).expect("locked series poster"),
+        PNG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(artwork(series.id, "fanart.jpg")).expect("locked series fanart"),
+        JPEG_BYTES
+    );
+    assert_eq!(mock.poster_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.fanart_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn locked_series_missing_one_variant_does_not_overwrite_existing_poster() {
+    let (harness, mock, library, service) = setup("scrape-locked-series-art").await;
+    let root = root_dir(&harness, "tv-locked-series");
+    let root_record = create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    let show_dir = root.join("Breaking Bad (2008)");
+    let episode1 = show_dir.join("Season 01/Breaking Bad S01E01.mkv");
+    write_file(&episode1, b"ep1");
+
+    service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("initial scrape");
+    let items = root_items(&library, root_record.id).await;
+    let episode_item = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Episode)
+        .expect("episode");
+    let series = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Series)
+        .expect("series");
+    let season = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Season)
+        .expect("season");
+
+    // 通过显式 identify(lock=true) 锁定整个虚拟层级。
+    service
+        .identify_item(
+            episode_item.id,
+            IdentifyRequest {
+                media_type: MediaType::Tv,
+                tmdb_id: 1396,
+                season_number: Some(1),
+                episode_number: Some(1),
+                download_artwork: false,
+                lock: true,
+            },
+        )
+        .await
+        .expect("identify locks hierarchy");
+    assert!(
+        library
+            .get_item(series.id)
+            .await
+            .expect("get")
+            .expect("series")
+            .metadata_locked
+    );
+    assert!(
+        library
+            .get_item(season.id)
+            .await
+            .expect("get")
+            .expect("season")
+            .metadata_locked
+    );
+
+    // 锁定 Series 保留用户定制海报（PNG），只缺背景图。
+    let managed = harness.dir.path.join("media");
+    let series_artwork = |name: &str| {
+        managed
+            .join("artwork")
+            .join(series.id.to_string())
+            .join(name)
+    };
+    std::fs::write(series_artwork("poster.jpg"), PNG_BYTES).expect("custom poster");
+    std::fs::remove_file(series_artwork("fanart.jpg")).expect("remove fanart");
+    let poster_hits = mock.poster_hits.load(Ordering::SeqCst);
+    let fanart_hits = mock.fanart_hits.load(Ordering::SeqCst);
+
+    // 新增一集（未锁定），自动刮削会走 ensure_virtual_tv_hierarchy 并复用已锁定 Series。
+    let episode2 = show_dir.join("Season 01/Breaking Bad S01E02.mkv");
+    write_file(&episode2, b"ep2");
+    let report = service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("second scrape");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+
+    assert_eq!(
+        std::fs::read(series_artwork("poster.jpg")).expect("series poster"),
+        PNG_BYTES,
+        "existing custom series poster must not be overwritten"
+    );
+    assert_eq!(
+        std::fs::read(series_artwork("fanart.jpg")).expect("series fanart"),
+        PNG_BYTES,
+        "missing series fanart is downloaded from TMDB"
+    );
+    assert_eq!(
+        mock.poster_hits.load(Ordering::SeqCst),
+        poster_hits,
+        "existing poster variant must not be downloaded again"
+    );
+    assert_eq!(
+        mock.fanart_hits.load(Ordering::SeqCst),
+        fanart_hits + 1,
+        "only the missing fanart variant is downloaded"
+    );
+    let series_after = library
+        .get_item(series.id)
+        .await
+        .expect("get")
+        .expect("series");
+    assert!(series_after.metadata_locked);
+    assert_eq!(
+        series_after.poster_path.as_deref(),
+        Some(series_artwork("poster.jpg").to_string_lossy().as_ref())
+    );
+
+    let episode2_path = std::fs::canonicalize(&episode2)
+        .expect("episode2 canonicalizes")
+        .to_string_lossy()
+        .into_owned();
+    let episode2_item = library
+        .find_item_by_path(root_record.id, &episode2_path)
+        .await
+        .expect("query")
+        .expect("episode2 exists");
+    assert_eq!(
+        std::fs::read(
+            managed
+                .join("artwork")
+                .join(episode2_item.id.to_string())
+                .join("poster.jpg")
+        )
+        .expect("episode2 poster"),
+        PNG_BYTES
+    );
+}
+
+#[tokio::test]
+async fn identify_lock_false_is_applied_to_virtual_series_and_season() {
+    let (harness, _mock, library, service) = setup("identify-lock-passthrough").await;
+    let root = root_dir(&harness, "tv-identify-lock");
+    let root_record = create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    let show_dir = root.join("Breaking Bad (2008)");
+    let episode_path = show_dir.join("Season 01/Breaking Bad S01E01.mkv");
+    write_file(&episode_path, b"ep1");
+
+    service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("initial scrape");
+    let items = root_items(&library, root_record.id).await;
+    let episode = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Episode)
+        .expect("episode");
+    let series_id = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Series)
+        .expect("series")
+        .id;
+    let season_id = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Season)
+        .expect("season")
+        .id;
+
+    for lock in [true, false] {
+        let updated = service
+            .identify_item(
+                episode.id,
+                IdentifyRequest {
+                    media_type: MediaType::Tv,
+                    tmdb_id: 1396,
+                    season_number: Some(1),
+                    episode_number: Some(1),
+                    download_artwork: false,
+                    lock,
+                },
+            )
+            .await
+            .expect("identify");
+        assert_eq!(updated.metadata_locked, lock);
+        let season = library
+            .get_item(season_id)
+            .await
+            .expect("get")
+            .expect("season");
+        let series = library
+            .get_item(series_id)
+            .await
+            .expect("get")
+            .expect("series");
+        assert_eq!(
+            season.metadata_locked, lock,
+            "season lock must follow request"
+        );
+        assert_eq!(
+            series.metadata_locked, lock,
+            "series lock must follow request"
+        );
+    }
+}
+
+#[tokio::test]
+async fn locked_movie_default_scrape_uses_existing_tmdb_and_drops_local_poster_path() {
+    let (harness, mock, library, service) = setup("scrape-locked-movie").await;
+    let root = root_dir(&harness, "movies-locked");
+    let root_record = create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    let movie = root.join("The Matrix (1999).mkv");
+    write_file(&movie, b"video-bytes");
+    let local_poster = root.join("poster.jpg");
+    write_file(&local_poster, JPEG_BYTES);
+
+    let canonical = std::fs::canonicalize(&movie).expect("movie canonicalizes");
+    let mut draft = NewLibraryItem::new(
+        root_record.id,
+        LibraryItemType::Movie,
+        "Locked Film",
+        canonical.to_string_lossy().into_owned(),
+    );
+    draft.tmdb_id = Some("555".to_owned());
+    draft.metadata_locked = true;
+    draft.poster_path = Some(local_poster.to_string_lossy().into_owned());
+    let movie_item = library.upsert_item(&draft).await.expect("movie inserts");
+    assert!(movie_item.metadata_locked);
+    let stored = library
+        .find_item_by_path(root_record.id, &movie_item.path)
+        .await
+        .expect("query")
+        .expect("stored movie");
+    assert_eq!(stored.id, movie_item.id);
+    assert!(stored.metadata_locked);
+
+    let report = service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("locked movie scrapes");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+    assert_eq!(report.items.len(), 1);
+
+    let after = library
+        .get_item(movie_item.id)
+        .await
+        .expect("get")
+        .expect("movie exists");
+    assert_eq!(after.title, "Locked Film");
+    assert_eq!(after.tmdb_id.as_deref(), Some("555"));
+    assert!(after.metadata_locked);
+    let managed = harness.dir.path.join("media");
+    let expected_poster = managed
+        .join("artwork")
+        .join(movie_item.id.to_string())
+        .join("poster.jpg");
+    assert_eq!(
+        after.poster_path.as_deref(),
+        Some(expected_poster.to_string_lossy().as_ref()),
+        "source-directory poster path must not be frozen into managed metadata"
+    );
+    assert_eq!(
+        std::fs::read(&expected_poster).expect("managed poster"),
+        PNG_BYTES,
+        "artwork must come from the locked tmdb_id=555, not filename-recognized 550"
+    );
+    assert_eq!(
+        std::fs::read(
+            managed
+                .join("artwork")
+                .join(movie_item.id.to_string())
+                .join("fanart.jpg")
+        )
+        .expect("managed fanart"),
+        JPEG_BYTES
+    );
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.poster_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.fanart_hits.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn episode_artwork_fallback_does_not_follow_symlinked_series_poster() {
+    let (harness, _mock, library, service) = setup("scrape-series-symlink-art").await;
+    let root = root_dir(&harness, "tv-series-symlink");
+    let root_record = create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    let show_dir = root.join("Breaking Bad (2008)");
+    write_file(&show_dir.join("Season 01/Breaking Bad S01E01.mkv"), b"ep1");
+    service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("initial scrape");
+    let items = root_items(&library, root_record.id).await;
+    let episode = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Episode)
+        .expect("episode");
+    let series = items
+        .iter()
+        .find(|item| item.item_type == LibraryItemType::Series)
+        .expect("series");
+    service
+        .identify_item(
+            episode.id,
+            IdentifyRequest {
+                media_type: MediaType::Tv,
+                tmdb_id: 1396,
+                season_number: Some(1),
+                episode_number: Some(1),
+                download_artwork: false,
+                lock: true,
+            },
+        )
+        .await
+        .expect("identify locks hierarchy");
+
+    let managed = harness.dir.path.join("media");
+    let series_poster = managed
+        .join("artwork")
+        .join(series.id.to_string())
+        .join("poster.jpg");
+    std::fs::remove_file(&series_poster).expect("remove managed poster");
+    let external = harness.dir.path.join("external-poster.png");
+    std::fs::write(&external, PNG_BYTES).expect("external image writes");
+    std::os::unix::fs::symlink(&external, &series_poster).expect("symlink creates");
+
+    let episode2 = show_dir.join("Season 01/Breaking Bad S01E02.mkv");
+    write_file(&episode2, b"ep2");
+    let report = service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("second scrape");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+
+    let episode2_path = std::fs::canonicalize(&episode2)
+        .expect("episode2 canonicalizes")
+        .to_string_lossy()
+        .into_owned();
+    let episode2_item = library
+        .find_item_by_path(root_record.id, &episode2_path)
+        .await
+        .expect("query")
+        .expect("episode2 exists");
+    let episode2_dir = managed.join("artwork").join(episode2_item.id.to_string());
+    assert!(
+        !episode2_dir.join("poster.jpg").exists(),
+        "symlinked series poster must not be copied into episode artwork"
+    );
+    assert!(episode2_item.poster_path.is_none());
+    assert!(
+        episode2_dir.join("fanart.jpg").is_file(),
+        "valid managed fanart is still used as episode fallback"
+    );
+}
+
+#[tokio::test]
+async fn locked_movie_without_artwork_download_preserves_existing_local_poster_path() {
+    let (harness, _mock, library, service) = setup("scrape-locked-no-artwork").await;
+    let root = root_dir(&harness, "movies-locked-no-artwork");
+    let root_record = create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    let movie = root.join("The Matrix (1999).mkv");
+    write_file(&movie, b"video-bytes");
+    let local_poster = root.join("poster.jpg");
+    write_file(&local_poster, JPEG_BYTES);
+    let local_poster_path = std::fs::canonicalize(&local_poster)
+        .expect("poster canonicalizes")
+        .to_string_lossy()
+        .into_owned();
+    let canonical = std::fs::canonicalize(&movie).expect("movie canonicalizes");
+    let mut draft = NewLibraryItem::new(
+        root_record.id,
+        LibraryItemType::Movie,
+        "Locked Film",
+        canonical.to_string_lossy().into_owned(),
+    );
+    draft.tmdb_id = Some("555".to_owned());
+    draft.metadata_locked = true;
+    draft.poster_path = Some(local_poster_path.clone());
+    let movie_item = library.upsert_item(&draft).await.expect("movie inserts");
+
+    let report = service
+        .scrape_library_root(
+            root_record.id,
+            ScrapeOptions {
+                download_artwork: false,
+                ..ScrapeOptions::default()
+            },
+            false,
+        )
+        .await
+        .expect("locked movie scrape without artwork download");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+    let after = library
+        .get_item(movie_item.id)
+        .await
+        .expect("get")
+        .expect("movie exists");
+    assert_eq!(
+        after.poster_path.as_deref(),
+        Some(local_poster_path.as_str()),
+        "download_artwork=false must not clear an existing local poster path"
+    );
+
+    service
+        .identify_item(
+            movie_item.id,
+            IdentifyRequest {
+                media_type: MediaType::Movie,
+                tmdb_id: 555,
+                season_number: None,
+                episode_number: None,
+                download_artwork: false,
+                lock: true,
+            },
+        )
+        .await
+        .expect("identify without artwork download");
+    let identified = library
+        .get_item(movie_item.id)
+        .await
+        .expect("get")
+        .expect("movie exists");
+    assert_eq!(
+        identified.poster_path.as_deref(),
+        Some(local_poster_path.as_str()),
+        "identify(download_artwork=false) must preserve an existing local poster path"
+    );
+    assert!(identified.metadata_locked);
+}
+
+#[tokio::test]
+async fn managed_tv_scrape_then_scan_preserves_tmdb_virtual_series_title() {
+    let (harness, _mock, library, service) = setup("scrape-scan-title").await;
+    let root = root_dir(&harness, "tv-scan-title");
+    let root_record = create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    let show_dir = root.join("Download Pack Dir");
+    let episode = show_dir.join("Wrong Show S01E01.mkv");
+    write_file(&episode, b"video-bytes");
+
+    let report = service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("managed tv scrapes");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+    let series_before = library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_record.id]),
+            item_types: vec![LibraryItemType::Series],
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("series query")
+        .into_iter()
+        .next()
+        .expect("virtual series");
+    assert_eq!(series_before.title, "Breaking Bad");
+    assert!(!series_before.metadata_locked);
+
+    let stats = omni_emby::scan_library_root(&library, &root_record)
+        .await
+        .expect("rescan after scrape");
+    assert_eq!(stats.file_errors, 0);
+    let series_after = library
+        .get_item(series_before.id)
+        .await
+        .expect("get series")
+        .expect("series exists");
+    assert_eq!(
+        series_after.title, "Breaking Bad",
+        "scanner must not replace TMDB virtual series title with episode filename"
+    );
+    assert!(!series_after.metadata_locked);
+
+    let second = service
+        .scrape_library_root(root_record.id, ScrapeOptions::default(), false)
+        .await
+        .expect("second managed scrape");
+    assert_eq!(second.scraped, 0);
+    assert_eq!(second.skipped, 1);
+    assert_eq!(second.failed, 0);
+}
+
+#[tokio::test]
+async fn managed_show_dry_run_reports_locked_and_unlocked_episodes_together() {
+    let (harness, _mock, library, service) = setup("scrape-show-mixed-dryrun").await;
+    let root = root_dir(&harness, "tv-mixed-dryrun");
+    let root_record = create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    let season = root.join("Show/Season 01");
+    let locked_episode = season.join("Show S01E01.mkv");
+    let unlocked_episode = season.join("Show S01E02.mkv");
+    write_file(&locked_episode, b"episode one");
+    write_file(&unlocked_episode, b"episode two");
+    let canonical = std::fs::canonicalize(&locked_episode).expect("episode canonicalizes");
+    let mut draft = NewLibraryItem::new(
+        root_record.id,
+        LibraryItemType::Episode,
+        "Locked Episode",
+        canonical.to_string_lossy().into_owned(),
+    );
+    draft.tmdb_id = Some("1396".to_owned());
+    draft.season_number = Some(1);
+    draft.episode_number = Some(1);
+    draft.metadata_locked = true;
+    library
+        .upsert_item(&draft)
+        .await
+        .expect("locked episode seed");
+
+    let report = service
+        .scrape_library_root(
+            root_record.id,
+            ScrapeOptions {
+                dry_run: true,
+                ..ScrapeOptions::default()
+            },
+            false,
+        )
+        .await
+        .expect("dry-run managed show scrape");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+    assert_eq!(
+        report.items.len(),
+        2,
+        "locked pre-report and unlocked preview must both be returned"
+    );
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|item| item.title.as_deref() == Some("Locked Episode"))
+    );
+    assert!(report.items.iter().all(|item| item.status == "preview"));
+}
+
+#[tokio::test]
+async fn identify_tv_inherits_existing_season_and_episode_when_omitted() {
+    let (harness, _mock, library, service) = setup("identify-inherit").await;
+    let root = root_dir(&harness, "tv-identify-inherit");
+    let root_record = create_root(&library, "TV", LibraryRootKind::TvShows, &root, true).await;
+    let episode_path = root.join("Show/Season 01/Show S01E01.mkv");
+    write_file(&episode_path, b"episode bytes");
+    let canonical = std::fs::canonicalize(&episode_path).expect("episode canonicalizes");
+    let mut draft = NewLibraryItem::new(
+        root_record.id,
+        LibraryItemType::Episode,
+        "Existing Episode",
+        canonical.to_string_lossy().into_owned(),
+    );
+    draft.season_number = Some(1);
+    draft.episode_number = Some(1);
+    let item = library.upsert_item(&draft).await.expect("episode seed");
+
+    let identified = service
+        .identify_item(
+            item.id,
+            IdentifyRequest {
+                media_type: MediaType::Tv,
+                tmdb_id: 1396,
+                season_number: None,
+                episode_number: None,
+                download_artwork: false,
+                lock: false,
+            },
+        )
+        .await
+        .expect("identify inherits existing season/episode");
+    assert_eq!(identified.season_number, Some(1));
+    assert_eq!(identified.episode_number, Some(1));
+    assert!(!identified.metadata_locked);
 }

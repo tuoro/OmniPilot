@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Component, Path as FsPath};
+use std::path::{Component, Path as FsPath, PathBuf};
 
 use axum::Json;
 use axum::Router;
@@ -23,8 +23,8 @@ use axum::routing::{get, post};
 use omni_core::TrustedProxies;
 use omni_storage::{
     Chapter, EmbySession, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
-    LibraryRootKind, LibrarySort, Markers, MediaStream, MediaStreamType, NewEmbySession, User,
-    UserPlayState,
+    LibraryRootKind, LibrarySort, LibrarySubtitleRepo, Markers, MediaStream, MediaStreamType,
+    NewEmbySession, User, UserPlayState,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -35,7 +35,8 @@ use crate::stream::{
 };
 use crate::{
     CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverEmbeddedRead, CoverImageRead,
-    CoverSourceStamp, EmbyError, EmbyState, cached_bytes_body, cover_etag, if_none_match_matches,
+    CoverSourceStamp, EmbyError, EmbyState, cached_bytes_body, cover_etag, discover_subtitles,
+    if_none_match_matches, is_managed_artwork_path, is_managed_subtitle_path,
     read_contained_image_candidate, read_embedded_cover_candidate, subtitle_content_type,
     subtitle_format_from_extension,
 };
@@ -1572,6 +1573,188 @@ fn playback_info_response(value: Value) -> Response {
     response
 }
 
+/// 托管字幕流索引基址：与嵌入式/本地外挂字幕索引区间隔离，且由数据库 ID 决定，
+/// 上传/删除其他托管字幕后已存在托管字幕的索引保持稳定。
+pub(crate) const MANAGED_SUBTITLE_INDEX_BASE: i64 = 1_000_000;
+
+/// 为已发现的本地外挂字幕分配 `stream_index`（P1-7）。
+///
+/// 两阶段分配，保证已持久化的本地字幕索引在新增/删除其他字幕文件后保持稳定：
+/// 1. 先为仍在磁盘上的本地字幕预留其既有 `stored_local` 索引（`< MANAGED_SUBTITLE_INDEX_BASE`
+///    且未与内嵌流或其他已预留索引冲突）；
+/// 2. 再为剩余字幕从 `next_index`（内嵌流最大索引 + 1）起顺序分配未被占用的索引；
+///    `next_index` 到达 [`MANAGED_SUBTITLE_INDEX_BASE`] 即停止（返回 `None` 槽位），
+///    调用方记录告警并跳过，绝不在 `saturating_add` 上死循环。
+///
+/// 返回与 `local_paths` 同序的分配结果，以及是否存在因上界保护而未分配的字幕。
+fn allocate_local_subtitle_indexes(
+    embedded_indexes: &HashSet<i64>,
+    stored_local: &HashMap<String, i64>,
+    local_paths: &[&str],
+) -> (Vec<Option<i64>>, bool) {
+    let mut used = embedded_indexes.clone();
+    let mut assigned: Vec<Option<i64>> = vec![None; local_paths.len()];
+    // 阶段一：为仍在磁盘上且未与内嵌流冲突的旧索引预留，先到先得（重复旧索引只保留首个）。
+    for (slot, path) in local_paths.iter().enumerate() {
+        let Some(index) = stored_local.get(*path).copied() else {
+            continue;
+        };
+        if index < MANAGED_SUBTITLE_INDEX_BASE && used.insert(index) {
+            assigned[slot] = Some(index);
+        }
+    }
+    // 阶段二：为没有有效旧索引的字幕分配新索引，严格上界保护。
+    let mut next_index = embedded_indexes
+        .iter()
+        .copied()
+        .max()
+        .map_or(0, |index| index.saturating_add(1));
+    let mut exhausted = false;
+    for slot in &mut assigned {
+        if slot.is_some() {
+            continue;
+        }
+        let Some(index) = take_next_local_index(&mut next_index, &used) else {
+            exhausted = true;
+            break;
+        };
+        used.insert(index);
+        *slot = Some(index);
+    }
+    (assigned, exhausted)
+}
+
+/// 从 `next_index` 起取出下一个未占用且小于托管字幕基址的本地字幕索引。
+///
+/// 到达上界时返回 `None`（此后不再自增，绝不因 `saturating_add` 死循环）。
+fn take_next_local_index(next_index: &mut i64, used: &HashSet<i64>) -> Option<i64> {
+    while *next_index < MANAGED_SUBTITLE_INDEX_BASE {
+        let candidate = *next_index;
+        *next_index = next_index.saturating_add(1);
+        if !used.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 实时合并嵌入式流 + 同目录本地外挂字幕 + `library_subtitles` 托管字幕。
+///
+/// 托管字幕直接读取数据库，上传完成即生效，无需等待媒体库重扫。
+async fn effective_media_streams(
+    state: &EmbyState,
+    item: &LibraryItem,
+    root: &LibraryRoot,
+) -> Result<Vec<MediaStream>, EmbyError> {
+    if !matches!(
+        item.item_type,
+        LibraryItemType::Movie | LibraryItemType::Episode
+    ) {
+        return Ok(item.media_streams.clone());
+    }
+    let mut streams: Vec<MediaStream> = item
+        .media_streams
+        .iter()
+        .filter(|stream| !(stream.stream_type == MediaStreamType::Subtitle && stream.is_external))
+        .cloned()
+        .collect();
+    let used: HashSet<i64> = streams.iter().map(|stream| stream.index).collect();
+    let stored_local: HashMap<String, i64> = item
+        .media_streams
+        .iter()
+        .filter(|stream| stream.stream_type == MediaStreamType::Subtitle && stream.is_external)
+        .filter_map(|stream| {
+            stream
+                .external_path
+                .clone()
+                .map(|path| (path, stream.index))
+        })
+        .collect();
+    if !item.path.starts_with("virtual://") && item.path != root.path {
+        let item_path = item.path.clone();
+        let root_path = root.path.clone();
+        let discovered = tokio::task::spawn_blocking(move || {
+            discover_subtitles(FsPath::new(&item_path), FsPath::new(&root_path))
+        })
+        .await
+        .map_err(|_| EmbyError::Internal("blocking task join failed".to_owned()))?;
+        match discovered {
+            Ok(local) => {
+                let local_paths: Vec<&str> = local
+                    .iter()
+                    .map(|subtitle| subtitle.path.as_str())
+                    .collect();
+                let (assignments, exhausted) =
+                    allocate_local_subtitle_indexes(&used, &stored_local, &local_paths);
+                if exhausted {
+                    tracing::warn!(
+                        item_id = item.id,
+                        "本地外挂字幕索引已到达保留区上界，剩余字幕未暴露"
+                    );
+                }
+                for (subtitle, index) in local.into_iter().zip(assignments) {
+                    let Some(index) = index else {
+                        continue;
+                    };
+                    let mut stream =
+                        MediaStream::new(index, MediaStreamType::Subtitle, subtitle.format.clone());
+                    stream.language = subtitle.language;
+                    stream.title = subtitle.title;
+                    stream.is_forced = subtitle.is_forced;
+                    stream.is_default = subtitle.is_default;
+                    stream.is_external = true;
+                    stream.external_path = Some(subtitle.path);
+                    stream.subtitle_format = Some(subtitle.format);
+                    streams.push(stream);
+                }
+            }
+            Err(error) => {
+                // 发现失败（权限/IO 等）不得当作“本地字幕已全部删除”：沿用已持久化的外挂字幕流。
+                tracing::warn!(
+                    item_id = item.id,
+                    error = ?error.kind(),
+                    "发现本地外挂字幕失败，沿用已持久化的字幕流"
+                );
+                streams.extend(
+                    item.media_streams
+                        .iter()
+                        .filter(|stream| {
+                            stream.stream_type == MediaStreamType::Subtitle && stream.is_external
+                        })
+                        .cloned(),
+                );
+            }
+        }
+    }
+    if let Some(managed_root) = state.managed_media_dir.as_ref() {
+        let subtitles = LibrarySubtitleRepo::new(state.library.pools())
+            .list_subtitles(item.id)
+            .await?;
+        for subtitle in subtitles {
+            let index = MANAGED_SUBTITLE_INDEX_BASE.saturating_add(subtitle.id);
+            let mut stream =
+                MediaStream::new(index, MediaStreamType::Subtitle, subtitle.format.clone());
+            stream.language = subtitle.language;
+            stream.title = subtitle.title;
+            stream.is_default = subtitle.is_default;
+            stream.is_forced = subtitle.is_forced;
+            stream.is_external = true;
+            stream.external_path = Some(
+                managed_root
+                    .join("subtitles")
+                    .join(item.id.to_string())
+                    .join(&subtitle.stored_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            stream.subtitle_format = Some(subtitle.format);
+            streams.push(stream);
+        }
+    }
+    streams.sort_by_key(|stream| stream.index);
+    Ok(streams)
+}
+
 async fn build_playback_info(
     state: &EmbyState,
     auth: &EmbyAuthContext,
@@ -1590,8 +1773,8 @@ async fn build_playback_info(
         return Err(EmbyError::NotFound);
     }
     let root = visible_item_root(state, &item).await?;
-    let streams: Vec<Value> = item
-        .media_streams
+    let media_streams = effective_media_streams(state, &item, &root).await?;
+    let streams: Vec<Value> = media_streams
         .iter()
         .map(|stream| emby_stream_json(stream, &root))
         .collect();
@@ -1600,18 +1783,16 @@ async fn build_playback_info(
     let intro_start = marker_ticks(item.markers.intro_start_ms);
     let intro_end = marker_ticks(item.markers.intro_end_ms);
     let credits_start = marker_ticks(item.markers.credits_start_ms);
-    let default_audio = item
-        .media_streams
+    let default_audio = media_streams
         .iter()
         .find(|stream| stream.stream_type == MediaStreamType::Audio)
         .map(|stream| stream.index);
-    let default_subtitle = item
-        .media_streams
+    let default_subtitle = media_streams
         .iter()
         .filter(|stream| stream.stream_type == MediaStreamType::Subtitle)
         .find(|stream| stream.is_default)
         .or_else(|| {
-            item.media_streams
+            media_streams
                 .iter()
                 .find(|stream| stream.stream_type == MediaStreamType::Subtitle)
         })
@@ -1867,21 +2048,29 @@ async fn subtitle_stream(
         .await?
         .ok_or(EmbyError::NotFound)?;
     let root = visible_item_root(&state, &item).await?;
-    let stream = item
-        .media_streams
+    let media_streams = effective_media_streams(&state, &item, &root).await?;
+    let stream = media_streams
         .iter()
         .find(|stream| {
             stream.index == index
                 && stream.stream_type == MediaStreamType::Subtitle
                 && stream.is_external
         })
+        .cloned()
         .ok_or(EmbyError::NotFound)?;
     let external_path = stream.external_path.clone().ok_or(EmbyError::NotFound)?;
     let permit = acquire_file_read_permit(&state)?;
-    let root_path = root.path.clone();
+    let anchor_path = match state.managed_media_dir.as_ref() {
+        Some(managed)
+            if is_managed_subtitle_path(managed, item.id, FsPath::new(&external_path)) =>
+        {
+            managed.clone()
+        }
+        _ => PathBuf::from(&root.path),
+    };
     let (bytes, permit) = run_blocking_with_permit(permit, move || {
         read_contained_bounded(
-            FsPath::new(&root_path),
+            FsPath::new(&anchor_path),
             FsPath::new(&external_path),
             MAX_SUBTITLE_BYTES,
         )
@@ -2025,11 +2214,11 @@ enum AlbumCandidateOutcome {
 }
 
 async fn load_image_entry(
-    root: &LibraryRoot,
+    root_path: &FsPath,
     source: &ImageCacheSource,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(Option<CoverCacheEntry>, tokio::sync::OwnedSemaphorePermit), EmbyError> {
-    let root_path = root.path.clone();
+    let root_path = root_path.to_path_buf();
     match source {
         ImageCacheSource::LocalFile { path } => {
             let path = path.clone();
@@ -2077,7 +2266,7 @@ async fn load_image_entry(
             let mut permit = permit;
             let mut skipped: Vec<CoverCandidateStamp> = Vec::new();
             for child in children {
-                let root_path = root.path.clone();
+                let root_path = root_path.clone();
                 let child_path = child.path.clone();
                 let (outcome, returned) = run_blocking_with_permit(permit, move || {
                     let root_fs = FsPath::new(&root_path);
@@ -2232,6 +2421,16 @@ async fn item_image(
     let Some(source) = source else {
         return remote_image_or_not_found(&item, &kind);
     };
+    // 托管封面（`managed_media_dir/artwork/`）以托管根目录为 containment 锚点；
+    // 源目录本地图片仍以媒体库根目录为锚点，两者都走 fd-relative 校验。
+    let image_anchor = match (&source, state.managed_media_dir.as_ref()) {
+        (ImageCacheSource::LocalFile { path }, Some(managed))
+            if is_managed_artwork_path(managed, path) =>
+        {
+            managed.clone()
+        }
+        _ => PathBuf::from(&root.path),
+    };
     let variant = if kind == "primary" {
         "primary"
     } else {
@@ -2257,7 +2456,7 @@ async fn item_image(
         }
         state.cover_cache.remove(&key);
         // 来源已过期：沿用已持有的许可重新读取。
-        let reloaded = load_image_entry(&root, &source, permit).await;
+        let reloaded = load_image_entry(&image_anchor, &source, permit).await;
         return match reloaded {
             Ok((Some(entry), permit)) => {
                 if entry.source.is_some() {
@@ -2274,7 +2473,7 @@ async fn item_image(
     }
 
     let permit = acquire_file_read_permit(&state)?;
-    match load_image_entry(&root, &source, permit).await {
+    match load_image_entry(&image_anchor, &source, permit).await {
         Ok((Some(entry), permit)) => {
             if entry.source.is_some() {
                 state.cover_cache.insert(key, entry.clone());
@@ -3436,5 +3635,215 @@ mod tests {
             "unchanged metadata must return cached 304 without audio tag parsing"
         );
         assert_eq!(state.cover_cache.hits(), hits_before + 1);
+    }
+
+    fn local_subtitle_alloc(
+        embedded: &[i64],
+        stored: &[(&str, i64)],
+        local: &[&str],
+    ) -> (Vec<Option<i64>>, bool) {
+        let embedded: HashSet<i64> = embedded.iter().copied().collect();
+        let stored: HashMap<String, i64> = stored
+            .iter()
+            .map(|(path, index)| ((*path).to_owned(), *index))
+            .collect();
+        allocate_local_subtitle_indexes(&embedded, &stored, local)
+    }
+
+    #[test]
+    fn local_subtitle_indexes_keep_stored_slot_when_new_file_sorts_first() {
+        // 已有 zh=2；新增 chs 按路径排序在前 → chs 取新索引 3，zh 保持 2（不得被抢占）。
+        let (assigned, exhausted) = local_subtitle_alloc(
+            &[0, 1],
+            &[("/m/Movie.zh.srt", 2)],
+            &["/m/Movie.chs.srt", "/m/Movie.zh.srt"],
+        );
+        assert!(!exhausted);
+        assert_eq!(assigned, vec![Some(3), Some(2)]);
+    }
+
+    #[test]
+    fn local_subtitle_indexes_reserve_existing_before_filling_gaps() {
+        // 旧索引可高于 next_index；阶段一先预留 4/5，阶段二只用空隙里的 2。
+        let (assigned, exhausted) = local_subtitle_alloc(
+            &[0, 1],
+            &[("/m/Movie.a.srt", 5), ("/m/Movie.b.srt", 4)],
+            &["/m/Movie.a.srt", "/m/Movie.b.srt", "/m/Movie.c.srt"],
+        );
+        assert!(!exhausted);
+        assert_eq!(assigned, vec![Some(5), Some(4), Some(2)]);
+    }
+
+    #[test]
+    fn local_subtitle_indexes_skip_conflicting_or_duplicate_stored_slots() {
+        // 旧索引与内嵌流冲突 → 重新分配；两个路径共享旧索引 → 先到先得，后者重新分配。
+        let (assigned, exhausted) = local_subtitle_alloc(
+            &[0, 1, 2],
+            &[
+                ("/m/Movie.a.srt", 2),
+                ("/m/Movie.b.srt", 3),
+                ("/m/Movie.c.srt", 3),
+            ],
+            &["/m/Movie.a.srt", "/m/Movie.b.srt", "/m/Movie.c.srt"],
+        );
+        assert!(!exhausted);
+        assert_eq!(assigned, vec![Some(4), Some(3), Some(5)]);
+    }
+
+    #[test]
+    fn local_subtitle_indexes_ignore_stored_slots_in_managed_range() {
+        let (assigned, exhausted) = local_subtitle_alloc(
+            &[0],
+            &[("/m/Movie.a.srt", MANAGED_SUBTITLE_INDEX_BASE)],
+            &["/m/Movie.a.srt"],
+        );
+        assert!(!exhausted);
+        assert_eq!(assigned, vec![Some(1)]);
+    }
+
+    #[test]
+    fn local_subtitle_indexes_stop_at_managed_base_without_looping() {
+        // 内嵌流逼近托管基址：只分配仍小于基址的索引，其余为 None 并立即停止。
+        let (assigned, exhausted) = local_subtitle_alloc(
+            &[0, MANAGED_SUBTITLE_INDEX_BASE - 2],
+            &[],
+            &["/m/Movie.a.srt", "/m/Movie.b.srt", "/m/Movie.c.srt"],
+        );
+        assert!(exhausted);
+        assert_eq!(
+            assigned,
+            vec![Some(MANAGED_SUBTITLE_INDEX_BASE - 1), None, None]
+        );
+
+        // 内嵌流最大索引 = i64::MAX：saturating_add 仍越界，立即停止（绝不无限循环）。
+        let (assigned, exhausted) = local_subtitle_alloc(&[i64::MAX], &[], &["/m/Movie.a.srt"]);
+        assert!(exhausted);
+        assert_eq!(assigned, vec![None]);
+    }
+
+    async fn playback_info_streams(router: &axum::Router, token: &str, item_id: i64) -> Vec<Value> {
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/Items/{item_id}/PlaybackInfo"))
+                    .header("x-emby-token", token)
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("playback info response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("playback info body");
+        let value: Value = serde_json::from_slice(&body).expect("playback info json");
+        value["MediaStreams"]
+            .as_array()
+            .expect("media streams array")
+            .clone()
+    }
+
+    fn external_subtitle_titles(streams: &[Value]) -> Vec<(i64, String)> {
+        let mut found: Vec<(i64, String)> = streams
+            .iter()
+            .filter(|stream| stream["Type"] == "Subtitle" && stream["IsExternal"] == true)
+            .map(|stream| {
+                (
+                    stream["Index"].as_i64().expect("subtitle index"),
+                    stream["Title"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[tokio::test]
+    async fn local_subtitle_indexes_stay_aligned_between_playback_info_and_stream() {
+        use omni_storage::NewLibraryItem;
+
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let (state, router, token, root_dir, root_id, _user_id, _cleanup) =
+            image_test_setup("subtitle-index", LibraryRootKind::Movies).await;
+        let movie_path = root_dir.join("Movie.mkv");
+        std::fs::write(&movie_path, b"not-a-real-video").expect("movie writes");
+        let zh_path = root_dir.join("Movie.zh.srt");
+        std::fs::write(&zh_path, b"zh subtitle").expect("zh subtitle writes");
+
+        let mut draft = NewLibraryItem::new(
+            root_id,
+            LibraryItemType::Movie,
+            "Movie",
+            movie_path.to_string_lossy().into_owned(),
+        );
+        let mut zh_stream = MediaStream::new(2, MediaStreamType::Subtitle, "srt");
+        zh_stream.language = Some("zh".to_owned());
+        zh_stream.title = Some("zh".to_owned());
+        zh_stream.is_external = true;
+        zh_stream.external_path = Some(zh_path.to_string_lossy().into_owned());
+        zh_stream.subtitle_format = Some("srt".to_owned());
+        draft.media_streams = vec![
+            MediaStream::new(0, MediaStreamType::Video, "h264"),
+            MediaStream::new(1, MediaStreamType::Audio, "aac"),
+            zh_stream,
+        ];
+        let item = state.library.upsert_item(&draft).await.expect("movie item");
+
+        // 上次扫描后：zh 本地字幕索引 = 2。
+        let before = playback_info_streams(&router, &token, item.id).await;
+        assert_eq!(
+            external_subtitle_titles(&before),
+            vec![(2, "zh".to_owned())],
+            "stored local subtitle must keep its persisted index"
+        );
+
+        // 新增按路径字母序排在前面的 chs 字幕（Movie.chs.srt < Movie.zh.srt）。
+        let chs_path = root_dir.join("Movie.chs.srt");
+        std::fs::write(&chs_path, b"chs subtitle").expect("chs subtitle writes");
+
+        let after = playback_info_streams(&router, &token, item.id).await;
+        assert_eq!(
+            external_subtitle_titles(&after),
+            vec![(2, "zh".to_owned()), (3, "chs".to_owned())],
+            "inserting a new subtitle must not steal the stored index"
+        );
+
+        // Stream 端点按 PlaybackInfo 的索引取到的必须是同一个文件。
+        for (index, expected) in [
+            (2_i64, b"zh subtitle".as_slice()),
+            (3_i64, b"chs subtitle".as_slice()),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!(
+                            "/Videos/{}/{}/Subtitles/{index}/stream.srt",
+                            item.id, item.id
+                        ))
+                        .header("x-emby-token", token.as_str())
+                        .body(Body::empty())
+                        .expect("request builds"),
+                )
+                .await
+                .expect("subtitle stream response");
+            assert_eq!(response.status(), StatusCode::OK, "index {index}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("subtitle body");
+            assert_eq!(
+                body.as_ref(),
+                expected,
+                "index {index} must map to its own subtitle file"
+            );
+        }
     }
 }

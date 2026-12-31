@@ -51,12 +51,14 @@ pub use library::{
     AbsSession, AbsSessionRepo, AudiobookProgress, AudiobookProgressRepo, AuthenticatedAbsSession,
     AuthenticatedEmbySession, Chapter, DEFAULT_ABS_SESSION_TTL_SECS, DEFAULT_EMBY_SESSION_TTL_SECS,
     EmbySession, EmbySessionRepo, EmbyUser, IssuedAbsSession, IssuedEmbySession,
-    LIBRARY_UPSERT_BATCH_SIZE, LibraryCounts, LibraryItem, LibraryItemFilter, LibraryItemType,
-    LibraryRepo, LibraryRoot, LibraryRootKind, LibraryRootPatch, LibrarySort,
+    LIBRARY_UPSERT_BATCH_SIZE, LibraryCounts, LibraryIdentityUpdate, LibraryItem,
+    LibraryItemFilter, LibraryItemType, LibraryRepo, LibraryRoot, LibraryRootKind,
+    LibraryRootPatch, LibrarySort, LibrarySubtitle, LibrarySubtitlePatch, LibrarySubtitleRepo,
     MAX_ABS_SESSIONS_PER_USER, Markers, MediaStream, MediaStreamType, MusicAlbumListKind,
     MusicAlbumListQuery, MusicAlbumStats, MusicArtistSummary, MusicSongEntry, NewAbsSession,
-    NewEmbySession, NewLibraryItem, NewLibraryRoot, PlayStateRepo, ResumeEntry, SubsonicCredential,
-    SubsonicCredentialRepo, SubsonicStarRepo, UserPlayState,
+    NewEmbySession, NewLibraryItem, NewLibraryRoot, NewLibrarySubtitle, PlayStateRepo, ResumeEntry,
+    SubsonicCredential, SubsonicCredentialRepo, SubsonicStarRepo, UserPlayState,
+    virtual_season_path, virtual_series_path,
 };
 pub use mcp::{
     MCP_AUDIT_ANON_MAX_ROWS, MCP_AUDIT_AUTH_MAX_ROWS, MCP_AUDIT_MAX_ROWS, McpApiKeyRecord,

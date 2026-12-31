@@ -8,7 +8,7 @@
 //! 非 Unix 平台采用同目录 `create_new` 临时文件 + `sync_all` + 原子 `rename`
 //! 回退路径，绝不跟随符号链接覆盖根目录之外的文件。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -20,7 +20,10 @@ use futures_util::StreamExt;
 use omni_clients::{HttpClient, MediaInfo, MediaScraper, ProviderKind};
 use omni_core::MediaType;
 use omni_meta::{CustomWordRules, MetaInfo, recognize_path};
-use omni_storage::{LibraryRepo, LibraryRoot, LibraryRootKind, StorageError, WatchDirectoryRepo};
+use omni_storage::{
+    LibraryIdentityUpdate, LibraryItem, LibraryItemType, LibraryRepo, LibraryRoot, LibraryRootKind,
+    NewLibraryItem, StorageError, WatchDirectoryRepo, virtual_series_path,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -78,6 +81,18 @@ pub enum ScrapeError {
     Internal(String),
 }
 
+/// 刮削结果存储模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrapeStorageMode {
+    /// 托管模式（默认）：元数据写入 SQLite，封面写入 `{data_dir}/media/artwork/`，
+    /// 绝不向源/做种目录写入任何文件。
+    #[default]
+    Managed,
+    /// 旁挂模式：兼容 PR #24，原地写入 `.nfo` / `tvshow.nfo` / `poster.jpg` / `fanart.jpg`。
+    Sidecar,
+}
+
 /// 原地刮削选项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -97,6 +112,8 @@ pub struct ScrapeOptions {
     /// 单次最多处理的待刮削工作条目数（1..=500）；非 `dry_run` 下已完全具备
     /// NFO / 图片而直接跳过的条目计入 `total_scanned` 与 `skipped`，但不消耗该配额。
     pub limit: usize,
+    /// 刮削结果存储模式（默认 `managed`，零污染源目录）。
+    pub storage_mode: ScrapeStorageMode,
 }
 
 impl Default for ScrapeOptions {
@@ -109,8 +126,26 @@ impl Default for ScrapeOptions {
             download_artwork: true,
             dry_run: false,
             limit: DEFAULT_SCRAPE_LIMIT,
+            storage_mode: ScrapeStorageMode::Managed,
         }
     }
+}
+
+/// 手动识别纠偏请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifyRequest {
+    /// 媒体类型（`Movie` / `Tv`）。
+    pub media_type: MediaType,
+    /// TMDB ID（必须大于 0）。
+    pub tmdb_id: i64,
+    /// 季号（剧集，可选；缺省沿用条目现有季号或 0）。
+    pub season_number: Option<i64>,
+    /// 集号（剧集，可选；缺省沿用条目现有集号或 0）。
+    pub episode_number: Option<i64>,
+    /// 是否下载并写入托管封面（默认 true）。
+    pub download_artwork: bool,
+    /// 是否锁定元数据（默认 true）。
+    pub lock: bool,
 }
 
 /// 单个视频文件的刮削结果。
@@ -140,6 +175,9 @@ pub struct ScrapeItemReport {
     pub poster_written: bool,
     /// 是否写入了背景图。
     pub fanart_written: bool,
+    /// 是否将元数据写入 SQLite `library_items`（仅 `managed` 模式）。
+    #[serde(default)]
+    pub metadata_written: bool,
     /// 脱敏后的可读错误摘要。
     pub error: Option<String>,
 }
@@ -182,6 +220,7 @@ pub struct ScrapeService {
     http: HttpClient,
     artwork_allow_private: Arc<AtomicBool>,
     task_permits: Arc<Semaphore>,
+    managed_media_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for ScrapeService {
@@ -216,7 +255,15 @@ impl ScrapeService {
             http,
             artwork_allow_private: Arc::new(AtomicBool::new(env_allow)),
             task_permits: Arc::new(Semaphore::new(MAX_SCRAPE_TASKS)),
+            managed_media_dir: None,
         }
+    }
+
+    /// 注入托管媒体数据根目录（`{data_dir}/media`）；`managed` 模式必需。
+    #[must_use]
+    pub fn with_managed_media_dir(mut self, managed_media_dir: PathBuf) -> Self {
+        self.managed_media_dir = Some(managed_media_dir);
+        self
     }
 
     /// 仅测试夹具：允许回环 / 私网字面量主机作为封面地址。
@@ -310,7 +357,9 @@ impl ScrapeService {
         let mut report = self.scrape_resolved(resolved, options).await?;
         if rescan_after
             && !report.dry_run
-            && (report.nfo_written_count > 0 || report.artwork_written_count > 0)
+            && (report.nfo_written_count > 0
+                || report.artwork_written_count > 0
+                || report.items.iter().any(|item| item.metadata_written))
         {
             omni_emby::scan_library_root(&self.library, &root).await?;
             report.rescanned = true;
@@ -350,12 +399,55 @@ impl ScrapeService {
             validate_tmdb_scope(&options, &candidates)?;
         }
 
+        // 混合根 / 托管模式：已有 `metadata_locked = 1` 条目保持原类型（电影/剧集）。
+        if options.storage_mode == ScrapeStorageMode::Managed && !options.dry_run {
+            if let Some(root_id) = resolved.root.root_id {
+                for candidate in &mut candidates {
+                    let path = candidate_item_path(&candidate.path);
+                    let Some(existing) = self.library.find_item_by_path(root_id, &path).await?
+                    else {
+                        continue;
+                    };
+                    if !existing.metadata_locked {
+                        continue;
+                    }
+                    match existing.item_type {
+                        LibraryItemType::Movie => {
+                            candidate.media_type = MediaType::Movie;
+                            candidate.season = None;
+                            candidate.episode = None;
+                            candidate.show_dir = None;
+                            candidate.show_meta = None;
+                        }
+                        LibraryItemType::Episode => {
+                            candidate.media_type = MediaType::Tv;
+                            if candidate.season.is_none() {
+                                candidate.season = existing.season_number;
+                            }
+                            if candidate.episode.is_none() {
+                                candidate.episode = existing.episode_number;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         let mut truncated = scan_truncated;
         let mut selected: Vec<Candidate> = Vec::new();
         let mut skipped_items: Vec<ScrapeItemReport> = Vec::new();
         let mut pending_count = 0_usize;
         for candidate in candidates {
-            if !options.dry_run && candidate_is_complete(&resolved.root, &candidate, &options) {
+            let complete = if options.dry_run {
+                false
+            } else if options.storage_mode == ScrapeStorageMode::Managed {
+                self.managed_candidate_complete(&resolved.root, &candidate, &options)
+                    .await?
+            } else {
+                candidate_is_complete(&resolved.root, &candidate, &options)
+            };
+            if complete {
                 skipped_items.push(complete_item(&candidate, &options));
                 continue;
             }
@@ -384,13 +476,21 @@ impl ScrapeService {
             .await;
         let mut items = skipped_items;
         items.extend(batches.into_iter().flatten());
+        let artwork_written_count = if options.storage_mode == ScrapeStorageMode::Managed {
+            items
+                .iter()
+                .map(|item| usize::from(item.poster_written) + usize::from(item.fanart_written))
+                .sum()
+        } else {
+            coordinator.written_count()
+        };
         Ok(build_report(
             options.dry_run,
             root,
             resolved.target_path,
             truncated,
             items,
-            coordinator.written_count(),
+            artwork_written_count,
         ))
     }
 
@@ -403,18 +503,27 @@ impl ScrapeService {
     ) -> Vec<ScrapeItemReport> {
         match unit {
             WorkUnit::Movie(candidate) => {
-                vec![
-                    self.process_movie(root, *candidate, options, coordinator)
-                        .await,
-                ]
+                if options.storage_mode == ScrapeStorageMode::Managed {
+                    vec![self.process_movie_managed(root, *candidate, options).await]
+                } else {
+                    vec![
+                        self.process_movie(root, *candidate, options, coordinator)
+                            .await,
+                    ]
+                }
             }
             WorkUnit::Show {
                 show_dir,
                 show_meta,
                 episodes,
             } => {
-                self.process_show(root, show_dir, *show_meta, episodes, options, coordinator)
-                    .await
+                if options.storage_mode == ScrapeStorageMode::Managed {
+                    self.process_show_managed(root, show_dir, *show_meta, episodes, options)
+                        .await
+                } else {
+                    self.process_show(root, show_dir, *show_meta, episodes, options, coordinator)
+                        .await
+                }
             }
         }
     }
@@ -748,6 +857,1391 @@ impl ScrapeService {
         items
     }
 
+    fn managed_dir(&self) -> Result<PathBuf, ScrapeError> {
+        self.managed_media_dir
+            .clone()
+            .ok_or_else(|| ScrapeError::InvalidInput {
+                field: "storage_mode",
+                message: "未配置托管媒体目录（managed 模式不可用）".to_owned(),
+            })
+    }
+
+    /// 托管模式条目是否已完整（元数据已锁定 + TMDB ID + 托管封面存在）。
+    async fn managed_candidate_complete(
+        &self,
+        root: &AllowedRoot,
+        candidate: &Candidate,
+        options: &ScrapeOptions,
+    ) -> Result<bool, ScrapeError> {
+        let Some(root_id) = root.root_id else {
+            return Ok(false);
+        };
+        let path = candidate_item_path(&candidate.path);
+        let Some(existing) = self.library.find_item_by_path(root_id, &path).await? else {
+            return Ok(false);
+        };
+        if options.tmdb_id.is_some() {
+            return Ok(false);
+        }
+        let metadata_ok =
+            existing.metadata_locked && existing.tmdb_id.is_some() && !options.overwrite_nfo;
+        let artwork_ok = if options.overwrite_artwork {
+            false
+        } else if let Some(managed) = self.managed_media_dir.as_ref() {
+            // 源目录本地封面路径不是托管封面：即使磁盘上已有托管图，也需再处理一次以归一化。
+            let paths_managed = |path: &Option<String>| {
+                path.as_deref()
+                    .is_none_or(|value| omni_emby::is_managed_artwork_path(managed, value))
+            };
+            let paths_normalized =
+                paths_managed(&existing.poster_path) && paths_managed(&existing.backdrop_path);
+            if options.download_artwork {
+                paths_normalized
+                    && omni_emby::artwork_path(managed, existing.id, false).is_file()
+                    && omni_emby::artwork_path(managed, existing.id, true).is_file()
+            } else {
+                // 本次不下载/归一化封面：保留既有本地或托管路径，视为已完成，避免无意义重写。
+                true
+            }
+        } else {
+            !options.download_artwork
+        };
+        Ok(metadata_ok && artwork_ok)
+    }
+
+    /// 下载并写入单个条目的托管封面/背景图（严格容器校验 + fd-relative 原子写盘）。
+    ///
+    /// 返回 `(poster_path, backdrop_path, poster_written, backdrop_written, errors)`。
+    async fn store_managed_artwork(
+        &self,
+        media: Option<&MediaInfo>,
+        options: &ScrapeOptions,
+        item_id: i64,
+        managed: &Path,
+        existing_poster: Option<String>,
+        existing_backdrop: Option<String>,
+    ) -> (Option<String>, Option<String>, bool, bool, Vec<String>) {
+        let poster_disk = omni_emby::artwork_path(managed, item_id, false);
+        let backdrop_disk = omni_emby::artwork_path(managed, item_id, true);
+        let mut errors = Vec::new();
+        let mut poster_path = existing_poster;
+        let mut backdrop_path = existing_backdrop;
+        let mut poster_written = false;
+        let mut backdrop_written = false;
+        let poster_exists = poster_disk.is_file();
+        let backdrop_exists = backdrop_disk.is_file();
+        if !options.download_artwork {
+            if poster_exists {
+                poster_path = Some(poster_disk.to_string_lossy().into_owned());
+            }
+            if backdrop_exists {
+                backdrop_path = Some(backdrop_disk.to_string_lossy().into_owned());
+            }
+            return (poster_path, backdrop_path, false, false, errors);
+        }
+        if !options.overwrite_artwork && poster_exists && backdrop_exists {
+            return (
+                Some(poster_disk.to_string_lossy().into_owned()),
+                Some(backdrop_disk.to_string_lossy().into_owned()),
+                false,
+                false,
+                errors,
+            );
+        }
+        let need_poster = options.overwrite_artwork || !poster_exists;
+        let need_backdrop = options.overwrite_artwork || !backdrop_exists;
+        let mut poster_bytes: Option<Vec<u8>> = None;
+        let mut backdrop_bytes: Option<Vec<u8>> = None;
+        if need_poster {
+            if let Some(url) = media_artwork_url(media, true) {
+                match self.download_artwork(&url).await {
+                    Ok(bytes) => {
+                        if validate_image(&bytes).is_none() {
+                            errors.push("海报图片校验失败（仅支持 JPEG/PNG/WebP）".to_owned());
+                        } else {
+                            poster_bytes = Some(bytes);
+                        }
+                    }
+                    Err(error) => errors.push(format!("下载海报失败: {error}")),
+                }
+            }
+        }
+        if need_backdrop {
+            if let Some(url) = media_artwork_url(media, false) {
+                match self.download_artwork(&url).await {
+                    Ok(bytes) => {
+                        if validate_image(&bytes).is_none() {
+                            errors.push("背景图图片校验失败（仅支持 JPEG/PNG/WebP）".to_owned());
+                        } else {
+                            backdrop_bytes = Some(bytes);
+                        }
+                    }
+                    Err(error) => errors.push(format!("下载背景图失败: {error}")),
+                }
+            }
+        }
+        if let Some(bytes) = poster_bytes.as_deref() {
+            match crate::managed::write_validated_artwork(managed, item_id, Some(bytes), None) {
+                Ok((true, _)) => {
+                    poster_written = true;
+                    poster_path = Some(poster_disk.to_string_lossy().into_owned());
+                }
+                Ok(_) => {}
+                Err(error) => errors.push(format!("写入海报失败: {error}")),
+            }
+        } else if poster_exists {
+            poster_path = Some(poster_disk.to_string_lossy().into_owned());
+        }
+        if let Some(bytes) = backdrop_bytes.as_deref() {
+            match crate::managed::write_validated_artwork(managed, item_id, None, Some(bytes)) {
+                Ok((_, true)) => {
+                    backdrop_written = true;
+                    backdrop_path = Some(backdrop_disk.to_string_lossy().into_owned());
+                }
+                Ok(_) => {}
+                Err(error) => errors.push(format!("写入背景图失败: {error}")),
+            }
+        } else if backdrop_exists {
+            backdrop_path = Some(backdrop_disk.to_string_lossy().into_owned());
+        }
+        (
+            poster_path,
+            backdrop_path,
+            poster_written,
+            backdrop_written,
+            errors,
+        )
+    }
+
+    /// 查找 Episode 所属的 Series（经过 Season 父级）。
+    async fn find_parent_series(
+        &self,
+        item: &LibraryItem,
+    ) -> Result<Option<LibraryItem>, ScrapeError> {
+        let Some(parent_id) = item.parent_id else {
+            return Ok(None);
+        };
+        let Some(parent) = self.library.get_item(parent_id).await? else {
+            return Ok(None);
+        };
+        if parent.item_type == LibraryItemType::Series {
+            return Ok(Some(parent));
+        }
+        if parent.item_type != LibraryItemType::Season {
+            return Ok(None);
+        }
+        let Some(series_id) = parent.parent_id else {
+            return Ok(None);
+        };
+        Ok(self
+            .library
+            .get_item(series_id)
+            .await?
+            .filter(|series| series.item_type == LibraryItemType::Series))
+    }
+
+    /// 自动刮削下的锁定电影：保留身份/层级，仅按既有 TMDB ID 补齐缺失的托管封面变体。
+    async fn process_locked_movie_managed(
+        &self,
+        root: &AllowedRoot,
+        candidate: Candidate,
+        existing: LibraryItem,
+        options: &ScrapeOptions,
+    ) -> ScrapeItemReport {
+        let mut item = base_item(&candidate, MediaType::Movie, None, None);
+        item.title = Some(existing.title.clone());
+        item.year = existing.year.map(|year| year.to_string());
+        item.tmdb_id = existing
+            .tmdb_id
+            .as_deref()
+            .and_then(|value| value.trim().parse::<i64>().ok());
+        if options.dry_run {
+            finish_item(&mut item, &[], true);
+            return item;
+        }
+        let mut errors: Vec<String> = Vec::new();
+        if root.root_id.is_none() {
+            errors.push("managed 模式仅支持已配置的媒体库根目录".to_owned());
+            finish_item(&mut item, &errors, false);
+            return item;
+        }
+        let managed = match self.managed_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                errors.push(error.to_string());
+                finish_item(&mut item, &errors, false);
+                return item;
+            }
+        };
+        let poster_disk = omni_emby::artwork_path(&managed, existing.id, false);
+        let backdrop_disk = omni_emby::artwork_path(&managed, existing.id, true);
+        let needs_artwork = options.download_artwork
+            && (options.overwrite_artwork || !poster_disk.is_file() || !backdrop_disk.is_file());
+        let mut media: Option<MediaInfo> = None;
+        if needs_artwork {
+            if let Some(tmdb_id) = existing
+                .tmdb_id
+                .as_deref()
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .filter(|id| *id > 0)
+            {
+                let (fetched, media_error) = self
+                    .fetch_media(&candidate.meta, MediaType::Movie, Some(tmdb_id))
+                    .await;
+                if let Some(error) = media_error {
+                    errors.push(error);
+                } else {
+                    media = fetched;
+                }
+            }
+        }
+        let existing_poster = existing.poster_path.clone();
+        let existing_backdrop = existing.backdrop_path.clone();
+        let (poster_path, backdrop_path, poster_written, fanart_written, artwork_errors) = self
+            .store_managed_artwork(
+                media.as_ref(),
+                options,
+                existing.id,
+                &managed,
+                existing_poster,
+                existing_backdrop,
+            )
+            .await;
+        errors.extend(artwork_errors);
+        item.poster_written = poster_written;
+        item.fanart_written = fanart_written;
+        let update = crate::managed::identity_preserving(
+            &existing,
+            existing.parent_id,
+            existing.item_type,
+            existing.season_number,
+            existing.episode_number,
+            poster_path,
+            backdrop_path,
+            existing.metadata_locked,
+        );
+        let baseline = crate::managed::identity_preserving(
+            &existing,
+            existing.parent_id,
+            existing.item_type,
+            existing.season_number,
+            existing.episode_number,
+            existing.poster_path.clone(),
+            existing.backdrop_path.clone(),
+            existing.metadata_locked,
+        );
+        if update != baseline {
+            match self
+                .library
+                .update_identity_locked(existing.id, &update)
+                .await
+            {
+                Ok(Some(_)) => item.metadata_written = true,
+                Ok(None) => errors.push("更新媒体条目失败：条目不存在".to_owned()),
+                Err(error) => errors.push(format!(
+                    "更新媒体条目失败: {}",
+                    sanitize_error(&error.to_string())
+                )),
+            }
+        }
+        finish_item(&mut item, &errors, false);
+        item
+    }
+
+    /// 自动刮削下的锁定 Episode：不重挂、不改季集号，仅按既有 TMDB ID 补齐缺失封面。
+    async fn process_locked_episode_managed(
+        &self,
+        root: &AllowedRoot,
+        candidate: Candidate,
+        existing: LibraryItem,
+        options: &ScrapeOptions,
+    ) -> ScrapeItemReport {
+        let mut item = base_item(
+            &candidate,
+            MediaType::Tv,
+            existing.season_number.or(candidate.season),
+            existing.episode_number.or(candidate.episode),
+        );
+        item.title = Some(existing.title.clone());
+        item.year = existing.year.map(|year| year.to_string());
+        item.tmdb_id = existing
+            .tmdb_id
+            .as_deref()
+            .and_then(|value| value.trim().parse::<i64>().ok());
+        if options.dry_run {
+            finish_item(&mut item, &[], true);
+            return item;
+        }
+        let mut errors: Vec<String> = Vec::new();
+        if root.root_id.is_none() {
+            errors.push("managed 模式仅支持已配置的媒体库根目录".to_owned());
+            finish_item(&mut item, &errors, false);
+            return item;
+        }
+        let managed = match self.managed_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                errors.push(error.to_string());
+                finish_item(&mut item, &errors, false);
+                return item;
+            }
+        };
+        let series = match self.find_parent_series(&existing).await {
+            Ok(series) => series
+                .filter(|series| series.tmdb_id.is_some() && series.tmdb_id == existing.tmdb_id),
+            Err(error) => {
+                errors.push(format!(
+                    "查询父级剧集失败: {}",
+                    sanitize_error(&error.to_string())
+                ));
+                None
+            }
+        };
+        let poster_disk = omni_emby::artwork_path(&managed, existing.id, false);
+        let backdrop_disk = omni_emby::artwork_path(&managed, existing.id, true);
+        let episode_needs_artwork = options.download_artwork
+            && (options.overwrite_artwork || !poster_disk.is_file() || !backdrop_disk.is_file());
+        let series_needs_artwork = options.download_artwork
+            && series.as_ref().is_some_and(|series| {
+                options.overwrite_artwork
+                    || !omni_emby::artwork_path(&managed, series.id, false).is_file()
+                    || !omni_emby::artwork_path(&managed, series.id, true).is_file()
+            });
+        let mut media: Option<MediaInfo> = None;
+        if episode_needs_artwork || series_needs_artwork {
+            if let Some(tmdb_id) = existing
+                .tmdb_id
+                .as_deref()
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .filter(|id| *id > 0)
+            {
+                let (fetched, media_error) = self
+                    .fetch_media(&candidate.meta, MediaType::Tv, Some(tmdb_id))
+                    .await;
+                if let Some(error) = media_error {
+                    errors.push(error);
+                } else {
+                    media = fetched;
+                }
+            }
+        }
+        let existing_poster = existing.poster_path.clone();
+        let existing_backdrop = existing.backdrop_path.clone();
+        let (poster_path, backdrop_path, poster_written, fanart_written, artwork_errors) = self
+            .store_managed_artwork(
+                media.as_ref(),
+                options,
+                existing.id,
+                &managed,
+                existing_poster,
+                existing_backdrop,
+            )
+            .await;
+        errors.extend(artwork_errors);
+        item.poster_written = poster_written;
+        item.fanart_written = fanart_written;
+        if let Some(series) = series.as_ref() {
+            if options.download_artwork {
+                let series_poster = series.poster_path.clone();
+                let series_backdrop = series.backdrop_path.clone();
+                let (new_poster, new_backdrop, _, _, series_errors) = self
+                    .store_managed_artwork(
+                        media.as_ref(),
+                        options,
+                        series.id,
+                        &managed,
+                        series_poster,
+                        series_backdrop,
+                    )
+                    .await;
+                errors.extend(series_errors);
+                if new_poster != series.poster_path || new_backdrop != series.backdrop_path {
+                    let update = crate::managed::identity_preserving(
+                        series,
+                        series.parent_id,
+                        series.item_type,
+                        series.season_number,
+                        series.episode_number,
+                        new_poster,
+                        new_backdrop,
+                        series.metadata_locked,
+                    );
+                    match self
+                        .library
+                        .update_identity_locked(series.id, &update)
+                        .await
+                    {
+                        Ok(Some(_)) => {}
+                        Ok(None) => errors.push("更新虚拟剧集封面失败：条目不存在".to_owned()),
+                        Err(error) => errors.push(format!(
+                            "更新虚拟剧集封面失败: {}",
+                            sanitize_error(&error.to_string())
+                        )),
+                    }
+                }
+            }
+        }
+        let update = crate::managed::identity_preserving(
+            &existing,
+            existing.parent_id,
+            existing.item_type,
+            existing.season_number,
+            existing.episode_number,
+            poster_path,
+            backdrop_path,
+            existing.metadata_locked,
+        );
+        let baseline = crate::managed::identity_preserving(
+            &existing,
+            existing.parent_id,
+            existing.item_type,
+            existing.season_number,
+            existing.episode_number,
+            existing.poster_path.clone(),
+            existing.backdrop_path.clone(),
+            existing.metadata_locked,
+        );
+        if update != baseline {
+            match self
+                .library
+                .update_identity_locked(existing.id, &update)
+                .await
+            {
+                Ok(Some(_)) => item.metadata_written = true,
+                Ok(None) => errors.push("更新媒体条目失败：条目不存在".to_owned()),
+                Err(error) => errors.push(format!(
+                    "更新媒体条目失败: {}",
+                    sanitize_error(&error.to_string())
+                )),
+            }
+        }
+        finish_item(&mut item, &errors, false);
+        item
+    }
+
+    /// 托管模式刮削电影：元数据直接写 SQLite，封面写 `artwork/{item_id}/`，源目录零写入。
+    async fn process_movie_managed(
+        &self,
+        root: &AllowedRoot,
+        candidate: Candidate,
+        options: &ScrapeOptions,
+    ) -> ScrapeItemReport {
+        // 自动刮削（无显式 tmdb_id）下已锁定条目保持身份/层级，仅按既有 tmdb_id 补缺失封面。
+        if options.tmdb_id.is_none() {
+            if let Some(root_id) = root.root_id {
+                let path = candidate_item_path(&candidate.path);
+                match self.library.find_item_by_path(root_id, &path).await {
+                    Ok(Some(existing)) if existing.metadata_locked => {
+                        return self
+                            .process_locked_movie_managed(root, candidate, existing, options)
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let mut item = base_item(&candidate, MediaType::Movie, None, None);
+                        let errors = vec![format!(
+                            "查询媒体条目失败: {}",
+                            sanitize_error(&error.to_string())
+                        )];
+                        finish_item(&mut item, &errors, false);
+                        return item;
+                    }
+                }
+            }
+        }
+        let mut item = base_item(&candidate, MediaType::Movie, None, None);
+        let (media, media_error) = self
+            .fetch_media(&candidate.meta, MediaType::Movie, options.tmdb_id)
+            .await;
+        item.title = Some(report_title(&candidate.meta, media.as_ref()));
+        item.year = report_year(&candidate.meta, media.as_ref());
+        item.tmdb_id = report_tmdb_id(media.as_ref(), options.tmdb_id);
+        if let Some(error) = media_error {
+            item.status = "failed".to_owned();
+            item.error = Some(error);
+            return item;
+        }
+        if options.dry_run {
+            finish_item(&mut item, &[], true);
+            return item;
+        }
+        let mut errors: Vec<String> = Vec::new();
+        let Some(root_id) = root.root_id else {
+            errors.push("managed 模式仅支持已配置的媒体库根目录".to_owned());
+            finish_item(&mut item, &errors, false);
+            return item;
+        };
+        let managed = match self.managed_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                errors.push(error.to_string());
+                finish_item(&mut item, &errors, false);
+                return item;
+            }
+        };
+        let Some(media_ref) = media.as_ref() else {
+            errors.push("刮削结果为空".to_owned());
+            finish_item(&mut item, &errors, false);
+            return item;
+        };
+        let path = candidate_item_path(&candidate.path);
+        let existing = match self.library.find_item_by_path(root_id, &path).await {
+            Ok(existing) => existing,
+            Err(error) => {
+                errors.push(format!(
+                    "查询媒体条目失败: {}",
+                    sanitize_error(&error.to_string())
+                ));
+                finish_item(&mut item, &errors, false);
+                return item;
+            }
+        };
+        let title = {
+            let media_title = media_ref.title.trim();
+            if media_title.is_empty() {
+                existing
+                    .as_ref()
+                    .map(|row| row.title.clone())
+                    .unwrap_or_else(|| report_title(&candidate.meta, None))
+            } else {
+                media_title.to_owned()
+            }
+        };
+        let tmdb_id = report_tmdb_id(Some(media_ref), options.tmdb_id)
+            .map(|value| value.to_string())
+            .or_else(|| existing.as_ref().and_then(|row| row.tmdb_id.clone()));
+        let overwrite_metadata = options.overwrite_nfo
+            || options.tmdb_id.is_some()
+            || existing.as_ref().is_none_or(|row| !row.metadata_locked);
+        let item_id = if let Some(existing) = existing.as_ref() {
+            existing.id
+        } else {
+            let mut draft =
+                NewLibraryItem::new(root_id, LibraryItemType::Movie, title.clone(), path.clone());
+            draft.original_title =
+                crate::managed::trimmed_non_empty(media_ref.original_title.as_deref());
+            draft.overview = crate::managed::trimmed_non_empty(media_ref.overview.as_deref());
+            draft.year = crate::managed::media_year(Some(media_ref), Some(&candidate.meta.year));
+            draft.tmdb_id = tmdb_id.clone();
+            draft.imdb_id = crate::managed::trimmed_non_empty(media_ref.imdb_id.as_deref());
+            draft.metadata_locked = true;
+            match self.library.upsert_item(&draft).await {
+                Ok(created) => created.id,
+                Err(error) => {
+                    errors.push(format!(
+                        "写入媒体条目失败: {}",
+                        sanitize_error(&error.to_string())
+                    ));
+                    finish_item(&mut item, &errors, false);
+                    return item;
+                }
+            }
+        };
+        let (existing_poster, existing_backdrop) = existing
+            .as_ref()
+            .map(|row| (row.poster_path.clone(), row.backdrop_path.clone()))
+            .unwrap_or((None, None));
+        let (poster_path, backdrop_path, poster_written, fanart_written, artwork_errors) = self
+            .store_managed_artwork(
+                Some(media_ref),
+                options,
+                item_id,
+                &managed,
+                existing_poster,
+                existing_backdrop,
+            )
+            .await;
+        errors.extend(artwork_errors);
+        item.poster_written = poster_written;
+        item.fanart_written = fanart_written;
+        let update = if overwrite_metadata || existing.is_none() {
+            let mut update = crate::managed::identity_from_media(
+                media_ref,
+                None,
+                LibraryItemType::Movie,
+                title,
+                None,
+                None,
+                tmdb_id,
+                true,
+                poster_path,
+                backdrop_path,
+            );
+            update.premiere_date = existing
+                .as_ref()
+                .filter(|row| !row.metadata_locked)
+                .and_then(|row| row.premiere_date.clone());
+            update
+        } else if let Some(existing_row) = existing.as_ref() {
+            crate::managed::identity_preserving(
+                existing_row,
+                None,
+                LibraryItemType::Movie,
+                existing_row.season_number,
+                existing_row.episode_number,
+                poster_path,
+                backdrop_path,
+                true,
+            )
+        } else {
+            crate::managed::identity_from_media(
+                media_ref,
+                None,
+                LibraryItemType::Movie,
+                title,
+                None,
+                None,
+                tmdb_id,
+                true,
+                poster_path,
+                backdrop_path,
+            )
+        };
+        match self.library.update_identity_locked(item_id, &update).await {
+            Ok(Some(updated)) => {
+                item.metadata_written = true;
+                if existing.as_ref().and_then(|row| row.parent_id) != updated.parent_id {
+                    let old_parent = existing.as_ref().and_then(|row| row.parent_id);
+                    if let Err(error) = crate::managed::cleanup_empty_parents(
+                        &self.library,
+                        self.managed_media_dir.as_deref(),
+                        old_parent,
+                    )
+                    .await
+                    {
+                        errors.push(format!(
+                            "清理孤儿父节点失败: {}",
+                            sanitize_error(&error.to_string())
+                        ));
+                    }
+                }
+            }
+            Ok(None) => errors.push("更新媒体条目失败：条目不存在".to_owned()),
+            Err(error) => errors.push(format!(
+                "更新媒体条目失败: {}",
+                sanitize_error(&error.to_string())
+            )),
+        }
+        finish_item(&mut item, &errors, false);
+        item
+    }
+
+    /// 托管模式刮削剧集：元数据写 SQLite，按 `tmdb_id` 归并到虚拟 Series/Season 节点。
+    async fn process_show_managed(
+        &self,
+        root: &AllowedRoot,
+        _show_dir: Option<PathBuf>,
+        show_meta: MetaInfo,
+        episodes: Vec<Candidate>,
+        options: &ScrapeOptions,
+    ) -> Vec<ScrapeItemReport> {
+        let mut pre_reports: Vec<ScrapeItemReport> = Vec::new();
+        let mut episodes = episodes;
+        // 自动刮削下已锁定 Episode 独立处理：保留既有父级/季集号，仅按既有 tmdb_id 补图。
+        if options.tmdb_id.is_none() {
+            if let Some(root_id) = root.root_id {
+                let mut remaining = Vec::with_capacity(episodes.len());
+                for candidate in episodes {
+                    let path = candidate_item_path(&candidate.path);
+                    match self.library.find_item_by_path(root_id, &path).await {
+                        Ok(Some(existing)) if existing.metadata_locked => {
+                            pre_reports.push(
+                                self.process_locked_episode_managed(
+                                    root, candidate, existing, options,
+                                )
+                                .await,
+                            );
+                        }
+                        Ok(_) => remaining.push(candidate),
+                        Err(error) => {
+                            let mut item = base_item(
+                                &candidate,
+                                MediaType::Tv,
+                                candidate.season,
+                                candidate.episode,
+                            );
+                            let errors = vec![format!(
+                                "查询媒体条目失败: {}",
+                                sanitize_error(&error.to_string())
+                            )];
+                            finish_item(&mut item, &errors, false);
+                            pre_reports.push(item);
+                        }
+                    }
+                }
+                episodes = remaining;
+            }
+        }
+        if episodes.is_empty() {
+            return pre_reports;
+        }
+        let (media, media_error) = self
+            .fetch_media(&show_meta, MediaType::Tv, options.tmdb_id)
+            .await;
+        let mut items: Vec<ScrapeItemReport> = episodes
+            .iter()
+            .map(|candidate| {
+                let mut item = base_item(
+                    candidate,
+                    MediaType::Tv,
+                    candidate.season,
+                    candidate.episode,
+                );
+                item.title = Some(report_title(&show_meta, media.as_ref()));
+                item.year = report_year(&show_meta, media.as_ref());
+                item.tmdb_id = report_tmdb_id(media.as_ref(), options.tmdb_id);
+                item
+            })
+            .collect();
+        if let Some(error) = media_error {
+            for item in &mut items {
+                item.status = "failed".to_owned();
+                item.error = Some(error.clone());
+            }
+            items.extend(pre_reports);
+            return items;
+        }
+        if options.dry_run {
+            for item in &mut items {
+                finish_item(item, &[], true);
+            }
+            items.extend(pre_reports);
+            return items;
+        }
+        let mut show_errors: Vec<String> = Vec::new();
+        let Some(root_id) = root.root_id else {
+            show_errors.push("managed 模式仅支持已配置的媒体库根目录".to_owned());
+            for item in &mut items {
+                finish_item(item, &show_errors, false);
+            }
+            items.extend(pre_reports);
+            return items;
+        };
+        let managed = match self.managed_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                show_errors.push(error.to_string());
+                for item in &mut items {
+                    finish_item(item, &show_errors, false);
+                }
+                items.extend(pre_reports);
+                return items;
+            }
+        };
+        let Some(media_ref) = media.as_ref() else {
+            show_errors.push("刮削结果为空".to_owned());
+            for item in &mut items {
+                finish_item(item, &show_errors, false);
+            }
+            items.extend(pre_reports);
+            return items;
+        };
+        let Some(tmdb_id) = report_tmdb_id(Some(media_ref), options.tmdb_id) else {
+            show_errors.push("TMDB 未返回有效剧集 ID，无法建立虚拟剧集".to_owned());
+            for item in &mut items {
+                finish_item(item, &show_errors, false);
+            }
+            items.extend(pre_reports);
+            return items;
+        };
+        let tmdb_str = tmdb_id.to_string();
+        let series_path = virtual_series_path(&tmdb_str);
+        let existing_series = match self.library.find_item_by_path(root_id, &series_path).await {
+            Ok(value) => value,
+            Err(error) => {
+                show_errors.push(format!(
+                    "查询虚拟剧集失败: {}",
+                    sanitize_error(&error.to_string())
+                ));
+                for item in &mut items {
+                    finish_item(item, &show_errors, false);
+                }
+                items.extend(pre_reports);
+                return items;
+            }
+        };
+        let series_poster_missing = existing_series
+            .as_ref()
+            .is_none_or(|series| !omni_emby::artwork_path(&managed, series.id, false).is_file());
+        let series_backdrop_missing = existing_series
+            .as_ref()
+            .is_none_or(|series| !omni_emby::artwork_path(&managed, series.id, true).is_file());
+        let need_series_poster = options.overwrite_artwork || series_poster_missing;
+        let need_series_backdrop = options.overwrite_artwork || series_backdrop_missing;
+        let mut poster_bytes: Option<Vec<u8>> = None;
+        let mut backdrop_bytes: Option<Vec<u8>> = None;
+        if options.download_artwork && need_series_poster {
+            if let Some(url) = media_artwork_url(Some(media_ref), true) {
+                match self.download_artwork(&url).await {
+                    Ok(bytes) => {
+                        if validate_image(&bytes).is_none() {
+                            show_errors.push("海报图片校验失败（仅支持 JPEG/PNG/WebP）".to_owned());
+                        } else {
+                            poster_bytes = Some(bytes);
+                        }
+                    }
+                    Err(error) => show_errors.push(format!("下载海报失败: {error}")),
+                }
+            }
+        }
+        if options.download_artwork && need_series_backdrop {
+            if let Some(url) = media_artwork_url(Some(media_ref), false) {
+                match self.download_artwork(&url).await {
+                    Ok(bytes) => {
+                        if validate_image(&bytes).is_none() {
+                            show_errors
+                                .push("背景图图片校验失败（仅支持 JPEG/PNG/WebP）".to_owned());
+                        } else {
+                            backdrop_bytes = Some(bytes);
+                        }
+                    }
+                    Err(error) => show_errors.push(format!("下载背景图失败: {error}")),
+                }
+            }
+        }
+        let overwrite_series_metadata = options.overwrite_nfo || options.tmdb_id.is_some();
+        let lock_series = existing_series
+            .as_ref()
+            .is_some_and(|series| series.metadata_locked);
+        let mut season_cache: HashMap<i64, i64> = HashMap::new();
+        let mut first_artwork = true;
+        let mut series_item_id: Option<i64> = None;
+        for (index, (candidate, item)) in episodes.iter().zip(items.iter_mut()).enumerate() {
+            let mut errors = show_errors.clone();
+            let season_number = candidate.season.unwrap_or(1);
+            let episode_number = candidate.episode.unwrap_or(0);
+            let season_id = if let Some(id) = season_cache.get(&season_number) {
+                *id
+            } else {
+                let (art_poster, art_backdrop) = if first_artwork {
+                    (poster_bytes.as_deref(), backdrop_bytes.as_deref())
+                } else {
+                    (None, None)
+                };
+                match crate::managed::ensure_virtual_tv_hierarchy(
+                    &self.library,
+                    root_id,
+                    &tmdb_str,
+                    media_ref,
+                    &managed,
+                    season_number,
+                    overwrite_series_metadata,
+                    lock_series,
+                    options.overwrite_artwork,
+                    art_poster,
+                    art_backdrop,
+                )
+                .await
+                {
+                    Ok((series, season)) => {
+                        first_artwork = false;
+                        series_item_id = Some(series.id);
+                        season_cache.insert(season_number, season.id);
+                        season.id
+                    }
+                    Err(error) => {
+                        errors.push(format!(
+                            "建立虚拟剧集失败: {}",
+                            sanitize_error(&error.to_string())
+                        ));
+                        finish_item(item, &errors, false);
+                        continue;
+                    }
+                }
+            };
+            let episode_info = media_ref
+                .seasons
+                .iter()
+                .find(|season| i64::from(season.season_number) == season_number)
+                .and_then(|season| {
+                    season.episodes.iter().find(|episode| {
+                        episode
+                            .episode_number
+                            .is_some_and(|number| i64::from(number) == episode_number)
+                    })
+                });
+            let title = episode_info
+                .map(|info| info.name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| report_title(&show_meta, Some(media_ref)));
+            let overview = episode_info
+                .and_then(|info| crate::managed::trimmed_non_empty(info.overview.as_deref()))
+                .or_else(|| crate::managed::trimmed_non_empty(media_ref.overview.as_deref()));
+            let premiere_date = episode_info
+                .and_then(|info| crate::managed::trimmed_non_empty(info.air_date.as_deref()));
+            let path = candidate_item_path(&candidate.path);
+            let existing = match self.library.find_item_by_path(root_id, &path).await {
+                Ok(value) => value,
+                Err(error) => {
+                    errors.push(format!(
+                        "查询媒体条目失败: {}",
+                        sanitize_error(&error.to_string())
+                    ));
+                    finish_item(item, &errors, false);
+                    continue;
+                }
+            };
+            let overwrite_metadata = options.overwrite_nfo
+                || options.tmdb_id.is_some()
+                || existing.as_ref().is_none_or(|row| !row.metadata_locked);
+            let item_id = if let Some(existing) = existing.as_ref() {
+                existing.id
+            } else {
+                let mut draft = NewLibraryItem::new(
+                    root_id,
+                    LibraryItemType::Episode,
+                    title.clone(),
+                    path.clone(),
+                );
+                draft.parent_id = Some(season_id);
+                draft.season_number = Some(season_number);
+                draft.episode_number = Some(episode_number);
+                draft.original_title =
+                    crate::managed::trimmed_non_empty(media_ref.original_title.as_deref());
+                draft.overview = overview.clone();
+                draft.year = crate::managed::media_year(Some(media_ref), Some(&show_meta.year));
+                draft.premiere_date = premiere_date.clone();
+                draft.tmdb_id = Some(tmdb_str.clone());
+                draft.imdb_id = crate::managed::trimmed_non_empty(media_ref.imdb_id.as_deref());
+                draft.metadata_locked = true;
+                match self.library.upsert_item(&draft).await {
+                    Ok(created) => created.id,
+                    Err(error) => {
+                        errors.push(format!(
+                            "写入媒体条目失败: {}",
+                            sanitize_error(&error.to_string())
+                        ));
+                        finish_item(item, &errors, false);
+                        continue;
+                    }
+                }
+            };
+            let existing_poster = existing
+                .as_ref()
+                .and_then(|row| row.poster_path.clone())
+                .or_else(|| {
+                    let disk = omni_emby::artwork_path(&managed, item_id, false);
+                    disk.is_file().then(|| disk.to_string_lossy().into_owned())
+                });
+            let existing_backdrop = existing
+                .as_ref()
+                .and_then(|row| row.backdrop_path.clone())
+                .or_else(|| {
+                    let disk = omni_emby::artwork_path(&managed, item_id, true);
+                    disk.is_file().then(|| disk.to_string_lossy().into_owned())
+                });
+            let mut poster_path = existing_poster;
+            let mut backdrop_path = existing_backdrop;
+            let mut poster_written = false;
+            let mut fanart_written = false;
+            if options.download_artwork {
+                let series_art_poster = poster_bytes.clone().or_else(|| {
+                    series_item_id.and_then(|id| {
+                        omni_emby::read_managed_file(
+                            &managed,
+                            &omni_emby::artwork_relative_path(id, false),
+                            omni_emby::MAX_MANAGED_IMAGE_BYTES,
+                        )
+                        .ok()
+                    })
+                });
+                let series_art_backdrop = backdrop_bytes.clone().or_else(|| {
+                    series_item_id.and_then(|id| {
+                        omni_emby::read_managed_file(
+                            &managed,
+                            &omni_emby::artwork_relative_path(id, true),
+                            omni_emby::MAX_MANAGED_IMAGE_BYTES,
+                        )
+                        .ok()
+                    })
+                });
+                let episode_poster_disk = omni_emby::artwork_path(&managed, item_id, false);
+                let episode_backdrop_disk = omni_emby::artwork_path(&managed, item_id, true);
+                let poster_exists = episode_poster_disk.is_file();
+                let backdrop_exists = episode_backdrop_disk.is_file();
+                if !options.overwrite_artwork && poster_exists && backdrop_exists {
+                    poster_path = Some(episode_poster_disk.to_string_lossy().into_owned());
+                    backdrop_path = Some(episode_backdrop_disk.to_string_lossy().into_owned());
+                } else {
+                    let need_poster = options.overwrite_artwork || !poster_exists;
+                    let need_backdrop = options.overwrite_artwork || !backdrop_exists;
+                    let poster_to_write = if need_poster {
+                        series_art_poster.as_deref()
+                    } else {
+                        None
+                    };
+                    let backdrop_to_write = if need_backdrop {
+                        series_art_backdrop.as_deref()
+                    } else {
+                        None
+                    };
+                    if poster_to_write.is_some() || backdrop_to_write.is_some() {
+                        match crate::managed::write_validated_artwork(
+                            &managed,
+                            item_id,
+                            poster_to_write,
+                            backdrop_to_write,
+                        ) {
+                            Ok((wrote_poster, wrote_backdrop)) => {
+                                if wrote_poster {
+                                    poster_written = true;
+                                    poster_path =
+                                        Some(episode_poster_disk.to_string_lossy().into_owned());
+                                } else if poster_exists {
+                                    poster_path =
+                                        Some(episode_poster_disk.to_string_lossy().into_owned());
+                                }
+                                if wrote_backdrop {
+                                    fanart_written = true;
+                                    backdrop_path =
+                                        Some(episode_backdrop_disk.to_string_lossy().into_owned());
+                                } else if backdrop_exists {
+                                    backdrop_path =
+                                        Some(episode_backdrop_disk.to_string_lossy().into_owned());
+                                }
+                            }
+                            Err(error) => errors.push(format!("写入单集封面失败: {error}")),
+                        }
+                    } else {
+                        if poster_exists {
+                            poster_path = Some(episode_poster_disk.to_string_lossy().into_owned());
+                        }
+                        if backdrop_exists {
+                            backdrop_path =
+                                Some(episode_backdrop_disk.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+            item.poster_written = poster_written;
+            item.fanart_written = fanart_written;
+            let update = if overwrite_metadata || existing.is_none() {
+                let mut update = crate::managed::identity_from_media(
+                    media_ref,
+                    Some(season_id),
+                    LibraryItemType::Episode,
+                    title,
+                    Some(season_number),
+                    Some(episode_number),
+                    Some(tmdb_str.clone()),
+                    true,
+                    poster_path,
+                    backdrop_path,
+                );
+                update.overview = overview;
+                update.premiere_date = premiere_date;
+                update
+            } else if let Some(existing_row) = existing.as_ref() {
+                crate::managed::identity_preserving(
+                    existing_row,
+                    Some(season_id),
+                    LibraryItemType::Episode,
+                    Some(season_number),
+                    Some(episode_number),
+                    poster_path,
+                    backdrop_path,
+                    true,
+                )
+            } else {
+                crate::managed::identity_from_media(
+                    media_ref,
+                    Some(season_id),
+                    LibraryItemType::Episode,
+                    title,
+                    Some(season_number),
+                    Some(episode_number),
+                    Some(tmdb_str.clone()),
+                    true,
+                    poster_path,
+                    backdrop_path,
+                )
+            };
+            match self.library.update_identity_locked(item_id, &update).await {
+                Ok(Some(updated)) => {
+                    item.metadata_written = true;
+                    if existing.as_ref().and_then(|row| row.parent_id) != updated.parent_id {
+                        let old_parent = existing.as_ref().and_then(|row| row.parent_id);
+                        if let Err(error) = crate::managed::cleanup_empty_parents(
+                            &self.library,
+                            self.managed_media_dir.as_deref(),
+                            old_parent,
+                        )
+                        .await
+                        {
+                            errors.push(format!(
+                                "清理孤儿父节点失败: {}",
+                                sanitize_error(&error.to_string())
+                            ));
+                        }
+                    }
+                }
+                Ok(None) => errors.push("更新媒体条目失败：条目不存在".to_owned()),
+                Err(error) => errors.push(format!(
+                    "更新媒体条目失败: {}",
+                    sanitize_error(&error.to_string())
+                )),
+            }
+            let _ = index;
+            finish_item(item, &errors, false);
+        }
+        items.extend(pre_reports);
+        items
+    }
+
+    /// 手动识别纠偏：按 TMDB ID 更新条目元数据、挂载虚拟剧集并锁定。
+    pub async fn identify_item(
+        &self,
+        item_id: i64,
+        request: IdentifyRequest,
+    ) -> Result<LibraryItem, ScrapeError> {
+        if !matches!(request.media_type, MediaType::Movie | MediaType::Tv) {
+            return Err(ScrapeError::InvalidInput {
+                field: "media_type",
+                message: "media_type 仅支持 movie 或 tv".to_owned(),
+            });
+        }
+        if request.tmdb_id <= 0 {
+            return Err(ScrapeError::InvalidInput {
+                field: "tmdb_id",
+                message: "tmdb_id 必须为正整数".to_owned(),
+            });
+        }
+        if request.season_number.is_some_and(|value| value < 0) {
+            return Err(ScrapeError::InvalidInput {
+                field: "season_number",
+                message: "season_number 必须为非负整数".to_owned(),
+            });
+        }
+        if request.episode_number.is_some_and(|value| value < 0) {
+            return Err(ScrapeError::InvalidInput {
+                field: "episode_number",
+                message: "episode_number 必须为非负整数".to_owned(),
+            });
+        }
+        let item = self
+            .library
+            .get_item(item_id)
+            .await?
+            .ok_or_else(|| ScrapeError::NotFound("媒体条目不存在".to_owned()))?;
+        if !matches!(
+            item.item_type,
+            LibraryItemType::Movie | LibraryItemType::Episode
+        ) {
+            return Err(ScrapeError::InvalidInput {
+                field: "item_id",
+                message: "仅视频条目（Movie / Episode）支持手动识别".to_owned(),
+            });
+        }
+        // TV 识别必须在引擎边界就拒绝缺失季/集号（请求缺省先沿用条目已有编号），
+        // 避免 HTTP 之外的入口（MCP/内部调用）落到 `unwrap_or(0)` 静默生成 S00E00。
+        if request.media_type == MediaType::Tv {
+            if request.season_number.or(item.season_number).is_none() {
+                return Err(ScrapeError::InvalidInput {
+                    field: "season_number",
+                    message: "TV 识别必须提供 season_number 或沿用条目已有季号".to_owned(),
+                });
+            }
+            if request.episode_number.or(item.episode_number).is_none() {
+                return Err(ScrapeError::InvalidInput {
+                    field: "episode_number",
+                    message: "TV 识别必须提供 episode_number 或沿用条目已有集号".to_owned(),
+                });
+            }
+        }
+        let root = self
+            .library
+            .get_root(item.root_id)
+            .await?
+            .ok_or_else(|| ScrapeError::NotFound("媒体库根目录不存在".to_owned()))?;
+        validate_root_kind(&root)?;
+        let managed = self.managed_dir()?;
+        let type_name = if request.media_type == MediaType::Movie {
+            "movie"
+        } else {
+            "tv"
+        };
+        let media = self
+            .scraper
+            .detail("tmdb", &request.tmdb_id.to_string(), Some(type_name))
+            .await
+            .map_err(|error| {
+                ScrapeError::Internal(format!(
+                    "TMDB 元数据获取失败: {}",
+                    sanitize_error(&error.to_string())
+                ))
+            })?;
+        let tmdb_str = request.tmdb_id.to_string();
+        let mut poster_bytes: Option<Vec<u8>> = None;
+        let mut backdrop_bytes: Option<Vec<u8>> = None;
+        if request.download_artwork {
+            if let Some(url) = media_artwork_url(Some(&media), true) {
+                if let Ok(bytes) = self.download_artwork(&url).await {
+                    if validate_image(&bytes).is_some() {
+                        poster_bytes = Some(bytes);
+                    }
+                }
+            }
+            if let Some(url) = media_artwork_url(Some(&media), false) {
+                if let Ok(bytes) = self.download_artwork(&url).await {
+                    if validate_image(&bytes).is_some() {
+                        backdrop_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+        let (
+            item_type,
+            parent_id,
+            season_number,
+            episode_number,
+            title,
+            overview,
+            premiere_date,
+            year,
+        ) = if request.media_type == MediaType::Movie {
+            let title = {
+                let media_title = media.title.trim();
+                if media_title.is_empty() {
+                    item.title.clone()
+                } else {
+                    media_title.to_owned()
+                }
+            };
+            (
+                LibraryItemType::Movie,
+                None,
+                None,
+                None,
+                title,
+                crate::managed::trimmed_non_empty(media.overview.as_deref()),
+                None,
+                crate::managed::media_year(Some(&media), None),
+            )
+        } else {
+            let season_number = request.season_number.or(item.season_number).unwrap_or(0);
+            let episode_number = request.episode_number.or(item.episode_number).unwrap_or(0);
+            let (_, season_item) = crate::managed::ensure_virtual_tv_hierarchy(
+                &self.library,
+                item.root_id,
+                &tmdb_str,
+                &media,
+                &managed,
+                season_number,
+                true,
+                request.lock,
+                true,
+                poster_bytes.as_deref(),
+                backdrop_bytes.as_deref(),
+            )
+            .await?;
+            let episode_info = media
+                .seasons
+                .iter()
+                .find(|season| i64::from(season.season_number) == season_number)
+                .and_then(|season| {
+                    season.episodes.iter().find(|episode| {
+                        episode
+                            .episode_number
+                            .is_some_and(|number| i64::from(number) == episode_number)
+                    })
+                });
+            let title = episode_info
+                .map(|info| info.name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let media_title = media.title.trim();
+                    if media_title.is_empty() {
+                        Some(item.title.clone())
+                    } else {
+                        Some(media_title.to_owned())
+                    }
+                })
+                .unwrap_or_else(|| item.title.clone());
+            let overview = episode_info
+                .and_then(|info| crate::managed::trimmed_non_empty(info.overview.as_deref()))
+                .or_else(|| crate::managed::trimmed_non_empty(media.overview.as_deref()));
+            let premiere_date = episode_info
+                .and_then(|info| crate::managed::trimmed_non_empty(info.air_date.as_deref()));
+            (
+                LibraryItemType::Episode,
+                Some(season_item.id),
+                Some(season_number),
+                Some(episode_number),
+                title,
+                overview,
+                premiere_date,
+                crate::managed::media_year(Some(&media), None),
+            )
+        };
+        let mut poster_path = item.poster_path.clone().or_else(|| {
+            let disk = omni_emby::artwork_path(&managed, item.id, false);
+            disk.is_file().then(|| disk.to_string_lossy().into_owned())
+        });
+        let mut backdrop_path = item.backdrop_path.clone().or_else(|| {
+            let disk = omni_emby::artwork_path(&managed, item.id, true);
+            disk.is_file().then(|| disk.to_string_lossy().into_owned())
+        });
+        if request.download_artwork && (poster_bytes.is_some() || backdrop_bytes.is_some()) {
+            let (poster_written, backdrop_written) = crate::managed::write_validated_artwork(
+                &managed,
+                item.id,
+                poster_bytes.as_deref(),
+                backdrop_bytes.as_deref(),
+            )
+            .map_err(ScrapeError::Internal)?;
+            if poster_written {
+                poster_path = Some(
+                    omni_emby::artwork_path(&managed, item.id, false)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            if backdrop_written {
+                backdrop_path = Some(
+                    omni_emby::artwork_path(&managed, item.id, true)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        let update = LibraryIdentityUpdate {
+            parent_id,
+            item_type,
+            sort_title: title.trim().to_lowercase(),
+            title,
+            original_title: crate::managed::trimmed_non_empty(media.original_title.as_deref()),
+            overview,
+            year,
+            premiere_date,
+            season_number,
+            episode_number,
+            tmdb_id: Some(tmdb_str),
+            imdb_id: crate::managed::trimmed_non_empty(media.imdb_id.as_deref()),
+            poster_path,
+            backdrop_path,
+            poster_url: None,
+            backdrop_url: None,
+            metadata_locked: request.lock,
+        };
+        let old_parent = item.parent_id;
+        let updated = self
+            .library
+            .update_identity_locked(item.id, &update)
+            .await?
+            .ok_or_else(|| ScrapeError::NotFound("媒体条目不存在".to_owned()))?;
+        if old_parent != updated.parent_id {
+            crate::managed::cleanup_empty_parents(
+                &self.library,
+                self.managed_media_dir.as_deref(),
+                old_parent,
+            )
+            .await?;
+        }
+        Ok(updated)
+    }
+
     fn private_artwork_allowed(&self) -> bool {
         if self.artwork_allow_private.load(Ordering::SeqCst) {
             return true;
@@ -860,7 +2354,7 @@ impl ScrapeService {
             if !root.enabled
                 || !matches!(
                     root.kind,
-                    LibraryRootKind::Movies | LibraryRootKind::TvShows
+                    LibraryRootKind::Movies | LibraryRootKind::TvShows | LibraryRootKind::Mixed
                 )
             {
                 continue;
@@ -1033,11 +2527,12 @@ fn validate_options(options: ScrapeOptions) -> Result<ScrapeOptions, ScrapeError
 
 fn validate_root_kind(root: &LibraryRoot) -> Result<(), ScrapeError> {
     match root.kind {
-        LibraryRootKind::Movies | LibraryRootKind::TvShows => Ok(()),
+        LibraryRootKind::Movies | LibraryRootKind::TvShows | LibraryRootKind::Mixed => Ok(()),
         LibraryRootKind::Music => Err(ScrapeError::InvalidInput {
             field: "kind",
-            message: "音乐库请使用 /api/v1/music/* 接口；原地影视刮削仅支持电影库与剧集库"
-                .to_owned(),
+            message:
+                "音乐库请使用 /api/v1/music/* 接口；原地影视刮削仅支持电影库、剧集库与混合影视库"
+                    .to_owned(),
         }),
         LibraryRootKind::Audiobooks => Err(ScrapeError::InvalidInput {
             field: "kind",
@@ -1407,11 +2902,11 @@ fn infer_media_type(options: &ScrapeOptions, root: &AllowedRoot, meta: &MetaInfo
         return media_type;
     }
     if let Some(kind) = root.root_kind {
-        return match kind {
-            LibraryRootKind::Movies => MediaType::Movie,
-            LibraryRootKind::TvShows => MediaType::Tv,
-            _ => MediaType::Unknown,
-        };
+        match kind {
+            LibraryRootKind::Movies => return MediaType::Movie,
+            LibraryRootKind::TvShows => return MediaType::Tv,
+            _ => {}
+        }
     }
     if let Some(media_type) = root.media_type {
         if matches!(media_type, MediaType::Movie | MediaType::Tv) {
@@ -1531,6 +3026,14 @@ fn candidate_is_complete(
     true
 }
 
+/// 候选文件在 `library_items.path` 中的规范绝对路径（与扫描器一致）。
+fn candidate_item_path(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn complete_item(candidate: &Candidate, options: &ScrapeOptions) -> ScrapeItemReport {
     let (media_type, season, episode) = if candidate.media_type == MediaType::Movie {
         (MediaType::Movie, None, None)
@@ -1601,6 +3104,7 @@ fn base_item(
         tvshow_nfo_written: false,
         poster_written: false,
         fanart_written: false,
+        metadata_written: false,
         error: None,
     }
 }
@@ -1623,6 +3127,7 @@ fn finish_item(item: &mut ScrapeItemReport, errors: &[String], dry_run: bool) {
         || item.tvshow_nfo_written
         || item.poster_written
         || item.fanart_written
+        || item.metadata_written
     {
         "scraped".to_owned()
     } else {
@@ -1670,7 +3175,7 @@ fn report_tmdb_id(media: Option<&MediaInfo>, requested: Option<i64>) -> Option<i
         .or(requested)
 }
 
-fn media_artwork_url(media: Option<&MediaInfo>, poster: bool) -> Option<String> {
+pub(crate) fn media_artwork_url(media: Option<&MediaInfo>, poster: bool) -> Option<String> {
     let info = media?;
     let raw = if poster {
         info.poster_path.as_deref()

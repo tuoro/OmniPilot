@@ -1686,6 +1686,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "omni-core",
+ "omni-meta",
  "omni-music",
  "omni-storage",
  "rustix",

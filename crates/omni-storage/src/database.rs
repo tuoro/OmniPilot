@@ -272,6 +272,17 @@ impl Database {
                 .await;
             result?;
             restore?;
+            // 迁移重建表期间临时关闭了外键；恢复 ON 后立即做一次防御性完整性校验，
+            // 发现孤儿引用时 fail-closed，绝不把损坏的库静默投入使用。
+            let violations = sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&mut *connection)
+                .await?;
+            if !violations.is_empty() {
+                return Err(StorageError::InvalidData(format!(
+                    "foreign key check failed after migrations: {} violation(s)",
+                    violations.len()
+                )));
+            }
         }
         let version_4_after = migration_version_applied(pool, 4).await?;
         Ok(version_4_after && (!version_4_before || legacy_tables_before))
@@ -693,7 +704,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
 
         let user_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('users') ORDER BY cid")
@@ -1022,7 +1033,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
 
         let user_row: (String, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name, email, otp_secret FROM users WHERE name = 'legacy-user'")
@@ -1821,7 +1832,7 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
 
         // 既有行与自增 ID 保留，新元数据列默认 NULL。
         let root_kind: String = sqlx::query_scalar("SELECT kind FROM library_roots WHERE id = 7")
@@ -1975,5 +1986,174 @@ mod tests {
                 "subsonic_stars"
             ]
         );
+    }
+    #[tokio::test]
+    async fn virtual_library_upgrade_from_0012_preserves_high_water_and_adds_columns() {
+        let dir = temp_dir("virtual-library-upgrade-0012");
+        let db_path = dir.path().join("omnipilot.db");
+        let legacy_migrations = temp_dir("virtual-library-upgrade-0012-migrations");
+        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in fs::read_dir(&source_dir).expect("read migrations") {
+            let entry = entry.expect("migration entry");
+            let name = entry.file_name();
+            let name_text = name.to_string_lossy();
+            if name_text.ends_with(".sql") && name_text.as_ref() < "0013" {
+                fs::copy(entry.path(), legacy_migrations.path().join(&name))
+                    .expect("copy legacy migration");
+            }
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("legacy pool connects");
+        sqlx::migrate::Migrator::new(legacy_migrations.path())
+            .await
+            .expect("legacy migrator loads")
+            .run(&pool)
+            .await
+            .expect("legacy migrations apply");
+        sqlx::query(
+            "INSERT INTO library_roots (id, name, kind, path, created_at, updated_at) VALUES (2, 'Legacy Movies', 'movies', '/library/legacy-movies', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy root");
+        sqlx::query(
+            "INSERT INTO library_roots (id, name, kind, path, created_at, updated_at) VALUES (5, 'Deleted Root', 'tvshows', '/library/deleted-root', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("deleted legacy root");
+        sqlx::query(
+            "INSERT INTO library_items (id, root_id, parent_id, item_type, title, sort_title, path, created_at, updated_at) VALUES (10, 2, NULL, 'Movie', 'Legacy Movie', 'legacy movie', '/library/legacy-movies/legacy.mkv', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy movie");
+        sqlx::query(
+            "INSERT INTO library_items (id, root_id, parent_id, item_type, title, sort_title, path, created_at, updated_at) VALUES (11, 2, NULL, 'Movie', 'Deleted Movie', 'deleted movie', '/library/legacy-movies/deleted.mkv', 100, 100)",
+        )
+        .execute(&pool)
+        .await
+        .expect("deleted legacy movie");
+        sqlx::query("DELETE FROM library_roots WHERE id = 5")
+            .execute(&pool)
+            .await
+            .expect("delete highest root id");
+        sqlx::query("DELETE FROM library_items WHERE id = 11")
+            .execute(&pool)
+            .await
+            .expect("delete highest item id");
+        pool.close().await;
+
+        let database = Database::init(&format!("sqlite://{}", db_path.display()), 1)
+            .await
+            .expect("upgrade to 0013");
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(database.pool())
+                .await
+                .expect("migration versions");
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+
+        // 高水位保留：被删除的 5/11 不得复用。
+        let root_seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'library_roots'")
+                .fetch_one(database.pool())
+                .await
+                .expect("root sequence");
+        assert!(root_seq >= 5, "root sequence high-water lost: {root_seq}");
+        let item_seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'library_items'")
+                .fetch_one(database.pool())
+                .await
+                .expect("item sequence");
+        assert!(item_seq >= 11, "item sequence high-water lost: {item_seq}");
+        let new_root = sqlx::query(
+            "INSERT INTO library_roots (name, kind, path, created_at, updated_at) VALUES ('Mixed', 'mixed', '/library/mixed', 200, 200)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("insert mixed root");
+        assert!(new_root.last_insert_rowid() > 5);
+        let new_item = sqlx::query(
+            "INSERT INTO library_items (root_id, item_type, title, sort_title, path, created_at, updated_at) VALUES (2, 'Movie', 'New', 'new', '/library/legacy-movies/new.mkv', 200, 200)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("insert new item");
+        assert!(new_item.last_insert_rowid() > 11);
+
+        // 既有行保留且新增列取默认值。
+        use sqlx::Row as _;
+        let row = sqlx::query(
+            "SELECT metadata_locked, source_dev, source_ino, downloader_id, torrent_hash, missing_since FROM library_items WHERE id = 10",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("legacy item preserved");
+        let metadata_locked: i64 = row.try_get("metadata_locked").expect("metadata_locked");
+        assert_eq!(metadata_locked, 0);
+        let source_dev: Option<i64> = row.try_get("source_dev").expect("source_dev");
+        assert!(source_dev.is_none());
+        let source_ino: Option<i64> = row.try_get("source_ino").expect("source_ino");
+        assert!(source_ino.is_none());
+        let downloader_id: Option<i64> = row.try_get("downloader_id").expect("downloader_id");
+        assert!(downloader_id.is_none());
+        let torrent_hash: Option<String> = row.try_get("torrent_hash").expect("torrent_hash");
+        assert!(torrent_hash.is_none());
+        let missing_since: Option<i64> = row.try_get("missing_since").expect("missing_since");
+        assert!(missing_since.is_none());
+        let root_dev: Option<i64> =
+            sqlx::query_scalar("SELECT root_dev FROM library_roots WHERE id = 2")
+                .fetch_one(database.pool())
+                .await
+                .expect("legacy root preserved");
+        assert!(root_dev.is_none());
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('ix_library_items_root_inode', 'ix_library_items_torrent', 'ix_library_items_root_tmdb', 'ix_library_items_missing', 'ix_library_subtitles_item') ORDER BY name",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("new indexes");
+        assert_eq!(
+            indexes,
+            vec![
+                "ix_library_items_missing",
+                "ix_library_items_root_inode",
+                "ix_library_items_root_tmdb",
+                "ix_library_items_torrent",
+                "ix_library_subtitles_item"
+            ]
+        );
+
+        // library_subtitles 随条目级联删除。
+        sqlx::query(
+            "INSERT INTO library_subtitles (item_id, stored_name, format, is_default, is_forced, file_size, created_at) VALUES (10, 'abc.srt', 'srt', 0, 0, 12, 100)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("subtitle insert");
+        sqlx::query("DELETE FROM library_items WHERE id = 10")
+            .execute(database.pool())
+            .await
+            .expect("item delete");
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM library_subtitles")
+            .fetch_one(database.pool())
+            .await
+            .expect("subtitle count");
+        assert_eq!(remaining, 0, "subtitles must cascade with item delete");
+        let fk_enabled: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(database.pool())
+            .await
+            .expect("foreign_keys pragma");
+        assert_eq!(fk_enabled, 1);
     }
 }

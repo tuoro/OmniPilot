@@ -15,9 +15,20 @@ pub const MAX_NFO_BYTES: usize = 256 * 1024;
 /// 单个元数据值最多保留的字符数。
 const MAX_NFO_VALUE_CHARS: usize = 4_096;
 
+/// `.nfo` 根元素类型（`<movie>` / `<episodedetails>`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NfoKind {
+    /// 电影 NFO。
+    Movie,
+    /// 剧集单集 NFO。
+    Episode,
+}
+
 /// 从 `.nfo` 提取的元数据。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NfoMetadata {
+    /// 根元素类型（未识别时为 `None`）。
+    pub kind: Option<NfoKind>,
     /// 标题。
     pub title: Option<String>,
     /// 原始标题。
@@ -52,12 +63,45 @@ enum Field {
     Premiered,
 }
 
+/// 识别首个非声明/非注释元素的根标签名。
+///
+/// 注释、CDATA、处理指令、声明与游离的结束标签统一交给 [`skip_markup`] 整体跳过，
+/// 注释/CDATA/PI 文本里出现的 `<movie>` / `<episodedetails>` 不会误导根类型。
+fn detect_root_kind(text: &str) -> Option<NfoKind> {
+    let mut cursor = 0usize;
+    while let Some(offset) = text[cursor..].find('<') {
+        let start = cursor + offset;
+        if let Some(next) = skip_markup(text, start) {
+            cursor = next;
+            continue;
+        }
+        let rest = &text[start + 1..];
+        let name_end = rest
+            .find(|character: char| {
+                character.is_whitespace() || character == '>' || character == '/'
+            })
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        return if name.eq_ignore_ascii_case("movie") {
+            Some(NfoKind::Movie)
+        } else if name.eq_ignore_ascii_case("episodedetails") {
+            Some(NfoKind::Episode)
+        } else {
+            None
+        };
+    }
+    None
+}
+
 /// 解析 `.nfo` 字节（不 panic、容忍非法 UTF-8）。
 #[must_use]
 pub fn parse_nfo_bytes(bytes: &[u8]) -> NfoMetadata {
     let lossy = String::from_utf8_lossy(bytes);
     let text = lossy.strip_prefix('\u{feff}').unwrap_or(lossy.as_ref());
-    let mut metadata = NfoMetadata::default();
+    let mut metadata = NfoMetadata {
+        kind: detect_root_kind(text),
+        ..NfoMetadata::default()
+    };
     let mut cursor = 0usize;
     while let Some(offset) = text[cursor..].find('<') {
         let start = cursor + offset;
@@ -554,12 +598,18 @@ fn assign(metadata: &mut NfoMetadata, field: Field, value: &str) {
         }
         Field::Season => {
             if metadata.season.is_none() {
-                metadata.season = value.parse::<i64>().ok();
+                metadata.season = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|number| (0..=9999).contains(number));
             }
         }
         Field::Episode => {
             if metadata.episode.is_none() {
-                metadata.episode = value.parse::<i64>().ok();
+                metadata.episode = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|number| (0..=9999).contains(number));
             }
         }
     }
@@ -632,6 +682,58 @@ mod tests {
         assert_eq!(metadata.episode, Some(2));
         assert_eq!(metadata.tmdb_id.as_deref(), Some("1399"));
         assert_eq!(metadata.imdb_id.as_deref(), Some("tt0944947"));
+    }
+
+    #[test]
+    fn root_kind_skips_comments_cdata_pi_and_declarations() {
+        // P2-7：注释内的 `<episodedetails>` 不得误导 `<movie>` 根。
+        let metadata =
+            parse_nfo_bytes(b"<!-- <episodedetails> --><movie><title>Film</title></movie>");
+        assert_eq!(metadata.kind, Some(NfoKind::Movie));
+        assert_eq!(metadata.title.as_deref(), Some("Film"));
+
+        let metadata = parse_nfo_bytes(
+            b"<!-- <movie> --><episodedetails><title>Pilot</title></episodedetails>",
+        );
+        assert_eq!(metadata.kind, Some(NfoKind::Episode));
+        assert_eq!(metadata.title.as_deref(), Some("Pilot"));
+
+        // 多段注释/换行与嵌套的 `<!--` 文本同样整体跳过。
+        let metadata = parse_nfo_bytes(
+            b"<!-- note\n<movie>\n<episodedetails>\n--><!-- second <movie> -->\n<episodedetails><title>Pilot</title></episodedetails>",
+        );
+        assert_eq!(metadata.kind, Some(NfoKind::Episode));
+
+        // CDATA 内的标签文本不参与根元素判断。
+        let metadata = parse_nfo_bytes(
+            b"<![CDATA[<episodedetails>]]><movie><title>CDATA Film</title></movie>",
+        );
+        assert_eq!(metadata.kind, Some(NfoKind::Movie));
+        assert_eq!(metadata.title.as_deref(), Some("CDATA Film"));
+
+        let metadata = parse_nfo_bytes(
+            b"<![CDATA[<movie>]]><episodedetails><title>CDATA Pilot</title></episodedetails>",
+        );
+        assert_eq!(metadata.kind, Some(NfoKind::Episode));
+        assert_eq!(metadata.title.as_deref(), Some("CDATA Pilot"));
+
+        // XML 声明、处理指令与 DOCTYPE 声明内的标签文本同样跳过。
+        let metadata = parse_nfo_bytes(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<?xml-stylesheet href=\"<episodedetails>\"?>\n<!DOCTYPE episodedetails>\n<movie><title>PI Film</title></movie>",
+        );
+        assert_eq!(metadata.kind, Some(NfoKind::Movie));
+        assert_eq!(metadata.title.as_deref(), Some("PI Film"));
+
+        // 未闭合的注释/CDATA/PI 吞掉其后所有文本：根类型未知，绝不在其中匹配标签。
+        assert_eq!(parse_nfo_bytes(b"<!-- <movie>").kind, None);
+        assert_eq!(parse_nfo_bytes(b"<![CDATA[<movie>").kind, None);
+        assert_eq!(parse_nfo_bytes(b"<?xml <movie>").kind, None);
+
+        // 注释之后的首个真实根元素仍然生效。
+        let metadata =
+            parse_nfo_bytes(b"<!-- <movie> --><episodedetails><season>1</season></episodedetails>");
+        assert_eq!(metadata.kind, Some(NfoKind::Episode));
+        assert_eq!(metadata.season, Some(1));
     }
 
     #[test]

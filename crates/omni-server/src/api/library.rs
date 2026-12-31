@@ -11,7 +11,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use omni_emby::{EmbyError, normalize_strm_allowed_hosts};
-use omni_storage::{LibraryRoot, LibraryRootKind, LibraryRootPatch, NewLibraryRoot, StorageError};
+use omni_storage::{
+    LibraryItemFilter, LibraryRoot, LibraryRootKind, LibraryRootPatch, NewLibraryRoot, StorageError,
+};
 use serde::Deserialize;
 
 use crate::api::validation::{
@@ -308,12 +310,24 @@ pub(crate) async fn patch_root(
 }
 
 /// `DELETE /api/v1/library/roots/{id}`（超管，204）。
+///
+/// 先列出该根下全部条目 ID，删除根（级联删除条目）后逐个 best-effort 清理
+/// `{data_dir}/media/{artwork,subtitles}/{item_id}/` 托管目录；清理失败只记录日志，
+/// 不影响删除成功响应。
 pub(crate) async fn delete_root(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<i64>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| path_rejection())?;
+    let items = state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .map_err(map_library_error)?;
     let deleted = state
         .library
         .delete_root(id)
@@ -321,6 +335,21 @@ pub(crate) async fn delete_root(
         .map_err(map_library_error)?;
     if !deleted {
         return Err(ApiError::not_found("媒体库根目录不存在"));
+    }
+    let managed_media_dir = state.managed_media_dir.clone();
+    let item_ids: Vec<i64> = items.into_iter().map(|item| item.id).collect();
+    let cleanup = tokio::task::spawn_blocking(move || {
+        for item_id in item_ids {
+            if let Err(error) = omni_emby::remove_managed_item_dirs(&managed_media_dir, item_id) {
+                tracing::error!(
+                    "清理已删除媒体库根目录 {id} 的条目 {item_id} 托管目录失败: {error}"
+                );
+            }
+        }
+    })
+    .await;
+    if let Err(error) = cleanup {
+        tracing::error!("托管目录清理任务失败（根目录 {id}）: {error}");
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -338,9 +367,13 @@ pub(crate) async fn scan_root(
         .await
         .map_err(map_library_error)?
         .ok_or_else(|| ApiError::not_found("媒体库根目录不存在"))?;
-    let stats = omni_emby::scan_library_root(&state.library, &root)
-        .await
-        .map_err(map_emby_error)?;
+    let stats = omni_emby::scan_library_root_with_managed_media(
+        &state.library,
+        &root,
+        &state.managed_media_dir,
+    )
+    .await
+    .map_err(map_emby_error)?;
     Ok(Json(stats).into_response())
 }
 
@@ -385,4 +418,125 @@ pub(crate) async fn patch_markers(
         .map_err(map_library_error)?
         .ok_or_else(|| ApiError::not_found("媒体库条目不存在"))?;
     Ok(Json(serde_json::json!({ "id": updated.id, "markers": updated.markers })).into_response())
+}
+
+/// `PATCH /api/v1/library/items/{id}/identify` 请求体。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IdentifyItemRequest {
+    media_type: omni_core::MediaType,
+    tmdb_id: i64,
+    #[serde(default)]
+    season_number: Option<i64>,
+    #[serde(default)]
+    episode_number: Option<i64>,
+    #[serde(default = "default_identify_true")]
+    download_artwork: bool,
+    #[serde(default = "default_identify_true")]
+    lock: bool,
+}
+
+fn default_identify_true() -> bool {
+    true
+}
+
+/// `PATCH /api/v1/library/items/{id}/identify`（超管）：手动识别纠偏并锁定。
+pub(crate) async fn identify_item(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    path: Result<Path<i64>, PathRejection>,
+    payload: Result<Json<IdentifyItemRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| path_rejection())?;
+    let Json(request) = payload.map_err(|_| body_rejection())?;
+    if !matches!(
+        request.media_type,
+        omni_core::MediaType::Movie | omni_core::MediaType::Tv
+    ) {
+        return Err(field_error(
+            "body",
+            "media_type",
+            "media_type 仅支持 movie 或 tv",
+        ));
+    }
+    if request.tmdb_id <= 0 {
+        return Err(field_error("body", "tmdb_id", "tmdb_id 必须为正整数"));
+    }
+    if request.season_number.is_some_and(|value| value < 0) {
+        return Err(field_error(
+            "body",
+            "season_number",
+            "season_number 必须为非负整数",
+        ));
+    }
+    if request.episode_number.is_some_and(|value| value < 0) {
+        return Err(field_error(
+            "body",
+            "episode_number",
+            "episode_number 必须为非负整数",
+        ));
+    }
+    // TV 识别必须得到明确的季/集号：请求缺省时沿用条目已有编号（对所有现有条目类型统一生效），
+    // 二者都没有则拒绝，绝不让引擎用 `unwrap_or(0)` 静默生成 S00E00。Movie 分支不需要这两个字段。
+    let mut season_number = request.season_number;
+    let mut episode_number = request.episode_number;
+    if request.media_type == omni_core::MediaType::Tv {
+        let existing = state
+            .library
+            .get_item(id)
+            .await
+            .map_err(map_library_error)?
+            .ok_or_else(|| ApiError::not_found("媒体库条目不存在"))?;
+        season_number = season_number.or(existing.season_number);
+        episode_number = episode_number.or(existing.episode_number);
+        if season_number.is_none() {
+            return Err(field_error(
+                "body",
+                "season_number",
+                "TV 手动识别必须提供 season_number，或条目已有季号",
+            ));
+        }
+        if episode_number.is_none() {
+            return Err(field_error(
+                "body",
+                "episode_number",
+                "TV 手动识别必须提供 episode_number，或条目已有集号",
+            ));
+        }
+    }
+    let updated = state
+        .scrape
+        .identify_item(
+            id,
+            omni_engine::IdentifyRequest {
+                media_type: request.media_type,
+                tmdb_id: request.tmdb_id,
+                season_number,
+                episode_number,
+                download_artwork: request.download_artwork,
+                lock: request.lock,
+            },
+        )
+        .await
+        .map_err(crate::api::scrape::map_scrape_error)?;
+    Ok(Json(serde_json::json!({
+        "id": updated.id,
+        "root_id": updated.root_id,
+        "parent_id": updated.parent_id,
+        "item_type": updated.item_type,
+        "title": updated.title,
+        "original_title": updated.original_title,
+        "overview": updated.overview,
+        "year": updated.year,
+        "premiere_date": updated.premiere_date,
+        "season_number": updated.season_number,
+        "episode_number": updated.episode_number,
+        "tmdb_id": updated.tmdb_id,
+        "imdb_id": updated.imdb_id,
+        "metadata_locked": updated.metadata_locked,
+        "has_poster": updated.poster_path.is_some(),
+        "has_backdrop": updated.backdrop_path.is_some(),
+        "updated_at": updated.updated_at,
+    }))
+    .into_response())
 }

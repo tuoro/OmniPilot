@@ -6,6 +6,7 @@ mod common;
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY};
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -33,6 +34,14 @@ async fn create_normal_user(app: &TestApp, admin: &Session, name: &str, password
         response.text()
     );
     app.login(name, password).await
+}
+
+/// 每个测试独立放宽音乐文件 I/O 并发上限，避免同二进制并行用例争用全局
+/// `Semaphore(2)` 触发 `MusicError::Busy`（仅测试夹具；生产默认不变）。
+async fn test_app(label: &str) -> TestApp {
+    TestApp::new(label)
+        .await
+        .with_music_file_io_semaphore(Arc::new(tokio::sync::Semaphore::new(64)))
 }
 
 fn syncsafe_size(size: usize) -> [u8; 4] {
@@ -116,7 +125,7 @@ fn cover_url(path: &Path) -> String {
 
 #[tokio::test]
 async fn system_metrics_requires_auth_rejects_extra_query_and_serves_users() {
-    let app = TestApp::new("phase7-metrics").await;
+    let app = test_app("phase7-metrics").await;
     let (admin, _) = app.bootstrap_admin("phase7-metrics").await;
 
     let unauth = app
@@ -215,7 +224,7 @@ async fn system_metrics_requires_auth_rejects_extra_query_and_serves_users() {
 
 #[tokio::test]
 async fn music_cover_enforces_auth_and_superuser() {
-    let app = TestApp::new("phase7-cover-auth").await;
+    let app = test_app("phase7-cover-auth").await;
     let (admin, api_key) = app.bootstrap_admin("phase7-cover-auth").await;
     let cover_path = app._dir.path.join("cover.wav");
     write_wav(&cover_path, Some(JPEG));
@@ -323,7 +332,7 @@ async fn music_cover_enforces_auth_and_superuser() {
 
 #[tokio::test]
 async fn music_cover_sets_security_headers_and_supports_etag_304() {
-    let app = TestApp::new("phase7-cover-headers").await;
+    let app = test_app("phase7-cover-headers").await;
     let (admin, _) = app.bootstrap_admin("phase7-cover-headers").await;
     let cover_path = app._dir.path.join("headers.wav");
     write_wav(&cover_path, Some(JPEG));
@@ -457,7 +466,7 @@ async fn music_cover_sets_security_headers_and_supports_etag_304() {
 
 #[tokio::test]
 async fn music_cover_rejects_oversized_and_unsupported_cover() {
-    let app = TestApp::new("phase7-cover-invalid").await;
+    let app = test_app("phase7-cover-invalid").await;
     let (admin, _) = app.bootstrap_admin("phase7-cover-invalid").await;
 
     let mut oversized_image = vec![0xFF, 0xD8, 0xFF, 0xE0];
@@ -507,7 +516,7 @@ async fn music_cover_rejects_oversized_and_unsupported_cover() {
 
 #[tokio::test]
 async fn music_cover_rejects_cross_site_fetch_site_and_allows_same_origin_or_none() {
-    let app = TestApp::new("phase7-cover-cross-site").await;
+    let app = test_app("phase7-cover-cross-site").await;
     let (admin, _) = app.bootstrap_admin("phase7-cover-cross-site").await;
     let cover_path = app._dir.path.join("cross-site.wav");
     write_wav(&cover_path, Some(JPEG));
@@ -554,7 +563,7 @@ async fn music_cover_rejects_cross_site_fetch_site_and_allows_same_origin_or_non
 
 #[tokio::test]
 async fn music_cover_rejects_unc_and_device_paths() {
-    let app = TestApp::new("phase7-cover-unc").await;
+    let app = test_app("phase7-cover-unc").await;
     let (admin, _) = app.bootstrap_admin("phase7-cover-unc").await;
 
     for raw in [
@@ -575,7 +584,7 @@ async fn music_cover_rejects_unc_and_device_paths() {
 
 #[tokio::test]
 async fn music_cover_rejects_missing_invalid_path_unknown_query_and_no_cover() {
-    let app = TestApp::new("phase7-cover-errors").await;
+    let app = test_app("phase7-cover-errors").await;
     let (admin, _) = app.bootstrap_admin("phase7-cover-errors").await;
 
     let plain = app._dir.path.join("plain.wav");
@@ -673,7 +682,7 @@ async fn music_cover_rejects_missing_invalid_path_unknown_query_and_no_cover() {
 
 #[tokio::test]
 async fn music_cover_accepts_two_mib_cover_and_rejects_over_limit() {
-    let app = TestApp::new("phase7-cover-limit").await;
+    let app = test_app("phase7-cover-limit").await;
     let (admin, _) = app.bootstrap_admin("phase7-cover-limit").await;
 
     let mut image = vec![0xFF, 0xD8, 0xFF, 0xE0];
@@ -723,7 +732,7 @@ async fn music_cover_accepts_two_mib_cover_and_rejects_over_limit() {
 
 #[tokio::test]
 async fn music_cover_hides_tag_and_io_details_behind_generic_message() {
-    let app = TestApp::new("phase7-cover-hidden-error").await;
+    let app = test_app("phase7-cover-hidden-error").await;
     let (admin, _) = app.bootstrap_admin("phase7-cover-hidden-error").await;
     let bad_path = app._dir.path.join("bad.wav");
     std::fs::write(&bad_path, b"definitely not a wav").expect("write malformed wav");

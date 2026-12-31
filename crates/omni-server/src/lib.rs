@@ -230,6 +230,22 @@ pub fn build_app(state: AppState) -> Router {
             &path("/library/items/{id}/markers"),
             patch(api::library::patch_markers),
         )
+        .route(
+            &path("/library/items/{id}/identify"),
+            patch(api::library::identify_item),
+        )
+        .route(
+            &path("/library/items/{id}/subtitles"),
+            get(api::subtitles::list_subtitles)
+                .post(api::subtitles::create_subtitle)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    api::subtitles::MAX_SUBTITLE_UPLOAD_BODY_BYTES,
+                )),
+        )
+        .route(
+            &path("/library/items/{id}/subtitles/{sub_id}"),
+            patch(api::subtitles::patch_subtitle).delete(api::subtitles::delete_subtitle),
+        )
         // Subsonic 隔离凭据（每用户仅管理自己的凭据）
         .route(
             &path("/subsonic/credentials"),
@@ -402,6 +418,7 @@ pub fn build_emby_state(state: &AppState) -> omni_emby::EmbyState {
             state: state.clone(),
         }),
     )
+    .with_managed_media_dir(state.managed_media_dir.clone())
     .with_trusted_proxies(state.security.trusted_proxies.clone())
     .with_login_throttle(state.login_throttle.clone())
 }

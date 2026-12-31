@@ -6,6 +6,7 @@
 
 mod cover_cache;
 mod etag;
+mod managed;
 mod nfo;
 mod probe;
 mod router;
@@ -17,6 +18,7 @@ mod throttle;
 
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -32,8 +34,15 @@ pub use cover_cache::{
     read_contained_image_candidate, read_embedded_cover_candidate,
 };
 pub use etag::{IF_NONE_MATCH_MAX_BYTES, if_none_match_matches};
+pub use managed::{
+    MANAGED_SUBTITLE_EXTENSIONS, MAX_MANAGED_IMAGE_BYTES, MAX_MANAGED_SUBTITLE_BYTES, artwork_dir,
+    artwork_path, artwork_relative_path, ensure_managed_dirs, is_managed_artwork_path,
+    is_managed_subtitle_path, managed_media_root, normalize_subtitle_extension, read_managed_file,
+    remove_managed_file, remove_managed_item_dirs, subtitle_item_dir, subtitle_item_relative_dir,
+    subtitle_path, subtitle_relative_path, subtitles_dir, validate_stored_name, write_managed_file,
+};
 pub use nfo::{
-    MAX_NFO_BYTES, NfoMetadata, parse_nfo_bytes, read_nfo_file, read_nfo_file_contained,
+    MAX_NFO_BYTES, NfoKind, NfoMetadata, parse_nfo_bytes, read_nfo_file, read_nfo_file_contained,
 };
 pub use probe::{
     MAX_EBML_DEPTH, MAX_EBML_ELEMENTS, MAX_MOOV_BYTES, MAX_MP4_BOXES, MAX_MP4_DEPTH,
@@ -43,7 +52,8 @@ pub use probe::{
 pub use router::build_emby_router;
 pub use scanner::{
     MAX_SCAN_DEPTH, MAX_SCAN_DIRS, MAX_SCAN_ENTRIES, MAX_SCAN_FILES, ScanStats, scan_library_root,
-    scan_library_root as scan_root,
+    scan_library_root as scan_root, scan_library_root_with_managed_media,
+    scan_library_root_with_skip_paths,
 };
 pub use stream::{
     LocalMediaFile, RangeOutcome, build_stream_response, media_content_type, normalize_root_path,
@@ -150,6 +160,8 @@ pub struct EmbyState {
     pub stream_semaphore: Arc<Semaphore>,
     /// 有界封面字节 + ETag 缓存（跨克隆共享；命中 304 时不触碰磁盘）。
     pub cover_cache: Arc<CoverCache>,
+    /// 托管媒体数据根目录（`{data_dir}/media`，下含 `artwork/` 与 `subtitles/`）。
+    pub managed_media_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for EmbyState {
@@ -190,6 +202,7 @@ impl EmbyState {
             file_read_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_READS)),
             stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS)),
             cover_cache: Arc::new(CoverCache::new()),
+            managed_media_dir: None,
         }
     }
 
@@ -218,6 +231,13 @@ impl EmbyState {
     #[must_use]
     pub fn with_cover_cache(mut self, cover_cache: Arc<CoverCache>) -> Self {
         self.cover_cache = cover_cache;
+        self
+    }
+
+    /// 注入托管媒体数据根目录（`{data_dir}/media`）。
+    #[must_use]
+    pub fn with_managed_media_dir(mut self, managed_media_dir: PathBuf) -> Self {
+        self.managed_media_dir = Some(managed_media_dir);
         self
     }
 

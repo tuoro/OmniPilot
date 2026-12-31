@@ -13,6 +13,7 @@ bytes = "1"
 futures-util = "0.3"
 getrandom.workspace = true
 omni-core = { path = "../omni-core" }
+omni-meta = { path = "../omni-meta" }
 omni-music = { path = "../omni-music" }
 omni-storage = { path = "../omni-storage" }
 serde.workspace = true

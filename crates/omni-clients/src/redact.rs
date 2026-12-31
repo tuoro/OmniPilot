@@ -1243,6 +1243,57 @@ mod tests {
     }
 
     #[test]
+    fn redacts_plural_sensitive_keys_in_text_and_json() {
+        let text = "api_keys=SECRET_API_KEYS privateKeys=SECRET_PRIVATE_KEYS access_keys=SECRET_ACCESS_KEYS signingKeys=SECRET_SIGNING_KEYS device_keys=SECRET_DEVICE_KEYS keys=SECRET_KEYS tokens=SECRET_TOKENS";
+        let redacted = redact_secrets_in_text(text);
+        for secret in [
+            "SECRET_API_KEYS",
+            "SECRET_PRIVATE_KEYS",
+            "SECRET_ACCESS_KEYS",
+            "SECRET_SIGNING_KEYS",
+            "SECRET_DEVICE_KEYS",
+            "SECRET_KEYS",
+            "SECRET_TOKENS",
+        ] {
+            assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
+        }
+        for key in [
+            "api_keys=",
+            "privateKeys=",
+            "access_keys=",
+            "signingKeys=",
+            "device_keys=",
+            "keys=",
+            "tokens=",
+        ] {
+            assert!(
+                redacted.contains(&format!("{key}{}", omni_core::REDACTED)),
+                "missing redaction for {key}: {redacted}"
+            );
+        }
+
+        let json = "{\"api_keys\":\"SECRET_JSON_API_KEYS\",\"privateKeys\":\"SECRET_JSON_PRIVATE_KEYS\",\"access_keys\":\"SECRET_JSON_ACCESS_KEYS\",\"signingKeys\":\"SECRET_JSON_SIGNING_KEYS\",\"device_keys\":\"SECRET_JSON_DEVICE_KEYS\",\"keys\":\"SECRET_JSON_KEYS\"}";
+        let redacted_json = redact_secrets_in_text(json);
+        for secret in [
+            "SECRET_JSON_API_KEYS",
+            "SECRET_JSON_PRIVATE_KEYS",
+            "SECRET_JSON_ACCESS_KEYS",
+            "SECRET_JSON_SIGNING_KEYS",
+            "SECRET_JSON_DEVICE_KEYS",
+            "SECRET_JSON_KEYS",
+        ] {
+            assert!(
+                !redacted_json.contains(secret),
+                "leaked {secret}: {redacted_json}"
+            );
+        }
+        assert!(
+            redacted_json.contains(omni_core::REDACTED),
+            "missing redaction marker: {redacted_json}"
+        );
+    }
+
+    #[test]
     fn redacts_generic_key_sig_and_cookie_forms_including_encoding() {
         let text = "key=SECRET_KEY_VALUE&sig=SECRET_SIG_VALUE&key%3dSECRET_ENCODED                     {\"key\":\"SECRET_JSON_KEY\",\"cookie\":\"SECRET_COOKIE\"}                     Cookie: SECRET_COOKIE_HEADER";
         let redacted = redact_secrets_in_text(text);

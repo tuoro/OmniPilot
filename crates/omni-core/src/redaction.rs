@@ -257,15 +257,52 @@ fn form_is_count(form: &[u8], all_caps: bool) -> bool {
 }
 
 fn form_ends_with_sensitive_root(form: &[u8]) -> bool {
+    let singular = if form.ends_with(b"s") {
+        singular_segment(form)
+    } else {
+        None
+    };
     SENSITIVE_SEGMENTS
         .iter()
         .chain(SUBSTRING_SENSITIVE_ROOTS.iter())
-        .any(|root| form.ends_with(root))
+        .any(|root| form.ends_with(root) || singular.is_some_and(|stem| stem.ends_with(root)))
+}
+
+/// 对长度 >= 4、以单个 `s` 结尾（排除 `ss`）且不属于普通英文词的词段，返回
+/// 去掉复数后缀的候选词段。
+///
+/// 仅用于把 `keys` / `tokens` / `api_keys` 等复数形态归一为已登记的单数敏感
+/// 形式；`monkeys`、`authors`、`bypasses` 等良性词即使去后缀也不会命中敏感表。
+fn singular_segment(segment: &[u8]) -> Option<&[u8]> {
+    if segment.len() >= 4
+        && segment.ends_with(b"s")
+        && !segment.ends_with(b"ss")
+        && !PLAIN_WORD_SEGMENTS.contains(&segment)
+    {
+        segment.strip_suffix(b"s")
+    } else {
+        None
+    }
+}
+
+fn exact_key_is_sensitive(form: &[u8], include_structured: bool) -> bool {
+    let matches = |candidate: &[u8]| {
+        EXACT_SENSITIVE_KEYS.contains(&candidate)
+            && (include_structured || !STRUCTURED_ONLY_SEGMENTS.contains(&candidate))
+    };
+    matches(form) || (form.ends_with(b"s") && singular_segment(form).is_some_and(matches))
+}
+
+fn segment_is_sensitive(segment: &[u8], include_structured: bool) -> bool {
+    let matches = |candidate: &[u8]| {
+        SENSITIVE_SEGMENTS.contains(&candidate)
+            && (include_structured || !STRUCTURED_ONLY_SEGMENTS.contains(&candidate))
+    };
+    matches(segment) || (segment.ends_with(b"s") && singular_segment(segment).is_some_and(matches))
 }
 
 fn form_is_sensitive(form: &[u8], include_structured: bool) -> bool {
-    let structured_only = STRUCTURED_ONLY_SEGMENTS.contains(&form);
-    if EXACT_SENSITIVE_KEYS.contains(&form) && (include_structured || !structured_only) {
+    if exact_key_is_sensitive(form, include_structured) {
         return true;
     }
     let mut has_sensitive = false;
@@ -274,9 +311,7 @@ fn form_is_sensitive(form: &[u8], include_structured: bool) -> bool {
         if segment.is_empty() {
             continue;
         }
-        if SENSITIVE_SEGMENTS.contains(&segment)
-            && (include_structured || !STRUCTURED_ONLY_SEGMENTS.contains(&segment))
-        {
+        if segment_is_sensitive(segment, include_structured) {
             has_sensitive = true;
         }
         last = segment;
@@ -481,8 +516,12 @@ mod tests {
             "token_count",
             "secret_count",
             "key_count",
-            "pass_count",
+            "keys_count",
+            "tokens_count",
             "credential_count",
+            "keysCount",
+            "tokensCount",
+            "pass_count",
             "mytoken_count",
             "headers_count",
             "tokenCount",
@@ -490,6 +529,8 @@ mod tests {
             "keyCount",
             "TOKENCOUNT",
             "SECRETCOUNT",
+            "KEYSCOUNT",
+            "TOKENSCOUNT",
             "MYTOKENCOUNT",
             "KEYCOUNT",
             "secretary",
@@ -505,12 +546,21 @@ mod tests {
             "tokenization",
             "cookiecutter",
             "monkey",
+            "monkeys",
+            "turkey",
+            "turkeys",
             "keyboard",
+            "keyboards",
             "author",
+            "authors",
             "bypass",
+            "bypasses",
             "design",
+            "designs",
             "assign",
+            "assigns",
             "opinion",
+            "opinions",
             "somebody",
             "displayName",
             "title",
@@ -522,12 +572,81 @@ mod tests {
             "private_network",
         ] {
             assert!(!is_sensitive_key(key), "{key} must stay visible");
+            assert!(
+                !is_sensitive_text_key(key),
+                "{key} must stay visible in free text"
+            );
         }
         assert!(is_sensitive_key("safeKeyName"));
         assert!(is_sensitive_key("privateKey"));
         assert!(is_sensitive_key("private_key"));
         assert!(is_sensitive_key("privatekey"));
         assert!(!is_sensitive_key(""));
+    }
+
+    #[test]
+    fn plural_sensitive_keys_redact_and_benign_plurals_stay_visible() {
+        for key in [
+            "keys",
+            "tokens",
+            "secrets",
+            "passwords",
+            "credentials",
+            "api_keys",
+            "apiKeys",
+            "APIKeys",
+            "x_api_keys",
+            "private_keys",
+            "privateKeys",
+            "access_keys",
+            "accessKeys",
+            "signing_keys",
+            "signingKeys",
+            "device_keys",
+            "deviceKeys",
+            "accessTokens",
+            "refreshTokens",
+            "clientSecrets",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must be sensitive");
+            assert!(is_sensitive_text_key(key), "{key} must be text-sensitive");
+        }
+
+        for key in [
+            "monkey",
+            "monkeys",
+            "turkey",
+            "turkeys",
+            "keyboard",
+            "keyboards",
+            "author",
+            "authors",
+            "bypass",
+            "bypasses",
+            "secretary",
+            "secretaries",
+            "tokenizer",
+            "tokenizers",
+            "somebody",
+            "opinion",
+            "opinions",
+            "design",
+            "designs",
+            "assign",
+            "assigns",
+        ] {
+            assert!(!is_sensitive_key(key), "{key} must stay visible");
+            assert!(
+                !is_sensitive_text_key(key),
+                "{key} must stay visible in free text"
+            );
+        }
+
+        // 结构化专属词段的复数形态仍只在结构化键中敏感。
+        assert!(is_sensitive_key("bodys"));
+        assert!(!is_sensitive_text_key("bodys"));
+        assert!(is_sensitive_key("request_bodys"));
+        assert!(!is_sensitive_text_key("request_bodys"));
     }
 
     #[test]

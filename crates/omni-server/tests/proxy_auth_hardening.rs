@@ -131,6 +131,28 @@ fn session_from_login(response: &HttpResponse) -> (String, String) {
     (token, cookie)
 }
 
+async fn refresh_secure(
+    app: &TestApp,
+    bearer: &str,
+    peer: SocketAddr,
+    headers: &[(&'static str, &str)],
+) -> bool {
+    let request = app.build_request_from_addr(
+        peer,
+        Method::GET,
+        "/api/v1/users/me",
+        Auth::Bearer(bearer),
+        None,
+    );
+    let response = app.execute(append_headers(request, headers)).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    set_cookie_values(&response)
+        .into_iter()
+        .find(|cookie| cookie.contains("omnipilot_resource="))
+        .map(|cookie| cookie.to_ascii_lowercase().contains("; secure"))
+        .expect("Bearer API response refreshes resource cookie")
+}
+
 async fn mcp_from(
     app: &TestApp,
     addr: SocketAddr,
@@ -827,8 +849,8 @@ async fn single_invalid_api_key_does_not_fall_back_to_cookie_on_logout() {
         .await;
     assert_eq!(
         cookie_me.status,
-        StatusCode::OK,
-        "single invalid X-API-Key logout must not revoke cookie session: {}",
+        StatusCode::UNAUTHORIZED,
+        "resource cookie must not authenticate AuthUser endpoints: {}",
         cookie_me.text()
     );
 }
@@ -875,6 +897,186 @@ async fn logout_without_connect_info_clears_cookie_and_revokes_token() {
         me.status,
         StatusCode::UNAUTHORIZED,
         "logout without ConnectInfo must still revoke token"
+    );
+}
+
+#[tokio::test]
+async fn resource_cookie_never_authenticates_auth_user_or_superuser_endpoints() {
+    let app = TestApp::new("resource-cookie-scope").await;
+    let (admin, _) = app.bootstrap_admin("resource-cookie-scope").await;
+
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/users/me", None),
+        (Method::POST, "/api/v1/subsonic/credentials", None),
+        (Method::POST, "/api/v1/library/roots", Some(json!({}))),
+    ] {
+        let response = app
+            .request(method, path, Auth::Cookie(&admin.cookie), body.as_ref())
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNAUTHORIZED,
+            "resource cookie must be rejected on {path}: {}",
+            response.text()
+        );
+    }
+
+    // 显式 Bearer 认证不受影响。
+    let bearer = app
+        .request(
+            Method::GET,
+            "/api/v1/users/me",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(bearer.status, StatusCode::OK, "{}", bearer.text());
+}
+
+#[tokio::test]
+async fn resource_cookie_fetch_site_restrictions_for_cover_and_sse() {
+    let app = TestApp::new("resource-cookie-fetch-site").await;
+    let (admin, _) = app.bootstrap_admin("resource-cookie-fetch-site").await;
+
+    // ResourceCookieAuth（SSE）：认证先于 query 校验，因此用非法分页参数区分
+    // “认证通过（422）”与“被拒绝（403）”。
+    let sse_path = "/api/v1/search/title/stream?keyword=Fight&page_size=1";
+    for value in [None, Some("same-origin"), Some("none")] {
+        let mut request =
+            app.build_request(Method::GET, sse_path, Auth::Cookie(&admin.cookie), None);
+        if let Some(value) = value {
+            request.headers_mut().insert(
+                "sec-fetch-site",
+                HeaderValue::from_str(value).expect("sec-fetch-site header"),
+            );
+        }
+        let response = app.execute(request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "allowed SSE Sec-Fetch-Site {value:?}: {}",
+            response.text()
+        );
+    }
+    for value in ["cross-site", "same-site", "weird", "CROSS-SITE"] {
+        let mut request =
+            app.build_request(Method::GET, sse_path, Auth::Cookie(&admin.cookie), None);
+        request.headers_mut().insert(
+            "sec-fetch-site",
+            HeaderValue::from_str(value).expect("sec-fetch-site header"),
+        );
+        let response = app.execute(request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "forbidden SSE Sec-Fetch-Site {value:?}: {}",
+            response.text()
+        );
+    }
+
+    // 重复 Sec-Fetch-Site 必须 fail-closed。
+    let mut duplicate = app.build_request(Method::GET, sse_path, Auth::Cookie(&admin.cookie), None);
+    duplicate
+        .headers_mut()
+        .append("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    duplicate
+        .headers_mut()
+        .append("sec-fetch-site", HeaderValue::from_static("none"));
+    assert_eq!(
+        app.execute(duplicate).await.status,
+        StatusCode::FORBIDDEN,
+        "duplicate Sec-Fetch-Site must be rejected"
+    );
+
+    // ResourceAuth（封面）：认证通过后缺失文件返回 404；跨站 / 同站先被 403。
+    let cover_path = "/api/v1/music/cover?path=missing-cover.wav";
+    for value in [None, Some("same-origin"), Some("none")] {
+        let mut request =
+            app.build_request(Method::GET, cover_path, Auth::Cookie(&admin.cookie), None);
+        if let Some(value) = value {
+            request.headers_mut().insert(
+                "sec-fetch-site",
+                HeaderValue::from_str(value).expect("sec-fetch-site header"),
+            );
+        }
+        let response = app.execute(request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "allowed cover Sec-Fetch-Site {value:?}: {}",
+            response.text()
+        );
+    }
+    for value in ["cross-site", "same-site"] {
+        let mut request =
+            app.build_request(Method::GET, cover_path, Auth::Cookie(&admin.cookie), None);
+        request.headers_mut().insert(
+            "sec-fetch-site",
+            HeaderValue::from_str(value).expect("sec-fetch-site header"),
+        );
+        let response = app.execute(request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "forbidden cover Sec-Fetch-Site {value:?}: {}",
+            response.text()
+        );
+    }
+}
+
+#[tokio::test]
+async fn xfp_uses_trusted_hop_depth_for_secure_cookie() {
+    let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted");
+    let app = TestApp::new_with_trusted_proxies("xfp-hop-depth", trusted).await;
+    let _ = app.bootstrap_admin("xfp-hop-depth").await;
+    let proxy = sock("10.0.0.2");
+    let login = login_from(
+        &app,
+        proxy,
+        &[
+            ("x-forwarded-for", "198.51.100.7"),
+            ("x-forwarded-proto", "https"),
+        ],
+        "admin",
+        ADMIN_PASSWORD,
+    )
+    .await;
+    let (access_token, _) = session_from_login(&login);
+
+    let one_hop = |xfp: &'static str| {
+        [
+            ("x-forwarded-for", "198.51.100.7"),
+            ("x-forwarded-proto", xfp),
+        ]
+    };
+    let two_hops = |xfp: &'static str| {
+        [
+            ("x-forwarded-for", "198.51.100.7, 10.0.0.1"),
+            ("x-forwarded-proto", xfp),
+        ]
+    };
+
+    // 1) 单个可信代理 + 单个 https token。
+    assert!(refresh_secure(&app, &access_token, proxy, &one_hop("https")).await);
+    // 2) 客户端伪造左端 https：1 个可信跳只能取到右端 http。
+    assert!(!refresh_secure(&app, &access_token, proxy, &one_hop("https, http")).await);
+    // 3) 客户端伪造左端 http 不能把 https 降级。
+    assert!(refresh_secure(&app, &access_token, proxy, &one_hop("http, https")).await);
+    // 4) CDN(https) -> Nginx(http) -> OmniPilot：两个可信跳取左端 https。
+    assert!(refresh_secure(&app, &access_token, proxy, &two_hops("https, http")).await);
+    // 5) 两个可信跳下客户端伪造 http 不能降级。
+    assert!(refresh_secure(&app, &access_token, proxy, &two_hops("http, https, http")).await);
+    // 6) 两个可信跳下客户端伪造 https 被右端 http 击败。
+    assert!(!refresh_secure(&app, &access_token, proxy, &two_hops("https, http, http")).await);
+    // 7) 不可信 peer 完全忽略 XFP。
+    assert!(
+        !refresh_secure(
+            &app,
+            &access_token,
+            sock("203.0.113.10"),
+            &[("x-forwarded-proto", "https")],
+        )
+        .await
     );
 }
 

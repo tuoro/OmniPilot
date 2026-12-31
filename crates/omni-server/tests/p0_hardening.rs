@@ -20,6 +20,19 @@ async fn me_status(app: &TestApp, auth: Auth<'_>) -> StatusCode {
         .status
 }
 
+/// 资源 Cookie 只用于 SSE/封面等只读端点：认证通过后会因非法分页参数返回 422，
+/// 被撤销/失效时返回 401。用于验证 token_version 撤销对资源 Cookie 同样生效。
+async fn resource_cookie_status(app: &TestApp, auth: Auth<'_>) -> StatusCode {
+    app.request(
+        Method::GET,
+        "/api/v1/search/title/stream?keyword=Fight&page_size=1",
+        auth,
+        None,
+    )
+    .await
+    .status
+}
+
 #[tokio::test]
 async fn token_version_revokes_old_tokens_on_sensitive_changes_and_logout() {
     let app = TestApp::new("p0-token-revocation").await;
@@ -41,7 +54,7 @@ async fn token_version_revokes_old_tokens_on_sensitive_changes_and_logout() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        me_status(&app, Auth::Cookie(&admin.cookie)).await,
+        resource_cookie_status(&app, Auth::Cookie(&admin.cookie)).await,
         StatusCode::UNAUTHORIZED
     );
 
@@ -61,7 +74,7 @@ async fn token_version_revokes_old_tokens_on_sensitive_changes_and_logout() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        me_status(&app, Auth::Cookie(&admin.cookie)).await,
+        resource_cookie_status(&app, Auth::Cookie(&admin.cookie)).await,
         StatusCode::UNAUTHORIZED
     );
 
@@ -93,7 +106,7 @@ async fn token_version_revokes_old_tokens_on_sensitive_changes_and_logout() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        me_status(&app, Auth::Cookie(&alice.cookie)).await,
+        resource_cookie_status(&app, Auth::Cookie(&alice.cookie)).await,
         StatusCode::UNAUTHORIZED
     );
 
@@ -383,6 +396,11 @@ async fn site_mutations_evict_cached_http_control_state() {
 async fn logout_with_invalid_bearer_still_revokes_valid_cookie() {
     let app = TestApp::new("p0-logout-fallback").await;
     let (admin, _) = app.bootstrap_admin("p0-logout-fallback").await;
+    assert_eq!(
+        resource_cookie_status(&app, Auth::Cookie(&admin.cookie)).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "valid resource cookie must pass ResourceCookieAuth before logout"
+    );
     let mut request = app.build_request(
         Method::POST,
         "/api/v1/auth/logout",
@@ -401,8 +419,9 @@ async fn logout_with_invalid_bearer_still_revokes_valid_cookie() {
         .expect("router responds");
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        me_status(&app, Auth::Cookie(&admin.cookie)).await,
-        StatusCode::UNAUTHORIZED
+        resource_cookie_status(&app, Auth::Cookie(&admin.cookie)).await,
+        StatusCode::UNAUTHORIZED,
+        "logout must revoke the resource cookie via token_version"
     );
     assert_eq!(
         me_status(&app, Auth::Bearer(&admin.access_token)).await,

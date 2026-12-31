@@ -117,6 +117,12 @@ curl -s -X POST http://127.0.0.1:3001/api/v1/auth/login \
 - **防 SSRF 与路径边界**：外部请求强制公网 DNS Pinning + 禁用重定向与宿主代理；媒体文件与转移整理在 Unix 上采用 `openat(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)` fd 相对路径打开，阻断软链逃逸、TOCTOU 与 FIFO 阻塞。
 - **前端隔离与严格响应头**：内嵌 UI 默认输出严格 CSP（`script-src 'self'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer`；普通成员视图严格隔离，不挂载管理控件。
 
+### 部署安全提示
+
+- **反向代理**：显式设置 `proxy_set_header X-Forwarded-Proto $scheme;` 并配置 `OMNIPILOT_TRUSTED_PROXIES`（仅列入实际代理 IP/CIDR），客户端 IP 限流与资源 Cookie 的 `Secure` 属性才能准确生效；未受信来源的 `X-Forwarded-*` 会被忽略。
+- **访问日志**：反向代理访问日志应脱敏 Emby 请求的 `?api_key=` 查询串，或优先让客户端使用 `X-Emby-Token` 请求头，避免密钥落入日志。
+- **内置媒体服务**：`OMNIPILOT_EMBY_*`、`OMNIPILOT_SUBSONIC_*`、`OMNIPILOT_ABS_*` 默认全部关闭；如需开启且绑定 `0.0.0.0`，应通过防火墙 / 反向代理限制来源，避免直接暴露到公网。
+
 ---
 
 ## 仓库结构

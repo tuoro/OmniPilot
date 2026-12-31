@@ -173,9 +173,13 @@ async fn system_metrics_requires_auth_rejects_extra_query_and_serves_users() {
             None,
         )
         .await;
-    assert_eq!(cookie_response.status, StatusCode::OK);
+    assert_eq!(
+        cookie_response.status,
+        StatusCode::UNAUTHORIZED,
+        "resource cookie must not authenticate AuthUser endpoints"
+    );
 
-    for response in [&admin_response, &normal_response, &cookie_response] {
+    for response in [&admin_response, &normal_response] {
         assert_eq!(
             response
                 .headers
@@ -509,7 +513,13 @@ async fn music_cover_rejects_cross_site_fetch_site_and_allows_same_origin_or_non
     write_wav(&cover_path, Some(JPEG));
     let url = cover_url(&cover_path);
 
-    for value in ["cross-site", "Cross-Site", "CROSS-SITE"] {
+    for value in [
+        "cross-site",
+        "Cross-Site",
+        "CROSS-SITE",
+        "same-site",
+        "Same-Site",
+    ] {
         let mut request = app.build_request(Method::GET, &url, Auth::Cookie(&admin.cookie), None);
         request.headers_mut().insert(
             "sec-fetch-site",
@@ -530,6 +540,16 @@ async fn music_cover_rejects_cross_site_fetch_site_and_allows_same_origin_or_non
         assert_eq!(response.status, StatusCode::OK, "value {value:?}");
         assert_eq!(response.bytes, JPEG);
     }
+
+    // 显式 Bearer 认证不依赖 Cookie，不受 Sec-Fetch-Site 限制。
+    let mut bearer_request =
+        app.build_request(Method::GET, &url, Auth::Bearer(&admin.access_token), None);
+    bearer_request
+        .headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    let bearer_response = app.execute(bearer_request).await;
+    assert_eq!(bearer_response.status, StatusCode::OK);
+    assert_eq!(bearer_response.bytes, JPEG);
 }
 
 #[tokio::test]

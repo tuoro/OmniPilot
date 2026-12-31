@@ -5,9 +5,10 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
@@ -461,21 +462,24 @@ impl CookieSyncMatch {
 /// AAD 固定为 `omnipilot:v1:sites:{column}:{row_id}`。
 #[derive(Debug, Clone)]
 pub struct SiteRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
 impl SiteRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 返回全部站点，按 `priority, id` 升序。
     pub async fn list_all(&self) -> Result<Vec<SiteRecord>, StorageError> {
         let sql = format!("SELECT {SITE_COLUMNS} FROM sites ORDER BY priority, id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter()
             .map(|row| site_from_row(row, &self.vault))
             .collect()
@@ -495,14 +499,14 @@ impl SiteRepo {
         let offset = i64::try_from(offset)
             .map_err(|_| StorageError::InvalidData("pagination offset out of range".to_owned()))?;
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sites")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         let sql =
             format!("SELECT {SITE_COLUMNS} FROM sites ORDER BY priority, id LIMIT ? OFFSET ?");
         let rows = sqlx::query(&sql)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let sites = rows
             .iter()
@@ -515,7 +519,7 @@ impl SiteRepo {
     pub async fn list_active(&self) -> Result<Vec<SiteRecord>, StorageError> {
         let sql =
             format!("SELECT {SITE_COLUMNS} FROM sites WHERE is_active = 1 ORDER BY priority, id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter()
             .map(|row| site_from_row(row, &self.vault))
             .collect()
@@ -530,7 +534,10 @@ impl SiteRepo {
         let sql = format!(
             "SELECT {SITE_COLUMNS} FROM sites WHERE is_active = 1 ORDER BY priority, id LIMIT ?"
         );
-        let rows = sqlx::query(&sql).bind(limit).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql)
+            .bind(limit)
+            .fetch_all(self.pools.read())
+            .await?;
         rows.iter()
             .map(|row| site_from_row(row, &self.vault))
             .collect()
@@ -541,7 +548,7 @@ impl SiteRepo {
     pub async fn list_rss(&self) -> Result<Vec<SiteRecord>, StorageError> {
         let sql =
             format!("SELECT {SITE_COLUMNS} FROM sites WHERE rss IS NOT NULL ORDER BY priority, id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         let mut sites = Vec::with_capacity(rows.len());
         for row in &rows {
             let site = site_from_row(row, &self.vault)?;
@@ -557,7 +564,7 @@ impl SiteRepo {
         let sql = format!("SELECT {SITE_COLUMNS} FROM sites WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         match row.as_ref() {
             Some(row) => site_from_row(row, &self.vault).map(Some),
@@ -573,7 +580,7 @@ impl SiteRepo {
     pub async fn get_cookie_state(&self, id: i64) -> Result<Option<SiteCookieState>, StorageError> {
         let row = sqlx::query("SELECT id, domain, cookie, ua FROM sites WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -610,7 +617,7 @@ impl SiteRepo {
         let sql = format!("SELECT {SITE_COLUMNS} FROM sites WHERE domain = ?");
         let row = sqlx::query(&sql)
             .bind(&normalized)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         match row.as_ref() {
             Some(row) => site_from_row(row, &self.vault).map(Some),
@@ -628,7 +635,7 @@ impl SiteRepo {
             ));
         }
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let duplicate: i64 =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sites WHERE domain = ?)")
                 .bind(&domain)
@@ -734,7 +741,7 @@ impl SiteRepo {
         let limit_seconds_value = patch.limit_seconds.flatten();
         let now = unix_now();
 
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sites WHERE id = ?)")
             .bind(id)
             .fetch_one(&mut *transaction)
@@ -839,7 +846,7 @@ impl SiteRepo {
             return Ok(Vec::new());
         }
         let now = unix_now();
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let mut updated_ids = Vec::new();
         for (id, priority) in updates {
             let result = sqlx::query("UPDATE sites SET priority = ?, updated_at = ? WHERE id = ?")
@@ -871,7 +878,7 @@ impl SiteRepo {
         .bind(ua)
         .bind(unix_now())
         .bind(id)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -880,7 +887,7 @@ impl SiteRepo {
     pub async fn delete(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM sites WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -888,7 +895,9 @@ impl SiteRepo {
     /// 清空全部站点并返回删除条数。
     #[cfg(test)]
     pub async fn clear_all(&self) -> Result<u64, StorageError> {
-        let result = sqlx::query("DELETE FROM sites").execute(&self.pool).await?;
+        let result = sqlx::query("DELETE FROM sites")
+            .execute(self.pools.write())
+            .await?;
         Ok(result.rows_affected())
     }
 
@@ -905,7 +914,7 @@ impl SiteRepo {
         cookies: &HashMap<String, String>,
     ) -> Result<Vec<CookieSyncChange>, StorageError> {
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let mut inputs: Vec<(&String, &String)> = cookies.iter().collect();
         inputs.sort_by(|left, right| left.0.cmp(right.0));
         let mut winners: BTreeMap<i64, CookieSyncMatch> = BTreeMap::new();

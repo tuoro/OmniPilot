@@ -7,9 +7,10 @@ use std::str::FromStr;
 use omni_core::MediaType;
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 
 const WATCH_COLUMNS: &str = "id, name, source_dir, target_dir, transfer_mode, media_type, \
@@ -473,7 +474,7 @@ fn validate_watch_media_type(
 /// 监控目录仓储，对应 `watch_directories` 表。
 #[derive(Debug, Clone)]
 pub struct WatchDirectoryRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 async fn active_watch_path_conflict(
@@ -509,14 +510,14 @@ async fn active_watch_path_conflict(
 impl WatchDirectoryRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 返回全部监控目录，按 `id` 升序。
     pub async fn list_all(&self) -> Result<Vec<WatchDirectoryRecord>, StorageError> {
         let sql = format!("SELECT {WATCH_COLUMNS} FROM watch_directories ORDER BY id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter().map(watch_directory_from_row).collect()
     }
 
@@ -528,14 +529,14 @@ impl WatchDirectoryRepo {
     ) -> Result<(Vec<WatchDirectoryRecord>, u64), StorageError> {
         let (limit, offset) = page_bounds(page, page_size)?;
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM watch_directories")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         let sql =
             format!("SELECT {WATCH_COLUMNS} FROM watch_directories ORDER BY id LIMIT ? OFFSET ?");
         let rows = sqlx::query(&sql)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let items = rows
             .iter()
@@ -549,7 +550,7 @@ impl WatchDirectoryRepo {
         let sql = format!(
             "SELECT {WATCH_COLUMNS} FROM watch_directories WHERE is_active = 1 ORDER BY id"
         );
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter().map(watch_directory_from_row).collect()
     }
 
@@ -558,7 +559,7 @@ impl WatchDirectoryRepo {
         let sql = format!("SELECT {WATCH_COLUMNS} FROM watch_directories WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(watch_directory_from_row).transpose()
     }
@@ -574,7 +575,7 @@ impl WatchDirectoryRepo {
         let media_type = validate_watch_media_type(watch.media_type)?;
         let rename_template = validate_rename_template(watch.rename_template.as_deref())?;
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let duplicate: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM watch_directories WHERE lower(name) = lower(?))",
         )
@@ -664,7 +665,7 @@ impl WatchDirectoryRepo {
             None => None,
         };
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let exists: i64 =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM watch_directories WHERE id = ?)")
                 .bind(id)
@@ -787,7 +788,7 @@ impl WatchDirectoryRepo {
     pub async fn delete(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM watch_directories WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }

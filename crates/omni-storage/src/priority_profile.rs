@@ -6,9 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 
 const PROFILE_COLUMNS: &str =
@@ -153,21 +154,21 @@ fn profile_from_row(row: &SqliteRow) -> Result<PriorityProfileRecord, StorageErr
 /// 优先级方案仓储，对应 `priority_profiles` 表。
 #[derive(Debug, Clone)]
 pub struct PriorityProfileRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl PriorityProfileRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 仅在表为空时写入 3 套内置方案（Balanced 4K 为全局默认）。
     ///
     /// 返回是否实际写入。已有任何方案（用户删除或改造过）时绝不覆盖。
     pub async fn ensure_defaults(&self) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM priority_profiles")
             .fetch_one(&mut *transaction)
             .await?;
@@ -229,7 +230,7 @@ impl PriorityProfileRepo {
         let offset = i64::try_from(offset)
             .map_err(|_| StorageError::InvalidData("pagination offset out of range".to_owned()))?;
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM priority_profiles")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         let sql = format!(
             "SELECT {PROFILE_COLUMNS} FROM priority_profiles ORDER BY id ASC LIMIT ? OFFSET ?"
@@ -237,7 +238,7 @@ impl PriorityProfileRepo {
         let rows = sqlx::query(&sql)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let items = rows
             .iter()
@@ -251,7 +252,7 @@ impl PriorityProfileRepo {
         let sql = format!("SELECT {PROFILE_COLUMNS} FROM priority_profiles WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(profile_from_row).transpose()
     }
@@ -260,14 +261,14 @@ impl PriorityProfileRepo {
     pub async fn get_default(&self) -> Result<Option<PriorityProfileRecord>, StorageError> {
         let sql =
             format!("SELECT {PROFILE_COLUMNS} FROM priority_profiles WHERE is_default = 1 LIMIT 1");
-        let row = sqlx::query(&sql).fetch_optional(&self.pool).await?;
+        let row = sqlx::query(&sql).fetch_optional(self.pools.read()).await?;
         row.as_ref().map(profile_from_row).transpose()
     }
 
     /// 当前方案总数。
     pub async fn count(&self) -> Result<u64, StorageError> {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM priority_profiles")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         Ok(u64::try_from(total).unwrap_or(0))
     }
@@ -282,7 +283,7 @@ impl PriorityProfileRepo {
         let name = validate_name(&profile.name)?;
         let description = validate_description(&profile.description)?;
         let rules_json = validate_rules_json(&profile.rules_json)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM priority_profiles")
             .fetch_one(&mut *transaction)
             .await?;
@@ -332,7 +333,7 @@ impl PriorityProfileRepo {
         id: i64,
         patch: &PriorityProfilePatch,
     ) -> Result<Option<PriorityProfileRecord>, StorageError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let sql = format!("SELECT {PROFILE_COLUMNS} FROM priority_profiles WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
@@ -401,7 +402,7 @@ impl PriorityProfileRepo {
     pub async fn delete(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM priority_profiles WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }

@@ -11,10 +11,11 @@ use std::str::FromStr;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 use url::Url;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
@@ -327,21 +328,24 @@ fn validate_timeout(value: i64) -> Result<i64, StorageError> {
 /// 媒体服务器仓储，对应 `media_servers` 表。
 #[derive(Debug, Clone)]
 pub struct MediaServerRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
 impl MediaServerRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 返回全部媒体服务器，按 `id` 升序。
     pub async fn list_all(&self) -> Result<Vec<MediaServerRecord>, StorageError> {
         let sql = format!("SELECT {MEDIA_SERVER_COLUMNS} FROM media_servers ORDER BY id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter()
             .map(|row| media_server_from_row(row, &self.vault))
             .collect()
@@ -355,7 +359,7 @@ impl MediaServerRepo {
     ) -> Result<(Vec<MediaServerRecord>, u64), StorageError> {
         let (limit, offset) = page_bounds(page, page_size)?;
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_servers")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         let sql = format!(
             "SELECT {MEDIA_SERVER_COLUMNS} FROM media_servers ORDER BY id LIMIT ? OFFSET ?"
@@ -363,7 +367,7 @@ impl MediaServerRepo {
         let rows = sqlx::query(&sql)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let servers = rows
             .iter()
@@ -377,7 +381,7 @@ impl MediaServerRepo {
         let sql = format!(
             "SELECT {MEDIA_SERVER_COLUMNS} FROM media_servers WHERE is_active = 1 ORDER BY id"
         );
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter()
             .map(|row| media_server_from_row(row, &self.vault))
             .collect()
@@ -392,7 +396,10 @@ impl MediaServerRepo {
         let sql = format!(
             "SELECT {MEDIA_SERVER_COLUMNS} FROM media_servers WHERE is_active = 1 ORDER BY id LIMIT ?"
         );
-        let rows = sqlx::query(&sql).bind(limit).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql)
+            .bind(limit)
+            .fetch_all(self.pools.read())
+            .await?;
         rows.iter()
             .map(|row| media_server_from_row(row, &self.vault))
             .collect()
@@ -407,14 +414,14 @@ impl MediaServerRepo {
         let (limit, offset) = page_bounds(page, page_size)?;
         let total: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM media_servers WHERE is_active = 1")
-                .fetch_one(&self.pool)
+                .fetch_one(self.pools.read())
                 .await?;
         let rows = sqlx::query(
             "SELECT id, name, kind FROM media_servers WHERE is_active = 1 ORDER BY id LIMIT ? OFFSET ?",
         )
         .bind(limit)
         .bind(offset)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pools.read())
         .await?;
         let mut options = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -436,7 +443,7 @@ impl MediaServerRepo {
         let sql = format!("SELECT {MEDIA_SERVER_COLUMNS} FROM media_servers WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         match row.as_ref() {
             Some(row) => media_server_from_row(row, &self.vault).map(Some),
@@ -457,7 +464,7 @@ impl MediaServerRepo {
             .transpose()?
             .filter(|value| !value.is_empty());
         let now = unix_now();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let duplicate: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM media_servers WHERE lower(name) = lower(?))",
         )
@@ -531,7 +538,7 @@ impl MediaServerRepo {
         };
         let now = unix_now();
 
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let exists: i64 =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM media_servers WHERE id = ?)")
                 .bind(id)
@@ -605,7 +612,7 @@ impl MediaServerRepo {
     pub async fn delete(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM media_servers WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }

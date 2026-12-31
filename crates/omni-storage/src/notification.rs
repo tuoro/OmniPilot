@@ -9,9 +9,9 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::sqlite::SqlitePool;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
@@ -274,15 +274,18 @@ fn parse_row(
 /// 通知渠道仓储。
 #[derive(Debug, Clone)]
 pub struct NotificationChannelRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
 impl NotificationChannelRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 创建通知渠道；名称重复（不区分大小写）返回 [`StorageError::Conflict`]。
@@ -293,7 +296,7 @@ impl NotificationChannelRepo {
         let name = validate_name(&input.name)?;
         validate_config(&input.config)?;
         let events = validate_event_names(&input.events)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notification_channels")
             .fetch_one(&mut *transaction)
             .await?;
@@ -346,7 +349,7 @@ impl NotificationChannelRepo {
     pub async fn list_all(&self) -> Result<Vec<NotificationChannelRecord>, StorageError> {
         let sql = format!("SELECT {CHANNEL_COLUMNS} FROM notification_channels ORDER BY id");
         let rows = sqlx::query_as::<_, NotificationRow>(&sql)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.into_iter()
             .map(|row| parse_row(row, &self.vault))
@@ -359,7 +362,7 @@ impl NotificationChannelRepo {
             "SELECT {CHANNEL_COLUMNS} FROM notification_channels WHERE enabled = 1 ORDER BY id"
         );
         let rows = sqlx::query_as::<_, NotificationRow>(&sql)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.into_iter()
             .map(|row| parse_row(row, &self.vault))
@@ -374,7 +377,7 @@ impl NotificationChannelRepo {
         let sql = format!("SELECT {CHANNEL_COLUMNS} FROM notification_channels WHERE id = ?");
         let row = sqlx::query_as::<_, NotificationRow>(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.map(|row| parse_row(row, &self.vault)).transpose()
     }
@@ -420,7 +423,7 @@ impl NotificationChannelRepo {
         .bind(enabled)
         .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await
         .map_err(map_unique_conflict)?;
         self.get_by_id(id).await
@@ -430,7 +433,7 @@ impl NotificationChannelRepo {
     pub async fn delete(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM notification_channels WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }

@@ -12,12 +12,50 @@ use crate::error::StorageError;
 use crate::vault::CredentialVault;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// SQLite 读/写连接池对。
+///
+/// 写入统一经过单连接 FIFO `write` 池（WAL 下同一时刻只有一个写事务，避免
+/// `BEGIN DEFERRED` 锁升级死锁）；纯读查询走多连接只读 `read` 池，写事务进行
+/// 期间仍可并行读取提交前快照。单池构造通过 `From<SqlitePool>` 兼容既有测试。
+#[derive(Debug, Clone)]
+pub struct DbPools {
+    write: SqlitePool,
+    read: SqlitePool,
+}
+
+impl DbPools {
+    /// 由写池与读池构造。
+    #[must_use]
+    pub fn new(write: SqlitePool, read: SqlitePool) -> Self {
+        Self { write, read }
+    }
+
+    /// 返回写连接池（单连接 FIFO）。
+    #[must_use]
+    pub fn write(&self) -> &SqlitePool {
+        &self.write
+    }
+
+    /// 返回读连接池（只读多连接）。
+    #[must_use]
+    pub fn read(&self) -> &SqlitePool {
+        &self.read
+    }
+}
+
+impl From<SqlitePool> for DbPools {
+    fn from(pool: SqlitePool) -> Self {
+        Self::new(pool.clone(), pool)
+    }
+}
 
 /// SQLite 连接池与迁移入口。
 #[derive(Debug, Clone)]
 pub struct Database {
-    pool: SqlitePool,
+    pools: DbPools,
     database_path: Option<PathBuf>,
     credential_backfill_allowance: Arc<AtomicBool>,
 }
@@ -25,35 +63,39 @@ pub struct Database {
 impl Database {
     /// 打开数据库、执行标准 SQLx 迁移并收紧数据库文件权限。
     ///
-    /// 每个连接自动设置 WAL、`synchronous = NORMAL`、外键约束、5 秒
-    /// `busy_timeout` 与 `create_if_missing(true)`。Unix 下将数据库及其
+    /// `max_read_connections` 只控制只读读池并发（至少 1）；写池始终为单连接
+    /// FIFO（`max_connections(1)`），以 15 秒获取超时吸收突发写入排队。每个写
+    /// 连接自动设置 WAL、`synchronous = NORMAL`、外键约束、5 秒 `busy_timeout`、
+    /// `secure_delete = ON` 与 `temp_store = MEMORY`。文件型数据库的读池以
+    /// `read_only(true)` + `query_only = ON` 延迟建连，不执行任何写 PRAGMA；内存库
+    /// 读池复用写池（独立只读连接会打开另一个空库）。Unix 下将数据库及其
     /// `-wal`、`-shm` 文件权限收紧为 `0600`。
-    pub async fn init(database_url: &str, max_connections: u32) -> Result<Self, StorageError> {
+    pub async fn init(database_url: &str, max_read_connections: u32) -> Result<Self, StorageError> {
         let options = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
             .busy_timeout(BUSY_TIMEOUT)
-            .pragma("secure_delete", "ON");
+            .pragma("secure_delete", "ON")
+            .pragma("temp_store", "MEMORY");
         let filename = options.get_filename().to_path_buf();
         reject_sqlite_symlinks(&filename)?;
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(max_connections.max(1))
+        let write_pool = SqlitePoolOptions::new()
+            .max_connections(1)
             .min_connections(0)
-            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
             .connect_with(options)
             .await?;
 
-        let database_path = if filename == Path::new(":memory:") || filename.as_os_str().is_empty()
-        {
+        let database_path = if is_memory_database(database_url, &filename) {
             None
         } else {
             Some(filename.clone())
         };
-        let database = Self {
-            pool,
+        let mut database = Self {
+            pools: DbPools::new(write_pool.clone(), write_pool.clone()),
             database_path,
             credential_backfill_allowance: Arc::new(AtomicBool::new(false)),
         };
@@ -62,25 +104,64 @@ impl Database {
             .credential_backfill_allowance
             .store(just_applied_0004, Ordering::SeqCst);
         tighten_sqlite_permissions(&filename)?;
+
+        // 迁移与权限收紧完成后再打开读池；connect_lazy_with + min_connections(0)
+        // 保证此时不建立任何读连接，随后的 migrate_credentials 可独占执行
+        // VACUUM + TRUNCATE checkpoint；首个只读查询到来时才按需打开连接。
+        if database.database_path.is_some() {
+            let read_options = SqliteConnectOptions::from_str(database_url)?
+                .read_only(true)
+                .create_if_missing(false)
+                .foreign_keys(true)
+                .busy_timeout(BUSY_TIMEOUT)
+                .pragma("query_only", "ON")
+                .pragma("temp_store", "MEMORY");
+            let read_pool = SqlitePoolOptions::new()
+                .max_connections(max_read_connections.max(1))
+                .min_connections(0)
+                .acquire_timeout(READ_ACQUIRE_TIMEOUT)
+                .connect_lazy_with(read_options);
+            database.pools = DbPools::new(write_pool, read_pool);
+        }
         Ok(database)
     }
 
-    /// 返回底层连接池，供仓储实现与集成测试使用。
+    /// 返回写连接池，供仓储实现与集成测试使用（向后兼容旧 `pool()`）。
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
-        &self.pool
+        self.pools.write()
     }
 
-    /// 执行 SQLite 连通性检查（`SELECT 1`）。
+    /// 返回写连接池（单连接 FIFO）。
+    #[must_use]
+    pub fn write_pool(&self) -> &SqlitePool {
+        self.pools.write()
+    }
+
+    /// 返回读连接池（只读多连接；内存库与写池相同）。
+    #[must_use]
+    pub fn read_pool(&self) -> &SqlitePool {
+        self.pools.read()
+    }
+
+    /// 返回可克隆的读/写连接池对，用于注入各仓储。
+    #[must_use]
+    pub fn pools(&self) -> DbPools {
+        self.pools.clone()
+    }
+
+    /// 执行 SQLite 连通性检查（`SELECT 1`，走只读读池，不阻塞在写队列之后）。
     pub async fn health_check(&self) -> Result<(), StorageError> {
-        let _: i64 = sqlx::query_scalar("SELECT 1").fetch_one(&self.pool).await?;
+        let _: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(self.pools.read())
+            .await?;
         Ok(())
     }
 
     /// 回填旧明文/旧 AAD 凭据并清理旧页与 WAL；幂等，可在每次启动时调用。
     pub async fn migrate_credentials(&self, vault: &CredentialVault) -> Result<(), StorageError> {
         crate::credential_migration::run(
-            &self.pool,
+            self.pools.write(),
             vault,
             self.database_path.as_deref(),
             self.credential_backfill_allowance.as_ref(),
@@ -90,19 +171,21 @@ impl Database {
 
     /// 关闭连接池并等待所有连接释放。
     pub async fn close(&self) {
-        self.pool.close().await;
+        self.pools.write().close().await;
+        self.pools.read().close().await;
     }
 
     async fn run_migrations(&self) -> Result<bool, StorageError> {
         let migrator = sqlx::migrate!("./migrations");
-        let version_4_before = migration_version_applied(&self.pool, 4).await?;
-        let legacy_tables_before = sqlite_table_exists(&self.pool, "user").await?
-            || sqlite_table_exists(&self.pool, "site").await?;
-        reconcile_legacy_migration_checksums(&self.pool, &migrator).await?;
+        let pool = self.pools.write();
+        let version_4_before = migration_version_applied(pool, 4).await?;
+        let legacy_tables_before =
+            sqlite_table_exists(pool, "user").await? || sqlite_table_exists(pool, "site").await?;
+        reconcile_legacy_migration_checksums(pool, &migrator).await?;
         // 迁移（尤其 0011 的 CHECK 约束表重建）需要临时关闭外键级联；在单独借出的
         // 迁移连接上关闭，迁移事务结束后立即恢复，其他连接始终保持 foreign_keys=ON。
         {
-            let mut connection = self.pool.acquire().await?;
+            let mut connection = pool.acquire().await?;
             sqlx::query("PRAGMA foreign_keys = OFF")
                 .execute(&mut *connection)
                 .await?;
@@ -113,7 +196,7 @@ impl Database {
             result?;
             restore?;
         }
-        let version_4_after = migration_version_applied(&self.pool, 4).await?;
+        let version_4_after = migration_version_applied(pool, 4).await?;
         Ok(version_4_after && (!version_4_before || legacy_tables_before))
     }
 }
@@ -197,6 +280,17 @@ fn sqlite_sidecar_path(filename: &Path, suffix: &str) -> PathBuf {
     let mut candidate_os = filename.as_os_str().to_os_string();
     candidate_os.push(suffix);
     PathBuf::from(candidate_os)
+}
+
+fn is_memory_database(database_url: &str, filename: &Path) -> bool {
+    let url = database_url.trim();
+    let filename_text = filename.to_string_lossy();
+    filename == Path::new(":memory:")
+        || filename.as_os_str().is_empty()
+        // sqlx 将 `:memory:` 映射为 `file:sqlx-in-memory-<seq>` 共享缓存名。
+        || filename_text.starts_with("file:sqlx-in-memory-")
+        || url.contains(":memory:")
+        || url.contains("mode=memory")
 }
 
 fn reject_sqlite_symlinks(filename: &Path) -> Result<(), StorageError> {

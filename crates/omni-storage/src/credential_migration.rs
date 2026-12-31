@@ -490,7 +490,13 @@ mod tests {
         let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
             .await
             .expect("database initializes");
-        let mut reader = database.pool().acquire().await.expect("reader connection");
+        // WAL 读事务由只读读池持有；写池的单连接仍可独立执行 checkpoint 并
+        // 在预算内观测到 busy，不会被读事务占住连接。
+        let mut reader = database
+            .read_pool()
+            .acquire()
+            .await
+            .expect("reader connection");
         sqlx::query("BEGIN")
             .execute(&mut *reader)
             .await
@@ -500,7 +506,7 @@ mod tests {
             .await
             .expect("establish read snapshot");
         let mut connection = database
-            .pool()
+            .write_pool()
             .acquire()
             .await
             .expect("checkpoint connection");

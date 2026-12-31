@@ -108,6 +108,8 @@ curl -s -X POST http://127.0.0.1:3001/api/v1/auth/login \
 | `OMNIPILOT_ABS_ENABLED` | `false` | 是否开启内置 Audiobookshelf 有声书服务 |
 | `OMNIPILOT_ABS_BIND` | `0.0.0.0:13378` | 内置 Audiobookshelf 监听地址 |
 
+> OmniPilot 使用 SQLite WAL 与读/写连接池分离（多连接只读池 + 单连接 FIFO 写池）。请将 `OMNIPILOT_DATA_DIR` 放在本地磁盘或本地 Docker volume 上，不要放在 NFS/SMB 等网络共享存储上，否则 WAL 的共享内存与文件锁语义不可靠。
+
 ---
 
 ## 安全与架构设计原则

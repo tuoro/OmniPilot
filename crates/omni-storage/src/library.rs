@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlx::QueryBuilder;
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::CredentialVault;
 
@@ -618,20 +619,20 @@ pub struct LibraryCounts {
 /// 媒体库仓储。
 #[derive(Debug, Clone)]
 pub struct LibraryRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl LibraryRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 列出全部根目录（按 ID 升序）。
     pub async fn list_roots(&self) -> Result<Vec<LibraryRoot>, StorageError> {
         let sql = format!("SELECT {ROOT_COLUMNS} FROM library_roots ORDER BY id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter().map(root_from_row).collect()
     }
 
@@ -640,7 +641,7 @@ impl LibraryRepo {
         let sql = format!("SELECT {ROOT_COLUMNS} FROM library_roots WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(root_from_row).transpose()
     }
@@ -661,7 +662,7 @@ impl LibraryRepo {
         .bind(root.enabled)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await
         .map_err(|error| map_unique_conflict(error, "library root path already exists"))?;
         self.get_root(result.last_insert_rowid())
@@ -678,7 +679,7 @@ impl LibraryRepo {
         id: i64,
         patch: &LibraryRootPatch,
     ) -> Result<LibraryRoot, StorageError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let existing_sql = format!("SELECT {ROOT_COLUMNS} FROM library_roots WHERE id = ?");
         let row = sqlx::query(&existing_sql)
             .bind(id)
@@ -747,7 +748,7 @@ impl LibraryRepo {
     pub async fn delete_root(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM library_roots WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -757,7 +758,7 @@ impl LibraryRepo {
         let sql = format!("SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(item_from_row).transpose()
     }
@@ -773,7 +774,7 @@ impl LibraryRepo {
         let row = sqlx::query(&sql)
             .bind(root_id)
             .bind(path)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(item_from_row).transpose()
     }
@@ -795,7 +796,7 @@ impl LibraryRepo {
                 builder.push_bind(*id);
             }
             builder.push(")");
-            let rows = builder.build().fetch_all(&self.pool).await?;
+            let rows = builder.build().fetch_all(self.pools.read()).await?;
             for row in &rows {
                 items.push(item_from_row(row)?);
             }
@@ -827,7 +828,7 @@ impl LibraryRepo {
             builder.push(
                 ") ORDER BY parent_id ASC, COALESCE(season_number, 0) ASC, COALESCE(episode_number, 0) ASC, id ASC",
             );
-            let rows = builder.build().fetch_all(&self.pool).await?;
+            let rows = builder.build().fetch_all(self.pools.read()).await?;
             for row in &rows {
                 let item = item_from_row(row)?;
                 if let Some(parent_id) = item.parent_id {
@@ -957,7 +958,7 @@ impl LibraryRepo {
         .bind(&item.narrator)
         .bind(&item.genre)
         .bind(item.bitrate_kbps)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         self.find_item_by_path(draft.root_id, &draft.path)
             .await?
@@ -968,7 +969,7 @@ impl LibraryRepo {
     pub async fn delete_item(&self, id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM library_items WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -982,7 +983,7 @@ impl LibraryRepo {
         let result = sqlx::query("DELETE FROM library_items WHERE root_id = ? AND path = ?")
             .bind(root_id)
             .bind(path)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1030,7 +1031,7 @@ impl LibraryRepo {
                 .push(" LIMIT -1 OFFSET ")
                 .push_bind(i64::try_from(filter.offset).unwrap_or(i64::MAX));
         }
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.pools.read()).await?;
         rows.iter().map(item_from_row).collect()
     }
 
@@ -1045,7 +1046,10 @@ impl LibraryRepo {
         push_recursive_prefix(&mut builder, recursive_parent);
         builder.push("SELECT COUNT(*) FROM library_items WHERE 1 = 1");
         push_conditions(&mut builder, filter, recursive_parent);
-        let count: i64 = builder.build_query_scalar().fetch_one(&self.pool).await?;
+        let count: i64 = builder
+            .build_query_scalar()
+            .fetch_one(self.pools.read())
+            .await?;
         u64::try_from(count).map_err(|_| StorageError::InvalidData("negative count".to_owned()))
     }
 
@@ -1067,7 +1071,7 @@ impl LibraryRepo {
         .bind(markers_json)
         .bind(updated_at)
         .bind(item_id)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         self.get_item(item_id).await
     }
@@ -1091,11 +1095,14 @@ impl LibraryRepo {
                     builder.push_bind(*id);
                 }
                 builder.push(") GROUP BY item_type");
-                builder.build_query_as().fetch_all(&self.pool).await?
+                builder
+                    .build_query_as()
+                    .fetch_all(self.pools.read())
+                    .await?
             }
             None => {
                 sqlx::query_as("SELECT item_type, COUNT(*) FROM library_items GROUP BY item_type")
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.pools.read())
                     .await?
             }
         };
@@ -1324,14 +1331,14 @@ pub struct ResumeEntry {
 /// 用户播放状态仓储。
 #[derive(Debug, Clone)]
 pub struct PlayStateRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl PlayStateRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 查询指定用户对指定条目的播放状态。
@@ -1345,7 +1352,7 @@ impl PlayStateRepo {
         )
         .bind(user_id)
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         row.as_ref().map(play_state_from_row).transpose()
     }
@@ -1372,7 +1379,7 @@ impl PlayStateRepo {
                 builder.push_bind(*item_id);
             }
             builder.push(")");
-            let rows = builder.build().fetch_all(&self.pool).await?;
+            let rows = builder.build().fetch_all(self.pools.read()).await?;
             for row in &rows {
                 let state = play_state_from_row(row)?;
                 states.insert(state.item_id, state);
@@ -1398,7 +1405,7 @@ impl PlayStateRepo {
         .bind(position_ticks)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         self.get(user_id, item_id)
             .await?
@@ -1421,7 +1428,7 @@ impl PlayStateRepo {
             .bind(item_id)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         } else {
             sqlx::query(
@@ -1430,7 +1437,7 @@ impl PlayStateRepo {
             .bind(user_id)
             .bind(item_id)
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         }
         self.get(user_id, item_id)
@@ -1450,7 +1457,7 @@ impl PlayStateRepo {
         )
         .bind(user_id)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pools.read())
         .await?;
         rows.iter().map(play_state_from_row).collect()
     }
@@ -1476,7 +1483,7 @@ impl PlayStateRepo {
         let rows = sqlx::query(&sql)
             .bind(user_id)
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let mut entries = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -1598,14 +1605,14 @@ pub struct AuthenticatedEmbySession {
 /// Emby 会话仓储：签发/校验/撤销。
 #[derive(Debug, Clone)]
 pub struct EmbySessionRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl EmbySessionRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 签发新会话：返回一次性明文令牌，数据库仅保存 SHA-256 摘要。
@@ -1630,7 +1637,7 @@ impl EmbySessionRepo {
         .bind(now)
         .bind(now)
         .bind(expires_at)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         let session = self
             .get_by_id(result.last_insert_rowid())
@@ -1644,7 +1651,7 @@ impl EmbySessionRepo {
         let sql = format!("SELECT {SESSION_COLUMNS} FROM emby_sessions WHERE id = ?");
         let row = sqlx::query(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(session_from_row).transpose()
     }
@@ -1664,7 +1671,7 @@ impl EmbySessionRepo {
             "SELECT s.id, s.user_id, s.token_hash, s.token_version, s.client_name, s.device_id, s.device_name, s.created_at, s.last_active_at, s.expires_at, u.name AS user_name, u.is_active AS user_is_active, u.is_superuser AS user_is_superuser, u.token_version AS user_token_version, u.avatar AS user_avatar, u.is_otp AS user_is_otp FROM emby_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
         )
         .bind(&token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -1701,7 +1708,7 @@ impl EmbySessionRepo {
         sqlx::query("UPDATE emby_sessions SET last_active_at = ? WHERE id = ?")
             .bind(now)
             .bind(session.id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         let session = EmbySession {
             last_active_at: now,
@@ -1715,7 +1722,7 @@ impl EmbySessionRepo {
         let token_hash = sha256_hex(token.as_bytes());
         let result = sqlx::query("DELETE FROM emby_sessions WHERE token_hash = ?")
             .bind(token_hash)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1724,7 +1731,7 @@ impl EmbySessionRepo {
     pub async fn revoke_user(&self, user_id: i64) -> Result<u64, StorageError> {
         let result = sqlx::query("DELETE FROM emby_sessions WHERE user_id = ?")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected())
     }
@@ -1733,7 +1740,7 @@ impl EmbySessionRepo {
     pub async fn prune_expired(&self) -> Result<u64, StorageError> {
         let result = sqlx::query("DELETE FROM emby_sessions WHERE expires_at <= ?")
             .bind(unix_now())
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected())
     }
@@ -1753,7 +1760,7 @@ impl EmbySessionRepo {
         .bind(user_id)
         .bind(user_id)
         .bind(keep)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         Ok(result.rows_affected())
     }
@@ -1816,7 +1823,7 @@ impl std::fmt::Debug for SubsonicCredential {
 /// 加密存储；用户主登录 password 永不进入本表。
 #[derive(Clone)]
 pub struct SubsonicCredentialRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
@@ -1832,8 +1839,11 @@ impl std::fmt::Debug for SubsonicCredentialRepo {
 impl SubsonicCredentialRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 查询用户是否已配置 Subsonic 凭据（只返回公开元数据）。
@@ -1842,7 +1852,7 @@ impl SubsonicCredentialRepo {
             "SELECT user_id, api_key_hash, created_at, updated_at FROM subsonic_credentials WHERE user_id = ?",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         row.as_ref().map(subsonic_credential_from_row).transpose()
     }
@@ -1870,7 +1880,7 @@ impl SubsonicCredentialRepo {
         .bind(&encrypted)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await
         .map_err(|error| map_unique_conflict(error, "subsonic api key already exists"))?;
         self.get(user_id)
@@ -1882,7 +1892,7 @@ impl SubsonicCredentialRepo {
     pub async fn delete(&self, user_id: i64) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM subsonic_credentials WHERE user_id = ?")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1895,7 +1905,7 @@ impl SubsonicCredentialRepo {
         let user_id: Option<i64> =
             sqlx::query_scalar("SELECT user_id FROM subsonic_credentials WHERE api_key_hash = ?")
                 .bind(api_key_hash)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.pools.read())
                 .await?;
         Ok(user_id)
     }
@@ -1909,7 +1919,7 @@ impl SubsonicCredentialRepo {
             "SELECT app_password_enc FROM subsonic_credentials WHERE user_id = ?",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         let Some(encrypted) = encrypted else {
             return Ok(None);
@@ -1936,14 +1946,14 @@ fn subsonic_credential_from_row(row: &SqliteRow) -> Result<SubsonicCredential, S
 /// 音乐收藏（Subsonic star）仓储：严格按 `user_id` 隔离。
 #[derive(Debug, Clone)]
 pub struct SubsonicStarRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl SubsonicStarRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 收藏条目（重复收藏保持首次时间或刷新为当前时间，幂等）。
@@ -1955,7 +1965,7 @@ impl SubsonicStarRepo {
         .bind(user_id)
         .bind(item_id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         Ok(())
     }
@@ -1965,7 +1975,7 @@ impl SubsonicStarRepo {
         let result = sqlx::query("DELETE FROM subsonic_stars WHERE user_id = ? AND item_id = ?")
             .bind(user_id)
             .bind(item_id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1977,7 +1987,7 @@ impl SubsonicStarRepo {
         )
         .bind(user_id)
         .bind(item_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.pools.read())
         .await?;
         Ok(count > 0)
     }
@@ -1988,7 +1998,7 @@ impl SubsonicStarRepo {
             "SELECT item_id FROM subsonic_stars WHERE user_id = ? ORDER BY starred_at DESC, item_id ASC",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pools.read())
         .await?;
         Ok(ids)
     }
@@ -2058,14 +2068,14 @@ pub struct AuthenticatedAbsSession {
 /// Audiobookshelf Bearer 会话仓储：签发/校验/撤销/清理。
 #[derive(Debug, Clone)]
 pub struct AbsSessionRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl AbsSessionRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 签发新会话：256-bit CSPRNG 令牌仅返回一次，数据库只保存 SHA-256 摘要。
@@ -2086,7 +2096,7 @@ impl AbsSessionRepo {
         .bind(new.token_version)
         .bind(expires_at)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         let session = self
             .get_by_id(result.last_insert_rowid())
@@ -2101,7 +2111,7 @@ impl AbsSessionRepo {
             "SELECT id, user_id, token_hash, token_version, expires_at, created_at FROM abs_sessions WHERE id = ?",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         row.as_ref().map(abs_session_from_row).transpose()
     }
@@ -2121,7 +2131,7 @@ impl AbsSessionRepo {
             "SELECT s.id, s.user_id, s.token_hash, s.token_version, s.expires_at, s.created_at, u.name AS user_name, u.is_active AS user_is_active, u.is_superuser AS user_is_superuser, u.token_version AS user_token_version, u.avatar AS user_avatar, u.is_otp AS user_is_otp FROM abs_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
         )
         .bind(&token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -2152,7 +2162,7 @@ impl AbsSessionRepo {
         let token_hash = sha256_hex(token.as_bytes());
         let result = sqlx::query("DELETE FROM abs_sessions WHERE token_hash = ?")
             .bind(token_hash)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -2161,7 +2171,7 @@ impl AbsSessionRepo {
     pub async fn revoke_user(&self, user_id: i64) -> Result<u64, StorageError> {
         let result = sqlx::query("DELETE FROM abs_sessions WHERE user_id = ?")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected())
     }
@@ -2170,7 +2180,7 @@ impl AbsSessionRepo {
     pub async fn prune_expired(&self) -> Result<u64, StorageError> {
         let result = sqlx::query("DELETE FROM abs_sessions WHERE expires_at <= ?")
             .bind(unix_now())
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected())
     }
@@ -2188,7 +2198,7 @@ impl AbsSessionRepo {
         .bind(user_id)
         .bind(user_id)
         .bind(keep)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         Ok(result.rows_affected())
     }
@@ -2227,14 +2237,14 @@ pub struct AudiobookProgress {
 /// 有声书进度仓储（按 `(user_id, item_id)` 隔离）。
 #[derive(Debug, Clone)]
 pub struct AudiobookProgressRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl AudiobookProgressRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 查询指定用户对指定有声书的进度。
@@ -2248,7 +2258,7 @@ impl AudiobookProgressRepo {
         )
         .bind(user_id)
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         row.as_ref().map(audiobook_progress_from_row).transpose()
     }
@@ -2262,7 +2272,7 @@ impl AudiobookProgressRepo {
             "SELECT user_id, item_id, current_time_secs, duration_secs, progress, is_finished, last_update_ms FROM audiobook_progress WHERE user_id = ? ORDER BY last_update_ms DESC, item_id ASC",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pools.read())
         .await?;
         rows.iter().map(audiobook_progress_from_row).collect()
     }
@@ -2282,7 +2292,7 @@ impl AudiobookProgressRepo {
         )
         .bind(user_id)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pools.read())
         .await?;
         rows.iter().map(audiobook_progress_from_row).collect()
     }
@@ -2313,7 +2323,7 @@ impl AudiobookProgressRepo {
         )
         .bind(user_id)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pools.read())
         .await?;
         rows.iter().map(audiobook_progress_from_row).collect()
     }
@@ -2351,7 +2361,7 @@ impl AudiobookProgressRepo {
         .bind(root_id)
         .bind(root_id)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pools.read())
         .await?;
         rows.iter()
             .map(|row| Ok((audiobook_progress_from_row(row)?, item_from_row(row)?)))
@@ -2388,7 +2398,7 @@ impl AudiobookProgressRepo {
         .bind(ratio)
         .bind(progress.is_finished)
         .bind(progress.last_update_ms.max(0))
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         self.get(progress.user_id, progress.item_id)
             .await?
@@ -2401,7 +2411,7 @@ impl AudiobookProgressRepo {
             sqlx::query("DELETE FROM audiobook_progress WHERE user_id = ? AND item_id = ?")
                 .bind(user_id)
                 .bind(item_id)
-                .execute(&self.pool)
+                .execute(self.pools.write())
                 .await?;
         Ok(result.rows_affected() > 0)
     }

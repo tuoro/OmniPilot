@@ -1,9 +1,10 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::Row as _;
-use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::sqlite::SqliteRow;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::site::normalize_domain;
 
@@ -48,14 +49,14 @@ pub struct SiteStatisticRecord {
 /// 站点统计仓储，对应 `site_statistics` 表（`domain` 唯一，外键级联站点删除）。
 #[derive(Debug, Clone)]
 pub struct SiteStatisticRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl SiteStatisticRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 原子记录一次站点请求结果并返回最新统计。
@@ -74,7 +75,7 @@ impl SiteStatisticRepo {
             ));
         }
         let now = unix_now();
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(UPSERT_STAT_COUNTER)
             .bind(&normalized)
             .bind(i64::from(succeeded))
@@ -128,7 +129,7 @@ impl SiteStatisticRepo {
         let sql = format!("SELECT {STAT_COLUMNS} FROM site_statistics WHERE domain = ?");
         let row = sqlx::query(&sql)
             .bind(&normalized)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.as_ref().map(statistic_from_row).transpose()
     }
@@ -136,7 +137,7 @@ impl SiteStatisticRepo {
     /// 返回全部统计记录，按 `id` 升序。
     pub async fn list_all(&self) -> Result<Vec<SiteStatisticRecord>, StorageError> {
         let sql = format!("SELECT {STAT_COLUMNS} FROM site_statistics ORDER BY id");
-        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pools.read()).await?;
         rows.iter().map(statistic_from_row).collect()
     }
 
@@ -154,14 +155,14 @@ impl SiteStatisticRepo {
         let offset = i64::try_from(offset)
             .map_err(|_| StorageError::InvalidData("pagination offset out of range".to_owned()))?;
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM site_statistics")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         let sql =
             format!("SELECT {STAT_COLUMNS} FROM site_statistics ORDER BY id LIMIT ? OFFSET ?");
         let rows = sqlx::query(&sql)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         let records = rows
             .iter()

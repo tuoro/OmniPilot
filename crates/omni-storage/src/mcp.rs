@@ -4,9 +4,9 @@
 //! 在同一个事务内按硬上限裁剪旧日志，避免无限增长。
 
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::SqlitePool;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 
 /// 审计日志默认保留的最大行数；写入新行时自动裁剪更旧的记录。
@@ -153,14 +153,14 @@ fn map_unique_conflict(error: sqlx::Error) -> StorageError {
 /// MCP API Key 仓储。
 #[derive(Debug, Clone)]
 pub struct McpApiKeyRepo {
-    pool: SqlitePool,
+    pools: DbPools,
 }
 
 impl McpApiKeyRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
     }
 
     /// 创建 API Key；哈希重复时返回 [`StorageError::Conflict`]。
@@ -177,7 +177,7 @@ impl McpApiKeyRepo {
             ));
         }
         validate_scopes(&input.scopes)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let existing: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM mcp_api_keys WHERE user_id = ?")
                 .bind(input.user_id)
@@ -225,7 +225,7 @@ impl McpApiKeyRepo {
             format!("SELECT {KEY_COLUMNS} FROM mcp_api_keys WHERE user_id = ? ORDER BY id DESC");
         let rows = sqlx::query_as::<_, McpApiKeyRow>(&sql)
             .bind(user_id)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.into_iter().map(parse_key_row).collect()
     }
@@ -234,7 +234,7 @@ impl McpApiKeyRepo {
     pub async fn list_all(&self) -> Result<Vec<McpApiKeyRecord>, StorageError> {
         let sql = format!("SELECT {KEY_COLUMNS} FROM mcp_api_keys ORDER BY id DESC");
         let rows = sqlx::query_as::<_, McpApiKeyRow>(&sql)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.into_iter().map(parse_key_row).collect()
     }
@@ -244,7 +244,7 @@ impl McpApiKeyRepo {
         let sql = format!("SELECT {KEY_COLUMNS} FROM mcp_api_keys WHERE id = ?");
         let row = sqlx::query_as::<_, McpApiKeyRow>(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.map(parse_key_row).transpose()
     }
@@ -257,7 +257,7 @@ impl McpApiKeyRepo {
         let sql = format!("SELECT {KEY_COLUMNS} FROM mcp_api_keys WHERE key_hash = ?");
         let row = sqlx::query_as::<_, McpApiKeyRow>(&sql)
             .bind(key_hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.map(parse_key_row).transpose()
     }
@@ -267,7 +267,7 @@ impl McpApiKeyRepo {
         sqlx::query("UPDATE mcp_api_keys SET last_used_at = ? WHERE id = ?")
             .bind(now)
             .bind(id)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(())
     }
@@ -279,13 +279,13 @@ impl McpApiKeyRepo {
                 sqlx::query("DELETE FROM mcp_api_keys WHERE id = ? AND user_id = ?")
                     .bind(id)
                     .bind(user_id)
-                    .execute(&self.pool)
+                    .execute(self.pools.write())
                     .await?
             }
             None => {
                 sqlx::query("DELETE FROM mcp_api_keys WHERE id = ?")
                     .bind(id)
-                    .execute(&self.pool)
+                    .execute(self.pools.write())
                     .await?
             }
         };
@@ -349,7 +349,7 @@ fn bounded_field(raw: &str, max_chars: usize) -> String {
 /// MCP 审计日志仓储。
 #[derive(Debug, Clone)]
 pub struct McpAuditRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     auth_max_rows: usize,
     anon_max_rows: usize,
 }
@@ -357,9 +357,9 @@ pub struct McpAuditRepo {
 impl McpAuditRepo {
     /// 使用默认上限（[`MCP_AUDIT_MAX_ROWS`]）构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
+    pub fn new(pool: impl Into<DbPools>) -> Self {
         Self {
-            pool,
+            pools: pool.into(),
             auth_max_rows: MCP_AUDIT_AUTH_MAX_ROWS,
             anon_max_rows: MCP_AUDIT_ANON_MAX_ROWS,
         }
@@ -368,7 +368,7 @@ impl McpAuditRepo {
     /// 使用自定义保留行数构造仓储（仅用于测试与受控部署）；按 90%/10% 拆分
     /// 已认证/未认证配额，保证两类审计严格隔离。
     #[must_use]
-    pub fn with_max_rows(pool: SqlitePool, max_rows: usize) -> Self {
+    pub fn with_max_rows(pool: impl Into<DbPools>, max_rows: usize) -> Self {
         let max_rows = max_rows.max(1);
         let anon = if max_rows >= 2 {
             (max_rows / 10).max(1)
@@ -377,7 +377,7 @@ impl McpAuditRepo {
         };
         let auth = max_rows.saturating_sub(anon).max(1);
         Self {
-            pool,
+            pools: pool.into(),
             auth_max_rows: auth,
             anon_max_rows: anon,
         }
@@ -385,9 +385,13 @@ impl McpAuditRepo {
 
     /// 使用显式的已认证/未认证配额构造仓储（仅用于测试与受控部署）。
     #[must_use]
-    pub fn with_limits(pool: SqlitePool, auth_max_rows: usize, anon_max_rows: usize) -> Self {
+    pub fn with_limits(
+        pool: impl Into<DbPools>,
+        auth_max_rows: usize,
+        anon_max_rows: usize,
+    ) -> Self {
         Self {
-            pool,
+            pools: pool.into(),
             auth_max_rows,
             anon_max_rows,
         }
@@ -481,7 +485,7 @@ impl McpAuditRepo {
         duration_ms: i64,
         now: i64,
     ) -> Result<i64, StorageError> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "INSERT INTO mcp_audit_logs \
              (key_id, user_id, method, tool_name, status, error_code, duration_ms, authenticated, created_at) \
@@ -544,7 +548,7 @@ impl McpAuditRepo {
                 let total: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ?")
                         .bind(user_id)
-                        .fetch_one(&self.pool)
+                        .fetch_one(self.pools.read())
                         .await?;
                 let rows = sqlx::query_as::<_, McpAuditRecord>(
                     "SELECT id, key_id, user_id, method, tool_name, status, error_code, \
@@ -554,13 +558,13 @@ impl McpAuditRepo {
                 .bind(user_id)
                 .bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.pools.read())
                 .await?;
                 (total, rows)
             }
             None => {
                 let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_audit_logs")
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.pools.read())
                     .await?;
                 let rows = sqlx::query_as::<_, McpAuditRecord>(
                     "SELECT id, key_id, user_id, method, tool_name, status, error_code, \
@@ -569,7 +573,7 @@ impl McpAuditRepo {
                 )
                 .bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.pools.read())
                 .await?;
                 (total, rows)
             }
@@ -582,7 +586,7 @@ impl McpAuditRepo {
     /// 当前审计日志行数。
     pub async fn count(&self) -> Result<u64, StorageError> {
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_audit_logs")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         u64::try_from(total)
             .map_err(|_| StorageError::InvalidData("negative mcp audit count".to_owned()))

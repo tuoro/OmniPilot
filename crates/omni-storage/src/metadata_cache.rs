@@ -1,7 +1,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use sqlx::SqlitePool;
-
+use crate::database::DbPools;
 use crate::error::StorageError;
 
 /// 元数据缓存默认最多保留的条目数。
@@ -29,7 +28,7 @@ pub struct CacheEntry {
 /// 过期行时按需懒删除并返回 `None`。所有时间戳统一为 Unix 秒。
 #[derive(Debug, Clone)]
 pub struct MetadataCacheRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     max_entries: usize,
     max_payload_bytes: usize,
 }
@@ -37,9 +36,9 @@ pub struct MetadataCacheRepo {
 impl MetadataCacheRepo {
     /// 使用默认上限（4096 条、单条 512 KiB）创建缓存仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
+    pub fn new(pool: impl Into<DbPools>) -> Self {
         Self {
-            pool,
+            pools: pool.into(),
             max_entries: DEFAULT_METADATA_CACHE_MAX_ENTRIES,
             max_payload_bytes: DEFAULT_METADATA_CACHE_MAX_PAYLOAD_BYTES,
         }
@@ -51,7 +50,7 @@ impl MetadataCacheRepo {
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT payload, expires_at FROM metadata_cache WHERE cache_key = ?1")
                 .bind(cache_key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.pools.read())
                 .await?;
         match row {
             Some((payload, expires_at)) if expires_at > now => Ok(Some((payload, expires_at))),
@@ -72,7 +71,7 @@ impl MetadataCacheRepo {
             sqlx::query("DELETE FROM metadata_cache WHERE cache_key = ?1 AND expires_at <= ?2")
                 .bind(cache_key)
                 .bind(now_seconds)
-                .execute(&self.pool)
+                .execute(self.pools.write())
                 .await?;
         Ok(result.rows_affected())
     }
@@ -85,7 +84,7 @@ impl MetadataCacheRepo {
              FROM metadata_cache WHERE cache_key = ?1",
         )
         .bind(cache_key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.pools.read())
         .await?;
         Ok(entry)
     }
@@ -120,7 +119,7 @@ impl MetadataCacheRepo {
         let expires_at = now.saturating_add(ttl_seconds(ttl));
         let limit = i64::try_from(max_entries.max(1)).unwrap_or(i64::MAX);
 
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO metadata_cache (cache_key, payload, expires_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4) \
@@ -167,7 +166,7 @@ impl MetadataCacheRepo {
         let now = unix_now_seconds();
         let result = sqlx::query("DELETE FROM metadata_cache WHERE expires_at <= ?1")
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected())
     }
@@ -175,7 +174,7 @@ impl MetadataCacheRepo {
     /// 返回表中当前行数（含尚未清理的过期行）。
     pub async fn count(&self) -> Result<u64, StorageError> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM metadata_cache")
-            .fetch_one(&self.pool)
+            .fetch_one(self.pools.read())
             .await?;
         Ok(u64::try_from(count).unwrap_or(0))
     }

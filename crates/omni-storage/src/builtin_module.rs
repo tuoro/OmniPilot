@@ -7,9 +7,9 @@
 use std::fmt;
 
 use serde_json::Value;
-use sqlx::sqlite::SqlitePool;
 
 use crate::clock::unix_now;
+use crate::database::DbPools;
 use crate::error::StorageError;
 use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
@@ -173,15 +173,18 @@ fn sanitize_summary(raw: &str) -> String {
 /// 内置模块仓储。
 #[derive(Debug, Clone)]
 pub struct BuiltinModuleRepo {
-    pool: SqlitePool,
+    pools: DbPools,
     vault: CredentialVault,
 }
 
 impl BuiltinModuleRepo {
     /// 使用现有连接池与凭据加密器构造仓储。
     #[must_use]
-    pub fn new(pool: SqlitePool, vault: CredentialVault) -> Self {
-        Self { pool, vault }
+    pub fn new(pool: impl Into<DbPools>, vault: CredentialVault) -> Self {
+        Self {
+            pools: pool.into(),
+            vault,
+        }
     }
 
     /// 幂等初始化五个固定模块；缺失行以 `enabled = false` 写入。
@@ -194,7 +197,7 @@ impl BuiltinModuleRepo {
             ("media_refresh", 300_i64),
             ("subtitle_fetch", 3_600_i64),
         ];
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         for (id, interval) in defaults {
             sqlx::query(
                 "INSERT OR IGNORE INTO builtin_modules \
@@ -220,7 +223,7 @@ impl BuiltinModuleRepo {
              WHEN 'subtitle_fetch' THEN 4 ELSE 5 END"
         );
         let rows = sqlx::query_as::<_, BuiltinModuleRow>(&sql)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.into_iter()
             .map(|row| parse_module_row(row, &self.vault))
@@ -236,7 +239,7 @@ impl BuiltinModuleRepo {
              WHEN 'subtitle_fetch' THEN 4 ELSE 5 END"
         );
         let rows = sqlx::query_as::<_, BuiltinModuleRow>(&sql)
-            .fetch_all(&self.pool)
+            .fetch_all(self.pools.read())
             .await?;
         rows.into_iter()
             .map(|row| parse_module_row(row, &self.vault))
@@ -249,7 +252,7 @@ impl BuiltinModuleRepo {
         let sql = format!("SELECT {MODULE_COLUMNS} FROM builtin_modules WHERE id = ?");
         let row = sqlx::query_as::<_, BuiltinModuleRow>(&sql)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.pools.read())
             .await?;
         row.map(|row| parse_module_row(row, &self.vault))
             .transpose()
@@ -306,7 +309,7 @@ impl BuiltinModuleRepo {
                 .bind(interval)
                 .bind(now)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(self.pools.write())
                 .await?;
             }
             Some(Some(cipher)) => {
@@ -319,7 +322,7 @@ impl BuiltinModuleRepo {
                 .bind(interval)
                 .bind(now)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(self.pools.write())
                 .await?;
             }
             None => {
@@ -331,7 +334,7 @@ impl BuiltinModuleRepo {
                 .bind(interval)
                 .bind(now)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(self.pools.write())
                 .await?;
             }
         }
@@ -367,7 +370,7 @@ impl BuiltinModuleRepo {
         .bind(&summary)
         .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(self.pools.write())
         .await?;
         if result.rows_affected() == 0 {
             return Ok(None);

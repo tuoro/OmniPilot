@@ -14,6 +14,8 @@ const props = withDefaults(
     expanded: boolean
     pushed: boolean
     pushState?: RowPushState
+    /** 按名称搜索的结果：不谈画质评分，只显示名称和站点副标题。 */
+    plain?: boolean
   }>(),
   {
     pushState: () => ({ phase: 'idle', error: '' }),
@@ -32,23 +34,26 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div class="rr" :class="{ top1: props.row.best }">
+  <div class="rr" :class="{ top1: props.row.best && !props.plain, plain: props.plain }">
     <div
       class="rm"
-      role="button"
-      tabindex="0"
-      :aria-expanded="props.expanded ? 'true' : 'false'"
-      :aria-label="`${props.row.title}，${props.row.siteName}，${props.row.sizeText}，${props.row.seeders} 做种，评分 ${props.row.total}`"
+      :role="props.plain ? undefined : 'button'"
+      :tabindex="props.plain ? undefined : 0"
+      :aria-expanded="props.plain ? undefined : props.expanded"
+      :aria-label="`${props.row.title}，${props.row.siteName}，${props.row.sizeText}，${props.row.seeders} 做种${props.plain ? '' : `，评分 ${props.row.total}`}`"
       @click="emit('toggle')"
       @keydown.enter.prevent="emit('toggle')"
       @keydown.space.prevent="emit('toggle')"
     >
-      <ScoreBar :score="props.row.total" :max="props.row.max" :best="props.row.best" />
+      <ScoreBar v-if="!props.plain" :score="props.row.total" :max="props.row.max" :best="props.row.best" />
 
       <span class="rn">
         <span class="rq">
-          <b v-if="headline">{{ headline }}</b>
-          <BadgeList :labels="traits" />
+          <b v-if="props.plain" class="el">{{ props.row.title }}</b>
+          <template v-else>
+            <b v-if="headline">{{ headline }}</b>
+            <BadgeList :labels="traits" />
+          </template>
         </span>
         <span class="mm t2 num">
           <span class="mm-site">{{ props.row.siteName }}</span>
@@ -59,7 +64,9 @@ const emit = defineEmits<{
         <span v-if="props.pushState.phase === 'error'" class="el rel bad" role="alert">
           {{ props.pushState.error || '推送失败' }}
         </span>
-        <span v-else class="el rel">{{ props.row.title }}</span>
+        <span v-else class="el rel">
+          {{ props.plain ? props.row.item.torrent_info?.description : props.row.title }}
+        </span>
       </span>
 
       <span class="cx">{{ props.row.siteName }}</span>
@@ -95,7 +102,7 @@ const emit = defineEmits<{
       </span>
     </div>
 
-    <Fold :open="props.expanded">
+    <Fold v-if="!props.plain" :open="props.expanded">
       <div class="bk-row">
         <ScoreBreakdown
           :parts="props.row.score.parts"

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import {
   downloadsApi,
@@ -30,6 +30,7 @@ import Sheet from '../components/Sheet.vue'
 import HeroStage from '../components/home/HeroStage.vue'
 import type { HeroSlide } from '../components/home/types'
 import PosterFan, { type FanPoster } from '../components/search/PosterFan.vue'
+import SameTitlePicker from '../components/search/SameTitlePicker.vue'
 import SearchFilterPanel from '../components/search/SearchFilterPanel.vue'
 import SearchResultRow from '../components/search/SearchResultRow.vue'
 import { ambientImageUrl, heroImageUrl, imageUrl, posterUrl } from '../lib/images'
@@ -45,6 +46,7 @@ import {
   isRetryableSiteError,
   isWholeSeason,
   localFilterResults,
+  mediaRef,
   mediaStreamUrl,
   parseRouteSearch,
   parseSearchStreamEvent,
@@ -782,7 +784,7 @@ async function startSearch(
   selectedProfileId.value = options.profileId ?? null
   if (!options.keepFilters) filters.value = emptyFilters()
   if (!options.keepSort) {
-    sortKey.value = 'score'
+    sortKey.value = target.byName ? 'seeders' : 'score'
     sortAsc.value = false
   }
   try {
@@ -1127,8 +1129,9 @@ async function pushRow(row: SearchRow): Promise<void> {
     return
   }
   const target = activeTarget.value
-  const info = row.item.media_info
-  const meta = row.item.meta_info
+  // 按名称搜到的可能是音乐或有声书，不把站点标题里猜出来的影片信息带给下载记录。
+  const info = byName.value ? null : row.item.media_info
+  const meta = byName.value ? null : row.item.meta_info
   const mediaType: MediaType =
     target?.mediaType === 'tv' || target?.mediaType === 'movie'
       ? target.mediaType
@@ -1247,7 +1250,6 @@ function pickFan(key: string): void {
   inputValue.value = target.title
   pinnedTarget.value = target
   pinnedTitle.value = target.title
-  inputError.value = ''
   void startSearch(target, target.title)
 }
 
@@ -1255,11 +1257,97 @@ function pickFan(key: string): void {
 const film = computed<MediaInfo | null>(() => {
   const target = activeTarget.value
   if (status.value === 'idle' || !target) {
-    return recognition.value?.data.media_info ?? null
+    const info = recognition.value?.data.media_info ?? null
+    const ref = info && mediaRef(info)
+    return ref ? (mediaInfoOf(ref.source, info.type, ref.id) ?? info) : info
   }
   if (!target.mediaSource || !target.mediaId) return null
-  return mediaInfoOf(target.mediaSource, target.mediaType ?? 'unknown', target.mediaId)
+  const type = target.mediaType ?? 'unknown'
+  return (
+    mediaInfoOf(target.mediaSource, type, target.mediaId) ??
+    sameFilms.value.find((info) => mediaRef(info)?.key === `${target.mediaSource}:${type}:${target.mediaId}`) ??
+    null
+  )
 })
+const filmKey = computed(() => (film.value ? (mediaRef(film.value)?.key ?? '') : ''))
+
+/* 同名影片：片名认对了，但可能不是用户想要的那一部。 */
+
+const SAME_LIMIT = 8
+const sameFilms = shallowRef<MediaInfo[]>([])
+
+function plainTitle(title: string | null | undefined): string {
+  return (title ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+}
+
+watch(filmKey, async (key) => {
+  const info = film.value
+  if (sameFilms.value.some((item) => mediaRef(item)?.key === key)) return
+  sameFilms.value = []
+  if (!info || !key) return
+  const page = await mediaApi.search({ title: info.title, page_size: 20 }).catch(() => null)
+  if (!page || filmKey.value !== key) return
+  const names = [info.title, info.original_title].map(plainTitle).filter(Boolean)
+  const others = page.items.filter(
+    (item) =>
+      mediaRef(item) !== null &&
+      mediaRef(item)?.key !== key &&
+      [item.title, item.original_title].some((title) => names.includes(plainTitle(title))),
+  )
+  if (others.length > 0) sameFilms.value = [info, ...others].slice(0, SAME_LIMIT)
+})
+
+/** 换成另一部同名影片：没搜过只换画面，搜过就重新找它的片源。 */
+function pickFilm(info: MediaInfo): void {
+  const ref = mediaRef(info)
+  if (!ref || ref.key === filmKey.value) return
+  void loadMediaInfo(ref.source, info.type, ref.id)
+  const target = activeTarget.value
+  if (status.value === 'idle' || !target) {
+    if (recognition.value) {
+      recognition.value = {
+        ...recognition.value,
+        data: { ...recognition.value.data, media_info: info },
+      }
+    }
+    return
+  }
+  const tv = info.type === 'tv'
+  searchPinned({
+    ...target,
+    title: info.title,
+    mediaType: info.type,
+    mediaSource: ref.source,
+    mediaId: ref.id,
+    season: tv ? target.season : null,
+    episode: tv ? target.episode : null,
+    year: info.year,
+  })
+}
+
+function searchPinned(target: SearchTarget): void {
+  const text = status.value === 'idle' ? trimmedInput.value : displayQuery.value
+  pinnedTarget.value = target
+  pinnedTitle.value = text
+  void startSearch(target, text)
+}
+
+const byName = computed(() => status.value !== 'idle' && activeTarget.value?.byName === true)
+
+function searchByName(): void {
+  const text = status.value === 'idle' ? trimmedInput.value : displayQuery.value
+  if (utf8Bytes(text) > 512) {
+    inputError.value = '关键词太长了，最多 512 字节'
+    return
+  }
+  searchPinned(titleTarget(text, { byName: true }))
+}
+
+function searchAsFilm(): void {
+  pinnedTarget.value = null
+  pinnedTitle.value = ''
+  void runSearchFromInput(displayQuery.value)
+}
 
 watch(
   activeTarget,
@@ -1314,7 +1402,7 @@ const filmSlides = computed<HeroSlide[]>(() => {
     badges: row?.badges ?? [],
     line: info.tagline || info.overview || '',
     primaryLabel: pushed ? '已推送' : row ? '推送最佳片源' : idle ? '搜索片源' : '没有片源',
-    primaryIcon: pushed ? 'check' : row ? 'get' : 'search',
+    primaryIcon: pushed ? 'check' : row ? 'get' : idle ? 'search' : undefined,
     primaryLoadingText: row ? '推送中' : '正在找片源',
     primaryState: row
       ? push?.phase === 'loading' ? 'loading' : 'idle'
@@ -1441,7 +1529,12 @@ onBeforeUnmount(() => {
         :active-index="0"
         @primary="onFilmPrimary"
         @secondary="onFilmDetail"
-      />
+      >
+        <template v-if="phone && sameFilms.length > 0" #line>
+          <SameTitlePicker :films="sameFilms" :active="filmKey" @pick="pickFilm" />
+        </template>
+        <SameTitlePicker v-if="!phone && sameFilms.length > 0" :films="sameFilms" :active="filmKey" @pick="pickFilm" />
+      </HeroStage>
     </Transition>
 
     <div class="wrap">
@@ -1486,6 +1579,15 @@ onBeforeUnmount(() => {
         <template v-else-if="recognitionLoading">
           <span class="t3">正在识别…</span>
         </template>
+        <template v-else-if="byName">
+          <template v-if="recognition?.data.media_info">
+            <span>要找影片《{{ recognition.data.media_info.title }}》？</span>
+            <button type="button" class="rec-link" @click="searchAsFilm">按影片搜</button>
+          </template>
+        </template>
+        <button v-else-if="recLine?.title === stageTitle && film" type="button" class="rec-link" @click="searchByName">
+          不是影片，按名称搜
+        </button>
         <template v-else-if="recLine && recLine.title !== stageTitle">
           <span>识别为</span>
           <b>{{ recLine.title }}</b>
@@ -1532,7 +1634,9 @@ onBeforeUnmount(() => {
 
         <template v-if="filmSlides.length === 0">
           <h2 class="run-title">{{ stageTitle }}</h2>
-          <p class="run-sub">没有匹配到影片资料，按片名搜索</p>
+          <p class="run-sub">
+            {{ byName ? '按名称搜索。音乐和有声书下载后，需要自己放进对应的库' : '没有匹配到影片资料，按片名搜索' }}
+          </p>
         </template>
 
         <template v-if="lanes.length > 0">
@@ -1590,6 +1694,7 @@ onBeforeUnmount(() => {
               <span v-if="filterCount > 0" class="chip-n">{{ filterCount }}</span>
             </button>
             <button
+              v-if="!byName"
               type="button"
               class="chip"
               :class="{ on: quickActive('4k') }"
@@ -1599,6 +1704,7 @@ onBeforeUnmount(() => {
               <Icon v-if="quickActive('4k')" name="check" />4K
             </button>
             <button
+              v-if="!byName"
               type="button"
               class="chip"
               :class="{ on: quickActive('remux') }"
@@ -1608,6 +1714,7 @@ onBeforeUnmount(() => {
               <Icon v-if="quickActive('remux')" name="check" />REMUX
             </button>
             <button
+              v-if="!byName"
               type="button"
               class="chip"
               :class="{ on: quickActive('dv') }"
@@ -1712,9 +1819,9 @@ onBeforeUnmount(() => {
           <SearchFilterPanel v-model="filters" :sites="enabledSites" />
         </Fold>
 
-        <div class="rh" aria-hidden="true">
-          <span>评分</span>
-          <span>片源</span>
+        <div class="rh" :class="{ plain: byName }" aria-hidden="true">
+          <span v-if="!byName">评分</span>
+          <span>{{ byName ? '名称' : '片源' }}</span>
           <span>站点</span>
           <span class="e">体积</span>
           <span class="e">做种</span>
@@ -1730,6 +1837,7 @@ onBeforeUnmount(() => {
             :expanded="expandedKey === row.key"
             :pushed="isPushed(row)"
             :push-state="pushStates[row.key]"
+            :plain="byName"
             @toggle="toggleRow(row.key)"
             @push="pushRow(row)"
           />
@@ -1752,7 +1860,8 @@ onBeforeUnmount(() => {
             </template>
             <template v-else>
               <p>没有找到片源。</p>
-              <p class="t3">换一个片名，或者直接粘贴完整的种子名试试。</p>
+              <p class="t3">换一个{{ byName ? '名称' : '片名' }}，或者直接粘贴完整的种子名试试。</p>
+              <AppButton v-if="film" label="不是影片，按名称搜" variant="sec" size="sm" @click="searchByName" />
             </template>
           </div>
         </div>
@@ -1829,7 +1938,7 @@ onBeforeUnmount(() => {
       @update:open="(open: boolean) => setMenuOpen('sort', open)"
     >
       <button
-        v-for="option in SORT_OPTIONS"
+        v-for="option in SORT_OPTIONS.filter((entry) => !byName || entry.key !== 'score')"
         :key="option.key"
         type="button"
         class="pop-item"

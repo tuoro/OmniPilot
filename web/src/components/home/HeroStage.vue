@@ -212,7 +212,7 @@ onBeforeUnmount(() => {
         <span v-for="item in current.meta" :key="item">{{ item }}</span>
         <BadgeList :labels="current.badges" />
       </div>
-      <p class="hero-line">{{ current.line }}</p>
+      <slot name="line"><p class="hero-line">{{ current.line }}</p></slot>
       <div class="ac">
         <AppButton
           :label="current.primaryLabel"
@@ -261,5 +261,6 @@ onBeforeUnmount(() => {
         <i :style="index === activeIndex ? { '--p': String(progress) } : undefined"></i>
       </button>
     </div>
+    <slot />
   </section>
 </template>

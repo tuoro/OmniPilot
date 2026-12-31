@@ -12,7 +12,7 @@ use omni_engine::{
     PlaybackThrottleStatus,
 };
 use omni_storage::{
-    MAX_THROTTLE_DOWNLOADER_IDS, MAX_THROTTLE_KBPS, PlaybackThrottleConfigPatch, StorageError,
+    MAX_THROTTLE_DOWNLOADER_IDS, MAX_THROTTLE_KIB, PlaybackThrottleConfigPatch, StorageError,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -24,7 +24,7 @@ use crate::state::AppState;
 
 const MIN_COOLDOWN_SECS: i64 = 5;
 const MAX_COOLDOWN_SECS: i64 = 600;
-const MIN_FLOOR_KBPS: i64 = 1;
+const MIN_FLOOR_KIB: i64 = 1;
 
 /// `PATCH /api/v1/system/playback-throttle` 请求体。
 #[derive(Debug, Deserialize)]
@@ -33,13 +33,13 @@ pub(crate) struct PlaybackThrottlePatchRequest {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
-    total_upload_kbps: Option<i64>,
+    total_upload_kib: Option<i64>,
     #[serde(default)]
     wan_safety_factor: Option<f64>,
     #[serde(default)]
-    min_upload_floor_kbps: Option<i64>,
+    min_upload_floor_kib: Option<i64>,
     #[serde(default)]
-    lan_pause_downloading: Option<bool>,
+    lan_download_limit_kib: Option<i64>,
     #[serde(default)]
     cooldown_secs: Option<i64>,
     #[serde(default)]
@@ -59,12 +59,12 @@ pub(crate) struct PlaybackThrottlePreflightRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlaybackThrottleRestoreRequest {}
 
-fn validate_kbps(field: &'static str, value: i64, minimum: i64) -> Result<i64, ApiError> {
-    if !(minimum..=MAX_THROTTLE_KBPS).contains(&value) {
+fn validate_kib(field: &'static str, value: i64, minimum: i64) -> Result<i64, ApiError> {
+    if !(minimum..=MAX_THROTTLE_KIB).contains(&value) {
         return Err(field_error(
             "body",
             field,
-            format!("{field} 必须在 {minimum} 到 {MAX_THROTTLE_KBPS} 之间"),
+            format!("{field} 必须在 {minimum} 到 {MAX_THROTTLE_KIB} 之间"),
         ));
     }
     Ok(value)
@@ -136,12 +136,14 @@ fn map_error(error: PlaybackThrottleError) -> ApiError {
         PlaybackThrottleError::Storage(StorageError::InvalidData(message)) => {
             let field = if message.starts_with("downloader_ids") {
                 "downloader_ids"
-            } else if message.starts_with("total_upload_kbps") {
-                "total_upload_kbps"
+            } else if message.starts_with("total_upload_kib") {
+                "total_upload_kib"
             } else if message.starts_with("wan_safety_factor") {
                 "wan_safety_factor"
-            } else if message.starts_with("min_upload_floor_kbps") {
-                "min_upload_floor_kbps"
+            } else if message.starts_with("min_upload_floor_kib") {
+                "min_upload_floor_kib"
+            } else if message.starts_with("lan_download_limit_kib") {
+                "lan_download_limit_kib"
             } else if message.starts_with("cooldown_secs") {
                 "cooldown_secs"
             } else {
@@ -182,13 +184,17 @@ pub(crate) async fn patch_playback_throttle(
 ) -> Result<Response, ApiError> {
     let Json(request) = payload
         .map_err(|_| field_error("body", "request", "请求体不是合法 JSON 或包含未知字段"))?;
-    let total_upload_kbps = request
-        .total_upload_kbps
-        .map(|value| validate_kbps("total_upload_kbps", value, 0))
+    let total_upload_kib = request
+        .total_upload_kib
+        .map(|value| validate_kib("total_upload_kib", value, 0))
         .transpose()?;
-    let min_upload_floor_kbps = request
-        .min_upload_floor_kbps
-        .map(|value| validate_kbps("min_upload_floor_kbps", value, MIN_FLOOR_KBPS))
+    let min_upload_floor_kib = request
+        .min_upload_floor_kib
+        .map(|value| validate_kib("min_upload_floor_kib", value, MIN_FLOOR_KIB))
+        .transpose()?;
+    let lan_download_limit_kib = request
+        .lan_download_limit_kib
+        .map(|value| validate_kib("lan_download_limit_kib", value, 0))
         .transpose()?;
     let wan_safety_factor = request
         .wan_safety_factor
@@ -219,10 +225,10 @@ pub(crate) async fn patch_playback_throttle(
     }
     let patch = PlaybackThrottleConfigPatch {
         enabled: request.enabled,
-        total_upload_kbps,
+        total_upload_kib,
         wan_safety_factor,
-        min_upload_floor_kbps,
-        lan_pause_downloading: request.lan_pause_downloading,
+        min_upload_floor_kib,
+        lan_download_limit_kib,
         cooldown_secs,
         downloader_ids,
     };
@@ -257,11 +263,7 @@ pub(crate) async fn restore_playback_throttle(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let _request: PlaybackThrottleRestoreRequest = parse_optional_body(&body, "request")?;
-    let restored_downloader_ids = service(&state).restore_all().await.map_err(map_error)?;
+    service(&state).restore_all().await.map_err(map_error)?;
     let status: PlaybackThrottleStatus = service(&state).status().await.map_err(map_error)?;
-    Ok(Json(json!({
-        "restored_downloader_ids": restored_downloader_ids,
-        "status": status,
-    }))
-    .into_response())
+    Ok(Json(status).into_response())
 }

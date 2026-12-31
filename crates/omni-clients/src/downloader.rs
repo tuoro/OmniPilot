@@ -547,37 +547,76 @@ pub struct DirectionLimitUpdate {
     pub enabled: bool,
 }
 
-/// 全局传输实时状态与当前常规限速（字节/秒）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct GlobalTransferStatus {
+impl DirectionLimitUpdate {
+    /// 实际生效的限速字节/秒（禁用时为 0）。
+    #[must_use]
+    pub const fn effective_bytes(self) -> u64 {
+        if self.enabled { self.limit_bytes } else { 0 }
+    }
+}
+
+impl GlobalTransferLimits {
+    /// 上传方向的有效限速（字节/秒）。
+    #[must_use]
+    pub const fn upload_effective_bytes(&self) -> u64 {
+        if self.upload_limit_enabled {
+            self.upload_limit_bytes
+        } else {
+            0
+        }
+    }
+
+    /// 下载方向的有效限速（字节/秒）。
+    #[must_use]
+    pub const fn download_effective_bytes(&self) -> u64 {
+        if self.download_limit_enabled {
+            self.download_limit_bytes
+        } else {
+            0
+        }
+    }
+
+    /// 上传方向的原始更新值。
+    #[must_use]
+    pub const fn upload_update(&self) -> DirectionLimitUpdate {
+        DirectionLimitUpdate {
+            limit_bytes: self.upload_limit_bytes,
+            enabled: self.upload_limit_enabled,
+        }
+    }
+
+    /// 下载方向的原始更新值。
+    #[must_use]
+    pub const fn download_update(&self) -> DirectionLimitUpdate {
+        DirectionLimitUpdate {
+            limit_bytes: self.download_limit_bytes,
+            enabled: self.download_limit_enabled,
+        }
+    }
+}
+
+/// 一次读取得到的传输快照：常规限速、当前生效限速、实时速度、绕过风险与模式状态。
+///
+/// 对账、速率校验与预检共用同一份快照，避免重复读取与额外 RPC。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TransferSnapshot {
+    /// 常规限速（qBittorrent 的 `app/preferences` 的 `up_limit`/`dl_limit`；
+    /// Transmission 的 `speed-limit-up/down`）。与备用限速模式无关。
+    pub regular: GlobalTransferLimits,
+    /// 当前生效限速（qBittorrent `transfer/info` 的当前模式值；
+    /// Transmission 在备用模式下为备用限速）。
+    pub effective: GlobalTransferLimits,
     /// 当前上传速度（字节/秒）。
     pub upload_speed_bps: u64,
     /// 当前下载速度（字节/秒）。
     pub download_speed_bps: u64,
-    /// 当前上传限速（字节/秒；0 表示不限速）。
-    pub upload_limit_bytes: u64,
-    /// 当前下载限速（字节/秒；0 表示不限速）。
-    pub download_limit_bytes: u64,
-}
-
-/// 全局限速前置只读检查结果（只读，绝不修改用户偏好）。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ThrottlePreflight {
     /// 可能绕过限速的风险码列表。
     pub bypass_risks: Vec<String>,
-    /// 当前下载限速（字节/秒；0 表示不限速或未启用）。
-    pub download_limit_bytes: u64,
-    /// 下载限速是否启用。
-    pub download_limit_enabled: bool,
-    /// 当前上传限速（字节/秒；0 表示不限速或未启用）。
-    pub upload_limit_bytes: u64,
-    /// 上传限速是否启用。
-    pub upload_limit_enabled: bool,
     /// uTP 流量是否受速率限制（`None` 表示未知/不适用）。
     pub utp_rate_limited: Option<bool>,
     /// TCP 开销是否计入限速（`None` 表示未知/不适用）。
     pub tcp_overhead_limited: Option<bool>,
-    /// 替代限速模式是否开启（`None` 表示未知/不适用）。
+    /// 备用限速模式是否生效（`None` 表示未知）。
     pub alt_speed_enabled: Option<bool>,
 }
 
@@ -683,25 +722,15 @@ impl DownloaderDriver {
         }
     }
 
-    /// 只读检查全局限速前置条件（风险码与当前常规限速），不修改用户偏好。
-    pub async fn preflight_throttle(&self) -> Result<ThrottlePreflight, ClientError> {
+    /// 一次读取完整传输快照（常规限速、当前生效限速、速度、风险与模式）。
+    pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
         match self {
-            Self::QBittorrent(client) => client.preflight_throttle().await,
-            Self::Transmission(client) => client.preflight_throttle().await,
+            Self::QBittorrent(client) => client.transfer_snapshot().await,
+            Self::Transmission(client) => client.transfer_snapshot().await,
         }
     }
 
-    /// 读取当前全局传输限速（字节/秒，0 表示不限速）。
-    pub async fn get_global_transfer_limits(&self) -> Result<GlobalTransferLimits, ClientError> {
-        match self {
-            Self::QBittorrent(client) => client.get_global_transfer_limits().await,
-            Self::Transmission(client) => client.get_global_transfer_limits().await,
-        }
-    }
-
-    /// 按方向可选更新全局传输限速（字节/秒）。
-    ///
-    /// 仅写入 `Some` 的方向；未修改的方向绝不发送请求，避免覆盖管理员中途修改。
+    /// 按方向可选更新常规限速（字节/秒）；不动备用限速。
     pub async fn set_global_transfer_limits(
         &self,
         upload: Option<DirectionLimitUpdate>,
@@ -713,27 +742,12 @@ impl DownloaderDriver {
         }
     }
 
-    /// 读取全局传输实时状态与当前常规限速。
-    pub async fn get_global_transfer_status(&self) -> Result<GlobalTransferStatus, ClientError> {
+    /// 将期望限速量化为该下载器实际可设置的有效字节/秒。
+    #[must_use]
+    pub fn quantize_limit(&self, desired_bytes: u64) -> u64 {
         match self {
-            Self::QBittorrent(client) => client.get_global_transfer_status().await,
-            Self::Transmission(client) => client.get_global_transfer_status().await,
-        }
-    }
-
-    /// 批量暂停种子（qBittorrent 校验/去重后单次请求；Transmission 缺失 hash 跳过）。
-    pub async fn pause_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
-        match self {
-            Self::QBittorrent(client) => client.pause_torrents(hashes).await,
-            Self::Transmission(client) => client.pause_torrents(hashes).await,
-        }
-    }
-
-    /// 批量恢复种子（qBittorrent 校验/去重后单次请求；Transmission 缺失 hash 跳过）。
-    pub async fn resume_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
-        match self {
-            Self::QBittorrent(client) => client.resume_torrents(hashes).await,
-            Self::Transmission(client) => client.resume_torrents(hashes).await,
+            Self::QBittorrent(_) => QBittorrentClient::quantize_limit(desired_bytes),
+            Self::Transmission(_) => TransmissionClient::quantize_limit(desired_bytes),
         }
     }
 

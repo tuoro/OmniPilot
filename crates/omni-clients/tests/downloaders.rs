@@ -1629,7 +1629,7 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         .expect("file torrent stored");
     assert_eq!(
         raw_file_limits,
-        (Some(true), Some(1024), Some(true), Some(1)),
+        (Some(true), Some(1048), Some(true), Some(1)),
         "RPC limits are KB/s"
     );
 
@@ -1641,8 +1641,8 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         .expect("show listed");
     assert_eq!(show.status, omni_storage::DownloadStatus::Paused);
     assert_eq!(show.tags, vec!["anime".to_owned()]);
-    assert_eq!(show.download_limit, Some(1_048_576));
-    assert_eq!(show.upload_limit, Some(1024));
+    assert_eq!(show.download_limit, Some(1_048_000));
+    assert_eq!(show.upload_limit, Some(1000));
 
     client.pause(&meta.info_hash).await.expect("pause");
     client.resume(&meta.info_hash).await.expect("resume");
@@ -1664,7 +1664,7 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         .iter()
         .find(|item| item.info_hash == meta.info_hash)
         .expect("show listed");
-    assert_eq!(show.download_limit, Some(2048));
+    assert_eq!(show.download_limit, Some(2000));
     assert_eq!(show.upload_limit, None);
     assert_eq!(show.tags, vec!["hd".to_owned()]);
     assert_eq!(show.save_path, "/downloads/moved");

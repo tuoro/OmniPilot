@@ -172,10 +172,10 @@ async fn playback_throttle_endpoints_require_superuser_and_reject_unknown_fields
         json!({"cooldown_secs": 601}),
         json!({"wan_safety_factor": 0.9}),
         json!({"wan_safety_factor": 3.1}),
-        json!({"min_upload_floor_kbps": 0}),
-        json!({"total_upload_kbps": -1}),
+        json!({"min_upload_floor_kib": 0}),
+        json!({"total_upload_kib": -1}),
         json!({"downloader_ids": [999_999]}),
-        json!({"enabled": true, "total_upload_kbps": 1_000, "min_upload_floor_kbps": 2_000}),
+        json!({"enabled": true, "total_upload_kib": 1_000, "min_upload_floor_kib": 2_000}),
     ] {
         let response = app
             .request(
@@ -200,10 +200,10 @@ async fn playback_throttle_endpoints_require_superuser_and_reject_unknown_fields
             Auth::Bearer(&admin.access_token),
             Some(&json!({
                 "enabled": true,
-                "total_upload_kbps": 5000,
+                "total_upload_kib": 5000,
                 "wan_safety_factor": 1.5,
-                "min_upload_floor_kbps": 256,
-                "lan_pause_downloading": false,
+                "min_upload_floor_kib": 256,
+                "lan_download_limit_kib": 0,
                 "cooldown_secs": 30,
                 "downloader_ids": [downloader_id]
             })),
@@ -212,7 +212,7 @@ async fn playback_throttle_endpoints_require_superuser_and_reject_unknown_fields
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     let body = response.json();
     assert_eq!(body["config"]["enabled"], true);
-    assert_eq!(body["config"]["total_upload_kbps"], 5000);
+    assert_eq!(body["config"]["total_upload_kib"], 5000);
     assert_eq!(body["config"]["downloader_ids"][0], downloader_id);
     assert_eq!(body["config"]["wan_safety_factor"], 1.5);
     assert_no_secret_leak(&response.text());
@@ -247,7 +247,7 @@ async fn playback_throttle_endpoints_require_superuser_and_reject_unknown_fields
             response.text()
         );
     }
-    // 空请求体 restore 允许并返回恢复列表。
+    // 空请求体 restore 允许并返回与 PATCH 相同的状态体。
     let response = app
         .request(
             Method::POST,
@@ -258,8 +258,7 @@ async fn playback_throttle_endpoints_require_superuser_and_reject_unknown_fields
         .await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.text());
     let body = response.json();
-    assert!(body["restored_downloader_ids"].is_array());
-    assert_eq_status_disabled(&body["status"]);
+    assert_eq_status_disabled(&body);
 }
 
 fn assert_eq_status_disabled(status: &Value) {
@@ -378,7 +377,7 @@ mod startup_recovery {
     use omni_core::AppConfig;
     use omni_server::init_state;
     use omni_storage::{
-        DownloaderKind, NewDownloader, PlaybackThrottleRepo, ThrottleOriginalLimits,
+        DownloaderKind, NewDownloader, PlaybackThrottleRepo, PlaybackThrottleState,
     };
 
     use super::common::{TempDir, spawn_router};
@@ -393,10 +392,8 @@ mod startup_recovery {
         let router = Router::new()
             .route("/api/v2/auth/login", post(login))
             .route("/api/v2/transfer/info", get(transfer_info))
-            .route("/api/v2/transfer/setUploadLimit", post(set_upload))
-            .route("/api/v2/transfer/setDownloadLimit", post(set_download))
-            .route("/api/v2/torrents/resume", post(resume))
-            .route("/api/v2/torrents/start", post(resume))
+            .route("/api/v2/app/preferences", get(preferences))
+            .route("/api/v2/app/setPreferences", post(set_preferences))
             .fallback(fallback)
             .with_state(mock.clone());
         (spawn_router(router).await, mock)
@@ -418,32 +415,35 @@ mod startup_recovery {
             axum::Json(serde_json::json!({
                 "up_info_speed": 0,
                 "dl_info_speed": 0,
-                "up_rate_limit": 300_000,
-                "dl_rate_limit": 1_000_000
+                "up_rate_limit": 307_200,
+                "dl_rate_limit": 1_024_000
             })),
         )
             .into_response()
     }
 
-    async fn set_upload(State(mock): State<Mock>, body: Bytes) -> Response {
-        mock.requests.lock().expect("mock lock").push(format!(
-            "POST /api/v2/transfer/setUploadLimit {}",
-            String::from_utf8_lossy(&body)
-        ));
-        (StatusCode::OK, "").into_response()
+    async fn preferences(State(mock): State<Mock>) -> Response {
+        mock.requests
+            .lock()
+            .expect("mock lock")
+            .push("GET /api/v2/app/preferences".to_owned());
+        (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "limit_utp_rate": true,
+                "limit_tcp_overhead": true,
+                "up_limit": 307_200,
+                "dl_limit": 1_024_000,
+                "alt_up_limit": 0,
+                "alt_dl_limit": 0
+            })),
+        )
+            .into_response()
     }
 
-    async fn set_download(State(mock): State<Mock>, body: Bytes) -> Response {
+    async fn set_preferences(State(mock): State<Mock>, body: Bytes) -> Response {
         mock.requests.lock().expect("mock lock").push(format!(
-            "POST /api/v2/transfer/setDownloadLimit {}",
-            String::from_utf8_lossy(&body)
-        ));
-        (StatusCode::OK, "").into_response()
-    }
-
-    async fn resume(State(mock): State<Mock>, body: Bytes) -> Response {
-        mock.requests.lock().expect("mock lock").push(format!(
-            "POST /api/v2/torrents/resume {}",
+            "POST /api/v2/app/setPreferences {}",
             String::from_utf8_lossy(&body)
         ));
         (StatusCode::OK, "").into_response()
@@ -489,53 +489,37 @@ mod startup_recovery {
             .await
             .expect("downloader creates");
         let repo = PlaybackThrottleRepo::new(state.db.pool().clone());
-        repo.begin_active(
-            downloader.id,
-            &ThrottleOriginalLimits {
-                download_limit_bytes: 1_000_000,
-                download_limit_enabled: true,
-                upload_limit_bytes: 500_000,
-                upload_limit_enabled: true,
-            },
-            100,
-        )
+        repo.save_state(&PlaybackThrottleState {
+            downloader_id: downloader.id,
+            baseline_up_limit_bytes: Some(512_000),
+            baseline_up_limit_enabled: Some(true),
+            target_up_limit_bytes: Some(307_200),
+            applied_up_limit_bytes: Some(307_200),
+            baseline_dl_limit_bytes: None,
+            baseline_dl_limit_enabled: None,
+            target_dl_limit_bytes: None,
+            applied_dl_limit_bytes: None,
+        })
         .await
-        .expect("begin active");
-        repo.update_applied(
-            downloader.id,
-            Some(300_000),
-            &[
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-            ],
-            200,
-        )
-        .await
-        .expect("update applied");
+        .expect("save state");
         drop(state);
 
         let recovered_state = init_state(config).await.expect("second init_state");
         let requests = mock.requests.lock().expect("mock lock").clone();
         assert!(
-            requests
-                .iter()
-                .any(|request| request == "POST /api/v2/transfer/setUploadLimit limit=500000"),
-            "startup must restore original upload limit: {requests:?}"
-        );
-        assert!(
-            requests
-                .iter()
-                .all(|request| !request.contains("/api/v2/transfer/setDownloadLimit")),
-            "startup must never write the unmodified download direction: {requests:?}"
-        );
-        assert!(
             requests.iter().any(|request| {
-                request
-                    == "POST /api/v2/torrents/resume hashes=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%7Cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                    || request
-                        == "POST /api/v2/torrents/resume hashes=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                request.starts_with("POST /api/v2/app/setPreferences ")
+                    && request.contains("512000")
+                    && !request.contains("dl_limit")
             }),
-            "startup must resume only persisted paused hashes: {requests:?}"
+            "startup must restore regular upload limit only: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.contains("transfer/setUploadLimit")
+                    && !request.contains("transfer/setDownloadLimit")),
+            "must never use mode-dependent transfer endpoints: {requests:?}"
         );
         assert!(
             requests
@@ -543,12 +527,13 @@ mod startup_recovery {
                 .all(|request| !request.contains("toggleSpeedLimitsMode")),
             "forbidden qB toggle endpoint must never be called"
         );
-        let recovered = PlaybackThrottleRepo::new(recovered_state.db.pool().clone())
-            .get_state(downloader.id)
-            .await
-            .expect("state")
-            .expect("state row");
-        assert!(!recovered.active);
-        assert!(recovered.paused_hashes.is_empty());
+        assert!(
+            PlaybackThrottleRepo::new(recovered_state.db.pool().clone())
+                .get_state(downloader.id)
+                .await
+                .expect("state")
+                .is_none(),
+            "recovered state row must be deleted after release"
+        );
     }
 }

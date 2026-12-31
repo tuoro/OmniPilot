@@ -18,10 +18,10 @@ use url::Url;
 
 use crate::downloader::{
     AddTorrentRequest, DirectionLimitUpdate, DownloaderAddOutcome, DownloaderControlRegistry,
-    DownloaderTaskUpdate, DownloaderTorrent, GlobalTransferLimits, GlobalTransferStatus,
-    MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TR_ALT_SPEED_ENABLED,
-    ThrottlePreflight, TorrentDetail, TorrentFileEntry, TorrentSource, endpoint_url, is_success,
-    normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error,
+    DownloaderTaskUpdate, DownloaderTorrent, GlobalTransferLimits, MAX_DOWNLOADER_TORRENTS,
+    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TR_ALT_SPEED_ENABLED, TorrentDetail,
+    TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success, normalize_hash,
+    sanitize_excerpt, sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -405,12 +405,12 @@ impl TransmissionClient {
                 completion_on: item.done_date.filter(|value| *value > 0),
                 error,
                 download_limit: if item.download_limited && item.download_limit > 0 {
-                    Some((item.download_limit as u64).saturating_mul(1024))
+                    Some((item.download_limit as u64).saturating_mul(1000))
                 } else {
                     None
                 },
                 upload_limit: if item.upload_limited && item.upload_limit > 0 {
-                    Some((item.upload_limit as u64).saturating_mul(1024))
+                    Some((item.upload_limit as u64).saturating_mul(1000))
                 } else {
                     None
                 },
@@ -758,44 +758,6 @@ impl TransmissionClient {
         Ok(())
     }
 
-    async fn batch_action(&self, method: &str, hashes: &[String]) -> Result<(), ClientError> {
-        if hashes.is_empty() {
-            return Ok(());
-        }
-        let mut by_hash: HashMap<String, i64> = HashMap::new();
-        for item in self.fetch_torrent_ids().await? {
-            if let Some(hash) = normalize_hash(&item.hash_string) {
-                by_hash.entry(hash).or_insert(item.id);
-            }
-        }
-        let mut ids: Vec<i64> = Vec::new();
-        for raw in hashes {
-            let Some(hash) = normalize_hash(raw) else {
-                continue;
-            };
-            if let Some(id) = by_hash.get(&hash) {
-                if !ids.contains(id) {
-                    ids.push(*id);
-                }
-            }
-        }
-        if ids.is_empty() {
-            return Ok(());
-        }
-        self.rpc(method, json!({ "ids": ids })).await?;
-        Ok(())
-    }
-
-    /// 批量暂停种子（best effort：远端缺失的 hash 跳过，不整体失败）。
-    pub async fn pause_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
-        self.batch_action("torrent-stop", hashes).await
-    }
-
-    /// 批量恢复种子（best effort：远端缺失的 hash 跳过，不整体失败）。
-    pub async fn resume_torrents(&self, hashes: &[String]) -> Result<(), ClientError> {
-        self.batch_action("torrent-start", hashes).await
-    }
-
     async fn session_get(&self) -> Result<TrSessionRaw, ClientError> {
         let arguments = self.rpc("session-get", json!({})).await?;
         serde_json::from_value(arguments).map_err(|error| {
@@ -805,36 +767,52 @@ impl TransmissionClient {
         })
     }
 
-    /// 只读检查全局限速前置条件（`session-get`），绝不修改 session 设置。
-    pub async fn preflight_throttle(&self) -> Result<ThrottlePreflight, ClientError> {
+    /// 将期望限速量化为 Transmission 实际可设置的有效字节/秒。
+    #[must_use]
+    pub fn quantize_limit(bytes: u64) -> u64 {
+        tr_quantize_upload_limit(bytes)
+    }
+
+    /// 一次读取传输快照：`session-get`（常规/备用限速、风险开关）+ `session-stats`（速度）。
+    pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
         let raw = self.session_get().await?;
-        let limits = tr_session_limits(&raw);
+        let stats_value = self.rpc("session-stats", json!({})).await?;
+        let stats: TrSessionStatsRaw = serde_json::from_value(stats_value).map_err(|error| {
+            ClientError::InvalidResponse(format!(
+                "Transmission returned invalid session stats: {error}"
+            ))
+        })?;
+        let regular = tr_session_limits(&raw);
+        let alt_enabled = raw.alt_speed_enabled == Some(true);
+        let effective = if alt_enabled {
+            GlobalTransferLimits {
+                upload_limit_bytes: tr_limit_bytes_raw(raw.alt_speed_up),
+                upload_limit_enabled: tr_limit_bytes_raw(raw.alt_speed_up) > 0,
+                download_limit_bytes: tr_limit_bytes_raw(raw.alt_speed_down),
+                download_limit_enabled: tr_limit_bytes_raw(raw.alt_speed_down) > 0,
+            }
+        } else {
+            regular
+        };
         let mut bypass_risks = Vec::new();
-        if raw.alt_speed_enabled == Some(true) {
+        if alt_enabled {
             bypass_risks.push(TR_ALT_SPEED_ENABLED.to_owned());
         }
-        Ok(ThrottlePreflight {
+        Ok(TransferSnapshot {
+            regular,
+            effective,
+            upload_speed_bps: stats.upload_speed.max(0).unsigned_abs(),
+            download_speed_bps: stats.download_speed.max(0).unsigned_abs(),
             bypass_risks,
-            download_limit_bytes: limits.download_limit_bytes,
-            download_limit_enabled: raw.speed_limit_down_enabled == Some(true),
-            upload_limit_bytes: limits.upload_limit_bytes,
-            upload_limit_enabled: raw.speed_limit_up_enabled == Some(true),
-            // Transmission 没有独立的 uTP 限速开关：启用 uTP 时会话常规限速同样作用于 uTP。
             utp_rate_limited: raw.utp_enabled,
             tcp_overhead_limited: None,
             alt_speed_enabled: raw.alt_speed_enabled,
         })
     }
 
-    /// `session-get`：读取当前常规限速（原始数值按 KiB/s × 1024 保留，禁用态非零预设不清零）。
-    pub async fn get_global_transfer_limits(&self) -> Result<GlobalTransferLimits, ClientError> {
-        let raw = self.session_get().await?;
-        Ok(tr_session_limits(&raw))
-    }
-
-    /// `session-set`：按方向可选写入当前常规限速（KB/s，非零按 1 KiB/s 向上取整）。
+    /// `session-set`：按方向可选写入当前常规限速（kB/s，非零按 1 kB/s 向下取整，至少 1）。
     ///
-    /// 仅写入 `Some` 的方向；恢复禁用态预设时仍写回原始 KiB 数值并置 `enabled=false`。
+    /// 仅写入 `Some` 的方向；恢复禁用态预设时仍写回原始 kB 数值并置 `enabled=false`。
     /// 绝不发送 `alt-speed-enabled`，也不触碰替代限速模式。
     pub async fn set_global_transfer_limits(
         &self,
@@ -867,24 +845,6 @@ impl TransmissionClient {
         }
         self.rpc("session-set", Value::Object(arguments)).await?;
         Ok(())
-    }
-
-    /// `session-stats`（实时速度，B/s）+ `session-get`（当前常规限速，B/s）。
-    pub async fn get_global_transfer_status(&self) -> Result<GlobalTransferStatus, ClientError> {
-        let stats_value = self.rpc("session-stats", json!({})).await?;
-        let stats: TrSessionStatsRaw = serde_json::from_value(stats_value).map_err(|error| {
-            ClientError::InvalidResponse(format!(
-                "Transmission returned invalid session stats: {error}"
-            ))
-        })?;
-        let raw = self.session_get().await?;
-        let limits = tr_session_limits(&raw);
-        Ok(GlobalTransferStatus {
-            upload_speed_bps: stats.upload_speed.max(0).unsigned_abs(),
-            download_speed_bps: stats.download_speed.max(0).unsigned_abs(),
-            upload_limit_bytes: limits.upload_limit_bytes,
-            download_limit_bytes: limits.download_limit_bytes,
-        })
     }
 
     /// `torrent-remove`（`delete-local-data`）。
@@ -933,10 +893,17 @@ impl TransmissionClient {
     }
 }
 
-/// API 契约单位为 bytes/s，Transmission RPC 单位为 KiB/s，最小粒度为 1 KiB/s（1024 bytes/s）；
-/// 非零亚 KiB 值按 `div_ceil(1024)` 向上取整，至少 1 KiB/s。
+/// API 契约单位为 bytes/s，Transmission RPC 的 `speed-limit-*` 单位为 kB/s
+///（1 kB/s = 1000 bytes/s，见 Transmission `libtransmission/values.h` 的
+/// `Kilo = 1000U`）；非零值向下取整到 kB/s 并至少保留 1 kB/s，避免超过请求 cap。
 fn bytes_to_kilobytes(bytes: u64) -> u64 {
-    bytes.div_ceil(1024).max(1)
+    if bytes == 0 { 0 } else { (bytes / 1000).max(1) }
+}
+
+/// 将期望上传限速量化为 Transmission 实际可设置的有效字节/秒。
+#[must_use]
+pub(crate) fn tr_quantize_upload_limit(bytes: u64) -> u64 {
+    bytes_to_kilobytes(bytes).saturating_mul(1000)
 }
 
 /// 由 `session-get` 的常规限速字段换算全局限速。
@@ -957,7 +924,7 @@ fn tr_limit_bytes_raw(value_kib: Option<i64>) -> u64 {
         .unwrap_or(0)
         .max(0)
         .unsigned_abs()
-        .saturating_mul(1024)
+        .saturating_mul(1000)
 }
 
 /// 更新方向限速时换算 KiB/s：保留禁用态非零预设值（仅 0 保持 0）。
@@ -1139,6 +1106,10 @@ struct TrSessionRaw {
     utp_enabled: Option<bool>,
     #[serde(rename = "alt-speed-enabled")]
     alt_speed_enabled: Option<bool>,
+    #[serde(rename = "alt-speed-up")]
+    alt_speed_up: Option<i64>,
+    #[serde(rename = "alt-speed-down")]
+    alt_speed_down: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1206,8 +1177,8 @@ mod tests {
         let mut args = Map::new();
         apply_limit_args(&mut args, Some(1_048_576), Some(1));
         assert_eq!(args.get("downloadLimited"), Some(&Value::Bool(true)));
-        assert_eq!(args.get("downloadLimit"), Some(&json!(1024)));
+        assert_eq!(args.get("downloadLimit"), Some(&json!(1048)));
         assert_eq!(args.get("uploadLimit"), Some(&json!(1)));
-        assert_eq!(bytes_to_kilobytes(1_048_576), 1024);
+        assert_eq!(bytes_to_kilobytes(1_048_576), 1048);
     }
 }

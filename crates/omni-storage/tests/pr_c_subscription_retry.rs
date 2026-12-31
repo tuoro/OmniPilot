@@ -6,7 +6,7 @@ use omni_core::MediaType;
 use omni_storage::{
     CredentialVault, Database, DownloaderKind, DownloaderPathMapping, DownloaderRepo,
     NewDownloader, NewSubscription, NewUser, PlaybackThrottleConfigPatch, PlaybackThrottleRepo,
-    StorageError, SubscriptionPatch, SubscriptionRepo, SubscriptionStatus, ThrottleOriginalLimits,
+    PlaybackThrottleState, StorageError, SubscriptionPatch, SubscriptionRepo, SubscriptionStatus,
     UserRepo,
 };
 
@@ -308,10 +308,10 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
     let repo = PlaybackThrottleRepo::new(db.pool().clone());
     let config = repo.get_config().await.expect("config");
     assert!(!config.enabled, "default must be disabled");
-    assert_eq!(config.total_upload_kbps, 0);
+    assert_eq!(config.total_upload_kib, 0);
     assert_eq!(config.wan_safety_factor, 1.5);
-    assert_eq!(config.min_upload_floor_kbps, 256);
-    assert!(!config.lan_pause_downloading);
+    assert_eq!(config.min_upload_floor_kib, 256);
+    assert_eq!(config.lan_download_limit_kib, 0);
     assert_eq!(config.cooldown_secs, 45);
     assert!(config.downloader_ids.is_empty());
 
@@ -334,7 +334,7 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
             ..PlaybackThrottleConfigPatch::default()
         },
         PlaybackThrottleConfigPatch {
-            min_upload_floor_kbps: Some(0),
+            min_upload_floor_kib: Some(0),
             ..PlaybackThrottleConfigPatch::default()
         },
         PlaybackThrottleConfigPatch {
@@ -343,8 +343,8 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
         },
         PlaybackThrottleConfigPatch {
             enabled: Some(true),
-            total_upload_kbps: Some(1_000),
-            min_upload_floor_kbps: Some(2_000),
+            total_upload_kib: Some(1_000),
+            min_upload_floor_kib: Some(2_000),
             ..PlaybackThrottleConfigPatch::default()
         },
     ] {
@@ -358,10 +358,10 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
     let updated = repo
         .update_config(&PlaybackThrottleConfigPatch {
             enabled: Some(true),
-            total_upload_kbps: Some(10_000),
+            total_upload_kib: Some(10_000),
             wan_safety_factor: Some(1.5),
-            min_upload_floor_kbps: Some(256),
-            lan_pause_downloading: Some(true),
+            min_upload_floor_kib: Some(256),
+            lan_download_limit_kib: Some(0),
             cooldown_secs: Some(45),
             downloader_ids: Some(vec![downloader_id]),
         })
@@ -370,66 +370,50 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
     assert!(updated.enabled);
     assert_eq!(updated.downloader_ids, vec![downloader_id]);
 
-    let original = ThrottleOriginalLimits {
-        download_limit_bytes: 1_000_000,
-        download_limit_enabled: true,
-        upload_limit_bytes: 500_000,
-        upload_limit_enabled: true,
+    let mut state = PlaybackThrottleState {
+        downloader_id,
+        baseline_up_limit_bytes: Some(500_000),
+        baseline_up_limit_enabled: Some(true),
+        target_up_limit_bytes: Some(300_000),
+        applied_up_limit_bytes: Some(300_000),
+        baseline_dl_limit_bytes: Some(800_000),
+        baseline_dl_limit_enabled: Some(false),
+        target_dl_limit_bytes: Some(400_000),
+        applied_dl_limit_bytes: Some(400_000),
     };
-    let active = repo
-        .begin_active(downloader_id, &original, 100)
-        .await
-        .expect("begin active");
-    assert!(active.active);
-    assert_eq!(active.orig_up_limit_bytes, Some(500_000));
-    // 已 active 时再次 begin_active 绝不覆盖原始保存值。
-    let other_original = ThrottleOriginalLimits {
-        download_limit_bytes: 0,
-        download_limit_enabled: false,
-        upload_limit_bytes: 0,
-        upload_limit_enabled: false,
-    };
-    let preserved = repo
-        .begin_active(downloader_id, &other_original, 200)
-        .await
-        .expect("begin active again");
-    assert_eq!(preserved.orig_up_limit_bytes, Some(500_000));
-    assert_eq!(preserved.orig_dl_limit_bytes, Some(1_000_000));
-
-    let applied = repo
-        .update_applied(downloader_id, Some(300_000), &["HASH-A".to_owned()], 300)
-        .await
-        .expect("update applied")
-        .expect("exists");
-    assert_eq!(applied.applied_up_limit_bytes, Some(300_000));
-    assert_eq!(applied.paused_hashes, vec!["HASH-A".to_owned()]);
-
-    let verified = repo
-        .update_verification(
-            downloader_id,
-            350_000,
-            false,
-            Some("throughput_exceeds_limit"),
-            400,
-        )
-        .await
-        .expect("verify")
-        .expect("exists");
-    assert_eq!(verified.last_verification_ok, Some(false));
-    assert_eq!(
-        verified.last_diagnostic.as_deref(),
-        Some("throughput_exceeds_limit")
-    );
-
-    assert!(repo.clear_active(downloader_id, 500).await.expect("clear"));
-    let cleared = repo
+    repo.save_state(&state).await.expect("save state");
+    let stored = repo
         .get_state(downloader_id)
         .await
         .expect("get state")
         .expect("exists");
-    assert!(!cleared.active);
-    assert_eq!(cleared.orig_up_limit_bytes, None);
-    assert_eq!(cleared.applied_up_limit_bytes, None);
-    assert!(cleared.paused_hashes.is_empty());
-    assert_eq!(cleared.last_verification_ok, Some(false));
+    assert_eq!(stored, state);
+    assert_eq!(repo.list_states().await.expect("list").len(), 1);
+
+    state.target_dl_limit_bytes = Some(200_000);
+    state.applied_dl_limit_bytes = Some(200_000);
+    repo.save_state(&state).await.expect("update state");
+    let stored = repo
+        .get_state(downloader_id)
+        .await
+        .expect("get state")
+        .expect("exists");
+    assert_eq!(stored.target_dl_limit_bytes, Some(200_000));
+    assert_eq!(stored.baseline_dl_limit_enabled, Some(false));
+
+    state.target_up_limit_bytes = Some(-1);
+    assert!(matches!(
+        repo.save_state(&state).await,
+        Err(StorageError::InvalidData(_))
+    ));
+
+    assert!(repo.delete_state(downloader_id).await.expect("delete"));
+    assert!(repo.get_state(downloader_id).await.expect("get").is_none());
+    assert!(
+        !repo
+            .delete_state(downloader_id)
+            .await
+            .expect("delete again")
+    );
+    assert!(repo.list_states().await.expect("list").is_empty());
 }

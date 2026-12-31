@@ -15,7 +15,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, Response, StatusCode};
 use md5::{Digest, Md5};
-use omni_core::PlaybackSessionTracker;
+use omni_core::{PlaybackSessionTracker, TrustedProxies};
 use omni_emby::{EmbyAuth, EmbyError, LoginThrottle};
 use omni_storage::{
     CredentialVault, Database, LibraryItemType, LibraryRepo, LibraryRootKind, MediaStream,
@@ -401,6 +401,26 @@ fn api(uri: &str) -> String {
         "{uri}{}apiKey={API_KEY}&f=json",
         if uri.contains('?') { "&" } else { "?" }
     )
+}
+
+async fn send_with_peer(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    peer: SocketAddr,
+    xff: Option<&str>,
+) -> Response<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(value) = xff {
+        builder = builder.header("x-forwarded-for", value);
+    }
+    let mut request = builder.body(Body::empty()).expect("request builds");
+    request.extensions_mut().insert(ConnectInfo(peer));
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds")
 }
 
 fn fresh_router(state: &SubsonicState) -> Router {
@@ -2299,6 +2319,25 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
     let _ = body_bytes(head).await;
     assert!(tracker.is_empty(), "HEAD stream must not register session");
 
+    // submission=false 只续期已有会话，不创建新会话。
+    let refresh_only = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=false",
+            fixture.track1_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(refresh_only.status(), StatusCode::OK);
+    let _ = body_bytes(refresh_only).await;
+    assert!(
+        tracker.is_empty(),
+        "submission=false must not create a playback session"
+    );
+
     // Range 播放流成功打开后才注册会话（127.0.0.1 → LAN）。
     let stream = send(
         &fixture.router,
@@ -2313,6 +2352,13 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
     let snapshot = tracker.snapshot();
     assert_eq!(snapshot.len(), 1);
     assert!(snapshot[0].is_lan);
+
+    assert!(
+        snapshot[0].session_key.starts_with("subsonic:")
+            && snapshot[0].session_key.ends_with(":127.0.0.1"),
+        "Subsonic key must be subsonic:<user>:<c>:<ip>, got {}",
+        snapshot[0].session_key
+    );
 
     // submission=false 续期。
     let renew = send(
@@ -2348,7 +2394,7 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
 }
 
 #[tokio::test]
-async fn subsonic_long_stream_renews_past_short_ttl_and_ends_at_eof() {
+async fn subsonic_long_stream_renews_past_short_ttl_and_waits_for_ttl_after_eof() {
     let fixture = setup_with_ttl(Duration::from_millis(240)).await;
     let tracker = fixture
         .state
@@ -2405,5 +2451,77 @@ async fn subsonic_long_stream_renews_past_short_ttl_and_ends_at_eof() {
         started.elapsed() > Duration::from_millis(240),
         "stream must outlive TTL to exercise guard renewal"
     );
-    assert!(tracker.is_empty(), "full response EOF ends session");
+    assert_eq!(tracker.len(), 1, "EOF must leave session to TTL");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        tracker.is_empty(),
+        "session expires after TTL once data stops"
+    );
+}
+
+#[tokio::test]
+async fn subsonic_trusted_proxy_missing_or_invalid_xff_and_head_register_no_session() {
+    let fixture = setup_with_ttl(Duration::from_secs(90)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let mut state = fixture.state.clone();
+    state.trusted_proxies = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
+    let router = build_subsonic_router(state);
+    let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
+    let stream_uri = api(&format!(
+        "/rest/stream?id=tr-{}&c=TestClient&c=SecondClient",
+        fixture.track1_id
+    ));
+    for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9"), Some("0.0.0.0")] {
+        let response = send_with_peer(&router, Method::GET, &stream_uri, peer, bad_xff).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = body_bytes(response).await;
+        assert!(
+            tracker.is_empty(),
+            "trusted proxy with missing/invalid XFF must not register session: {bad_xff:?}"
+        );
+    }
+    let head = send_with_peer(
+        &router,
+        Method::HEAD,
+        &stream_uri,
+        peer,
+        Some("203.0.113.10"),
+    )
+    .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let _ = body_bytes(head).await;
+    assert!(
+        tracker.is_empty(),
+        "HEAD must not register a playback session"
+    );
+
+    let response = send_with_peer(
+        &router,
+        Method::GET,
+        &stream_uri,
+        peer,
+        Some("203.0.113.10"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = body_bytes(response).await;
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].client_ip,
+        "203.0.113.10".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert!(!snapshot[0].is_lan);
+    assert!(
+        snapshot[0].session_key.starts_with("subsonic:")
+            && snapshot[0]
+                .session_key
+                .ends_with(":TestClient:203.0.113.10"),
+        "unexpected session key: {}",
+        snapshot[0].session_key
+    );
 }

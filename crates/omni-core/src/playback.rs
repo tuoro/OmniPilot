@@ -152,43 +152,27 @@ impl PlaybackSessionTracker {
         inner.sessions.remove(&key);
     }
 
-    /// 结束以给定前缀开头的全部会话（用于批量清理）。
-    pub fn end_with_prefix(&self, prefix: &str) {
-        if prefix.is_empty() {
-            return;
-        }
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.sessions.retain(|key, _| !key.starts_with(prefix));
-    }
-
-    /// 续期以给定前缀开头的已有会话（不创建新会话）。
+    /// 续期一个已存在的精确会话键（不创建新会话）。
     ///
-    /// 用于进度上报端点（例如 ABS 播放进度同步）在存在活跃播放流时延长其
-    /// 生命周期；若尚无会话则保持无操作，避免非播放请求注册会话。
-    pub fn refresh_with_prefix(
-        &self,
-        prefix: &str,
-        client_ip: IpAddr,
-        bitrate_bps: Option<u64>,
-    ) -> bool {
-        if prefix.is_empty() {
+    /// 用于进度上报端点（例如 ABS 播放进度同步、Subsonic `submission=false`）在存在
+    /// 活跃播放流时延长其生命周期；若尚无会话则保持无操作，避免非播放请求注册会话。
+    pub fn refresh(&self, session_key: &str, client_ip: IpAddr, bitrate_bps: Option<u64>) -> bool {
+        let key = sanitize_key(session_key.to_owned());
+        if key.is_empty() {
             return false;
         }
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         prune_expired(&mut inner, now);
-        let mut refreshed = false;
-        for (key, entry) in &mut inner.sessions {
-            if key.starts_with(prefix) {
-                entry.client_ip = client_ip;
-                entry.is_lan = is_lan_ip(client_ip);
-                entry.bitrate_bps = bitrate_bps;
-                entry.expires_at = now + self.ttl;
-                entry.last_seen = now;
-                refreshed = true;
-            }
-        }
-        refreshed
+        let Some(entry) = inner.sessions.get_mut(&key) else {
+            return false;
+        };
+        entry.client_ip = client_ip;
+        entry.is_lan = is_lan_ip(client_ip);
+        entry.bitrate_bps = bitrate_bps;
+        entry.expires_at = now + self.ttl;
+        entry.last_seen = now;
+        true
     }
 
     /// 会话 TTL。
@@ -325,5 +309,33 @@ mod tests {
         // TTL 到期后自动过期。
         let later = start + Duration::from_secs(91);
         assert!(tracker.snapshot_at(later).is_empty());
+    }
+    #[test]
+    fn refresh_updates_only_the_exact_existing_session_and_never_creates() {
+        let tracker = PlaybackSessionTracker::with_limits(Duration::from_secs(90), 8);
+        let lan: IpAddr = "192.168.1.20".parse().expect("ip");
+        let wan: IpAddr = "203.0.113.20".parse().expect("ip");
+        assert!(!tracker.refresh("abs:1", lan, Some(10)));
+        assert!(tracker.is_empty());
+        tracker.report("abs:1", lan, None);
+        tracker.report("abs:2", lan, None);
+        assert!(tracker.refresh("abs:1", wan, Some(99)));
+        let snapshot = tracker.snapshot();
+        let first = snapshot
+            .iter()
+            .find(|session| session.session_key == "abs:1")
+            .expect("exact key");
+        assert_eq!(first.client_ip, wan);
+        assert!(!first.is_lan);
+        assert_eq!(first.bitrate_bps, Some(99));
+        let second = snapshot
+            .iter()
+            .find(|session| session.session_key == "abs:2")
+            .expect("other key");
+        assert_eq!(second.client_ip, lan);
+        assert_eq!(second.bitrate_bps, None);
+        tracker.end("abs:1");
+        assert!(!tracker.refresh("abs:1", wan, Some(1)));
+        assert_eq!(tracker.len(), 1);
     }
 }

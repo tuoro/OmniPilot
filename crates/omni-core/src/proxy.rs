@@ -89,6 +89,48 @@ impl TrustedProxies {
         self.walk_trusted_chain(peer, xff_headers).0
     }
 
+    /// 播放会话来源解析的严格版本（fail-closed）：
+    ///
+    /// - `peer` 不可信时忽略 XFF，返回归一化后的 `peer`；
+    /// - `peer` 可信时必须存在合法的 `X-Forwarded-For` 链，且从右向左能找到
+    ///   第一个不可信客户端 IP；缺少转发头、畸形/非 UTF-8 token、超过跳数上限、
+    ///   整条链都是可信代理或最终为 unspecified 时返回 `None`；
+    /// - 返回的客户端 IP 一律归一化（IPv4-mapped IPv6 转 IPv4）。
+    #[must_use]
+    pub fn resolve_client_ip_strict(&self, peer: IpAddr, xff_headers: &[&[u8]]) -> Option<IpAddr> {
+        let peer = peer.to_canonical();
+        if peer.is_unspecified() {
+            return None;
+        }
+        if !self.is_trusted(peer) {
+            return Some(peer);
+        }
+        if xff_headers.is_empty() {
+            return None;
+        }
+        let mut parsed_hops = 0_usize;
+        for header in xff_headers.iter().rev() {
+            let Ok(header) = std::str::from_utf8(header) else {
+                return None;
+            };
+            for token in header.rsplit(',') {
+                parsed_hops += 1;
+                if parsed_hops > MAX_FORWARDED_HOPS {
+                    return None;
+                }
+                let hop = parse_forwarded_ip(token.trim())?.to_canonical();
+                if self.is_trusted(hop) {
+                    continue;
+                }
+                if hop.is_unspecified() {
+                    return None;
+                }
+                return Some(hop);
+            }
+        }
+        None
+    }
+
     /// 统计 `peer` 一侧连续可信代理的跳数：`peer` 本身计为第 1 跳，随后按
     /// `X-Forwarded-For` 从右向左累加连续的受信 IP，遇到第一个不可信、畸形或
     /// 非 UTF-8 的 token 立即停止。`peer` 不可信时返回 0（调用方必须 fail-closed）。
@@ -462,5 +504,45 @@ mod tests {
         let header = tokens.join(", ");
         let resolved = proxies.resolve_client_ip(ip("10.0.0.2"), &[&header]);
         assert_eq!(resolved, ip("10.0.0.1"));
+    }
+    #[test]
+    fn strict_resolution_is_fail_closed_for_trusted_proxies() {
+        let proxies = TrustedProxies::parse("10.0.0.0/8").expect("valid");
+        let proxy: IpAddr = "10.0.0.5".parse().expect("ip");
+        let client: IpAddr = "203.0.113.7".parse().expect("ip");
+        assert_eq!(proxies.resolve_client_ip_strict(proxy, &[]), None);
+        assert_eq!(proxies.resolve_client_ip_strict(proxy, &[b""]), None);
+        assert_eq!(
+            proxies.resolve_client_ip_strict(proxy, &[b"not-an-ip"]),
+            None
+        );
+        assert_eq!(
+            proxies.resolve_client_ip_strict(proxy, &[b"10.0.0.9"]),
+            None
+        );
+        assert_eq!(proxies.resolve_client_ip_strict(proxy, &[b"0.0.0.0"]), None);
+        assert_eq!(
+            proxies.resolve_client_ip_strict(proxy, &[b"203.0.113.7"]),
+            Some(client)
+        );
+        assert_eq!(
+            proxies.resolve_client_ip_strict(proxy, &[b"198.51.100.1, 10.0.0.9"]),
+            Some("198.51.100.1".parse().expect("ip"))
+        );
+        assert_eq!(
+            proxies.resolve_client_ip_strict(proxy, &[b"198.51.100.1, bad"]),
+            None
+        );
+        assert_eq!(
+            proxies.resolve_client_ip_strict(client, &[b"10.0.0.9"]),
+            Some(client)
+        );
+        let unspecified: IpAddr = "0.0.0.0".parse().expect("ip");
+        assert_eq!(proxies.resolve_client_ip_strict(unspecified, &[]), None);
+        let many = vec!["10.0.0.1".to_owned(); 65].join(", ");
+        assert_eq!(
+            proxies.resolve_client_ip_strict(proxy, &[many.as_bytes()]),
+            None
+        );
     }
 }

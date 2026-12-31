@@ -5,7 +5,7 @@
 //! 都不输出宿主绝对路径。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
@@ -14,15 +14,15 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State};
 use axum::http::header;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use omni_core::TrustedProxies;
 use omni_emby::{
     CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverEmbeddedRead, CoverImageRead,
-    CoverSourceStamp, EmbyError, PlaybackStreamGuard, build_stream_response, cached_bytes_body,
-    if_none_match_matches, open_contained_file, read_contained_image_candidate,
-    read_embedded_cover_candidate, sniff_image_mime, wrap_playback_stream_body,
+    CoverSourceStamp, EmbyError, PlaybackReportMode, PlaybackStreamGuard, build_stream_response,
+    cached_bytes_body, estimate_bitrate_bps, if_none_match_matches, open_contained_file,
+    read_contained_image_candidate, read_embedded_cover_candidate, report_playback,
+    resolve_client_ip, resolve_playback_client_ip, sniff_image_mime, wrap_playback_stream_body,
 };
 use omni_storage::{
     AudiobookProgress, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
@@ -66,8 +66,6 @@ const MAX_SEARCH_QUERY_CHARS: usize = 200;
 /// `/login`、`/authorize`、`/api/me` 与 `/personalized` 内嵌进度摘要时最多读取的
 /// 最近更新进度行数（按 `last_update_ms` 倒序），防止单用户海量进度放大响应与查询。
 const MAX_PROGRESS_ROWS: usize = 500;
-/// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不信任 XFF）。
-const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 /// 封面响应的 Cache-Control（私有缓存一小时）。
 const CACHE_CONTROL_PRIVATE: &str = "private, max-age=3600";
 
@@ -145,42 +143,10 @@ async fn read_limited_body(body: Body) -> Result<Bytes, AbsError> {
         .map_err(|_| AbsError::PayloadTooLarge)
 }
 
-fn resolve_client_ip(
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-    trusted: &TrustedProxies,
-) -> IpAddr {
-    // 缺少 ConnectInfo 时使用固定匿名哨兵，绝不伪造 127.0.0.1，也不读取 XFF。
-    let Some(Extension(ConnectInfo(address))) = peer else {
-        return ANONYMOUS_CLIENT_IP;
-    };
-    let forwarded: Vec<&[u8]> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .map(HeaderValue::as_bytes)
-        .collect();
-    trusted.resolve_client_ip_bytes(address.ip(), &forwarded)
-}
-
-/// 播放会话上报用的客户端 IP 解析：统一经过 `TrustedProxies`；缺少可靠
-/// `ConnectInfo` 时返回 `None`（不上报），绝不把匿名哨兵或反代内网 peer 当 LAN。
-fn resolve_playback_client_ip(
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-    trusted: &TrustedProxies,
-) -> Option<IpAddr> {
-    let ip = resolve_client_ip(peer, headers, trusted);
-    (!ip.is_unspecified()).then_some(ip)
-}
-
-fn estimate_abs_item_bitrate(item: &LibraryItem) -> Option<u64> {
-    item.file_size
-        .zip(item.duration_ticks)
-        .filter(|(size, ticks)| *size > 0 && *ticks > 0)
-        .map(|(size, ticks)| {
-            let seconds = ticks as f64 / 10_000_000.0;
-            ((size as f64 * 8.0 / seconds).round() as u64).min(500_000_000)
-        })
+fn abs_playback_session_key<const ALLOW_QUERY: bool>(
+    auth: &crate::auth::AbsAuthContext<ALLOW_QUERY>,
+) -> String {
+    format!("abs:{}", auth.authenticated.session.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,6 +1044,7 @@ async fn item_file(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath((id, ino)): AxumPath<(String, String)>,
     headers: HeaderMap,
+    method: Method,
 ) -> Result<Response, AbsError> {
     let item_id = parse_item_id(&id)?;
     let ino = ino.trim().parse::<u32>().map_err(|_| AbsError::NotFound)?;
@@ -1110,21 +1077,22 @@ async fn item_file(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    if response.status().is_success() {
-        if let (Some(ip), Some(tracker)) = (
-            resolve_playback_client_ip(peer, &headers, &state.trusted_proxies),
-            state.playback_sessions.as_ref(),
-        ) {
-            let session_key = format!("abs:{}:{}:{}", auth.authenticated.user.id, item_id, ino);
-            let bitrate = estimate_abs_item_bitrate(&item);
-            tracker.report(session_key.clone(), ip, bitrate);
-            let mut guard = PlaybackStreamGuard::new(Arc::clone(tracker), session_key, ip, bitrate);
-            // 分段 Range 响应结束后不立即结束会话，避免分段之间的空档误恢复。
-            if response.status() == StatusCode::PARTIAL_CONTENT {
-                guard = guard.without_end_on_finish();
+    if method != Method::HEAD && response.status().is_success() {
+        if let Some(ip) = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies) {
+            let session_key = abs_playback_session_key(&auth);
+            let bitrate = estimate_bitrate_bps(&item);
+            report_playback(
+                state.playback_sessions.as_ref(),
+                &session_key,
+                Some(ip),
+                bitrate,
+                PlaybackReportMode::CreateOrRefresh,
+            );
+            if let Some(tracker) = state.playback_sessions.as_ref() {
+                let guard = PlaybackStreamGuard::new(Arc::clone(tracker), session_key, ip, bitrate);
+                let (parts, body) = response.into_parts();
+                response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
             }
-            let (parts, body) = response.into_parts();
-            response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
         }
     }
     Ok(response)
@@ -1176,12 +1144,18 @@ async fn me_progress_patch(
     )?;
     let stored = state.progress.upsert(&computed).await?;
     if let Some(tracker) = state.playback_sessions.as_ref() {
-        let prefix = format!("abs:{}:{}:", auth.authenticated.user.id, item_id);
+        let session_key = abs_playback_session_key(&auth);
         if stored.is_finished {
-            tracker.end_with_prefix(&prefix);
-        } else if let Some(ip) = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies)
-        {
-            tracker.refresh_with_prefix(&prefix, ip, estimate_abs_item_bitrate(&item));
+            tracker.end(&session_key);
+        } else {
+            let ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
+            report_playback(
+                state.playback_sessions.as_ref(),
+                &session_key,
+                ip,
+                estimate_bitrate_bps(&item),
+                PlaybackReportMode::RefreshOnly,
+            );
         }
     }
     Ok(Json(progress_json(&stored)))
@@ -1199,7 +1173,7 @@ async fn me_progress_delete(
         .delete(auth.authenticated.user.id, item_id)
         .await?;
     if let Some(tracker) = state.playback_sessions.as_ref() {
-        tracker.end_with_prefix(&format!("abs:{}:{}:", auth.authenticated.user.id, item_id));
+        tracker.end(&abs_playback_session_key(&auth));
     }
     Ok(StatusCode::NO_CONTENT)
 }

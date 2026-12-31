@@ -2138,6 +2138,47 @@ async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
     assert_eq!(invalid.status(), StatusCode::NOT_FOUND);
     assert!(tracker.is_empty(), "invalid ino must not register session");
 
+    for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9"), Some("0.0.0.0")] {
+        let response = send_with_peer(
+            &h.router,
+            Method::GET,
+            &format!("/api/items/{}/file/0", h.single_id),
+            Some(&auth),
+            None,
+            peer,
+            bad_xff,
+            Some("bytes=0-10"),
+        )
+        .await;
+        assert!(response.status().is_success());
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("range body");
+        assert!(
+            tracker.is_empty(),
+            "trusted proxy with missing/invalid XFF must not register session: {bad_xff:?}"
+        );
+    }
+    let head = send_with_peer(
+        &h.router,
+        Method::HEAD,
+        &format!("/api/items/{}/file/0", h.single_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert!(head.status().is_success());
+    let _ = axum::body::to_bytes(head.into_body(), usize::MAX)
+        .await
+        .expect("head body");
+    assert!(
+        tracker.is_empty(),
+        "HEAD must not register a playback session"
+    );
+
     // 可信反代 + XFF 公网 → WAN 会话；Range 分段响应后保留会话。
     let streamed = send_with_peer(
         &h.router,
@@ -2161,6 +2202,13 @@ async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
         "203.0.113.10".parse::<std::net::IpAddr>().expect("ip")
     );
     assert!(!snapshot[0].is_lan);
+    assert_eq!(snapshot[0].bitrate_bps, Some(133));
+    assert!(
+        snapshot[0].session_key.starts_with("abs:")
+            && snapshot[0].session_key.matches(':').count() == 1,
+        "ABS session key must be device-only abs:<session.id>, got {}",
+        snapshot[0].session_key
+    );
 
     // 进度同步续期：等待超过初始 TTL 后仍在。
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2244,7 +2292,7 @@ async fn abs_untrusted_peer_cannot_spoof_lan_with_forwarded_for() {
 }
 
 #[tokio::test]
-async fn abs_long_stream_renews_past_short_ttl_and_ends_at_eof() {
+async fn abs_long_stream_renews_past_short_ttl_and_waits_for_ttl_after_eof() {
     let h = harness_with_options(
         Arc::new(FakeAuth),
         TrustedProxies::empty(),
@@ -2310,5 +2358,10 @@ async fn abs_long_stream_renews_past_short_ttl_and_ends_at_eof() {
         started.elapsed() > Duration::from_millis(240),
         "stream must outlive TTL to exercise guard renewal"
     );
-    assert!(tracker.is_empty(), "full response EOF ends session");
+    assert_eq!(tracker.len(), 1, "EOF must leave session to TTL");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        tracker.is_empty(),
+        "session expires after TTL once data stops"
+    );
 }

@@ -7,7 +7,7 @@
 //! SupportsTranscoding: false`；`.strm` 仅返回 302 且永不暴露原始 URL。
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 
@@ -21,6 +21,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+#[cfg(test)]
 use omni_core::TrustedProxies;
 use omni_storage::{
     Chapter, EmbySession, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
@@ -30,6 +31,12 @@ use omni_storage::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+#[cfg(test)]
+use crate::playback::ANONYMOUS_CLIENT_IP;
+use crate::playback::{
+    PlaybackReportMode, estimate_bitrate_bps, report_playback, resolve_client_ip,
+    resolve_playback_client_ip,
+};
 use crate::playback_stream::{PlaybackStreamGuard, wrap_playback_stream_body};
 use crate::stream::{
     build_stream_response, open_contained_file, permit_bytes_body, read_contained_bounded,
@@ -55,48 +62,10 @@ const MAX_PAGE_LIMIT: u64 = 5_000;
 const MAX_SHOW_PAGE_LIMIT: u64 = 500;
 /// 单用户最多保留的活跃 Emby 会话数。
 const MAX_SESSIONS_PER_USER: usize = 32;
-/// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不信任 XFF）。
-const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 /// Emby 播放会话键（同一登录会话共享，Stopped 时显式结束）。
 fn playback_session_key(auth: &EmbyAuthContext) -> String {
     format!("emby:{}", auth.session.id)
-}
-
-/// 由文件大小与时长估算码率（bps）；字段缺失或非法时返回 `None`。
-fn estimate_item_bitrate_bps(item: &LibraryItem) -> Option<u64> {
-    let size = item.file_size?;
-    let ticks = item.duration_ticks?;
-    if size <= 0 || ticks <= 0 {
-        return None;
-    }
-    let seconds = ticks as f64 / 10_000_000.0;
-    let bps = (size as f64 * 8.0 / seconds).round();
-    if bps.is_finite() && bps > 0.0 {
-        Some((bps as u64).min(500_000_000))
-    } else {
-        None
-    }
-}
-
-/// 轻量上报活跃播放会话（未注入注册表或缺少客户端 IP 时静默跳过）。
-fn report_emby_playback(
-    state: &EmbyState,
-    auth: &EmbyAuthContext,
-    item: &LibraryItem,
-    client_ip: Option<IpAddr>,
-) {
-    let Some(tracker) = state.playback_sessions.as_ref() else {
-        return;
-    };
-    let Some(ip) = client_ip else {
-        return;
-    };
-    tracker.report(
-        playback_session_key(auth),
-        ip,
-        estimate_item_bitrate_bps(item),
-    );
 }
 
 type OptString = Option<String>;
@@ -576,34 +545,6 @@ struct AuthenticateRequest {
         default
     )]
     pw: String,
-}
-
-fn resolve_client_ip(
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-    trusted: &TrustedProxies,
-) -> IpAddr {
-    // 缺少 ConnectInfo 时使用固定匿名哨兵，绝不伪造 127.0.0.1，也不读取 XFF。
-    let Some(Extension(ConnectInfo(address))) = peer else {
-        return ANONYMOUS_CLIENT_IP;
-    };
-    let forwarded: Vec<&[u8]> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .map(HeaderValue::as_bytes)
-        .collect();
-    trusted.resolve_client_ip_bytes(address.ip(), &forwarded)
-}
-
-/// 播放会话上报用的客户端 IP 解析：统一经过 `TrustedProxies`；缺少可靠
-/// `ConnectInfo` 时返回 `None`（不上报），绝不把匿名哨兵或反代内网 peer 当 LAN。
-fn resolve_playback_client_ip(
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-    trusted: &TrustedProxies,
-) -> Option<IpAddr> {
-    let ip = resolve_client_ip(peer, headers, trusted);
-    (!ip.is_unspecified()).then_some(ip)
 }
 
 fn user_json(state: &EmbyState, user: &EmbyUser) -> Value {
@@ -2065,17 +2006,21 @@ async fn stream_item(
         Some(permit),
     );
     if !head_only && response.status().is_success() {
-        if let (Some(ip), Some(tracker)) = (client_ip, state.playback_sessions.as_ref()) {
-            report_emby_playback(state, auth, &item, Some(ip));
-            let guard = PlaybackStreamGuard::new(
-                Arc::clone(tracker),
-                playback_session_key(auth),
-                ip,
-                estimate_item_bitrate_bps(&item),
-            )
-            .without_end_on_finish();
-            let (parts, body) = response.into_parts();
-            response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
+        if let Some(ip) = client_ip {
+            let session_key = playback_session_key(auth);
+            let bitrate = estimate_bitrate_bps(&item);
+            report_playback(
+                state.playback_sessions.as_ref(),
+                &session_key,
+                Some(ip),
+                bitrate,
+                PlaybackReportMode::CreateOrRefresh,
+            );
+            if let Some(tracker) = state.playback_sessions.as_ref() {
+                let guard = PlaybackStreamGuard::new(Arc::clone(tracker), session_key, ip, bitrate);
+                let (parts, body) = response.into_parts();
+                response = Response::from_parts(parts, wrap_playback_stream_body(body, guard));
+            }
         }
     }
     Ok(response)
@@ -2709,7 +2654,13 @@ async fn report_progress(
             tracker.end(&playback_session_key(auth));
         }
     } else {
-        report_emby_playback(state, auth, &item, client_ip);
+        report_playback(
+            state.playback_sessions.as_ref(),
+            &playback_session_key(auth),
+            client_ip,
+            estimate_bitrate_bps(&item),
+            PlaybackReportMode::CreateOrRefresh,
+        );
     }
     let position = report.position_ticks.unwrap_or(0).max(0);
     if stopped {
@@ -2761,6 +2712,9 @@ async fn mark_played(
         .set_played(user_id, item_id, true)
         .await
         .map_err(EmbyError::Storage)?;
+    if let Some(tracker) = state.playback_sessions.as_ref() {
+        tracker.end(&playback_session_key(&auth));
+    }
     Ok(Json(user_data_json(Some((
         play.position_ticks,
         play.played,
@@ -4007,6 +3961,117 @@ mod tests {
             !snapshot[0].is_lan,
             "untrusted X-Forwarded-For must be ignored"
         );
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_missing_or_invalid_xff_and_head_register_no_session() {
+        let tracker = PlaybackSessionTracker::new();
+        let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
+        let (router, token, item_id, tracker, _cleanup) = stream_test_setup(
+            "proxy-fail-closed",
+            trusted,
+            tracker,
+            b"0123456789abcdef".to_vec(),
+        )
+        .await;
+        let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
+        let me = router
+            .clone()
+            .oneshot(emby_request(
+                Method::GET,
+                "/Users/Me",
+                &token,
+                peer,
+                Some("203.0.113.10"),
+                None,
+            ))
+            .await
+            .expect("me responds");
+        let me_body = axum::body::to_bytes(me.into_body(), usize::MAX)
+            .await
+            .expect("me body");
+        let user_id = serde_json::from_slice::<Value>(&me_body).expect("me json")["Id"]
+            .as_str()
+            .expect("user id")
+            .to_owned();
+        for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9"), Some("0.0.0.0")] {
+            let request = emby_request(
+                Method::GET,
+                &format!("/Videos/{item_id}/stream"),
+                &token,
+                peer,
+                bad_xff,
+                None,
+            );
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("stream responds");
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            assert!(
+                tracker.is_empty(),
+                "trusted proxy with missing/invalid XFF must not register session: {bad_xff:?}"
+            );
+        }
+        let head = emby_request(
+            Method::HEAD,
+            &format!("/Videos/{item_id}/stream"),
+            &token,
+            peer,
+            Some("203.0.113.10"),
+            None,
+        );
+        let response = router.clone().oneshot(head).await.expect("HEAD responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(
+            tracker.is_empty(),
+            "HEAD must not register a playback session"
+        );
+
+        let stream = emby_request(
+            Method::GET,
+            &format!("/Videos/{item_id}/stream"),
+            &token,
+            peer,
+            Some("203.0.113.10"),
+            None,
+        );
+        let response = router
+            .clone()
+            .oneshot(stream)
+            .await
+            .expect("stream responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.len(), 1, "EOF must not end session");
+        assert_eq!(snapshot[0].bitrate_bps, Some(2));
+        assert!(
+            snapshot[0].session_key.starts_with("emby:")
+                && snapshot[0].session_key.matches(':').count() == 1,
+            "Emby key must stay device-only emby:<session.id>, got {}",
+            snapshot[0].session_key
+        );
+        let played = emby_request(
+            Method::POST,
+            &format!("/Users/{user_id}/PlayedItems/{item_id}"),
+            &token,
+            peer,
+            Some("203.0.113.10"),
+            None,
+        );
+        let response = router.oneshot(played).await.expect("mark played responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(tracker.is_empty(), "mark played must end playback session");
     }
 
     #[tokio::test]

@@ -99,7 +99,7 @@ impl Params {
     pub(crate) fn duplicate_non_auth(&self) -> Option<&str> {
         let mut seen: HashSet<&str> = HashSet::with_capacity(self.pairs.len());
         for (name, _) in &self.pairs {
-            if AUTH_PARAMS.contains(&name.as_str()) {
+            if AUTH_PARAMS.contains(&name.as_str()) || name == "c" {
                 continue;
             }
             if !seen.insert(name.as_str()) {

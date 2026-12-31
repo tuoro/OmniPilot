@@ -15,9 +15,20 @@ pub const MAX_NFO_BYTES: usize = 256 * 1024;
 /// 单个元数据值最多保留的字符数。
 const MAX_NFO_VALUE_CHARS: usize = 4_096;
 
+/// `.nfo` 根元素类型（`<movie>` / `<episodedetails>`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NfoKind {
+    /// 电影 NFO。
+    Movie,
+    /// 剧集单集 NFO。
+    Episode,
+}
+
 /// 从 `.nfo` 提取的元数据。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NfoMetadata {
+    /// 根元素类型（未识别时为 `None`）。
+    pub kind: Option<NfoKind>,
     /// 标题。
     pub title: Option<String>,
     /// 原始标题。
@@ -52,12 +63,45 @@ enum Field {
     Premiered,
 }
 
+/// 识别首个非声明/非注释元素的根标签名。
+fn detect_root_kind(text: &str) -> Option<NfoKind> {
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let offset = text[cursor..].find('<')?;
+        let start = cursor + offset;
+        let rest = &text[start + 1..];
+        let first = rest.as_bytes().first().copied()?;
+        if first == b'?' || first == b'!' || first == b'/' {
+            cursor = start + 1;
+            continue;
+        }
+        let name_end = rest
+            .find(|character: char| {
+                character.is_whitespace() || character == '>' || character == '/'
+            })
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        return if name.eq_ignore_ascii_case("movie") {
+            Some(NfoKind::Movie)
+        } else if name.eq_ignore_ascii_case("episodedetails") {
+            Some(NfoKind::Episode)
+        } else {
+            None
+        };
+    }
+    None
+}
+
 /// 解析 `.nfo` 字节（不 panic、容忍非法 UTF-8）。
 #[must_use]
 pub fn parse_nfo_bytes(bytes: &[u8]) -> NfoMetadata {
     let lossy = String::from_utf8_lossy(bytes);
     let text = lossy.strip_prefix('\u{feff}').unwrap_or(lossy.as_ref());
-    let mut metadata = NfoMetadata::default();
+    let mut metadata = NfoMetadata {
+        kind: detect_root_kind(text),
+        ..NfoMetadata::default()
+    };
     let mut cursor = 0usize;
     while let Some(offset) = text[cursor..].find('<') {
         let start = cursor + offset;

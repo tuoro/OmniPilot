@@ -16,6 +16,7 @@ pub(crate) mod search;
 pub(crate) mod site;
 pub(crate) mod subscription;
 pub(crate) mod subsonic;
+pub(crate) mod subtitles;
 pub(crate) mod system;
 pub(crate) mod tmdb;
 pub(crate) mod torrent;

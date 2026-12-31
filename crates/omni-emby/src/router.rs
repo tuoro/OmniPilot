@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Component, Path as FsPath};
+use std::path::{Component, Path as FsPath, PathBuf};
 
 use axum::Json;
 use axum::Router;
@@ -23,8 +23,8 @@ use axum::routing::{get, post};
 use omni_core::TrustedProxies;
 use omni_storage::{
     Chapter, EmbySession, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
-    LibraryRootKind, LibrarySort, Markers, MediaStream, MediaStreamType, NewEmbySession, User,
-    UserPlayState,
+    LibraryRootKind, LibrarySort, LibrarySubtitleRepo, Markers, MediaStream, MediaStreamType,
+    NewEmbySession, User, UserPlayState,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -35,7 +35,8 @@ use crate::stream::{
 };
 use crate::{
     CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverEmbeddedRead, CoverImageRead,
-    CoverSourceStamp, EmbyError, EmbyState, cached_bytes_body, cover_etag, if_none_match_matches,
+    CoverSourceStamp, EmbyError, EmbyState, cached_bytes_body, cover_etag, discover_subtitles,
+    if_none_match_matches, is_managed_artwork_path, is_managed_subtitle_path,
     read_contained_image_candidate, read_embedded_cover_candidate, subtitle_content_type,
     subtitle_format_from_extension,
 };
@@ -1572,6 +1573,110 @@ fn playback_info_response(value: Value) -> Response {
     response
 }
 
+/// 托管字幕流索引基址：与嵌入式/本地外挂字幕索引区间隔离，且由数据库 ID 决定，
+/// 上传/删除其他托管字幕后已存在托管字幕的索引保持稳定。
+const MANAGED_SUBTITLE_INDEX_BASE: i64 = 1_000_000;
+
+/// 实时合并嵌入式流 + 同目录本地外挂字幕 + `library_subtitles` 托管字幕。
+///
+/// 托管字幕直接读取数据库，上传完成即生效，无需等待媒体库重扫。
+async fn effective_media_streams(
+    state: &EmbyState,
+    item: &LibraryItem,
+    root: &LibraryRoot,
+) -> Result<Vec<MediaStream>, EmbyError> {
+    if !matches!(
+        item.item_type,
+        LibraryItemType::Movie | LibraryItemType::Episode
+    ) {
+        return Ok(item.media_streams.clone());
+    }
+    let mut streams: Vec<MediaStream> = item
+        .media_streams
+        .iter()
+        .filter(|stream| !(stream.stream_type == MediaStreamType::Subtitle && stream.is_external))
+        .cloned()
+        .collect();
+    let mut used: HashSet<i64> = streams.iter().map(|stream| stream.index).collect();
+    let mut next_index = streams
+        .iter()
+        .map(|stream| stream.index)
+        .max()
+        .map_or(0, |index| index.saturating_add(1));
+    let stored_local: HashMap<String, i64> = item
+        .media_streams
+        .iter()
+        .filter(|stream| stream.stream_type == MediaStreamType::Subtitle && stream.is_external)
+        .filter_map(|stream| {
+            stream
+                .external_path
+                .clone()
+                .map(|path| (path, stream.index))
+        })
+        .collect();
+    if !item.path.starts_with("virtual://") && item.path != root.path {
+        let item_path = item.path.clone();
+        let root_path = root.path.clone();
+        let local = tokio::task::spawn_blocking(move || {
+            discover_subtitles(FsPath::new(&item_path), FsPath::new(&root_path))
+        })
+        .await
+        .map_err(|_| EmbyError::Internal("blocking task join failed".to_owned()))?;
+        for subtitle in local {
+            let index = stored_local
+                .get(&subtitle.path)
+                .copied()
+                .filter(|index| !used.contains(index) && *index < MANAGED_SUBTITLE_INDEX_BASE)
+                .unwrap_or_else(|| {
+                    while used.contains(&next_index) || next_index >= MANAGED_SUBTITLE_INDEX_BASE {
+                        next_index = next_index.saturating_add(1);
+                    }
+                    let index = next_index;
+                    next_index = next_index.saturating_add(1);
+                    index
+                });
+            used.insert(index);
+            let mut stream =
+                MediaStream::new(index, MediaStreamType::Subtitle, subtitle.format.clone());
+            stream.language = subtitle.language;
+            stream.title = subtitle.title;
+            stream.is_forced = subtitle.is_forced;
+            stream.is_default = subtitle.is_default;
+            stream.is_external = true;
+            stream.external_path = Some(subtitle.path);
+            stream.subtitle_format = Some(subtitle.format);
+            streams.push(stream);
+        }
+    }
+    if let Some(managed_root) = state.managed_media_dir.as_ref() {
+        let subtitles = LibrarySubtitleRepo::new(state.library.pools())
+            .list_subtitles(item.id)
+            .await?;
+        for subtitle in subtitles {
+            let index = MANAGED_SUBTITLE_INDEX_BASE.saturating_add(subtitle.id);
+            let mut stream =
+                MediaStream::new(index, MediaStreamType::Subtitle, subtitle.format.clone());
+            stream.language = subtitle.language;
+            stream.title = subtitle.title;
+            stream.is_default = subtitle.is_default;
+            stream.is_forced = subtitle.is_forced;
+            stream.is_external = true;
+            stream.external_path = Some(
+                managed_root
+                    .join("subtitles")
+                    .join(item.id.to_string())
+                    .join(&subtitle.stored_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            stream.subtitle_format = Some(subtitle.format);
+            streams.push(stream);
+        }
+    }
+    streams.sort_by_key(|stream| stream.index);
+    Ok(streams)
+}
+
 async fn build_playback_info(
     state: &EmbyState,
     auth: &EmbyAuthContext,
@@ -1590,8 +1695,8 @@ async fn build_playback_info(
         return Err(EmbyError::NotFound);
     }
     let root = visible_item_root(state, &item).await?;
-    let streams: Vec<Value> = item
-        .media_streams
+    let media_streams = effective_media_streams(state, &item, &root).await?;
+    let streams: Vec<Value> = media_streams
         .iter()
         .map(|stream| emby_stream_json(stream, &root))
         .collect();
@@ -1600,18 +1705,16 @@ async fn build_playback_info(
     let intro_start = marker_ticks(item.markers.intro_start_ms);
     let intro_end = marker_ticks(item.markers.intro_end_ms);
     let credits_start = marker_ticks(item.markers.credits_start_ms);
-    let default_audio = item
-        .media_streams
+    let default_audio = media_streams
         .iter()
         .find(|stream| stream.stream_type == MediaStreamType::Audio)
         .map(|stream| stream.index);
-    let default_subtitle = item
-        .media_streams
+    let default_subtitle = media_streams
         .iter()
         .filter(|stream| stream.stream_type == MediaStreamType::Subtitle)
         .find(|stream| stream.is_default)
         .or_else(|| {
-            item.media_streams
+            media_streams
                 .iter()
                 .find(|stream| stream.stream_type == MediaStreamType::Subtitle)
         })
@@ -1867,21 +1970,29 @@ async fn subtitle_stream(
         .await?
         .ok_or(EmbyError::NotFound)?;
     let root = visible_item_root(&state, &item).await?;
-    let stream = item
-        .media_streams
+    let media_streams = effective_media_streams(&state, &item, &root).await?;
+    let stream = media_streams
         .iter()
         .find(|stream| {
             stream.index == index
                 && stream.stream_type == MediaStreamType::Subtitle
                 && stream.is_external
         })
+        .cloned()
         .ok_or(EmbyError::NotFound)?;
     let external_path = stream.external_path.clone().ok_or(EmbyError::NotFound)?;
     let permit = acquire_file_read_permit(&state)?;
-    let root_path = root.path.clone();
+    let anchor_path = match state.managed_media_dir.as_ref() {
+        Some(managed)
+            if is_managed_subtitle_path(managed, item.id, FsPath::new(&external_path)) =>
+        {
+            managed.clone()
+        }
+        _ => PathBuf::from(&root.path),
+    };
     let (bytes, permit) = run_blocking_with_permit(permit, move || {
         read_contained_bounded(
-            FsPath::new(&root_path),
+            FsPath::new(&anchor_path),
             FsPath::new(&external_path),
             MAX_SUBTITLE_BYTES,
         )
@@ -2025,11 +2136,11 @@ enum AlbumCandidateOutcome {
 }
 
 async fn load_image_entry(
-    root: &LibraryRoot,
+    root_path: &FsPath,
     source: &ImageCacheSource,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(Option<CoverCacheEntry>, tokio::sync::OwnedSemaphorePermit), EmbyError> {
-    let root_path = root.path.clone();
+    let root_path = root_path.to_path_buf();
     match source {
         ImageCacheSource::LocalFile { path } => {
             let path = path.clone();
@@ -2077,7 +2188,7 @@ async fn load_image_entry(
             let mut permit = permit;
             let mut skipped: Vec<CoverCandidateStamp> = Vec::new();
             for child in children {
-                let root_path = root.path.clone();
+                let root_path = root_path.clone();
                 let child_path = child.path.clone();
                 let (outcome, returned) = run_blocking_with_permit(permit, move || {
                     let root_fs = FsPath::new(&root_path);
@@ -2232,6 +2343,16 @@ async fn item_image(
     let Some(source) = source else {
         return remote_image_or_not_found(&item, &kind);
     };
+    // 托管封面（`managed_media_dir/artwork/`）以托管根目录为 containment 锚点；
+    // 源目录本地图片仍以媒体库根目录为锚点，两者都走 fd-relative 校验。
+    let image_anchor = match (&source, state.managed_media_dir.as_ref()) {
+        (ImageCacheSource::LocalFile { path }, Some(managed))
+            if is_managed_artwork_path(managed, path) =>
+        {
+            managed.clone()
+        }
+        _ => PathBuf::from(&root.path),
+    };
     let variant = if kind == "primary" {
         "primary"
     } else {
@@ -2257,7 +2378,7 @@ async fn item_image(
         }
         state.cover_cache.remove(&key);
         // 来源已过期：沿用已持有的许可重新读取。
-        let reloaded = load_image_entry(&root, &source, permit).await;
+        let reloaded = load_image_entry(&image_anchor, &source, permit).await;
         return match reloaded {
             Ok((Some(entry), permit)) => {
                 if entry.source.is_some() {
@@ -2274,7 +2395,7 @@ async fn item_image(
     }
 
     let permit = acquire_file_read_permit(&state)?;
-    match load_image_entry(&root, &source, permit).await {
+    match load_image_entry(&image_anchor, &source, permit).await {
         Ok((Some(entry), permit)) => {
             if entry.source.is_some() {
                 state.cover_cache.insert(key, entry.clone());

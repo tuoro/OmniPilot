@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -142,6 +143,8 @@ pub struct AppState {
     pub started_at: Instant,
     /// SQLite 数据库句柄。
     pub db: Database,
+    /// 托管媒体数据根目录（`{data_dir}/media`，下含 `artwork/` 与 `subtitles/`）。
+    pub managed_media_dir: PathBuf,
     /// 用户仓储。
     pub users: UserRepo,
     /// 系统设置仓储（敏感值透明 AEAD 加密）。
@@ -570,6 +573,8 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    let managed_media_dir = config.data_dir.join("media");
+    omni_emby::ensure_managed_dirs(&managed_media_dir).map_err(std::io::Error::other)?;
     config.ensure_secrets()?;
     let api_prefix = config.normalized_api_prefix()?;
     let database_url = config.database_url();
@@ -647,7 +652,8 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         watch_directories.clone(),
         scraper.clone(),
         http.clone(),
-    );
+    )
+    .with_managed_media_dir(managed_media_dir.clone());
     let subscription_service = SubscriptionService::new(
         subscriptions.clone(),
         users.clone(),
@@ -777,6 +783,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
     let state = AppState {
         started_at,
         db,
+        managed_media_dir,
         users,
         system_settings,
         metadata_cache,

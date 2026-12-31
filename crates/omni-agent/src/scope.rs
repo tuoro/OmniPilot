@@ -116,7 +116,7 @@ pub struct ToolSpec {
 }
 
 /// 内置工具清单（11 个）。
-pub const TOOL_SPECS: [ToolSpec; 11] = [
+pub const TOOL_SPECS: [ToolSpec; 12] = [
     ToolSpec {
         name: "recognize_media",
         description: "识别标题或文件路径并返回归一化媒体元数据。",
@@ -180,6 +180,12 @@ pub const TOOL_SPECS: [ToolSpec; 11] = [
     ToolSpec {
         name: "scrape_library_root",
         description: "按媒体库根目录 ID 原地补刮影视条目并可触发增量扫描（仅超级管理员）。",
+        scope: McpScope::ScrapeWrite,
+        superuser_only: true,
+    },
+    ToolSpec {
+        name: "identify_library_item",
+        description: "手动识别纠偏媒体库视频条目：绑定 TMDB ID 与季/集号并锁定元数据（仅超级管理员）。",
         scope: McpScope::ScrapeWrite,
         superuser_only: true,
     },
@@ -337,7 +343,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "overwrite_artwork": {"type": "boolean", "default": false},
                 "download_artwork": {"type": "boolean", "default": true},
                 "dry_run": {"type": "boolean", "default": false},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
+                "storage_mode": {"type": "string", "enum": ["managed", "sidecar"], "default": "managed"}
             },
             "additionalProperties": false
         }),
@@ -351,7 +358,22 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "download_artwork": {"type": "boolean", "default": true},
                 "dry_run": {"type": "boolean", "default": false},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
-                "rescan_after": {"type": "boolean", "default": true}
+                "rescan_after": {"type": "boolean", "default": true},
+                "storage_mode": {"type": "string", "enum": ["managed", "sidecar"], "default": "managed"}
+            },
+            "additionalProperties": false
+        }),
+        "identify_library_item" => json!({
+            "type": "object",
+            "required": ["item_id", "media_type", "tmdb_id"],
+            "properties": {
+                "item_id": {"type": "integer", "minimum": 1},
+                "media_type": {"type": "string", "enum": ["movie", "tv"]},
+                "tmdb_id": {"type": "integer", "minimum": 1},
+                "season_number": {"type": "integer", "minimum": 0},
+                "episode_number": {"type": "integer", "minimum": 0},
+                "download_artwork": {"type": "boolean", "default": true},
+                "lock": {"type": "boolean", "default": true}
             },
             "additionalProperties": false
         }),

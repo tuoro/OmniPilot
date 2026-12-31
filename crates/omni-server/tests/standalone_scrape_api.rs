@@ -12,14 +12,15 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use common::{Auth, Session, TestApp};
 use omni_storage::{LibraryItemFilter, LibraryItemType};
 use serde_json::{Value, json};
+use tower::ServiceExt as _;
 
 const JPEG_BYTES: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
@@ -368,7 +369,7 @@ async fn scrape_path_auth_validation_and_movie_outputs() {
 
     let _alice_id = create_user(&app, &admin, "alice", "ScrapeUser-Passw0rd!2026").await;
     let alice = app.login("alice", "ScrapeUser-Passw0rd!2026").await;
-    let body = json!({"path": movie.to_string_lossy()});
+    let body = json!({"path": movie.to_string_lossy(), "storage_mode": "sidecar"});
 
     let anonymous = app
         .request(Method::POST, "/api/v1/scrape/path", Auth::None, Some(&body))
@@ -400,7 +401,7 @@ async fn scrape_path_auth_validation_and_movie_outputs() {
             Method::POST,
             "/api/v1/scrape/path",
             Auth::ApiKey(&api_key),
-            Some(&json!({"path": movie.to_string_lossy(), "dry_run": true})),
+            Some(&json!({"path": movie.to_string_lossy(), "dry_run": true, "storage_mode": "sidecar"})),
         )
         .await;
     assert_eq!(
@@ -519,7 +520,7 @@ async fn library_root_scrape_tv_rescans_emby_and_rejects_non_video_roots() {
             Method::POST,
             &format!("/api/v1/library/roots/{root_id}/scrape"),
             Auth::Bearer(&admin.access_token),
-            Some(&json!({"dry_run": true, "rescan_after": true})),
+            Some(&json!({"dry_run": true, "rescan_after": true, "storage_mode": "sidecar"})),
         )
         .await;
     assert_eq!(dry_run.status, StatusCode::OK, "{}", dry_run.text());
@@ -541,13 +542,13 @@ async fn library_root_scrape_tv_rescans_emby_and_rejects_non_video_roots() {
         .expect("list before");
     assert!(before.is_empty());
 
-    // 省略请求体：默认 overwrite=false、download_artwork=true、rescan_after=true。
+    // 显式 sidecar 模式验证 PR #24 原地写 NFO/图片能力（默认 managed 另见 managed 测试）。
     let scraped = app
         .request(
             Method::POST,
             &format!("/api/v1/library/roots/{root_id}/scrape"),
             Auth::Bearer(&admin.access_token),
-            None,
+            Some(&json!({"storage_mode": "sidecar"})),
         )
         .await;
     assert_eq!(scraped.status, StatusCode::OK, "{}", scraped.text());
@@ -680,7 +681,7 @@ async fn mcp_scrape_path_and_library_root_closed_loop() {
             "method": "tools/call",
             "params": {
                 "name": "scrape_path",
-                "arguments": {"path": movie.to_string_lossy(), "download_artwork": true}
+                "arguments": {"path": movie.to_string_lossy(), "download_artwork": true, "storage_mode": "sidecar"}
             }
         }),
     )
@@ -715,7 +716,7 @@ async fn mcp_scrape_path_and_library_root_closed_loop() {
             "method": "tools/call",
             "params": {
                 "name": "scrape_library_root",
-                "arguments": {"root_id": root_id, "rescan_after": false}
+                "arguments": {"root_id": root_id, "rescan_after": false, "storage_mode": "sidecar"}
             }
         }),
     )
@@ -765,7 +766,7 @@ async fn mcp_scrape_path_and_library_root_closed_loop() {
             "method": "tools/call",
             "params": {
                 "name": "scrape_path",
-                "arguments": {"path": movie.to_string_lossy()}
+                "arguments": {"path": movie.to_string_lossy(), "storage_mode": "sidecar"}
             }
         }),
     )
@@ -859,6 +860,522 @@ fn build_mkv_fixture() -> Vec<u8> {
     out
 }
 
+const ADMIN_EMBY_PW: &str = "AdminPass123!";
+
+async fn emby_router_and_token(app: &TestApp) -> (Router, String) {
+    let emby_state = omni_server::build_emby_state(&app.state);
+    let router = omni_emby::build_emby_router(emby_state);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/Users/AuthenticateByName")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"Username": "admin", "Pw": ADMIN_EMBY_PW}).to_string(),
+        ))
+        .expect("request builds");
+    let response = router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("emby login response")
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK, "emby login must succeed");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("login body");
+    let value: Value = serde_json::from_slice(&body).expect("login json");
+    let token = value["AccessToken"]
+        .as_str()
+        .expect("access token")
+        .to_owned();
+    (router, token)
+}
+
+async fn emby_get(router: &Router, path: &str, token: &str) -> Response {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("x-emby-token", token)
+        .body(Body::empty())
+        .expect("request builds");
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("emby response")
+        .into_response()
+}
+
+#[tokio::test]
+async fn managed_scrape_default_writes_db_and_artwork_without_touching_source() {
+    let (mock_addr, mock) = spawn_mock_with_addr().await;
+    let app = TestApp::new("managed-scrape-movie").await;
+    app.state.scrape.set_allow_private_artwork_for_tests(true);
+    let (admin, _api_key) = app.bootstrap_admin("managed-scrape-movie").await;
+    configure_tmdb(&app, &admin, mock_addr).await;
+
+    let dir = TestDir::new("managed-movie-root");
+    let movie = dir.path().join("Fight Club (1999).mkv");
+    write_file(&movie, b"video");
+    let root_id = create_library_root(&app, &admin, "Movies", "movies", dir.path()).await;
+    let before: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("source dir readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+
+    // 不传 storage_mode：默认 managed，源目录零写入。
+    let response = app
+        .request(
+            Method::POST,
+            "/api/v1/scrape/path",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"path": movie.to_string_lossy()})),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let report = response.json();
+    assert_eq!(report["dry_run"], false);
+    assert_eq!(report["nfo_written_count"], 0);
+    assert_eq!(report["artwork_written_count"], 2);
+    let item_report = &report["items"][0];
+    assert_eq!(item_report["status"], "scraped");
+    assert_eq!(item_report["title"], "Fight Club");
+    assert_eq!(item_report["tmdb_id"], 550);
+    assert_eq!(item_report["nfo_written"], false);
+    assert_eq!(item_report["tvshow_nfo_written"], false);
+    assert_eq!(item_report["poster_written"], true);
+    assert_eq!(item_report["fanart_written"], true);
+    assert_eq!(item_report["metadata_written"], true);
+    assert!(item_report["error"].is_null());
+
+    let after: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("source dir readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        before, after,
+        "managed mode must not create files in source dir"
+    );
+    assert!(!dir.path().join("Fight Club (1999).nfo").exists());
+    assert!(!dir.path().join("poster.jpg").exists());
+    assert!(!dir.path().join("fanart.jpg").exists());
+
+    let items = app
+        .state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items");
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.title, "Fight Club");
+    assert!(
+        item.overview
+            .as_deref()
+            .is_some_and(|overview| overview.contains("overview with"))
+    );
+    assert_eq!(item.tmdb_id.as_deref(), Some("550"));
+    assert!(item.metadata_locked);
+    let managed_dir = &app.state.managed_media_dir;
+    let expected_poster = managed_dir
+        .join("artwork")
+        .join(item.id.to_string())
+        .join("poster.jpg");
+    let expected_backdrop = managed_dir
+        .join("artwork")
+        .join(item.id.to_string())
+        .join("fanart.jpg");
+    assert_eq!(
+        item.poster_path.as_deref(),
+        Some(expected_poster.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        item.backdrop_path.as_deref(),
+        Some(expected_backdrop.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        std::fs::read(&expected_poster).expect("managed poster"),
+        JPEG_BYTES
+    );
+    assert_eq!(
+        std::fs::read(&expected_backdrop).expect("managed fanart"),
+        PNG_BYTES
+    );
+    assert_eq!(mock.poster_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.fanart_hits.load(Ordering::SeqCst), 1);
+
+    // Emby 封面端点从托管目录返回 200（fd-relative containment）。
+    let (router, token) = emby_router_and_token(&app).await;
+    let cover = emby_get(
+        &router,
+        &format!("/Items/{}/Images/Primary", item.id),
+        &token,
+    )
+    .await;
+    assert_eq!(cover.status(), StatusCode::OK);
+    assert_eq!(
+        cover
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let cover_bytes = axum::body::to_bytes(cover.into_body(), usize::MAX)
+        .await
+        .expect("cover body");
+    assert_eq!(cover_bytes.as_ref(), JPEG_BYTES);
+    let backdrop = emby_get(
+        &router,
+        &format!("/Items/{}/Images/Backdrop", item.id),
+        &token,
+    )
+    .await;
+    assert_eq!(backdrop.status(), StatusCode::OK);
+    let backdrop_bytes = axum::body::to_bytes(backdrop.into_body(), usize::MAX)
+        .await
+        .expect("backdrop body");
+    assert_eq!(backdrop_bytes.as_ref(), PNG_BYTES);
+}
+
+#[tokio::test]
+async fn identify_library_item_binds_wild_file_locks_and_survives_rescan() {
+    let (mock_addr, _mock) = spawn_mock_with_addr().await;
+    let app = TestApp::new("identify-item").await;
+    app.state.scrape.set_allow_private_artwork_for_tests(true);
+    let (admin, _api_key) = app.bootstrap_admin("identify-item").await;
+    configure_tmdb(&app, &admin, mock_addr).await;
+    create_user(&app, &admin, "alice", "Passw0rd!123").await;
+    let alice = app.login("alice", "Passw0rd!123").await;
+
+    let dir = TestDir::new("identify-mixed-root");
+    let wild = dir.path().join("01.mkv");
+    write_file(&wild, b"video");
+    let root_id = create_library_root(&app, &admin, "Mixed", "mixed", dir.path()).await;
+    let scan = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/roots/{root_id}/scan"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.text());
+    let items = app
+        .state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items");
+    let leaf = items
+        .iter()
+        .find(|item| {
+            matches!(
+                item.item_type,
+                LibraryItemType::Movie | LibraryItemType::Episode
+            )
+        })
+        .expect("video leaf item");
+    let item_id = leaf.id;
+
+    let identify_path = format!("/api/v1/library/items/{item_id}/identify");
+    let body = json!({
+        "media_type": "tv",
+        "tmdb_id": 1396,
+        "season_number": 1,
+        "episode_number": 1,
+        "download_artwork": true
+    });
+    let anonymous = app
+        .request(Method::PATCH, &identify_path, Auth::None, Some(&body))
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let forbidden = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&alice.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    let cookie = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Cookie(&admin.cookie),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(cookie.status, StatusCode::UNAUTHORIZED);
+    let bad_tmdb = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"media_type": "movie", "tmdb_id": 0})),
+        )
+        .await;
+    assert_eq!(bad_tmdb.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let unknown_field = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"media_type": "movie", "tmdb_id": 550, "bogus": true})),
+        )
+        .await;
+    assert_eq!(unknown_field.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let identified = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(identified.status, StatusCode::OK, "{}", identified.text());
+    let identified_json = identified.json();
+    assert_eq!(identified_json["id"], item_id);
+    assert_eq!(identified_json["item_type"], "Episode");
+    assert_eq!(identified_json["tmdb_id"], "1396");
+    assert_eq!(identified_json["metadata_locked"], true);
+    assert_eq!(identified_json["season_number"], 1);
+    assert_eq!(identified_json["episode_number"], 1);
+    assert_eq!(identified_json["title"], "Breaking Bad");
+    assert_eq!(
+        identified_json["overview"],
+        "A chemistry teacher turns to crime"
+    );
+    let parent_id = identified_json["parent_id"].as_i64().expect("parent id");
+    let poster_path = identified_json["poster_path"]
+        .as_str()
+        .expect("poster path");
+    assert!(
+        poster_path.ends_with(&format!("/artwork/{item_id}/poster.jpg")),
+        "unexpected poster path: {poster_path}"
+    );
+    assert!(Path::new(poster_path).is_file());
+
+    let episode = app
+        .state
+        .library
+        .get_item(item_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert!(episode.metadata_locked);
+    assert_eq!(episode.parent_id, Some(parent_id));
+    let season = app
+        .state
+        .library
+        .get_item(parent_id)
+        .await
+        .expect("get season")
+        .expect("season exists");
+    assert_eq!(season.path, "virtual://season/tmdb/1396/1");
+    assert_eq!(season.item_type, LibraryItemType::Season);
+    let series = app
+        .state
+        .library
+        .get_item(season.parent_id.expect("series id"))
+        .await
+        .expect("get series")
+        .expect("series exists");
+    assert_eq!(series.path, "virtual://series/tmdb/1396");
+    assert_eq!(series.tmdb_id.as_deref(), Some("1396"));
+
+    // 重扫：手动绑定与锁定元数据不被覆盖，源目录保持零污染。
+    let rescan = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/roots/{root_id}/scan"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(rescan.status, StatusCode::OK, "{}", rescan.text());
+    let after = app
+        .state
+        .library
+        .get_item(item_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert!(after.metadata_locked);
+    assert_eq!(after.title, "Breaking Bad");
+    assert_eq!(after.tmdb_id.as_deref(), Some("1396"));
+    assert_eq!(after.item_type, LibraryItemType::Episode);
+    assert_eq!(after.parent_id, Some(parent_id));
+    assert_eq!(after.poster_path, episode.poster_path);
+    let entries: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("source dir readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(entries, vec!["01.mkv".to_owned()]);
+}
+
+#[tokio::test]
+async fn mcp_scrape_defaults_to_managed_and_identify_library_item_binds_tmdb() {
+    let (mock_addr, _mock) = spawn_mock_with_addr().await;
+    let app = TestApp::new("mcp-identify").await;
+    app.state.scrape.set_allow_private_artwork_for_tests(true);
+    let (admin, _api_key) = app.bootstrap_admin("mcp-identify").await;
+    configure_tmdb(&app, &admin, mock_addr).await;
+
+    let dir = TestDir::new("mcp-identify-root");
+    let wild = dir.path().join("01.mkv");
+    write_file(&wild, b"video");
+    let root_id = create_library_root(&app, &admin, "Mixed", "mixed", dir.path()).await;
+    let scan = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/roots/{root_id}/scan"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.text());
+    let items = app
+        .state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items");
+    let leaf = items
+        .iter()
+        .find(|item| {
+            matches!(
+                item.item_type,
+                LibraryItemType::Movie | LibraryItemType::Episode
+            )
+        })
+        .expect("video leaf item");
+    let item_id = leaf.id;
+
+    let raw_key = create_mcp_key(&app, &admin, Some(vec!["scrape:write"])).await;
+    mcp_initialize(&app, &raw_key).await;
+    let call = mcp_request(
+        &app,
+        Auth::Bearer(&raw_key),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "scrape_path",
+                "arguments": {"path": wild.to_string_lossy()}
+            }
+        }),
+    )
+    .await;
+    let call_json = call.json();
+    assert_eq!(call_json["result"]["isError"], false, "{call_json}");
+    let report_text = call_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("scrape_path text");
+    let report: Value = serde_json::from_str(report_text).expect("report json");
+    assert_eq!(report["items"][0]["metadata_written"], true);
+    assert_eq!(report["items"][0]["nfo_written"], false);
+    assert_eq!(report["nfo_written_count"], 0);
+    assert!(!dir.path().join("01.nfo").exists());
+    assert!(!dir.path().join("poster.jpg").exists());
+
+    let identify = mcp_request(
+        &app,
+        Auth::Bearer(&raw_key),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "identify_library_item",
+                "arguments": {
+                    "item_id": item_id,
+                    "media_type": "tv",
+                    "tmdb_id": 1396,
+                    "season_number": 1,
+                    "episode_number": 1
+                }
+            }
+        }),
+    )
+    .await;
+    let identify_json = identify.json();
+    assert_eq!(identify_json["result"]["isError"], false, "{identify_json}");
+    let identify_text = identify_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("identify text");
+    let identified: Value = serde_json::from_str(identify_text).expect("identify json");
+    assert_eq!(identified["id"], item_id);
+    assert_eq!(identified["metadata_locked"], true);
+    assert_eq!(identified["tmdb_id"], "1396");
+    assert_eq!(identified["item_type"], "Episode");
+    assert_eq!(identified["season_number"], 1);
+    assert_eq!(identified["episode_number"], 1);
+    let stored = app
+        .state
+        .library
+        .get_item(item_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert!(stored.metadata_locked);
+    assert_eq!(stored.tmdb_id.as_deref(), Some("1396"));
+    assert!(stored.parent_id.is_some());
+
+    // 无 scrape:write scope 的 Key 被拒绝。
+    let read_only_key = create_mcp_key(&app, &admin, Some(vec!["media:read"])).await;
+    mcp_initialize(&app, &read_only_key).await;
+    let denied = mcp_request(
+        &app,
+        Auth::Bearer(&read_only_key),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "identify_library_item",
+                "arguments": {"item_id": item_id, "media_type": "movie", "tmdb_id": 550}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::OK);
+    assert!(
+        denied.json().get("error").is_some(),
+        "scope-less key must be denied: {}",
+        denied.text()
+    );
+}
+
 #[tokio::test]
 async fn http_scrape_saturation_returns_429() {
     let (mock_addr, mock) = spawn_gated_mock_with_addr().await;
@@ -881,7 +1398,8 @@ async fn http_scrape_saturation_returns_429() {
             "path": file.to_string_lossy(),
             "tmdb_id": tmdb_id,
             "media_type": "movie",
-            "download_artwork": false
+            "download_artwork": false,
+            "storage_mode": "sidecar"
         })
     };
 
@@ -977,7 +1495,8 @@ async fn mcp_scrape_concurrency_is_capped_at_two_tasks() {
                     "path": file.to_string_lossy(),
                     "tmdb_id": tmdb_id,
                     "media_type": "movie",
-                    "download_artwork": false
+                    "download_artwork": false,
+                    "storage_mode": "sidecar"
                 }
             }
         })

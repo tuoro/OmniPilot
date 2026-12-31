@@ -11,16 +11,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use omni_core::MediaType;
+use omni_meta::{CustomWordRules, recognize_path};
 use omni_storage::{
     Chapter, LIBRARY_UPSERT_BATCH_SIZE, LibraryItem, LibraryItemFilter, LibraryItemType,
     LibraryRepo, LibraryRoot, LibraryRootKind, Markers, MediaStream, MediaStreamType,
-    NewLibraryItem,
+    NewLibraryItem, virtual_season_path, virtual_series_path,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::EmbyError;
-use crate::nfo::{NfoMetadata, read_nfo_file_contained};
+use crate::nfo::{NfoKind, NfoMetadata, read_nfo_file_contained};
 use crate::probe::{detect_markers, probe_contained_file};
 use crate::strm::read_strm_file_contained;
 use crate::subtitles::discover_subtitles;
@@ -109,6 +111,8 @@ struct ScannedFile {
     mtime: i64,
     container: String,
     is_strm: bool,
+    source_dev: Option<i64>,
+    source_ino: Option<i64>,
 }
 
 /// 一次有界目录遍历的结果。
@@ -117,6 +121,8 @@ struct WalkOutcome {
     /// Unix：根目录 inode 身份，用于清理前复核根目录未被替换。
     #[cfg(unix)]
     root_identity: crate::stream::RootIdentity,
+    /// 根目录挂载设备号（Unix `st_dev`；PR B 掉盘熔断预留）。
+    root_dev: Option<i64>,
     files: Vec<ScannedFile>,
     traversal_errors: u64,
     truncated: bool,
@@ -133,7 +139,7 @@ fn unix_mtime(metadata: &std::fs::Metadata) -> i64 {
 
 fn is_supported_extension(extension: &str, kind: LibraryRootKind, strm_enabled: bool) -> bool {
     match kind {
-        LibraryRootKind::Movies | LibraryRootKind::TvShows => {
+        LibraryRootKind::Movies | LibraryRootKind::TvShows | LibraryRootKind::Mixed => {
             VIDEO_EXTENSIONS.contains(&extension) || (strm_enabled && extension == "strm")
         }
         LibraryRootKind::Music => omni_music::AUDIO_EXTENSIONS.contains(&extension),
@@ -143,12 +149,76 @@ fn is_supported_extension(extension: &str, kind: LibraryRootKind, strm_enabled: 
     }
 }
 
+/// 视频类根目录（需要 PT 下载目录过滤、混合分类与 inode 继承）。
+fn is_video_root(kind: LibraryRootKind) -> bool {
+    matches!(
+        kind,
+        LibraryRootKind::Movies | LibraryRootKind::TvShows | LibraryRootKind::Mixed
+    )
+}
+
+/// 未完成下载临时后缀（大小写不敏感）。
+const UNFINISHED_SUFFIXES: [&str; 6] = [".!qb", ".part", ".aria2", ".ut!", ".tmp", ".crdownload"];
+
+/// 文件名是否以未完成下载临时后缀结尾。
+fn is_unfinished_download_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    UNFINISHED_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// 需要整体跳过的下载附属目录名（大小写不敏感）。
+fn is_skipped_directory_name(name: &str) -> bool {
+    ["sample", "samples", "extras", "featurettes", "trailers"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// 文件名主干是否包含独立 `sample` 词段（按非字母数字分隔）。
+fn is_sample_stem(stem: &str) -> bool {
+    stem.split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case("sample"))
+}
+
+/// 小于 100 MiB 的 sample 视频才跳过；更大体积视为正片保留。
+fn is_sample_video(path: &Path, size: u64) -> bool {
+    const SAMPLE_MAX_BYTES: u64 = 100 * 1024 * 1024;
+    if size >= SAMPLE_MAX_BYTES {
+        return false;
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(is_sample_stem)
+}
+
+/// 读取文件 `(st_dev, st_ino)` 身份（非 Unix 恒为 `None`）。
+fn file_identity(metadata: &std::fs::Metadata) -> (Option<i64>, Option<i64>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (
+            i64::try_from(metadata.dev()).ok(),
+            i64::try_from(metadata.ino()).ok(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        (None, None)
+    }
+}
+
 /// 有界迭代遍历根目录：跳过全部符号链接、对每个目录重新 canonicalize 并做
 /// containment 校验，命中任一预算上限即标记 `truncated` 并停止。
 fn walk_library_root(
     root_path: &Path,
     kind: LibraryRootKind,
     strm_enabled: bool,
+    skip_paths: &HashSet<PathBuf>,
 ) -> Result<WalkOutcome, EmbyError> {
     // 先去掉末尾分隔符：Unix 上带 `/` 的 symlink 根会被 `openat(O_NOFOLLOW)` 跟随。
     let root_path = crate::stream::normalize_root_path(root_path);
@@ -185,6 +255,7 @@ fn walk_library_root(
         (opened.identity, opened.fd)
     };
 
+    let video_root = is_video_root(kind);
     let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
     let mut directories_visited: usize = 0;
     let mut entries_seen: usize = 0;
@@ -252,6 +323,14 @@ fn walk_library_root(
                 continue;
             }
             if file_type.is_dir() {
+                if video_root
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(is_skipped_directory_name)
+                {
+                    continue;
+                }
                 if depth >= MAX_SCAN_DEPTH {
                     truncated = true;
                     continue;
@@ -270,6 +349,9 @@ fn walk_library_root(
                 continue;
             }
             if !file_type.is_file() {
+                continue;
+            }
+            if video_root && is_unfinished_download_name(&path) {
                 continue;
             }
             let Some(extension) = path
@@ -295,6 +377,17 @@ fn walk_library_root(
             if !canonical.starts_with(&canonical_root) {
                 continue;
             }
+            if video_root
+                && (skip_paths.contains(&path)
+                    || skip_paths.contains(&canonical)
+                    || skip_paths.contains(&canonical_root.join(&path)))
+            {
+                continue;
+            }
+            if video_root && extension != "strm" && is_sample_video(&canonical, metadata.len()) {
+                continue;
+            }
+            let (source_dev, source_ino) = file_identity(&metadata);
             files.push(ScannedFile {
                 path_string: canonical.to_string_lossy().into_owned(),
                 path: canonical,
@@ -302,15 +395,22 @@ fn walk_library_root(
                 mtime: unix_mtime(&metadata),
                 is_strm: extension == "strm",
                 container: extension,
+                source_dev,
+                source_ino,
             });
         }
     }
 
     files.sort_by(|left, right| left.path_string.cmp(&right.path_string));
+    #[cfg(unix)]
+    let root_dev = i64::try_from(root_identity.dev).ok();
+    #[cfg(not(unix))]
+    let root_dev = None;
     Ok(WalkOutcome {
         canonical_root,
         #[cfg(unix)]
         root_identity,
+        root_dev,
         files,
         traversal_errors,
         truncated,
@@ -1011,6 +1111,8 @@ fn build_movie_draft(
     item.poster_url = None;
     item.backdrop_url = None;
     item.etag = Some(parsed.etag.clone());
+    item.source_dev = file.source_dev;
+    item.source_ino = file.source_ino;
     item
 }
 
@@ -1052,6 +1154,8 @@ fn build_episode_draft(
     item.poster_url = None;
     item.backdrop_url = None;
     item.etag = Some(parsed.etag.clone());
+    item.source_dev = file.source_dev;
+    item.source_ino = file.source_ino;
     item
 }
 
@@ -1136,6 +1240,581 @@ fn music_is_unchanged(context: &ScanContext<'_>, file: &ScannedFile, album_path:
         && context.existing.contains_key(album_path)
 }
 
+/// 从已有锁定条目或显式季/集号合成 `TvFileInfo`（野生文件名无 SxxExx 时仍可归组）。
+fn synthesize_tv_info(
+    file: &Path,
+    root: &Path,
+    season: i64,
+    episode: i64,
+    fallback_title: String,
+) -> Option<TvFileInfo> {
+    let parent = file.parent()?;
+    if !parent.starts_with(root) {
+        return None;
+    }
+    let parent_name = parent
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (series_dir, season_dir) = if parse_season_directory_name(&parent_name).is_some() {
+        match parent.parent() {
+            Some(candidate) if candidate.starts_with(root) => {
+                (candidate.to_path_buf(), parent.to_path_buf())
+            }
+            _ => (
+                parent.to_path_buf(),
+                parent.join(season_directory_name(season)),
+            ),
+        }
+    } else {
+        (
+            parent.to_path_buf(),
+            parent.join(season_directory_name(season)),
+        )
+    };
+    Some(TvFileInfo {
+        season_number: season,
+        episode_number: episode,
+        fallback_episode_title: fallback_title,
+        series_dir,
+        season_dir,
+    })
+}
+
+/// 混合根单文件分类：`None` = 电影，`Some(TvFileInfo)` = 剧集单集。
+///
+/// 优先级：① 已有 `metadata_locked = 1` 条目保持原类型；② 本地 `.nfo`
+/// （`<movie>` / `<episodedetails>`）；③ `omni_meta::recognize_path`。
+fn classify_mixed_video(
+    context: &ScanContext<'_>,
+    canonical_root: &Path,
+    file: &ScannedFile,
+) -> Option<TvFileInfo> {
+    if let Some(existing) = context.existing.get(&file.path_string) {
+        if existing.metadata_locked {
+            match existing.item_type {
+                LibraryItemType::Movie => return None,
+                LibraryItemType::Episode => {
+                    if let Some(mut info) = derive_tv_file_info(&file.path, canonical_root) {
+                        if let (Some(season), Some(episode)) =
+                            (existing.season_number, existing.episode_number)
+                        {
+                            info.season_number = season;
+                            info.episode_number = episode;
+                        }
+                        return Some(info);
+                    }
+                    let season = existing.season_number.unwrap_or(1);
+                    let episode = existing.episode_number.unwrap_or(1);
+                    return synthesize_tv_info(
+                        &file.path,
+                        canonical_root,
+                        season,
+                        episode,
+                        existing.title.clone(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let directory = file.path.parent()?;
+    let stem = file
+        .path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nfo = read_nfo_file_contained(canonical_root, &directory.join(format!("{stem}.nfo")))
+        .ok()
+        .or_else(|| read_nfo_file_contained(canonical_root, &directory.join("movie.nfo")).ok());
+    if let Some(nfo) = nfo.as_ref() {
+        match nfo.kind {
+            Some(NfoKind::Movie) => return None,
+            Some(NfoKind::Episode) => {
+                if let Some(mut info) = derive_tv_file_info(&file.path, canonical_root) {
+                    if let (Some(season), Some(episode)) = (nfo.season, nfo.episode) {
+                        info.season_number = season;
+                        info.episode_number = episode;
+                    }
+                    return Some(info);
+                }
+                let parent_season = directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(parse_season_directory_name);
+                let season = nfo.season.or(parent_season).unwrap_or(1);
+                let episode = nfo.episode.unwrap_or(1);
+                let title = non_empty(nfo.title.clone()).unwrap_or_else(|| clean_name(&stem));
+                return synthesize_tv_info(&file.path, canonical_root, season, episode, title);
+            }
+            None => {}
+        }
+    }
+    let relative = file.path.strip_prefix(canonical_root).unwrap_or(&file.path);
+    let relative_path = relative.to_string_lossy().replace('\\', "/");
+    let meta = recognize_path(&relative_path, &CustomWordRules::empty());
+    let is_tv = meta.media_type == MediaType::Tv
+        || meta.begin_season.is_some()
+        || meta.begin_episode.is_some();
+    if !is_tv {
+        return None;
+    }
+    if let Some(mut info) = derive_tv_file_info(&file.path, canonical_root) {
+        if let Some(season) = meta.begin_season {
+            info.season_number = season;
+        }
+        if let Some(episode) = meta.begin_episode {
+            info.episode_number = episode;
+        }
+        return Some(info);
+    }
+    let parent_season = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_season_directory_name);
+    let season = meta.begin_season.or(parent_season).unwrap_or(1);
+    let episode = meta.begin_episode.unwrap_or(1);
+    synthesize_tv_info(
+        &file.path,
+        canonical_root,
+        season,
+        episode,
+        clean_name(&stem),
+    )
+}
+
+/// 已有 `metadata_locked = 1` 条目在电影库/剧集库根下的分类保持。
+///
+/// 返回 `None` 表示无锁定条目；`Some(None)` 表示锁定为电影；`Some(Some(tv))` 表示锁定为剧集。
+fn locked_tv_info(
+    context: &ScanContext<'_>,
+    file: &ScannedFile,
+    canonical_root: &Path,
+) -> Option<Option<TvFileInfo>> {
+    let existing = context.existing.get(&file.path_string)?;
+    if !existing.metadata_locked {
+        return None;
+    }
+    match existing.item_type {
+        LibraryItemType::Movie => Some(None),
+        LibraryItemType::Episode => {
+            if let Some(mut info) = derive_tv_file_info(&file.path, canonical_root) {
+                if let (Some(season), Some(episode)) =
+                    (existing.season_number, existing.episode_number)
+                {
+                    info.season_number = season;
+                    info.episode_number = episode;
+                }
+                Some(Some(info))
+            } else {
+                let season = existing.season_number.unwrap_or(1);
+                let episode = existing.episode_number.unwrap_or(1);
+                synthesize_tv_info(
+                    &file.path,
+                    canonical_root,
+                    season,
+                    episode,
+                    existing.title.clone(),
+                )
+                .map(Some)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 从已有条目（含父链）推断生效的 TMDB 剧集 ID。
+fn existing_effective_tmdb(context: &ScanContext<'_>, path: &str) -> Option<String> {
+    let existing = context.existing.get(path)?;
+    let mut parent_id = existing.parent_id;
+    let mut depth = 0;
+    while let Some(pid) = parent_id {
+        depth += 1;
+        if depth > 3 {
+            break;
+        }
+        let Some(parent) = context.existing.values().find(|item| item.id == pid) else {
+            break;
+        };
+        if let Some(tmdb) = parent
+            .tmdb_id
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+        {
+            return Some(tmdb);
+        }
+        parent_id = parent.parent_id;
+    }
+    existing
+        .tmdb_id
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// 计算剧集父节点路径：拥有 TMDB ID 时归并到虚拟节点，否则沿用目录聚合。
+fn tv_paths(
+    tv: Option<&TvFileInfo>,
+    tmdb_id: Option<&str>,
+    _canonical_root: &Path,
+) -> (Option<String>, Option<String>) {
+    match tv {
+        None => (None, None),
+        Some(info) => {
+            if let Some(tmdb_id) = tmdb_id.filter(|value| !value.trim().is_empty()) {
+                (
+                    Some(virtual_series_path(tmdb_id)),
+                    Some(virtual_season_path(tmdb_id, info.season_number)),
+                )
+            } else {
+                (
+                    Some(info.series_dir.to_string_lossy().into_owned()),
+                    Some(info.season_dir.to_string_lossy().into_owned()),
+                )
+            }
+        }
+    }
+}
+
+fn series_draft_from_existing(root_id: i64, existing: &LibraryItem) -> NewLibraryItem {
+    let mut item = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Series,
+        existing.title.clone(),
+        existing.path.clone(),
+    );
+    item.sort_title = existing.sort_title.clone();
+    item.original_title = existing.original_title.clone();
+    item.overview = existing.overview.clone();
+    item.year = existing.year;
+    item.premiere_date = existing.premiere_date.clone();
+    item.tmdb_id = existing.tmdb_id.clone();
+    item.imdb_id = existing.imdb_id.clone();
+    item.poster_path = existing.poster_path.clone();
+    item.backdrop_path = existing.backdrop_path.clone();
+    item
+}
+
+/// 外挂字幕签名（忽略 index，仅比较可观察属性）。
+type SubtitleSignature = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+);
+
+fn subtitle_signature(streams: &[MediaStream]) -> Vec<SubtitleSignature> {
+    let mut values: Vec<SubtitleSignature> = streams
+        .iter()
+        .filter(|stream| stream.stream_type == MediaStreamType::Subtitle && stream.is_external)
+        .map(|stream| {
+            (
+                stream.external_path.clone(),
+                stream
+                    .subtitle_format
+                    .clone()
+                    .or_else(|| Some(stream.codec.clone())),
+                stream.language.clone(),
+                stream.title.clone(),
+                stream.is_default,
+                stream.is_forced,
+            )
+        })
+        .collect();
+    values.sort();
+    values
+}
+
+fn metadata_matches(existing: &LibraryItem, meta: &ItemMetadata) -> bool {
+    existing.title == meta.title
+        && existing.original_title == meta.original_title
+        && existing.overview == meta.overview
+        && existing.year == meta.year
+        && existing.tmdb_id == meta.tmdb_id
+        && existing.imdb_id == meta.imdb_id
+        && existing.premiere_date == meta.premiere_date
+}
+
+/// 剧集单集忽略 `tmdb_id` 比较：单集行的 tmdb_id 可能是归并用的剧集 TMDB ID。
+fn episode_metadata_matches(existing: &LibraryItem, meta: &ItemMetadata) -> bool {
+    existing.title == meta.title
+        && existing.original_title == meta.original_title
+        && existing.overview == meta.overview
+        && existing.year == meta.year
+        && existing.imdb_id == meta.imdb_id
+        && existing.premiere_date == meta.premiere_date
+}
+
+/// 不探测视频容器，仅重新解析 NFO / 外挂字幕 / 本地图片。
+fn parse_video_sidecar(
+    file: &ScannedFile,
+    tv: Option<&TvFileInfo>,
+    series_meta: Option<&ItemMetadata>,
+    canonical_root: &Path,
+    existing: Option<&LibraryItem>,
+) -> ParsedVideo {
+    let directory = file.path.parent().map(Path::to_path_buf);
+    let stem = file
+        .path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut streams: Vec<MediaStream> = existing
+        .map(|item| {
+            item.media_streams
+                .iter()
+                .filter(|stream| {
+                    !(stream.stream_type == MediaStreamType::Subtitle && stream.is_external)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut next_stream_index = streams
+        .iter()
+        .map(|stream| stream.index)
+        .max()
+        .map_or(0, |index| index.saturating_add(1));
+    for subtitle in discover_subtitles(&file.path, canonical_root) {
+        let mut stream = MediaStream::new(
+            next_stream_index,
+            MediaStreamType::Subtitle,
+            subtitle.format.clone(),
+        );
+        stream.language = subtitle.language;
+        stream.title = subtitle.title;
+        stream.is_default = subtitle.is_default;
+        stream.is_forced = subtitle.is_forced;
+        stream.is_external = true;
+        stream.external_path = Some(subtitle.path);
+        stream.subtitle_format = Some(subtitle.format);
+        streams.push(stream);
+        next_stream_index = next_stream_index.saturating_add(1);
+    }
+    let etag = compute_etag(&file.path_string, file.size, file.mtime);
+    let container = existing
+        .and_then(|item| item.container.clone())
+        .unwrap_or_else(|| file.container.clone());
+    let duration_ticks = existing.and_then(|item| item.duration_ticks);
+    let chapters = existing
+        .map(|item| item.chapters.clone())
+        .unwrap_or_default();
+    let markers = existing.map(|item| item.markers).unwrap_or_default();
+    if let (Some(tv), Some(directory)) = (tv, directory.as_deref()) {
+        let episode_nfo =
+            read_nfo_file_contained(canonical_root, &directory.join(format!("{stem}.nfo"))).ok();
+        let metadata = episode_metadata(episode_nfo.as_ref(), tv);
+        let series = series_meta
+            .cloned()
+            .unwrap_or_else(|| series_metadata(&tv.series_dir, canonical_root));
+        let extras = TvExtras {
+            series,
+            series_poster_path: discover_poster(&tv.series_dir, None, canonical_root),
+            series_backdrop_path: discover_backdrop(&tv.series_dir, None, canonical_root),
+            season_poster_path: discover_poster(&tv.season_dir, None, canonical_root),
+        };
+        return ParsedVideo {
+            is_strm: file.is_strm,
+            container,
+            duration_ticks,
+            streams,
+            chapters,
+            markers,
+            etag,
+            poster_path: discover_poster(directory, Some(&stem), canonical_root),
+            backdrop_path: discover_backdrop(directory, Some(&stem), canonical_root),
+            metadata,
+            tv: Some(extras),
+        };
+    }
+    let movie_nfo = directory
+        .as_deref()
+        .and_then(|directory| {
+            read_nfo_file_contained(canonical_root, &directory.join(format!("{stem}.nfo"))).ok()
+        })
+        .or_else(|| {
+            directory.as_deref().and_then(|directory| {
+                read_nfo_file_contained(canonical_root, &directory.join("movie.nfo")).ok()
+            })
+        });
+    let metadata = movie_metadata(&stem, movie_nfo.as_ref());
+    ParsedVideo {
+        is_strm: file.is_strm,
+        container,
+        duration_ticks,
+        streams,
+        chapters,
+        markers,
+        etag,
+        poster_path: directory
+            .as_deref()
+            .and_then(|directory| discover_poster(directory, Some(&stem), canonical_root)),
+        backdrop_path: directory
+            .as_deref()
+            .and_then(|directory| discover_backdrop(directory, Some(&stem), canonical_root)),
+        metadata,
+        tv: None,
+    }
+}
+
+/// 判断视频未变化时，附属文件（字幕 / NFO / 本地封面 / 剧集父节点）是否发生变化。
+fn sidecar_is_unchanged(
+    context: &ScanContext<'_>,
+    existing: &LibraryItem,
+    parsed: &ParsedVideo,
+    series_path: Option<&str>,
+    season_path: Option<&str>,
+) -> bool {
+    if subtitle_signature(&existing.media_streams) != subtitle_signature(&parsed.streams) {
+        return false;
+    }
+    if !existing.metadata_locked {
+        let metadata_ok = if parsed.tv.is_some() {
+            episode_metadata_matches(existing, &parsed.metadata)
+        } else {
+            metadata_matches(existing, &parsed.metadata)
+        };
+        if !metadata_ok {
+            return false;
+        }
+        if existing.poster_path != parsed.poster_path
+            || existing.backdrop_path != parsed.backdrop_path
+        {
+            return false;
+        }
+    }
+    if let Some(tv) = parsed.tv.as_ref() {
+        let Some(series_path) = series_path else {
+            return false;
+        };
+        let Some(series) = context.existing.get(series_path) else {
+            return false;
+        };
+        if !series.metadata_locked
+            && (!metadata_matches(series, &tv.series)
+                || series.poster_path != tv.series_poster_path
+                || series.backdrop_path != tv.series_backdrop_path)
+        {
+            return false;
+        }
+        let Some(season_path) = season_path else {
+            return false;
+        };
+        let Some(season) = context.existing.get(season_path) else {
+            return false;
+        };
+        if !season.metadata_locked && season.poster_path != tv.season_poster_path {
+            return false;
+        }
+    }
+    true
+}
+
+/// 落库视频候选：剧集先 upsert 虚拟/目录父节点，再缓冲叶子条目。
+async fn persist_video_candidate(
+    context: &mut ScanContext<'_>,
+    file: &ScannedFile,
+    tv: Option<&TvFileInfo>,
+    parsed: &ParsedVideo,
+    canonical_root: &Path,
+) -> Result<(), EmbyError> {
+    let existing_leaf = context.existing.get(&file.path_string).cloned();
+    if let Some(tv) = tv {
+        let extras = parsed
+            .tv
+            .as_ref()
+            .ok_or_else(|| EmbyError::Internal("missing series metadata for episode".to_owned()))?;
+        let effective_tmdb = existing_leaf
+            .as_ref()
+            .filter(|item| item.metadata_locked)
+            .and_then(|item| item.tmdb_id.clone())
+            .or_else(|| extras.series.tmdb_id.clone())
+            .or_else(|| parsed.metadata.tmdb_id.clone())
+            .filter(|value| !value.trim().is_empty());
+        let (series_path, season_path) =
+            tv_paths(Some(tv), effective_tmdb.as_deref(), canonical_root);
+        let series_path =
+            series_path.ok_or_else(|| EmbyError::Internal("missing series path".to_owned()))?;
+        let season_path =
+            season_path.ok_or_else(|| EmbyError::Internal("missing season path".to_owned()))?;
+        let series_id = match context.series_ids.get(&series_path) {
+            Some(id) => *id,
+            None => {
+                let draft = if series_path.starts_with("virtual://") {
+                    if let Some(existing_series) = context.existing.get(&series_path) {
+                        series_draft_from_existing(context.root_id, existing_series)
+                    } else {
+                        let mut meta = extras.series.clone();
+                        meta.tmdb_id = effective_tmdb.clone();
+                        build_series_draft(
+                            context.root_id,
+                            &series_path,
+                            &meta,
+                            extras.series_poster_path.as_deref(),
+                            extras.series_backdrop_path.as_deref(),
+                        )
+                    }
+                } else {
+                    build_series_draft(
+                        context.root_id,
+                        &series_path,
+                        &extras.series,
+                        extras.series_poster_path.as_deref(),
+                        extras.series_backdrop_path.as_deref(),
+                    )
+                };
+                let id = context.upsert(&draft).await?;
+                context.series_ids.insert(series_path.clone(), id);
+                id
+            }
+        };
+        let season_id = match context.season_ids.get(&season_path) {
+            Some(id) => *id,
+            None => {
+                let draft = build_season_draft(
+                    context.root_id,
+                    &season_path,
+                    tv.season_number,
+                    extras.season_poster_path.as_deref(),
+                    series_id,
+                );
+                let id = context.upsert(&draft).await?;
+                context.season_ids.insert(season_path.clone(), id);
+                id
+            }
+        };
+        let mut draft = build_episode_draft(
+            context.root_id,
+            &file.path_string,
+            parsed,
+            file,
+            season_id,
+            tv.season_number,
+            tv.episode_number,
+        );
+        let locked_existing_tmdb = existing_leaf
+            .as_ref()
+            .filter(|item| item.metadata_locked)
+            .and_then(|item| item.tmdb_id.clone())
+            .filter(|value| !value.trim().is_empty());
+        if let Some(tmdb_id) = locked_existing_tmdb {
+            draft.tmdb_id = Some(tmdb_id);
+        } else if draft
+            .tmdb_id
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            draft.tmdb_id = effective_tmdb.clone();
+        }
+        context.queue_leaf(draft);
+        return Ok(());
+    }
+    let draft = build_movie_draft(context.root_id, &file.path_string, parsed, file);
+    context.queue_leaf(draft);
+    Ok(())
+}
+
 async fn process_video_candidate(
     context: &mut ScanContext<'_>,
     canonical_root: &Path,
@@ -1143,33 +1822,10 @@ async fn process_video_candidate(
     file: ScannedFile,
     tv: Option<TvFileInfo>,
 ) -> Result<(), EmbyError> {
-    let series_path = tv
-        .as_ref()
-        .map(|info| info.series_dir.to_string_lossy().into_owned());
-    let season_path = tv
-        .as_ref()
-        .map(|info| info.season_dir.to_string_lossy().into_owned());
+    let existing_leaf = context.existing.get(&file.path_string).cloned();
 
-    if video_is_unchanged(
-        context,
-        &file,
-        tv.as_ref(),
-        series_path.as_deref(),
-        season_path.as_deref(),
-    ) {
-        context.stats.skipped_unchanged = context.stats.skipped_unchanged.saturating_add(1);
-        context.seen.insert(file.path_string.clone());
-        if let Some(path) = &series_path {
-            context.seen.insert(path.clone());
-        }
-        if let Some(path) = &season_path {
-            context.seen.insert(path.clone());
-        }
-        return Ok(());
-    }
-    context.stats.files_scanned = context.stats.files_scanned.saturating_add(1);
-
-    // 同一剧集目录的 tvshow.nfo 只读取/解析一次，后续集复用缓存。
+    // 同一剧集目录的 tvshow.nfo 只读取/解析一次，后续集复用缓存（未变化分支也需要，
+    // 以便感知 tvshow.nfo / 剧集封面的变化）。
     let series_meta = if let Some(info) = tv.as_ref() {
         if !context.series_metadata_cache.contains_key(&info.series_dir) {
             let series_dir = info.series_dir.clone();
@@ -1185,6 +1841,58 @@ async fn process_video_candidate(
     } else {
         None
     };
+
+    let guessed_tmdb = existing_effective_tmdb(context, &file.path_string);
+    let (guessed_series_path, guessed_season_path) =
+        tv_paths(tv.as_ref(), guessed_tmdb.as_deref(), canonical_root);
+
+    if video_is_unchanged(
+        context,
+        &file,
+        tv.as_ref(),
+        guessed_series_path.as_deref(),
+        guessed_season_path.as_deref(),
+    ) {
+        if let Some(existing) = existing_leaf.as_ref() {
+            let parse_file = file.clone();
+            let parse_tv = tv.clone();
+            let parse_series_meta = series_meta.clone();
+            let root = canonical_root.to_path_buf();
+            let existing_for_parse = existing.clone();
+            let parsed = run_blocking(move || {
+                Ok::<_, EmbyError>(parse_video_sidecar(
+                    &parse_file,
+                    parse_tv.as_ref(),
+                    parse_series_meta.as_ref(),
+                    &root,
+                    Some(&existing_for_parse),
+                ))
+            })
+            .await?;
+            if !sidecar_is_unchanged(
+                context,
+                existing,
+                &parsed,
+                guessed_series_path.as_deref(),
+                guessed_season_path.as_deref(),
+            ) {
+                context.stats.files_scanned = context.stats.files_scanned.saturating_add(1);
+                persist_video_candidate(context, &file, tv.as_ref(), &parsed, canonical_root)
+                    .await?;
+                return Ok(());
+            }
+        }
+        context.stats.skipped_unchanged = context.stats.skipped_unchanged.saturating_add(1);
+        context.seen.insert(file.path_string.clone());
+        if let Some(path) = &guessed_series_path {
+            context.seen.insert(path.clone());
+        }
+        if let Some(path) = &guessed_season_path {
+            context.seen.insert(path.clone());
+        }
+        return Ok(());
+    }
+    context.stats.files_scanned = context.stats.files_scanned.saturating_add(1);
 
     let parse_file = file.clone();
     let parse_tv = tv.clone();
@@ -1213,10 +1921,10 @@ async fn process_video_candidate(
                 context.stats.file_errors = context.stats.file_errors.saturating_add(1);
             }
             context.seen.insert(file.path_string.clone());
-            if let Some(path) = &series_path {
+            if let Some(path) = &guessed_series_path {
                 context.seen.insert(path.clone());
             }
-            if let Some(path) = &season_path {
+            if let Some(path) = &guessed_season_path {
                 context.seen.insert(path.clone());
             }
             if transient {
@@ -1236,59 +1944,7 @@ async fn process_video_candidate(
         }
     };
 
-    if let (Some(tv), Some(series_path), Some(season_path)) =
-        (tv.as_ref(), series_path.as_deref(), season_path.as_deref())
-    {
-        let extras = parsed
-            .tv
-            .as_ref()
-            .ok_or_else(|| EmbyError::Internal("missing series metadata for episode".to_owned()))?;
-        let series_id = match context.series_ids.get(series_path) {
-            Some(id) => *id,
-            None => {
-                let draft = build_series_draft(
-                    context.root_id,
-                    series_path,
-                    &extras.series,
-                    extras.series_poster_path.as_deref(),
-                    extras.series_backdrop_path.as_deref(),
-                );
-                let id = context.upsert(&draft).await?;
-                context.series_ids.insert(series_path.to_owned(), id);
-                id
-            }
-        };
-        let season_id = match context.season_ids.get(season_path) {
-            Some(id) => *id,
-            None => {
-                let draft = build_season_draft(
-                    context.root_id,
-                    season_path,
-                    tv.season_number,
-                    extras.season_poster_path.as_deref(),
-                    series_id,
-                );
-                let id = context.upsert(&draft).await?;
-                context.season_ids.insert(season_path.to_owned(), id);
-                id
-            }
-        };
-        let draft = build_episode_draft(
-            context.root_id,
-            &file.path_string,
-            &parsed,
-            &file,
-            season_id,
-            tv.season_number,
-            tv.episode_number,
-        );
-        context.queue_leaf(draft);
-        return Ok(());
-    }
-
-    let draft = build_movie_draft(context.root_id, &file.path_string, &parsed, &file);
-    context.queue_leaf(draft);
-    Ok(())
+    persist_video_candidate(context, &file, tv.as_ref(), &parsed, canonical_root).await
 }
 
 async fn process_music_candidate(
@@ -2098,6 +2754,16 @@ pub async fn scan_library_root(
     library: &LibraryRepo,
     root: &LibraryRoot,
 ) -> Result<ScanStats, EmbyError> {
+    scan_library_root_with_skip_paths(library, root, &HashSet::new()).await
+}
+
+/// 扫描单个媒体库根目录，并跳过调用方提供的未完成下载文件路径集合
+/// （例如 qBittorrent / Transmission 当前未完成任务列表；PR B 将实时接入）。
+pub async fn scan_library_root_with_skip_paths(
+    library: &LibraryRepo,
+    root: &LibraryRoot,
+    skip_paths: &HashSet<PathBuf>,
+) -> Result<ScanStats, EmbyError> {
     let lock = scan_root_lock(root.id);
     let _scan_guard = lock.try_lock().map_err(|_| EmbyError::ScanInProgress)?;
 
@@ -2114,15 +2780,88 @@ pub async fn scan_library_root(
     let kind = root.kind;
     let strm_enabled = root.strm_enabled;
     let walk_root = root_path.clone();
-    let walk = run_blocking(move || walk_library_root(&walk_root, kind, strm_enabled)).await?;
+    let walk_skip: HashSet<PathBuf> = skip_paths
+        .iter()
+        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        .collect();
+    let walk =
+        run_blocking(move || walk_library_root(&walk_root, kind, strm_enabled, &walk_skip)).await?;
     let WalkOutcome {
         canonical_root,
         #[cfg(unix)]
         root_identity,
+        root_dev,
         files,
         traversal_errors,
         truncated,
     } = walk;
+    library.set_root_dev(root.id, root_dev).await?;
+
+    // 同盘挪动无损继承：旧路径消失但同根内出现相同 (st_dev, st_ino) 的新路径时，
+    // 原地更新旧条目的 path，保留条目 ID、锁定标记、播放进度、托管封面与字幕。
+    let mut existing_items = existing_items;
+    if is_video_root(kind) {
+        let scanned_paths: HashSet<String> =
+            files.iter().map(|file| file.path_string.clone()).collect();
+        let mut existing_index: HashMap<String, usize> = HashMap::new();
+        for (index, item) in existing_items.iter().enumerate() {
+            existing_index.insert(item.path.clone(), index);
+        }
+        let mut inode_map: HashMap<(i64, i64), usize> = HashMap::new();
+        for (index, item) in existing_items.iter().enumerate() {
+            if !matches!(
+                item.item_type,
+                LibraryItemType::Movie | LibraryItemType::Episode
+            ) {
+                continue;
+            }
+            if scanned_paths.contains(&item.path) {
+                continue;
+            }
+            if let (Some(dev), Some(ino)) = (item.source_dev, item.source_ino) {
+                inode_map.entry((dev, ino)).or_insert(index);
+            }
+        }
+        let mut moved: HashSet<usize> = HashSet::new();
+        for file in &files {
+            if existing_index.contains_key(&file.path_string) {
+                continue;
+            }
+            let (Some(dev), Some(ino)) = (file.source_dev, file.source_ino) else {
+                continue;
+            };
+            let Some(&index) = inode_map.get(&(dev, ino)) else {
+                continue;
+            };
+            if moved.contains(&index) {
+                continue;
+            }
+            let old_path = existing_items[index].path.clone();
+            if scanned_paths.contains(&old_path) {
+                continue;
+            }
+            match library
+                .update_item_path_for_inode(root.id, dev, ino, &file.path_string)
+                .await
+            {
+                Ok(Some(updated)) => {
+                    moved.insert(index);
+                    existing_index.remove(&old_path);
+                    existing_index.insert(updated.path.clone(), index);
+                    existing_items[index] = updated;
+                }
+                Ok(None) => {}
+                Err(omni_storage::StorageError::Conflict(_)) => {
+                    tracing::warn!(
+                        old_path = %old_path,
+                        new_path = %file.path_string,
+                        "inode path inheritance skipped: target path already exists"
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
 
     let mut context = ScanContext {
         library,
@@ -2184,25 +2923,36 @@ pub async fn scan_library_root(
                 }
             }
         }
-        LibraryRootKind::Movies | LibraryRootKind::TvShows => {
+        LibraryRootKind::Movies | LibraryRootKind::TvShows | LibraryRootKind::Mixed => {
             for file in files {
-                let tv = if kind == LibraryRootKind::TvShows {
-                    match derive_tv_file_info(&file.path, &canonical_root) {
-                        Some(info) => Some(info),
-                        None => {
-                            // 非剧集命名：计入已扫描与错误，但绝不入库。若该路径已有
-                            // 条目（例如改名后失去剧集标记），保留其路径避免被清理删除。
-                            context.stats.files_scanned =
-                                context.stats.files_scanned.saturating_add(1);
-                            context.stats.errors = context.stats.errors.saturating_add(1);
-                            if context.existing.contains_key(&file.path_string) {
-                                context.seen.insert(file.path_string.clone());
+                let tv = match kind {
+                    LibraryRootKind::Movies => {
+                        locked_tv_info(&context, &file, &canonical_root).unwrap_or(None)
+                    }
+                    LibraryRootKind::TvShows => {
+                        if let Some(locked) = locked_tv_info(&context, &file, &canonical_root) {
+                            locked
+                        } else {
+                            match derive_tv_file_info(&file.path, &canonical_root) {
+                                Some(info) => Some(info),
+                                None => {
+                                    // 非剧集命名：计入已扫描与错误，但绝不入库。若该路径已有
+                                    // 条目（例如改名后失去剧集标记），保留其路径避免被清理删除。
+                                    context.stats.files_scanned =
+                                        context.stats.files_scanned.saturating_add(1);
+                                    context.stats.errors = context.stats.errors.saturating_add(1);
+                                    if context.existing.contains_key(&file.path_string) {
+                                        context.seen.insert(file.path_string.clone());
+                                    }
+                                    continue;
+                                }
                             }
-                            continue;
                         }
                     }
-                } else {
-                    None
+                    LibraryRootKind::Mixed => {
+                        classify_mixed_video(&context, &canonical_root, &file)
+                    }
+                    _ => None,
                 };
                 process_video_candidate(&mut context, &canonical_root, &allowed_hosts, file, tv)
                     .await?;
@@ -2239,8 +2989,31 @@ pub async fn scan_library_root(
             .filter(|path| !context.seen.contains(path.as_str()))
             .cloned()
             .collect();
+        let mut virtual_stale: Vec<(String, i64)> = Vec::new();
         for path in stale {
-            library.delete_item_by_path(root.id, &path).await?;
+            if path.starts_with("virtual://") {
+                if let Some(item) = context.existing.get(&path) {
+                    virtual_stale.push((path, item.id));
+                }
+            } else {
+                library.delete_item_by_path(root.id, &path).await?;
+            }
+        }
+        // 清理空的孤儿虚拟父节点：仅在没有任何子条目时删除，多轮直到稳定。
+        loop {
+            let mut removed_any = false;
+            let mut remaining = Vec::new();
+            for (path, id) in virtual_stale {
+                if library.delete_item_if_childless(id).await? {
+                    removed_any = true;
+                } else {
+                    remaining.push((path, id));
+                }
+            }
+            virtual_stale = remaining;
+            if !removed_any || virtual_stale.is_empty() {
+                break;
+            }
         }
         let after = library.item_counts(Some(&root_ids)).await?.total;
         context.stats.items_removed = before.saturating_sub(after);
@@ -2262,7 +3035,10 @@ pub async fn scan_library_root(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omni_storage::{Database, NewLibraryRoot};
+    use omni_storage::{
+        CredentialVault, Database, LibraryIdentityUpdate, LibrarySubtitleRepo, NewLibraryRoot,
+        NewLibrarySubtitle, NewUser, PlayStateRepo, UserRepo,
+    };
 
     /// 全局扫描信号量只有 2 个 permit：测试并行运行时第三个并发扫描会立即
     /// 返回 `Busy`，因此仅测试侧用互斥锁把扫描用例串行化（生产行为不变）。
@@ -2626,7 +3402,7 @@ mod tests {
         assert_eq!(series_items.len(), 1);
         let series = series_items[0];
         let canonical_show = canonical_string(&show_dir);
-        assert_eq!(series.path, canonical_show);
+        assert_eq!(series.path, "virtual://series/tmdb/12345");
         assert_eq!(series.title, "My Show");
         assert_eq!(series.sort_title, "my show");
         assert_eq!(series.original_title.as_deref(), Some("My Show Original"));
@@ -2647,7 +3423,7 @@ mod tests {
             .find(|item| item.item_type == LibraryItemType::Season && item.season_number == Some(1))
             .expect("season 1 exists");
         let canonical_season_one = canonical_string(&season_one);
-        assert_eq!(season_one_item.path, canonical_season_one);
+        assert_eq!(season_one_item.path, "virtual://season/tmdb/12345/1");
         assert_eq!(season_one_item.title, "Season 1");
         assert_eq!(season_one_item.sort_title, "season 1");
         assert_eq!(season_one_item.parent_id, Some(series.id));
@@ -2663,7 +3439,7 @@ mod tests {
             .expect("season 2 exists");
         assert_eq!(season_two_item.title, "Season 2");
         assert_eq!(season_two_item.parent_id, Some(series.id));
-        assert_eq!(season_two_item.path, canonical_string(&season_two));
+        assert_eq!(season_two_item.path, "virtual://season/tmdb/12345/2");
 
         let specials_item = items
             .iter()
@@ -2671,7 +3447,7 @@ mod tests {
             .expect("specials exists");
         assert_eq!(specials_item.title, "Specials");
         assert_eq!(specials_item.parent_id, Some(series.id));
-        assert_eq!(specials_item.path, canonical_string(&specials));
+        assert_eq!(specials_item.path, "virtual://season/tmdb/12345/0");
 
         let episode_one_item = items
             .iter()
@@ -3706,6 +4482,8 @@ mod tests {
             mtime: 1,
             container: "m4b".to_owned(),
             is_strm: false,
+            source_dev: None,
+            source_ino: None,
         }
     }
 
@@ -4832,5 +5610,360 @@ mod tests {
             ],
             "episode numbers follow the final (disc, track, path) sort order"
         );
+    }
+    #[tokio::test]
+    async fn mixed_root_classifies_movies_virtual_tmdb_series_and_filters_downloads() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (dir, _database, library, root) =
+            setup("mixed-classify", LibraryRootKind::Mixed, false, &[]).await;
+        let root_dir = dir.path().join("library");
+
+        let movie = root_dir.join("Movie (2020).mkv");
+        write_file(&movie, b"movie bytes");
+
+        // 同一部剧 S01 与 S02 散落在两个不同种子目录，PT 原始名 + 单集 NFO 提供 tmdb_id。
+        let episode_s1 = root_dir.join("packA/Some.Show.S01E01.1080p.mkv");
+        write_file(&episode_s1, b"episode s1 bytes");
+        write_file(
+            &root_dir.join("packA/Some.Show.S01E01.1080p.nfo"),
+            r#"<episodedetails>
+  <title>第一集</title>
+  <plot>第一集简介</plot>
+  <tmdbid>555</tmdbid>
+  <season>1</season>
+  <episode>1</episode>
+</episodedetails>"#
+                .as_bytes(),
+        );
+        let episode_s2 = root_dir.join("packB/Some.Show.S02E01.1080p.mkv");
+        write_file(&episode_s2, b"episode s2 bytes");
+        write_file(
+            &root_dir.join("packB/Some.Show.S02E01.1080p.nfo"),
+            r#"<episodedetails>
+  <title>第二季第一集</title>
+  <tmdbid>555</tmdbid>
+  <season>2</season>
+  <episode>1</episode>
+</episodedetails>"#
+                .as_bytes(),
+        );
+        // 无 NFO 的野生剧集文件：按 recognize_path 归为 Episode（沿用目录聚合）。
+        let wild_episode = root_dir.join("packC/Another.Show.S03E02.mkv");
+        write_file(&wild_episode, b"wild episode bytes");
+
+        // 应被跳过的下载目录污染。
+        write_file(
+            &root_dir.join("Sample/Some.Show.S01E01.sample.mkv"),
+            b"sample dir bytes",
+        );
+        write_file(
+            &root_dir.join("Extras/Some.Show.S01E02.mkv"),
+            b"extras bytes",
+        );
+        write_file(
+            &root_dir.join("packA/Some.Show.sample.mkv"),
+            b"small sample bytes",
+        );
+        write_file(
+            &root_dir.join("packA/Downloading.Movie.!qB"),
+            b"unfinished bytes",
+        );
+        write_file(
+            &root_dir.join("packA/Partial.Movie.part"),
+            b"unfinished bytes",
+        );
+
+        let stats = scan_library_root(&library, &root)
+            .await
+            .expect("mixed scan succeeds");
+        assert_eq!(stats.files_seen, 4);
+        assert_eq!(stats.files_scanned, 4);
+        assert_eq!(stats.errors, 0);
+        assert!(!stats.truncated);
+
+        let items = all_items(&library, &root).await;
+        let movies: Vec<&LibraryItem> = items
+            .iter()
+            .filter(|item| item.item_type == LibraryItemType::Movie)
+            .collect();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].path, canonical_string(&movie));
+
+        let virtual_series: Vec<&LibraryItem> = items
+            .iter()
+            .filter(|item| {
+                item.item_type == LibraryItemType::Series
+                    && item.path == "virtual://series/tmdb/555"
+            })
+            .collect();
+        assert_eq!(virtual_series.len(), 1, "one virtual series for tmdb 555");
+        let series = virtual_series[0];
+        assert_eq!(series.tmdb_id.as_deref(), Some("555"));
+
+        let season_one = items
+            .iter()
+            .find(|item| {
+                item.item_type == LibraryItemType::Season
+                    && item.path == "virtual://season/tmdb/555/1"
+            })
+            .expect("virtual season 1");
+        let season_two = items
+            .iter()
+            .find(|item| {
+                item.item_type == LibraryItemType::Season
+                    && item.path == "virtual://season/tmdb/555/2"
+            })
+            .expect("virtual season 2");
+        assert_eq!(season_one.parent_id, Some(series.id));
+        assert_eq!(season_two.parent_id, Some(series.id));
+
+        let ep1 = items
+            .iter()
+            .find(|item| item.path == canonical_string(&episode_s1))
+            .expect("episode s1");
+        let ep2 = items
+            .iter()
+            .find(|item| item.path == canonical_string(&episode_s2))
+            .expect("episode s2");
+        assert_eq!(ep1.item_type, LibraryItemType::Episode);
+        assert_eq!(ep1.parent_id, Some(season_one.id));
+        assert_eq!(ep1.title, "第一集");
+        assert_eq!(ep1.tmdb_id.as_deref(), Some("555"));
+        assert_eq!(ep2.parent_id, Some(season_two.id));
+        assert_eq!(ep2.title, "第二季第一集");
+
+        let wild = items
+            .iter()
+            .find(|item| item.path == canonical_string(&wild_episode))
+            .expect("wild episode");
+        assert_eq!(wild.item_type, LibraryItemType::Episode);
+        assert_eq!(wild.season_number, Some(3));
+        assert_eq!(wild.episode_number, Some(2));
+
+        for item in &items {
+            assert!(
+                !item.path.contains("sample"),
+                "sample leaked: {}",
+                item.path
+            );
+            assert!(!item.path.ends_with("!qB"), "temp leaked: {}", item.path);
+            assert!(!item.path.ends_with(".part"), "part leaked: {}", item.path);
+            assert!(!item.path.contains("/Sample/"), "sample dir leaked");
+            assert!(!item.path.contains("/Extras/"), "extras dir leaked");
+        }
+
+        // skip_paths：调用方传入未完成下载文件集合时跳过探测/入库。
+        let skipped = root_dir.join("Skip Me (2021).mkv");
+        write_file(&skipped, b"skip me bytes");
+        let mut skip_paths = HashSet::new();
+        skip_paths.insert(skipped.clone());
+        let stats = scan_library_root_with_skip_paths(&library, &root, &skip_paths)
+            .await
+            .expect("skip scan succeeds");
+        assert_eq!(stats.files_seen, 4);
+        let items = all_items(&library, &root).await;
+        assert!(
+            !items
+                .iter()
+                .any(|item| item.path == canonical_string(&skipped)),
+            "skip_paths file must not be ingested"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_disk_rename_preserves_item_identity_locks_play_state_artwork_and_subtitles() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (dir, database, library, root) =
+            setup("inode-move", LibraryRootKind::Movies, false, &[]).await;
+        let root_dir = dir.path().join("library");
+        let old_path = root_dir.join("Old Name (2020).mkv");
+        write_file(&old_path, b"movie bytes");
+        scan_library_root(&library, &root)
+            .await
+            .expect("first scan");
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert!(item.source_dev.is_some(), "source_dev recorded on unix");
+        assert!(item.source_ino.is_some(), "source_ino recorded on unix");
+
+        // 锁定元数据 + 托管封面路径 + 播放进度 + 托管字幕。
+        let locked = library
+            .update_identity_locked(
+                item.id,
+                &LibraryIdentityUpdate {
+                    parent_id: None,
+                    item_type: LibraryItemType::Movie,
+                    title: "锁定标题".to_owned(),
+                    sort_title: "锁定标题".to_owned(),
+                    original_title: Some("Locked Original".to_owned()),
+                    overview: Some("锁定简介".to_owned()),
+                    year: Some(2020),
+                    premiere_date: None,
+                    season_number: None,
+                    episode_number: None,
+                    tmdb_id: Some("550".to_owned()),
+                    imdb_id: None,
+                    poster_path: Some("/managed/artwork/1/poster.jpg".to_owned()),
+                    backdrop_path: Some("/managed/artwork/1/fanart.jpg".to_owned()),
+                    poster_url: None,
+                    backdrop_url: None,
+                    metadata_locked: true,
+                },
+            )
+            .await
+            .expect("lock metadata")
+            .expect("item exists");
+        assert!(locked.metadata_locked);
+        let vault = CredentialVault::generate().expect("vault");
+        let users = UserRepo::new(database.pool().clone(), vault);
+        let user = users
+            .create(&NewUser {
+                name: "alice".to_owned(),
+                email: None,
+                hashed_password: None,
+                is_active: true,
+                is_superuser: false,
+                avatar: None,
+                is_otp: false,
+                otp_secret: None,
+            })
+            .await
+            .expect("user created");
+        let play_states = PlayStateRepo::new(database.pool().clone());
+        play_states
+            .upsert_progress(user.id, item.id, 4321)
+            .await
+            .expect("progress recorded");
+        let subtitles = LibrarySubtitleRepo::new(database.pool().clone());
+        subtitles
+            .create_subtitle(&NewLibrarySubtitle {
+                item_id: item.id,
+                stored_name: "managed-sub.srt".to_owned(),
+                format: "srt".to_owned(),
+                language: Some("zh".to_owned()),
+                title: None,
+                is_default: true,
+                is_forced: false,
+                file_size: 12,
+            })
+            .await
+            .expect("subtitle recorded");
+
+        // 同盘 rename（同一文件系统 inode 不变）。
+        let new_path = root_dir.join("New Name (2020).mkv");
+        std::fs::rename(&old_path, &new_path).expect("rename on same disk");
+        let second = scan_library_root(&library, &root)
+            .await
+            .expect("rescan after rename");
+        assert_eq!(second.files_seen, 1);
+        assert_eq!(second.files_scanned, 0);
+        assert_eq!(second.skipped_unchanged, 1);
+        assert_eq!(second.items_added, 0);
+        assert_eq!(second.items_updated, 0);
+        assert_eq!(second.items_removed, 0);
+        assert_eq!(second.errors, 0);
+
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 1, "rename must not duplicate item");
+        let moved = &items[0];
+        assert_eq!(moved.id, item.id, "item id preserved");
+        assert_eq!(moved.path, canonical_string(&new_path));
+        assert_eq!(moved.title, "锁定标题");
+        assert!(moved.metadata_locked);
+        assert_eq!(moved.tmdb_id.as_deref(), Some("550"));
+        assert_eq!(
+            moved.poster_path.as_deref(),
+            Some("/managed/artwork/1/poster.jpg")
+        );
+        assert_eq!(
+            moved.backdrop_path.as_deref(),
+            Some("/managed/artwork/1/fanart.jpg")
+        );
+        let state = play_states
+            .get(user.id, item.id)
+            .await
+            .expect("play state query")
+            .expect("play state preserved");
+        assert_eq!(state.position_ticks, 4321);
+        let subtitle_rows = subtitles.list_subtitles(item.id).await.expect("subtitles");
+        assert_eq!(subtitle_rows.len(), 1);
+        assert_eq!(subtitle_rows[0].stored_name, "managed-sub.srt");
+    }
+
+    #[tokio::test]
+    async fn unchanged_video_refreshes_local_subtitle_and_nfo_without_reprobe() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().await;
+        let (dir, _database, library, root) =
+            setup("sidecar-refresh", LibraryRootKind::Movies, false, &[]).await;
+        let root_dir = dir.path().join("library");
+        let movie = root_dir.join("Movie (2020).mkv");
+        write_file(&movie, b"movie bytes");
+        let first = scan_library_root(&library, &root)
+            .await
+            .expect("first scan");
+        assert_eq!(first.files_scanned, 1);
+        let items = all_items(&library, &root).await;
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0]
+                .media_streams
+                .iter()
+                .all(|stream| !stream.is_external)
+        );
+
+        // 视频 (size, mtime) 不变，仅新增同目录本地 .ass 字幕。
+        let subtitle_path = root_dir.join("Movie (2020).en.ass");
+        write_file(&subtitle_path, b"[Script Info]\nTitle: English\n");
+        let second = scan_library_root(&library, &root)
+            .await
+            .expect("subtitle refresh scan");
+        assert_eq!(second.files_seen, 1);
+        assert_eq!(second.items_updated, 1);
+        let items = all_items(&library, &root).await;
+        let movie_item = &items[0];
+        let external: Vec<&MediaStream> = movie_item
+            .media_streams
+            .iter()
+            .filter(|stream| stream.stream_type == MediaStreamType::Subtitle && stream.is_external)
+            .collect();
+        assert_eq!(external.len(), 1, "new local subtitle must be ingested");
+        assert_eq!(
+            external[0].external_path.as_deref(),
+            Some(canonical_string(&subtitle_path).as_str())
+        );
+        assert_eq!(external[0].subtitle_format.as_deref(), Some("ass"));
+        assert_eq!(external[0].language.as_deref(), Some("en"));
+
+        // 视频仍未变化，仅新增同主干 .nfo。
+        write_file(
+            &root_dir.join("Movie (2020).nfo"),
+            r#"<movie>
+  <title>新标题</title>
+  <plot>新简介</plot>
+  <year>2021</year>
+  <tmdbid>550</tmdbid>
+</movie>"#
+                .as_bytes(),
+        );
+        let third = scan_library_root(&library, &root)
+            .await
+            .expect("nfo refresh scan");
+        assert_eq!(third.files_seen, 1);
+        assert_eq!(third.items_updated, 1);
+        let items = all_items(&library, &root).await;
+        let movie_item = &items[0];
+        assert_eq!(movie_item.title, "新标题");
+        assert_eq!(movie_item.overview.as_deref(), Some("新简介"));
+        assert_eq!(movie_item.year, Some(2021));
+        assert_eq!(movie_item.tmdb_id.as_deref(), Some("550"));
+        assert_eq!(movie_item.id, items[0].id);
+
+        // 再次重扫：无变化时不重复更新。
+        let fourth = scan_library_root(&library, &root)
+            .await
+            .expect("stable rescan");
+        assert_eq!(fourth.skipped_unchanged, 1);
+        assert_eq!(fourth.items_updated, 0);
     }
 }

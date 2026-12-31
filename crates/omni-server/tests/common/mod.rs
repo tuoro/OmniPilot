@@ -116,6 +116,21 @@ impl TestApp {
         }
     }
 
+    /// 测试夹具：替换音乐文件 I/O 信号量并重建路由（仅影响当前测试实例）。
+    #[allow(dead_code)]
+    pub fn with_music_file_io_semaphore(
+        mut self,
+        semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        self.state.music = self
+            .state
+            .music
+            .clone()
+            .with_file_io_semaphore_for_tests(semaphore);
+        self.app = build_app(self.state.clone());
+        self
+    }
+
     pub fn build_request(
         &self,
         method: Method,

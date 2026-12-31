@@ -5,10 +5,11 @@ use std::str::FromStr;
 use omni_clients::{MediaScraper, MediaSources};
 use omni_core::{MediaType, has_private_segment, is_sensitive_key, normalize_key};
 use omni_engine::{
-    DownloadService, LiveDownloadQuery, MAX_SCRAPE_TASKS, MediaSearchQuery, PriorityProfileRules,
-    ResourceFilter, ScrapeError, ScrapeOptions, ScrapeService, SearchEngine, SearchQuery,
-    SearchSort, SearchSortBy, SortOrder, SubmitDownloadInput, SubscriptionService, filter_and_sort,
-    parse_hdr_format_list, parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
+    DownloadService, IdentifyRequest, LiveDownloadQuery, MAX_SCRAPE_TASKS, MediaSearchQuery,
+    PriorityProfileRules, ResourceFilter, ScrapeError, ScrapeOptions, ScrapeService,
+    ScrapeStorageMode, SearchEngine, SearchQuery, SearchSort, SearchSortBy, SortOrder,
+    SubmitDownloadInput, SubscriptionService, filter_and_sort, parse_hdr_format_list,
+    parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
     parse_video_source_list,
 };
 use omni_music::{MusicSearchKind, MusicService};
@@ -1541,6 +1542,8 @@ async fn scrape_path(ctx: &McpContext, args: &Value) -> Result<Value, ToolError>
         dry_run: bool,
         #[serde(default = "default_scrape_limit")]
         limit: usize,
+        #[serde(default)]
+        storage_mode: ScrapeStorageMode,
     }
     let args: Args = parse_args(args)?;
     validate_scrape_args(args.media_type, args.tmdb_id, args.limit)?;
@@ -1552,6 +1555,7 @@ async fn scrape_path(ctx: &McpContext, args: &Value) -> Result<Value, ToolError>
         download_artwork: args.download_artwork,
         dry_run: args.dry_run,
         limit: args.limit,
+        storage_mode: args.storage_mode,
     };
     let report = ctx
         .scrape
@@ -1578,6 +1582,8 @@ async fn scrape_library_root(ctx: &McpContext, args: &Value) -> Result<Value, To
         limit: usize,
         #[serde(default = "default_scrape_true")]
         rescan_after: bool,
+        #[serde(default)]
+        storage_mode: ScrapeStorageMode,
     }
     let args: Args = parse_args(args)?;
     if args.root_id <= 0 {
@@ -1592,6 +1598,7 @@ async fn scrape_library_root(ctx: &McpContext, args: &Value) -> Result<Value, To
         download_artwork: args.download_artwork,
         dry_run: args.dry_run,
         limit: args.limit,
+        storage_mode: args.storage_mode,
     };
     let report = ctx
         .scrape
@@ -1599,6 +1606,77 @@ async fn scrape_library_root(ctx: &McpContext, args: &Value) -> Result<Value, To
         .await
         .map_err(map_scrape_tool_error)?;
     serialize_scrape_report(&report, &report.target_path)
+}
+
+async fn identify_library_item(ctx: &McpContext, args: &Value) -> Result<Value, ToolError> {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        item_id: i64,
+        media_type: MediaType,
+        tmdb_id: i64,
+        #[serde(default)]
+        season_number: Option<i64>,
+        #[serde(default)]
+        episode_number: Option<i64>,
+        #[serde(default = "default_scrape_true")]
+        download_artwork: bool,
+        #[serde(default = "default_scrape_true")]
+        lock: bool,
+    }
+    let args: Args = parse_args(args)?;
+    if args.item_id <= 0 {
+        return Err(ToolError::InvalidParams("item_id 必须为正整数".to_owned()));
+    }
+    validate_scrape_args(
+        Some(args.media_type),
+        Some(args.tmdb_id),
+        omni_engine::DEFAULT_SCRAPE_LIMIT,
+    )?;
+    if args.season_number.is_some_and(|value| value < 0) {
+        return Err(ToolError::InvalidParams(
+            "season_number 必须为非负整数".to_owned(),
+        ));
+    }
+    if args.episode_number.is_some_and(|value| value < 0) {
+        return Err(ToolError::InvalidParams(
+            "episode_number 必须为非负整数".to_owned(),
+        ));
+    }
+    let updated = ctx
+        .scrape
+        .identify_item(
+            args.item_id,
+            IdentifyRequest {
+                media_type: args.media_type,
+                tmdb_id: args.tmdb_id,
+                season_number: args.season_number,
+                episode_number: args.episode_number,
+                download_artwork: args.download_artwork,
+                lock: args.lock,
+            },
+        )
+        .await
+        .map_err(map_scrape_tool_error)?;
+    serialize_sanitized(&json!({
+        "id": updated.id,
+        "root_id": updated.root_id,
+        "parent_id": updated.parent_id,
+        "item_type": updated.item_type,
+        "title": updated.title,
+        "original_title": updated.original_title,
+        "overview": updated.overview,
+        "year": updated.year,
+        "premiere_date": updated.premiere_date,
+        "season_number": updated.season_number,
+        "episode_number": updated.episode_number,
+        "tmdb_id": updated.tmdb_id,
+        "imdb_id": updated.imdb_id,
+        "metadata_locked": updated.metadata_locked,
+        "poster_path": updated.poster_path,
+        "backdrop_path": updated.backdrop_path,
+        "updated_at": updated.updated_at,
+    }))
 }
 
 /// 执行内置工具；调用方已完成 Scope/超管权限校验。
@@ -1620,6 +1698,7 @@ pub(crate) async fn execute_tool(
         "search_music" => search_music(ctx, args).await,
         "scrape_path" => scrape_path(ctx, args).await,
         "scrape_library_root" => scrape_library_root(ctx, args).await,
+        "identify_library_item" => identify_library_item(ctx, args).await,
         other => Err(ToolError::InvalidParams(format!(
             "unknown tool: {}",
             truncate_text(other, 64)

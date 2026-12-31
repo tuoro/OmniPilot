@@ -21,10 +21,9 @@ use crate::vault::CredentialVault;
 /// Emby 会话默认有效期（30 天）。
 pub const DEFAULT_EMBY_SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
-const ROOT_COLUMNS: &str =
-    "id, name, kind, path, strm_enabled, strm_allowed_hosts_json, enabled, created_at, updated_at";
-const ITEM_COLUMNS: &str = "id, root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, markers_locked, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps";
-const ITEM_COLUMNS_S: &str = "s.id, s.root_id, s.parent_id, s.item_type, s.title, s.sort_title, s.original_title, s.overview, s.year, s.premiere_date, s.season_number, s.episode_number, s.tmdb_id, s.douban_id, s.imdb_id, s.path, s.is_strm, s.container, s.file_size, s.file_mtime, s.duration_ticks, s.media_streams_json, s.chapters_json, s.markers_json, s.markers_locked, s.poster_path, s.backdrop_path, s.poster_url, s.backdrop_url, s.etag, s.created_at, s.updated_at, s.artist, s.album_artist, s.narrator, s.genre, s.bitrate_kbps";
+const ROOT_COLUMNS: &str = "id, name, kind, path, strm_enabled, strm_allowed_hosts_json, enabled, root_dev, created_at, updated_at";
+const ITEM_COLUMNS: &str = "id, root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, markers_locked, metadata_locked, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps, source_dev, source_ino, downloader_id, torrent_hash, missing_since";
+const ITEM_COLUMNS_S: &str = "s.id, s.root_id, s.parent_id, s.item_type, s.title, s.sort_title, s.original_title, s.overview, s.year, s.premiere_date, s.season_number, s.episode_number, s.tmdb_id, s.douban_id, s.imdb_id, s.path, s.is_strm, s.container, s.file_size, s.file_mtime, s.duration_ticks, s.media_streams_json, s.chapters_json, s.markers_json, s.markers_locked, s.metadata_locked, s.poster_path, s.backdrop_path, s.poster_url, s.backdrop_url, s.etag, s.created_at, s.updated_at, s.artist, s.album_artist, s.narrator, s.genre, s.bitrate_kbps, s.source_dev, s.source_ino, s.downloader_id, s.torrent_hash, s.missing_since";
 const SESSION_COLUMNS: &str = "id, user_id, token_hash, token_version, client_name, device_id, device_name, created_at, last_active_at, expires_at";
 
 /// 媒体库根目录类型。
@@ -35,6 +34,8 @@ pub enum LibraryRootKind {
     Movies,
     /// 剧集库。
     TvShows,
+    /// 混合影视根（电影 + 剧集混放，扫描时逐文件分类）。
+    Mixed,
     /// 音乐库。
     Music,
     /// 有声书库。
@@ -48,6 +49,7 @@ impl LibraryRootKind {
         match self {
             Self::Movies => "movies",
             Self::TvShows => "tvshows",
+            Self::Mixed => "mixed",
             Self::Music => "music",
             Self::Audiobooks => "audiobooks",
         }
@@ -59,6 +61,7 @@ impl LibraryRootKind {
         match raw {
             "movies" => Some(Self::Movies),
             "tvshows" => Some(Self::TvShows),
+            "mixed" => Some(Self::Mixed),
             "music" => Some(Self::Music),
             "audiobooks" => Some(Self::Audiobooks),
             _ => None,
@@ -84,6 +87,8 @@ pub struct LibraryRoot {
     pub strm_allowed_hosts: Vec<String>,
     /// 是否启用。
     pub enabled: bool,
+    /// 根目录挂载设备号（Unix `st_dev`，PR B 掉盘熔断预留）。
+    pub root_dev: Option<i64>,
     /// 创建时间（Unix 秒）。
     pub created_at: i64,
     /// 更新时间（Unix 秒）。
@@ -362,6 +367,8 @@ pub struct LibraryItem {
     /// 标记是否已被管理员显式锁定（`PATCH /library/items/{id}/markers` 后置真；
     /// 锁定时扫描器不得覆盖 `markers`）。
     pub markers_locked: bool,
+    /// 元数据是否被手动识别/托管刮削锁定（锁定时扫描器与自动刮削不得覆盖元数据列）。
+    pub metadata_locked: bool,
     /// 本地海报绝对路径。
     pub poster_path: Option<String>,
     /// 本地背景图绝对路径。
@@ -386,6 +393,16 @@ pub struct LibraryItem {
     pub genre: Option<String>,
     /// 音频码率（kbps）。
     pub bitrate_kbps: Option<i64>,
+    /// 源文件设备号（Unix `st_dev`，同盘挪动无损继承）。
+    pub source_dev: Option<i64>,
+    /// 源文件 inode 号（Unix `st_ino`）。
+    pub source_ino: Option<i64>,
+    /// 下载器 ID（PR B 预留）。
+    pub downloader_id: Option<i64>,
+    /// 种子哈希（PR B 预留）。
+    pub torrent_hash: Option<String>,
+    /// 失联起始时间（Unix 秒，PR B 预留）。
+    pub missing_since: Option<i64>,
 }
 
 /// 新增或覆盖媒体条目的输入（按 `root_id + path` 唯一）。
@@ -437,6 +454,8 @@ pub struct NewLibraryItem {
     pub chapters: Vec<Chapter>,
     /// 标记。
     pub markers: Markers,
+    /// 元数据锁定标记（手动识别/托管刮削置真）。
+    pub metadata_locked: bool,
     /// 本地海报路径。
     pub poster_path: Option<String>,
     /// 本地背景图路径。
@@ -457,6 +476,16 @@ pub struct NewLibraryItem {
     pub genre: Option<String>,
     /// 音频码率（kbps）。
     pub bitrate_kbps: Option<i64>,
+    /// 源文件设备号（Unix `st_dev`）。
+    pub source_dev: Option<i64>,
+    /// 源文件 inode 号（Unix `st_ino`）。
+    pub source_ino: Option<i64>,
+    /// 下载器 ID（PR B 预留）。
+    pub downloader_id: Option<i64>,
+    /// 种子哈希（PR B 预留）。
+    pub torrent_hash: Option<String>,
+    /// 失联起始时间（Unix 秒，PR B 预留）。
+    pub missing_since: Option<i64>,
 }
 
 impl NewLibraryItem {
@@ -494,6 +523,7 @@ impl NewLibraryItem {
             media_streams: Vec::new(),
             chapters: Vec::new(),
             markers: Markers::default(),
+            metadata_locked: false,
             poster_path: None,
             backdrop_path: None,
             poster_url: None,
@@ -504,6 +534,11 @@ impl NewLibraryItem {
             narrator: None,
             genre: None,
             bitrate_kbps: None,
+            source_dev: None,
+            source_ino: None,
+            downloader_id: None,
+            torrent_hash: None,
+            missing_since: None,
         }
     }
 
@@ -534,6 +569,7 @@ impl NewLibraryItem {
             chapters: self.chapters.clone(),
             markers: self.markers,
             markers_locked: false,
+            metadata_locked: self.metadata_locked,
             poster_path: self.poster_path.clone(),
             backdrop_path: self.backdrop_path.clone(),
             poster_url: self.poster_url.clone(),
@@ -546,8 +582,52 @@ impl NewLibraryItem {
             narrator: self.narrator.clone(),
             genre: self.genre.clone(),
             bitrate_kbps: self.bitrate_kbps,
+            source_dev: self.source_dev,
+            source_ino: self.source_ino,
+            downloader_id: self.downloader_id,
+            torrent_hash: self.torrent_hash.clone(),
+            missing_since: self.missing_since,
         }
     }
+}
+
+/// 手动识别 / 托管刮削写入条目的元数据更新（含锁定标记）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryIdentityUpdate {
+    /// 父条目（剧集为虚拟季 ID；电影为 `None`）。
+    pub parent_id: Option<i64>,
+    /// 条目类型（`Movie` 或 `Episode`）。
+    pub item_type: LibraryItemType,
+    /// 标题。
+    pub title: String,
+    /// 排序标题。
+    pub sort_title: String,
+    /// 原始标题。
+    pub original_title: Option<String>,
+    /// 简介。
+    pub overview: Option<String>,
+    /// 年份。
+    pub year: Option<i64>,
+    /// 首映日期。
+    pub premiere_date: Option<String>,
+    /// 季号。
+    pub season_number: Option<i64>,
+    /// 集号。
+    pub episode_number: Option<i64>,
+    /// TMDB ID。
+    pub tmdb_id: Option<String>,
+    /// IMDb ID。
+    pub imdb_id: Option<String>,
+    /// 本地海报路径（托管封面绝对路径）。
+    pub poster_path: Option<String>,
+    /// 本地背景图路径。
+    pub backdrop_path: Option<String>,
+    /// 远程海报 URL。
+    pub poster_url: Option<String>,
+    /// 远程背景图 URL。
+    pub backdrop_url: Option<String>,
+    /// 是否锁定元数据。
+    pub metadata_locked: bool,
 }
 
 /// 条目排序字段。
@@ -801,22 +881,22 @@ async fn upsert_item_on(
         .map_err(|error| StorageError::InvalidData(error.to_string()))?;
     let normalized = NormalizedColumns::from_item(item);
     sqlx::query(
-            "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps, artist_display, artist_id, title_lower, artist_lower, genres_lower) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO library_items (root_id, parent_id, item_type, title, sort_title, original_title, overview, year, premiere_date, season_number, episode_number, tmdb_id, douban_id, imdb_id, path, is_strm, container, file_size, file_mtime, duration_ticks, media_streams_json, chapters_json, markers_json, poster_path, backdrop_path, poster_url, backdrop_url, etag, created_at, updated_at, artist, album_artist, narrator, genre, bitrate_kbps, artist_display, artist_id, title_lower, artist_lower, genres_lower, metadata_locked, source_dev, source_ino, downloader_id, torrent_hash, missing_since) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(root_id, path) DO UPDATE SET \
              parent_id = excluded.parent_id, \
-             item_type = excluded.item_type, \
-             title = excluded.title, \
-             sort_title = excluded.sort_title, \
-             original_title = excluded.original_title, \
-             overview = excluded.overview, \
-             year = excluded.year, \
-             premiere_date = excluded.premiere_date, \
-             season_number = excluded.season_number, \
-             episode_number = excluded.episode_number, \
-             tmdb_id = excluded.tmdb_id, \
-             douban_id = excluded.douban_id, \
-             imdb_id = excluded.imdb_id, \
+             item_type = CASE WHEN library_items.metadata_locked = 1 THEN library_items.item_type ELSE excluded.item_type END, \
+             title = CASE WHEN library_items.metadata_locked = 1 THEN library_items.title ELSE excluded.title END, \
+             sort_title = CASE WHEN library_items.metadata_locked = 1 THEN library_items.sort_title ELSE excluded.sort_title END, \
+             original_title = CASE WHEN library_items.metadata_locked = 1 THEN library_items.original_title ELSE excluded.original_title END, \
+             overview = CASE WHEN library_items.metadata_locked = 1 THEN library_items.overview ELSE excluded.overview END, \
+             year = CASE WHEN library_items.metadata_locked = 1 THEN library_items.year ELSE excluded.year END, \
+             premiere_date = CASE WHEN library_items.metadata_locked = 1 THEN library_items.premiere_date ELSE excluded.premiere_date END, \
+             season_number = CASE WHEN library_items.metadata_locked = 1 THEN library_items.season_number ELSE excluded.season_number END, \
+             episode_number = CASE WHEN library_items.metadata_locked = 1 THEN library_items.episode_number ELSE excluded.episode_number END, \
+             tmdb_id = CASE WHEN library_items.metadata_locked = 1 THEN library_items.tmdb_id ELSE excluded.tmdb_id END, \
+             douban_id = CASE WHEN library_items.metadata_locked = 1 THEN library_items.douban_id ELSE excluded.douban_id END, \
+             imdb_id = CASE WHEN library_items.metadata_locked = 1 THEN library_items.imdb_id ELSE excluded.imdb_id END, \
              is_strm = excluded.is_strm, \
              container = excluded.container, \
              file_size = excluded.file_size, \
@@ -825,35 +905,41 @@ async fn upsert_item_on(
              media_streams_json = excluded.media_streams_json, \
              chapters_json = excluded.chapters_json, \
              markers_json = CASE WHEN library_items.markers_locked = 1 THEN library_items.markers_json ELSE excluded.markers_json END, \
-             poster_path = excluded.poster_path, \
-             backdrop_path = excluded.backdrop_path, \
-             poster_url = excluded.poster_url, \
-             backdrop_url = excluded.backdrop_url, \
+             poster_path = CASE WHEN library_items.metadata_locked = 1 THEN library_items.poster_path ELSE excluded.poster_path END, \
+             backdrop_path = CASE WHEN library_items.metadata_locked = 1 THEN library_items.backdrop_path ELSE excluded.backdrop_path END, \
+             poster_url = CASE WHEN library_items.metadata_locked = 1 THEN library_items.poster_url ELSE excluded.poster_url END, \
+             backdrop_url = CASE WHEN library_items.metadata_locked = 1 THEN library_items.backdrop_url ELSE excluded.backdrop_url END, \
              etag = excluded.etag, \
-             artist = excluded.artist, \
-             album_artist = excluded.album_artist, \
-             narrator = excluded.narrator, \
-             genre = excluded.genre, \
-             bitrate_kbps = excluded.bitrate_kbps, \
-             artist_display = excluded.artist_display, \
-             artist_id = excluded.artist_id, \
-             title_lower = excluded.title_lower, \
-             artist_lower = excluded.artist_lower, \
-             genres_lower = excluded.genres_lower, \
+             artist = CASE WHEN library_items.metadata_locked = 1 THEN library_items.artist ELSE excluded.artist END, \
+             album_artist = CASE WHEN library_items.metadata_locked = 1 THEN library_items.album_artist ELSE excluded.album_artist END, \
+             narrator = CASE WHEN library_items.metadata_locked = 1 THEN library_items.narrator ELSE excluded.narrator END, \
+             genre = CASE WHEN library_items.metadata_locked = 1 THEN library_items.genre ELSE excluded.genre END, \
+             bitrate_kbps = CASE WHEN library_items.metadata_locked = 1 THEN library_items.bitrate_kbps ELSE excluded.bitrate_kbps END, \
+             artist_display = CASE WHEN library_items.metadata_locked = 1 THEN library_items.artist_display ELSE excluded.artist_display END, \
+             artist_id = CASE WHEN library_items.metadata_locked = 1 THEN library_items.artist_id ELSE excluded.artist_id END, \
+             title_lower = CASE WHEN library_items.metadata_locked = 1 THEN library_items.title_lower ELSE excluded.title_lower END, \
+             artist_lower = CASE WHEN library_items.metadata_locked = 1 THEN library_items.artist_lower ELSE excluded.artist_lower END, \
+             genres_lower = CASE WHEN library_items.metadata_locked = 1 THEN library_items.genres_lower ELSE excluded.genres_lower END, \
+             metadata_locked = MAX(library_items.metadata_locked, excluded.metadata_locked), \
+             source_dev = COALESCE(excluded.source_dev, library_items.source_dev), \
+             source_ino = COALESCE(excluded.source_ino, library_items.source_ino), \
+             downloader_id = COALESCE(excluded.downloader_id, library_items.downloader_id), \
+             torrent_hash = COALESCE(excluded.torrent_hash, library_items.torrent_hash), \
+             missing_since = COALESCE(excluded.missing_since, library_items.missing_since), \
              updated_at = CASE WHEN \
                  library_items.parent_id IS excluded.parent_id \
-                 AND library_items.item_type = excluded.item_type \
-                 AND library_items.title = excluded.title \
-                 AND library_items.sort_title = excluded.sort_title \
-                 AND library_items.original_title IS excluded.original_title \
-                 AND library_items.overview IS excluded.overview \
-                 AND library_items.year IS excluded.year \
-                 AND library_items.premiere_date IS excluded.premiere_date \
-                 AND library_items.season_number IS excluded.season_number \
-                 AND library_items.episode_number IS excluded.episode_number \
-                 AND library_items.tmdb_id IS excluded.tmdb_id \
-                 AND library_items.douban_id IS excluded.douban_id \
-                 AND library_items.imdb_id IS excluded.imdb_id \
+                 AND (library_items.metadata_locked = 1 OR library_items.item_type = excluded.item_type) \
+                 AND (library_items.metadata_locked = 1 OR library_items.title = excluded.title) \
+                 AND (library_items.metadata_locked = 1 OR library_items.sort_title = excluded.sort_title) \
+                 AND (library_items.metadata_locked = 1 OR library_items.original_title IS excluded.original_title) \
+                 AND (library_items.metadata_locked = 1 OR library_items.overview IS excluded.overview) \
+                 AND (library_items.metadata_locked = 1 OR library_items.year IS excluded.year) \
+                 AND (library_items.metadata_locked = 1 OR library_items.premiere_date IS excluded.premiere_date) \
+                 AND (library_items.metadata_locked = 1 OR library_items.season_number IS excluded.season_number) \
+                 AND (library_items.metadata_locked = 1 OR library_items.episode_number IS excluded.episode_number) \
+                 AND (library_items.metadata_locked = 1 OR library_items.tmdb_id IS excluded.tmdb_id) \
+                 AND (library_items.metadata_locked = 1 OR library_items.douban_id IS excluded.douban_id) \
+                 AND (library_items.metadata_locked = 1 OR library_items.imdb_id IS excluded.imdb_id) \
                  AND library_items.is_strm = excluded.is_strm \
                  AND library_items.container IS excluded.container \
                  AND library_items.file_size IS excluded.file_size \
@@ -862,21 +948,27 @@ async fn upsert_item_on(
                  AND library_items.media_streams_json = excluded.media_streams_json \
                  AND library_items.chapters_json = excluded.chapters_json \
                  AND (library_items.markers_locked = 1 OR library_items.markers_json = excluded.markers_json) \
-                 AND library_items.poster_path IS excluded.poster_path \
-                 AND library_items.backdrop_path IS excluded.backdrop_path \
-                 AND library_items.poster_url IS excluded.poster_url \
-                 AND library_items.backdrop_url IS excluded.backdrop_url \
+                 AND (library_items.metadata_locked = 1 OR library_items.poster_path IS excluded.poster_path) \
+                 AND (library_items.metadata_locked = 1 OR library_items.backdrop_path IS excluded.backdrop_path) \
+                 AND (library_items.metadata_locked = 1 OR library_items.poster_url IS excluded.poster_url) \
+                 AND (library_items.metadata_locked = 1 OR library_items.backdrop_url IS excluded.backdrop_url) \
                  AND library_items.etag IS excluded.etag \
-                 AND library_items.artist IS excluded.artist \
-                 AND library_items.album_artist IS excluded.album_artist \
-                 AND library_items.narrator IS excluded.narrator \
-                 AND library_items.genre IS excluded.genre \
-                 AND library_items.bitrate_kbps IS excluded.bitrate_kbps \
-                 AND library_items.artist_display = excluded.artist_display \
-                 AND library_items.artist_id = excluded.artist_id \
-                 AND library_items.title_lower = excluded.title_lower \
-                 AND library_items.artist_lower = excluded.artist_lower \
-                 AND library_items.genres_lower = excluded.genres_lower \
+                 AND (library_items.metadata_locked = 1 OR library_items.artist IS excluded.artist) \
+                 AND (library_items.metadata_locked = 1 OR library_items.album_artist IS excluded.album_artist) \
+                 AND (library_items.metadata_locked = 1 OR library_items.narrator IS excluded.narrator) \
+                 AND (library_items.metadata_locked = 1 OR library_items.genre IS excluded.genre) \
+                 AND (library_items.metadata_locked = 1 OR library_items.bitrate_kbps IS excluded.bitrate_kbps) \
+                 AND (library_items.metadata_locked = 1 OR library_items.artist_display = excluded.artist_display) \
+                 AND (library_items.metadata_locked = 1 OR library_items.artist_id = excluded.artist_id) \
+                 AND (library_items.metadata_locked = 1 OR library_items.title_lower = excluded.title_lower) \
+                 AND (library_items.metadata_locked = 1 OR library_items.artist_lower = excluded.artist_lower) \
+                 AND (library_items.metadata_locked = 1 OR library_items.genres_lower = excluded.genres_lower) \
+                 AND library_items.metadata_locked = MAX(library_items.metadata_locked, excluded.metadata_locked) \
+                 AND library_items.source_dev IS COALESCE(excluded.source_dev, library_items.source_dev) \
+                 AND library_items.source_ino IS COALESCE(excluded.source_ino, library_items.source_ino) \
+                 AND library_items.downloader_id IS COALESCE(excluded.downloader_id, library_items.downloader_id) \
+                 AND library_items.torrent_hash IS COALESCE(excluded.torrent_hash, library_items.torrent_hash) \
+                 AND library_items.missing_since IS COALESCE(excluded.missing_since, library_items.missing_since) \
              THEN library_items.updated_at \
              ELSE MAX(excluded.updated_at, library_items.updated_at + 1) END",
         )
@@ -920,6 +1012,12 @@ async fn upsert_item_on(
         .bind(&normalized.title_lower)
         .bind(&normalized.artist_lower)
         .bind(&normalized.genres_lower)
+        .bind(item.metadata_locked)
+        .bind(item.source_dev)
+        .bind(item.source_ino)
+        .bind(item.downloader_id)
+        .bind(&item.torrent_hash)
+        .bind(item.missing_since)
         .execute(&mut *conn)
         .await?;
     Ok(())
@@ -930,6 +1028,12 @@ impl LibraryRepo {
     #[must_use]
     pub fn new(pool: impl Into<DbPools>) -> Self {
         Self { pools: pool.into() }
+    }
+
+    /// 返回底层读写连接池对（供同库其他仓储复用）。
+    #[must_use]
+    pub fn pools(&self) -> DbPools {
+        self.pools.clone()
     }
 
     /// 列出全部根目录（按 ID 升序）。
@@ -955,7 +1059,7 @@ impl LibraryRepo {
         let hosts_json = serde_json::to_string(&root.strm_allowed_hosts)
             .map_err(|error| StorageError::InvalidData(error.to_string()))?;
         let result = sqlx::query(
-            "INSERT INTO library_roots (name, kind, path, strm_enabled, strm_allowed_hosts_json, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO library_roots (name, kind, path, strm_enabled, strm_allowed_hosts_json, enabled, root_dev, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
         )
         .bind(&root.name)
         .bind(root.kind.as_str())
@@ -1240,6 +1344,172 @@ impl LibraryRepo {
             .bind(path)
             .execute(self.pools.write())
             .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 按 `(root_id, source_dev, source_ino)` 查找条目（同盘挪动无损继承）。
+    pub async fn find_item_by_inode(
+        &self,
+        root_id: i64,
+        dev: i64,
+        ino: i64,
+    ) -> Result<Option<LibraryItem>, StorageError> {
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE root_id = ? AND source_dev = ? AND source_ino = ? ORDER BY id ASC LIMIT 1"
+        );
+        let row = sqlx::query(&sql)
+            .bind(root_id)
+            .bind(dev)
+            .bind(ino)
+            .fetch_optional(self.pools.read())
+            .await?;
+        row.as_ref().map(item_from_row).transpose()
+    }
+
+    /// 同盘挪动：按 `(root_id, dev, ino)` 原地更新旧条目的 `path`，完整保留条目 ID、
+    /// 锁定标记、播放进度、托管封面与字幕。新路径已被其他条目占用时返回
+    /// [`StorageError::Conflict`]，绝不覆盖已有条目。
+    pub async fn update_item_path_for_inode(
+        &self,
+        root_id: i64,
+        dev: i64,
+        ino: i64,
+        new_path: &str,
+    ) -> Result<Option<LibraryItem>, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let select_sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE root_id = ? AND source_dev = ? AND source_ino = ? ORDER BY id ASC LIMIT 1"
+        );
+        let row = sqlx::query(&select_sql)
+            .bind(root_id)
+            .bind(dev)
+            .bind(ino)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let existing = item_from_row(&row)?;
+        if existing.path == new_path {
+            tx.commit().await?;
+            return Ok(Some(existing));
+        }
+        let conflict: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM library_items WHERE root_id = ? AND path = ? AND id <> ? LIMIT 1",
+        )
+        .bind(root_id)
+        .bind(new_path)
+        .bind(existing.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if conflict.is_some() {
+            return Err(StorageError::Conflict(format!(
+                "library item path already exists: {new_path}"
+            )));
+        }
+        let now = unix_now();
+        sqlx::query(
+            "UPDATE library_items SET path = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ?",
+        )
+        .bind(new_path)
+        .bind(now)
+        .bind(existing.id)
+        .execute(&mut *tx)
+        .await?;
+        let updated_sql = format!("SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ?");
+        let updated = sqlx::query(&updated_sql)
+            .bind(existing.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let item = updated.as_ref().map(item_from_row).transpose()?;
+        tx.commit().await?;
+        Ok(item)
+    }
+
+    /// 手动识别/托管刮削写入元数据并设置（或解除）`metadata_locked`。
+    ///
+    /// 该方法是唯一允许解除 `metadata_locked` 的写入口；普通扫描 upsert 永不降锁。
+    pub async fn update_identity_locked(
+        &self,
+        item_id: i64,
+        update: &LibraryIdentityUpdate,
+    ) -> Result<Option<LibraryItem>, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let existing_sql = format!("SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ?");
+        let row = sqlx::query(&existing_sql)
+            .bind(item_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let existing = item_from_row(&row)?;
+        let normalized =
+            NormalizedColumns::from_fields(update.item_type, &update.title, None, None, None);
+        let now = unix_now();
+        sqlx::query(
+            "UPDATE library_items SET parent_id = ?, item_type = ?, title = ?, sort_title = ?, original_title = ?, overview = ?, year = ?, premiere_date = ?, season_number = ?, episode_number = ?, tmdb_id = ?, imdb_id = ?, poster_path = ?, backdrop_path = ?, poster_url = ?, backdrop_url = ?, metadata_locked = ?, artist_display = ?, artist_id = ?, title_lower = ?, artist_lower = ?, genres_lower = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ?",
+        )
+        .bind(update.parent_id)
+        .bind(update.item_type.as_str())
+        .bind(&update.title)
+        .bind(&update.sort_title)
+        .bind(&update.original_title)
+        .bind(&update.overview)
+        .bind(update.year)
+        .bind(&update.premiere_date)
+        .bind(update.season_number)
+        .bind(update.episode_number)
+        .bind(&update.tmdb_id)
+        .bind(&update.imdb_id)
+        .bind(&update.poster_path)
+        .bind(&update.backdrop_path)
+        .bind(&update.poster_url)
+        .bind(&update.backdrop_url)
+        .bind(update.metadata_locked)
+        .bind(&normalized.artist_display)
+        .bind(&normalized.artist_id)
+        .bind(&normalized.title_lower)
+        .bind(&normalized.artist_lower)
+        .bind(&normalized.genres_lower)
+        .bind(now)
+        .bind(existing.id)
+        .execute(&mut *tx)
+        .await?;
+        let updated_sql = format!("SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ?");
+        let updated = sqlx::query(&updated_sql)
+            .bind(existing.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let item = updated.as_ref().map(item_from_row).transpose()?;
+        tx.commit().await?;
+        Ok(item)
+    }
+
+    /// 记录根目录挂载设备号（Unix `st_dev`）；不推进 `updated_at`。
+    pub async fn set_root_dev(
+        &self,
+        root_id: i64,
+        root_dev: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query("UPDATE library_roots SET root_dev = ? WHERE id = ?")
+            .bind(root_dev)
+            .bind(root_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 仅当条目没有子条目时删除（用于清理孤儿虚拟父节点，绝不级联误删子条目）。
+    pub async fn delete_item_if_childless(&self, id: i64) -> Result<bool, StorageError> {
+        let result = sqlx::query(
+            "DELETE FROM library_items WHERE id = ? AND NOT EXISTS (SELECT 1 FROM library_items AS child WHERE child.parent_id = library_items.id)",
+        )
+        .bind(id)
+        .execute(self.pools.write())
+        .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -2042,6 +2312,7 @@ fn root_from_row(row: &SqliteRow) -> Result<LibraryRoot, StorageError> {
         strm_enabled: row.try_get("strm_enabled")?,
         strm_allowed_hosts,
         enabled: row.try_get("enabled")?,
+        root_dev: row.try_get("root_dev")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -2088,6 +2359,7 @@ fn item_from_row(row: &SqliteRow) -> Result<LibraryItem, StorageError> {
         chapters,
         markers,
         markers_locked: row.try_get("markers_locked")?,
+        metadata_locked: row.try_get("metadata_locked")?,
         poster_path: row.try_get("poster_path")?,
         backdrop_path: row.try_get("backdrop_path")?,
         poster_url: row.try_get("poster_url")?,
@@ -2100,7 +2372,253 @@ fn item_from_row(row: &SqliteRow) -> Result<LibraryItem, StorageError> {
         narrator: row.try_get("narrator")?,
         genre: row.try_get("genre")?,
         bitrate_kbps: row.try_get("bitrate_kbps")?,
+        source_dev: row.try_get("source_dev")?,
+        source_ino: row.try_get("source_ino")?,
+        downloader_id: row.try_get("downloader_id")?,
+        torrent_hash: row.try_get("torrent_hash")?,
+        missing_since: row.try_get("missing_since")?,
     })
+}
+
+/// 托管外挂字幕记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LibrarySubtitle {
+    /// 自增主键。
+    pub id: i64,
+    /// 所属媒体条目。
+    pub item_id: i64,
+    /// 托管存储文件名（仅 `{uuid}.{ext}`，绝不含路径分隔符）。
+    pub stored_name: String,
+    /// 字幕格式（`ass` / `ssa` / `srt` / `vtt` / `sup`）。
+    pub format: String,
+    /// 语言标签。
+    pub language: Option<String>,
+    /// 标题。
+    pub title: Option<String>,
+    /// 是否默认字幕。
+    pub is_default: bool,
+    /// 是否强制字幕。
+    pub is_forced: bool,
+    /// 文件大小（字节）。
+    pub file_size: i64,
+    /// 创建时间（Unix 秒）。
+    pub created_at: i64,
+}
+
+/// 新增托管外挂字幕的输入。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLibrarySubtitle {
+    /// 所属媒体条目。
+    pub item_id: i64,
+    /// 托管存储文件名（仅 `{uuid}.{ext}`）。
+    pub stored_name: String,
+    /// 字幕格式。
+    pub format: String,
+    /// 语言标签。
+    pub language: Option<String>,
+    /// 标题。
+    pub title: Option<String>,
+    /// 是否默认字幕。
+    pub is_default: bool,
+    /// 是否强制字幕。
+    pub is_forced: bool,
+    /// 文件大小（字节）。
+    pub file_size: i64,
+}
+
+/// 托管外挂字幕部分更新补丁。
+///
+/// `language` / `title` 使用双层 `Option`：`None` 表示保持原值，`Some(None)` 表示清空。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibrarySubtitlePatch {
+    /// 新语言标签。
+    pub language: Option<Option<String>>,
+    /// 新标题。
+    pub title: Option<Option<String>>,
+    /// 新默认标记。
+    pub is_default: Option<bool>,
+    /// 新强制标记。
+    pub is_forced: Option<bool>,
+}
+
+/// 托管外挂字幕仓储。
+#[derive(Debug, Clone)]
+pub struct LibrarySubtitleRepo {
+    pools: DbPools,
+}
+
+impl LibrarySubtitleRepo {
+    /// 使用现有连接池构造仓储。
+    #[must_use]
+    pub fn new(pool: impl Into<DbPools>) -> Self {
+        Self { pools: pool.into() }
+    }
+
+    /// 列出指定条目的全部托管字幕（按 ID 升序）。
+    pub async fn list_subtitles(&self, item_id: i64) -> Result<Vec<LibrarySubtitle>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, item_id, stored_name, format, language, title, is_default, is_forced, file_size, created_at FROM library_subtitles WHERE item_id = ? ORDER BY id ASC",
+        )
+        .bind(item_id)
+        .fetch_all(self.pools.read())
+        .await?;
+        rows.iter().map(subtitle_from_row).collect()
+    }
+
+    /// 按 ID 查询托管字幕。
+    pub async fn get_subtitle(&self, id: i64) -> Result<Option<LibrarySubtitle>, StorageError> {
+        let row = sqlx::query(
+            "SELECT id, item_id, stored_name, format, language, title, is_default, is_forced, file_size, created_at FROM library_subtitles WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(self.pools.read())
+        .await?;
+        row.as_ref().map(subtitle_from_row).transpose()
+    }
+
+    /// 新增托管字幕；`is_default = true` 时在同一事务内取消该条目其他托管字幕的默认标记。
+    pub async fn create_subtitle(
+        &self,
+        subtitle: &NewLibrarySubtitle,
+    ) -> Result<LibrarySubtitle, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        if subtitle.is_default {
+            sqlx::query("UPDATE library_subtitles SET is_default = 0 WHERE item_id = ?")
+                .bind(subtitle.item_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let now = unix_now();
+        let result = sqlx::query(
+            "INSERT INTO library_subtitles (item_id, stored_name, format, language, title, is_default, is_forced, file_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(subtitle.item_id)
+        .bind(&subtitle.stored_name)
+        .bind(&subtitle.format)
+        .bind(&subtitle.language)
+        .bind(&subtitle.title)
+        .bind(subtitle.is_default)
+        .bind(subtitle.is_forced)
+        .bind(subtitle.file_size)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| map_unique_conflict(error, "library subtitle already exists"))?;
+        let row = sqlx::query(
+            "SELECT id, item_id, stored_name, format, language, title, is_default, is_forced, file_size, created_at FROM library_subtitles WHERE id = ?",
+        )
+        .bind(result.last_insert_rowid())
+        .fetch_one(&mut *tx)
+        .await?;
+        let created = subtitle_from_row(&row)?;
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    /// 部分更新托管字幕；不存在返回 `None`。设为默认时取消同条目其他字幕默认标记。
+    pub async fn update_subtitle(
+        &self,
+        id: i64,
+        patch: &LibrarySubtitlePatch,
+    ) -> Result<Option<LibrarySubtitle>, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(
+            "SELECT id, item_id, stored_name, format, language, title, is_default, is_forced, file_size, created_at FROM library_subtitles WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let existing = subtitle_from_row(&row)?;
+        let language = match &patch.language {
+            Some(value) => value.clone(),
+            None => existing.language.clone(),
+        };
+        let title = match &patch.title {
+            Some(value) => value.clone(),
+            None => existing.title.clone(),
+        };
+        let is_default = patch.is_default.unwrap_or(existing.is_default);
+        let is_forced = patch.is_forced.unwrap_or(existing.is_forced);
+        if is_default && patch.is_default == Some(true) {
+            sqlx::query(
+                "UPDATE library_subtitles SET is_default = 0 WHERE item_id = ? AND id <> ?",
+            )
+            .bind(existing.item_id)
+            .bind(existing.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE library_subtitles SET language = ?, title = ?, is_default = ?, is_forced = ? WHERE id = ?",
+        )
+        .bind(&language)
+        .bind(&title)
+        .bind(is_default)
+        .bind(is_forced)
+        .bind(existing.id)
+        .execute(&mut *tx)
+        .await?;
+        let updated = sqlx::query(
+            "SELECT id, item_id, stored_name, format, language, title, is_default, is_forced, file_size, created_at FROM library_subtitles WHERE id = ?",
+        )
+        .bind(existing.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let updated = subtitle_from_row(&updated)?;
+        tx.commit().await?;
+        Ok(Some(updated))
+    }
+
+    /// 删除托管字幕记录并返回被删除的行（调用方据此安全删除物理文件）。
+    pub async fn delete_subtitle(&self, id: i64) -> Result<Option<LibrarySubtitle>, StorageError> {
+        let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(
+            "SELECT id, item_id, stored_name, format, language, title, is_default, is_forced, file_size, created_at FROM library_subtitles WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let existing = subtitle_from_row(&row)?;
+        sqlx::query("DELETE FROM library_subtitles WHERE id = ?")
+            .bind(existing.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(existing))
+    }
+}
+
+fn subtitle_from_row(row: &SqliteRow) -> Result<LibrarySubtitle, StorageError> {
+    Ok(LibrarySubtitle {
+        id: row.try_get("id")?,
+        item_id: row.try_get("item_id")?,
+        stored_name: row.try_get("stored_name")?,
+        format: row.try_get("format")?,
+        language: row.try_get("language")?,
+        title: row.try_get("title")?,
+        is_default: row.try_get("is_default")?,
+        is_forced: row.try_get("is_forced")?,
+        file_size: row.try_get("file_size")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// 虚拟 TMDB 剧集节点路径（按 `(root_id, tmdb_id)` 聚合）。
+#[must_use]
+pub fn virtual_series_path(tmdb_id: &str) -> String {
+    format!("virtual://series/tmdb/{tmdb_id}")
+}
+
+/// 虚拟 TMDB 季节点路径（按 `(root_id, tmdb_id, season_number)` 聚合）。
+#[must_use]
+pub fn virtual_season_path(tmdb_id: &str, season_number: i64) -> String {
+    format!("virtual://season/tmdb/{tmdb_id}/{season_number}")
 }
 
 /// 用户播放状态记录。

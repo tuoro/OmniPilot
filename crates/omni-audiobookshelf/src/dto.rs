@@ -390,6 +390,7 @@ mod tests {
             chapters: Vec::new(),
             markers: Markers::default(),
             markers_locked: false,
+            metadata_locked: false,
             poster_path: None,
             backdrop_path: None,
             poster_url: None,
@@ -402,6 +403,11 @@ mod tests {
             narrator: Some("Narrator".to_owned()),
             genre: Some("Fantasy, Adventure; Fantasy".to_owned()),
             bitrate_kbps: None,
+            source_dev: None,
+            source_ino: None,
+            downloader_id: None,
+            torrent_hash: None,
+            missing_since: None,
         }
     }
 
@@ -414,6 +420,7 @@ mod tests {
             strm_enabled: false,
             strm_allowed_hosts: Vec::new(),
             enabled: true,
+            root_dev: None,
             created_at: 0,
             updated_at: 0,
         }

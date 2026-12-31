@@ -386,3 +386,96 @@ pub(crate) async fn patch_markers(
         .ok_or_else(|| ApiError::not_found("媒体库条目不存在"))?;
     Ok(Json(serde_json::json!({ "id": updated.id, "markers": updated.markers })).into_response())
 }
+
+/// `PATCH /api/v1/library/items/{id}/identify` 请求体。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IdentifyItemRequest {
+    media_type: omni_core::MediaType,
+    tmdb_id: i64,
+    #[serde(default)]
+    season_number: Option<i64>,
+    #[serde(default)]
+    episode_number: Option<i64>,
+    #[serde(default = "default_identify_true")]
+    download_artwork: bool,
+    #[serde(default = "default_identify_true")]
+    lock: bool,
+}
+
+fn default_identify_true() -> bool {
+    true
+}
+
+/// `PATCH /api/v1/library/items/{id}/identify`（超管）：手动识别纠偏并锁定。
+pub(crate) async fn identify_item(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    path: Result<Path<i64>, PathRejection>,
+    payload: Result<Json<IdentifyItemRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| path_rejection())?;
+    let Json(request) = payload.map_err(|_| body_rejection())?;
+    if !matches!(
+        request.media_type,
+        omni_core::MediaType::Movie | omni_core::MediaType::Tv
+    ) {
+        return Err(field_error(
+            "body",
+            "media_type",
+            "media_type 仅支持 movie 或 tv",
+        ));
+    }
+    if request.tmdb_id <= 0 {
+        return Err(field_error("body", "tmdb_id", "tmdb_id 必须为正整数"));
+    }
+    if request.season_number.is_some_and(|value| value < 0) {
+        return Err(field_error(
+            "body",
+            "season_number",
+            "season_number 必须为非负整数",
+        ));
+    }
+    if request.episode_number.is_some_and(|value| value < 0) {
+        return Err(field_error(
+            "body",
+            "episode_number",
+            "episode_number 必须为非负整数",
+        ));
+    }
+    let updated = state
+        .scrape
+        .identify_item(
+            id,
+            omni_engine::IdentifyRequest {
+                media_type: request.media_type,
+                tmdb_id: request.tmdb_id,
+                season_number: request.season_number,
+                episode_number: request.episode_number,
+                download_artwork: request.download_artwork,
+                lock: request.lock,
+            },
+        )
+        .await
+        .map_err(crate::api::scrape::map_scrape_error)?;
+    Ok(Json(serde_json::json!({
+        "id": updated.id,
+        "root_id": updated.root_id,
+        "parent_id": updated.parent_id,
+        "item_type": updated.item_type,
+        "title": updated.title,
+        "original_title": updated.original_title,
+        "overview": updated.overview,
+        "year": updated.year,
+        "premiere_date": updated.premiere_date,
+        "season_number": updated.season_number,
+        "episode_number": updated.episode_number,
+        "tmdb_id": updated.tmdb_id,
+        "imdb_id": updated.imdb_id,
+        "metadata_locked": updated.metadata_locked,
+        "poster_path": updated.poster_path,
+        "backdrop_path": updated.backdrop_path,
+        "updated_at": updated.updated_at,
+    }))
+    .into_response())
+}

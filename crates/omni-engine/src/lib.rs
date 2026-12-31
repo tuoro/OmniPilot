@@ -4,6 +4,7 @@
 //! 去重、最近搜索上下文缓存与站点种子缓存。
 
 pub mod download;
+mod managed;
 pub mod nfo;
 pub mod scrape;
 pub mod search;
@@ -21,9 +22,9 @@ pub use nfo::{
     tvshow_nfo_path,
 };
 pub use scrape::{
-    DEFAULT_SCRAPE_LIMIT, MAX_ARTWORK_BYTES, MAX_SCRAPE_CONCURRENCY, MAX_SCRAPE_DEPTH,
-    MAX_SCRAPE_LIMIT, MAX_SCRAPE_SCAN_FILES, MAX_SCRAPE_TASKS, ScrapeError, ScrapeItemReport,
-    ScrapeOptions, ScrapeReport, ScrapeService,
+    DEFAULT_SCRAPE_LIMIT, IdentifyRequest, MAX_ARTWORK_BYTES, MAX_SCRAPE_CONCURRENCY,
+    MAX_SCRAPE_DEPTH, MAX_SCRAPE_LIMIT, MAX_SCRAPE_SCAN_FILES, MAX_SCRAPE_TASKS, ScrapeError,
+    ScrapeItemReport, ScrapeOptions, ScrapeReport, ScrapeService, ScrapeStorageMode,
 };
 pub use search::{
     CustomScoreRule, HDR_FORMAT_WHITELIST, MAX_CUSTOM_RULES, MAX_FILTER_KEYWORDS,

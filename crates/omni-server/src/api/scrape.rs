@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use omni_core::MediaType;
 use omni_emby::EmbyError;
-use omni_engine::{DEFAULT_SCRAPE_LIMIT, ScrapeError, ScrapeOptions};
+use omni_engine::{DEFAULT_SCRAPE_LIMIT, ScrapeError, ScrapeOptions, ScrapeStorageMode};
 use omni_storage::StorageError;
 use serde::Deserialize;
 
@@ -48,6 +48,8 @@ pub(crate) struct ScrapePathRequest {
     dry_run: bool,
     #[serde(default = "default_scrape_limit")]
     limit: usize,
+    #[serde(default)]
+    storage_mode: ScrapeStorageMode,
 }
 
 /// `POST /api/v1/library/roots/{id}/scrape` 请求体（可省略或为空对象）。
@@ -60,6 +62,7 @@ pub(crate) struct LibraryRootScrapeRequest {
     dry_run: bool,
     limit: usize,
     rescan_after: bool,
+    storage_mode: ScrapeStorageMode,
 }
 
 impl Default for LibraryRootScrapeRequest {
@@ -71,6 +74,7 @@ impl Default for LibraryRootScrapeRequest {
             dry_run: false,
             limit: DEFAULT_SCRAPE_LIMIT,
             rescan_after: true,
+            storage_mode: ScrapeStorageMode::Managed,
         }
     }
 }
@@ -90,6 +94,7 @@ pub(crate) async fn scrape_path(
         download_artwork: request.download_artwork,
         dry_run: request.dry_run,
         limit: request.limit,
+        storage_mode: request.storage_mode,
     };
     let report = state
         .scrape
@@ -120,6 +125,7 @@ pub(crate) async fn scrape_library_root(
         download_artwork: request.download_artwork,
         dry_run: request.dry_run,
         limit: request.limit,
+        storage_mode: request.storage_mode,
     };
     let report = state
         .scrape
@@ -129,7 +135,7 @@ pub(crate) async fn scrape_library_root(
     Ok(Json(report).into_response())
 }
 
-fn map_scrape_error(error: ScrapeError) -> ApiError {
+pub(crate) fn map_scrape_error(error: ScrapeError) -> ApiError {
     match error {
         ScrapeError::InvalidInput { message, .. } => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,

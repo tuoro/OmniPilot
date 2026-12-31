@@ -416,9 +416,8 @@ impl PlaybackThrottleService {
         Ok(removed)
     }
 
-    /// 更新下载器：先无锁读旧记录判断地址/类型是否变化；只有变化时才取操作锁，
-    /// 在同一把锁内按旧记录尽力放手、更新数据库、淘汰 HTTP 控制状态并清理运行时
-    /// 状态。任何字段更新都会淘汰 HTTP 控制状态；不在这里立即对账，交给后台 tick。
+    /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新；放手失败只记
+    /// warn 并保留账本，新地址若是同一台机器仍能还原。其他字段不必等锁。
     pub async fn update_downloader(
         &self,
         downloader_id: i64,
@@ -428,29 +427,21 @@ impl PlaybackThrottleService {
             return Ok(None);
         };
         let endpoint_changed = is_endpoint_changed(&old, patch);
-        if !endpoint_changed {
-            let updated = self.inner.downloaders.update(downloader_id, patch).await?;
-            if updated.is_some() {
-                self.inner.http.evict_downloader(downloader_id);
-            }
-            return Ok(updated);
-        }
-
-        let _guard = self.inner.operation_lock.lock().await;
-        let Some(old) = self.inner.downloaders.get_by_id(downloader_id).await? else {
-            return Ok(None);
+        let _guard = if endpoint_changed {
+            Some(self.inner.operation_lock.lock().await)
+        } else {
+            None
         };
-        let endpoint_changed = is_endpoint_changed(&old, patch);
         if endpoint_changed {
+            // 等锁期间记录可能又变过，按最新记录放手。
             let state = self.inner.repo.get_state(downloader_id).await?;
+            let record = self.inner.downloaders.get_by_id(downloader_id).await?;
             self.inner
-                .release_downloader_best_effort(Some(&old), state.as_ref(), "update")
+                .release_downloader_best_effort(record.as_ref(), state.as_ref(), "update")
                 .await;
         }
         let updated = self.inner.downloaders.update(downloader_id, patch).await?;
-        if updated.is_some() {
-            self.inner.http.evict_downloader(downloader_id);
-        }
+        self.inner.http.evict_downloader(downloader_id);
         if endpoint_changed {
             self.inner.runtime_lock().downloaders.remove(&downloader_id);
         }

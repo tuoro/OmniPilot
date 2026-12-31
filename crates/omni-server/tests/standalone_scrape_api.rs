@@ -36,6 +36,10 @@ const PNG_BYTES: &[u8] = &[
     0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
+/// 扫描互斥锁按 `root_id` 在进程内静态登记，而各测试的根 ID 都从 1 开始；
+/// 串行化本文件内会触发根级扫描/重扫的用例，避免跨测试互相返回 409。
+static SCAN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -503,6 +507,7 @@ async fn scrape_path_auth_validation_and_movie_outputs() {
 
 #[tokio::test]
 async fn library_root_scrape_tv_rescans_emby_and_rejects_non_video_roots() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
     let (mock_addr, _mock) = spawn_mock_with_addr().await;
     let app = TestApp::new("scrape-api-tv").await;
     app.state.scrape.set_allow_private_artwork_for_tests(true);
@@ -656,6 +661,7 @@ async fn library_root_scrape_tv_rescans_emby_and_rejects_non_video_roots() {
 
 #[tokio::test]
 async fn mcp_scrape_path_and_library_root_closed_loop() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
     let (mock_addr, _mock) = spawn_mock_with_addr().await;
     let app = TestApp::new("scrape-api-mcp").await;
     app.state.scrape.set_allow_private_artwork_for_tests(true);
@@ -1054,6 +1060,7 @@ async fn managed_scrape_default_writes_db_and_artwork_without_touching_source() 
 
 #[tokio::test]
 async fn identify_library_item_binds_wild_file_locks_and_survives_rescan() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
     let (mock_addr, _mock) = spawn_mock_with_addr().await;
     let app = TestApp::new("identify-item").await;
     app.state.scrape.set_allow_private_artwork_for_tests(true);
@@ -1153,6 +1160,11 @@ async fn identify_library_item_binds_wild_file_locks_and_survives_rescan() {
         )
         .await;
     assert_eq!(identified.status, StatusCode::OK, "{}", identified.text());
+    let identified_text = identified.text();
+    assert!(
+        !identified_text.contains(app.state.managed_media_dir.to_string_lossy().as_ref()),
+        "identify response must not leak the managed media dir: {identified_text}"
+    );
     let identified_json = identified.json();
     assert_eq!(identified_json["id"], item_id);
     assert_eq!(identified_json["item_type"], "Episode");
@@ -1166,14 +1178,29 @@ async fn identify_library_item_binds_wild_file_locks_and_survives_rescan() {
         "A chemistry teacher turns to crime"
     );
     let parent_id = identified_json["parent_id"].as_i64().expect("parent id");
-    let poster_path = identified_json["poster_path"]
-        .as_str()
-        .expect("poster path");
     assert!(
-        poster_path.ends_with(&format!("/artwork/{item_id}/poster.jpg")),
-        "unexpected poster path: {poster_path}"
+        identified_json.get("poster_path").is_none(),
+        "identify response must not expose host poster path: {identified_json}"
     );
-    assert!(Path::new(poster_path).is_file());
+    assert!(
+        identified_json.get("backdrop_path").is_none(),
+        "identify response must not expose host backdrop path: {identified_json}"
+    );
+    assert_eq!(identified_json["has_poster"], true);
+    assert_eq!(identified_json["has_backdrop"], true);
+    let artwork_dir = app
+        .state
+        .managed_media_dir
+        .join("artwork")
+        .join(item_id.to_string());
+    assert!(
+        artwork_dir.join("poster.jpg").is_file(),
+        "managed poster must exist on disk"
+    );
+    assert!(
+        artwork_dir.join("fanart.jpg").is_file(),
+        "managed backdrop must exist on disk"
+    );
 
     let episode = app
         .state
@@ -1240,7 +1267,314 @@ async fn identify_library_item_binds_wild_file_locks_and_survives_rescan() {
 }
 
 #[tokio::test]
+async fn identify_tv_requires_or_inherits_season_and_episode_numbers() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
+    let (mock_addr, _mock) = spawn_mock_with_addr().await;
+    let app = TestApp::new("identify-tv-numbering").await;
+    app.state.scrape.set_allow_private_artwork_for_tests(true);
+    let (admin, _api_key) = app.bootstrap_admin("identify-tv-numbering").await;
+    configure_tmdb(&app, &admin, mock_addr).await;
+
+    let dir = TestDir::new("identify-tv-numbering-root");
+    write_file(&dir.path().join("Movie (2020).mkv"), b"video");
+    let root_id = create_library_root(&app, &admin, "Movies", "movies", dir.path()).await;
+    let scan = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/roots/{root_id}/scan"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.text());
+    let items = app
+        .state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items");
+    assert_eq!(items.len(), 1);
+    let item_id = items[0].id;
+    assert_eq!(items[0].item_type, LibraryItemType::Movie);
+    assert_eq!(items[0].season_number, None);
+    assert_eq!(items[0].episode_number, None);
+
+    let identify_path = format!("/api/v1/library/items/{item_id}/identify");
+
+    // 条目没有季/集号，TV 识别又未提供 → 422，绝不静默生成 S00E00。
+    let missing = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "tv",
+                "tmdb_id": 1396,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(
+        missing.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        missing.text()
+    );
+    let missing_json = missing.json();
+    assert_eq!(missing_json["code"], "validation_error");
+    assert!(
+        missing_json["details"]
+            .to_string()
+            .contains("season_number"),
+        "unexpected validation details: {missing_json}"
+    );
+    let unchanged = app
+        .state
+        .library
+        .get_item(item_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(unchanged.item_type, LibraryItemType::Movie);
+    assert_eq!(unchanged.season_number, None);
+    assert_eq!(unchanged.episode_number, None);
+    assert_eq!(unchanged.tmdb_id, None);
+    assert!(!unchanged.metadata_locked);
+
+    // 只缺集号同样拒绝。
+    let missing_episode = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "tv",
+                "tmdb_id": 1396,
+                "season_number": 2,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(
+        missing_episode.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        missing_episode.text()
+    );
+    assert!(
+        missing_episode.json()["details"]
+            .to_string()
+            .contains("episode_number")
+    );
+
+    // 明确提供季/集号 → 正常识别为 Episode。
+    let identified = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "tv",
+                "tmdb_id": 1396,
+                "season_number": 2,
+                "episode_number": 5,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(identified.status, StatusCode::OK, "{}", identified.text());
+    let identified_json = identified.json();
+    assert_eq!(identified_json["item_type"], "Episode");
+    assert_eq!(identified_json["season_number"], 2);
+    assert_eq!(identified_json["episode_number"], 5);
+    assert_eq!(identified_json["has_poster"], false);
+    assert_eq!(identified_json["has_backdrop"], false);
+
+    // 再次识别省略季/集号 → 沿用条目已有 2/5。
+    let inherited = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "tv",
+                "tmdb_id": 1396,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(inherited.status, StatusCode::OK, "{}", inherited.text());
+    let inherited_json = inherited.json();
+    assert_eq!(inherited_json["item_type"], "Episode");
+    assert_eq!(inherited_json["season_number"], 2);
+    assert_eq!(inherited_json["episode_number"], 5);
+
+    // 回填/校验对所有现有条目类型统一生效（不限于 Movie / Episode）。
+    let season_id = inherited_json["parent_id"].as_i64().expect("season id");
+    let season = app
+        .state
+        .library
+        .get_item(season_id)
+        .await
+        .expect("get season")
+        .expect("season exists");
+    assert_eq!(season.item_type, LibraryItemType::Season);
+    assert_eq!(season.season_number, Some(2));
+    assert_eq!(season.episode_number, None);
+    let series_id = season.parent_id.expect("series id");
+    let series = app
+        .state
+        .library
+        .get_item(series_id)
+        .await
+        .expect("get series")
+        .expect("series exists");
+    assert_eq!(series.item_type, LibraryItemType::Series);
+    assert_eq!(series.season_number, None);
+    assert_eq!(series.episode_number, None);
+
+    // Series 无季/集号 → 422 season_number（而非引擎的“仅视频条目”）。
+    let series_missing = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/library/items/{series_id}/identify"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "tv",
+                "tmdb_id": 1396,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(
+        series_missing.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        series_missing.text()
+    );
+    assert!(
+        series_missing.json()["details"]
+            .to_string()
+            .contains("season_number"),
+        "series must fail the season_number check first: {}",
+        series_missing.text()
+    );
+
+    // Season 已有季号 2、缺集号 → 沿用季号后仍因缺集号 422 episode_number。
+    let season_missing_episode = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/library/items/{season_id}/identify"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "tv",
+                "tmdb_id": 1396,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(
+        season_missing_episode.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        season_missing_episode.text()
+    );
+    assert!(
+        season_missing_episode.json()["details"]
+            .to_string()
+            .contains("episode_number"),
+        "season must inherit its season_number and fail on episode_number: {}",
+        season_missing_episode.text()
+    );
+
+    // Season 只补集号即可通过 API 季/集校验（季号沿用 2），随后由引擎以“非视频条目”拒绝。
+    let season_episode_only = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/library/items/{season_id}/identify"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "tv",
+                "tmdb_id": 1396,
+                "episode_number": 7,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(
+        season_episode_only.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        season_episode_only.text()
+    );
+    assert!(
+        season_episode_only.json()["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("仅视频条目"),
+        "expected engine non-video rejection, got {}",
+        season_episode_only.text()
+    );
+
+    // 只提供季号 → 集号沿用已有 5。
+    let season_only = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "tv",
+                "tmdb_id": 1396,
+                "season_number": 3,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(season_only.status, StatusCode::OK, "{}", season_only.text());
+    let season_only_json = season_only.json();
+    assert_eq!(season_only_json["season_number"], 3);
+    assert_eq!(season_only_json["episode_number"], 5);
+    let episode = app
+        .state
+        .library
+        .get_item(item_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(episode.item_type, LibraryItemType::Episode);
+    assert_eq!(episode.season_number, Some(3));
+    assert_eq!(episode.episode_number, Some(5));
+
+    // Movie 不受影响：无需季/集号，响应不包含宿主机路径且 has_* 正确。
+    let movie = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "media_type": "movie",
+                "tmdb_id": 550,
+                "download_artwork": false
+            })),
+        )
+        .await;
+    assert_eq!(movie.status, StatusCode::OK, "{}", movie.text());
+    let movie_json = movie.json();
+    assert_eq!(movie_json["item_type"], "Movie");
+    assert_eq!(movie_json["season_number"], Value::Null);
+    assert_eq!(movie_json["episode_number"], Value::Null);
+    assert_eq!(movie_json["has_poster"], false);
+    assert_eq!(movie_json["has_backdrop"], false);
+    assert!(movie_json.get("poster_path").is_none());
+    assert!(movie_json.get("backdrop_path").is_none());
+}
+
+#[tokio::test]
 async fn mcp_scrape_defaults_to_managed_and_identify_library_item_binds_tmdb() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
     let (mock_addr, _mock) = spawn_mock_with_addr().await;
     let app = TestApp::new("mcp-identify").await;
     app.state.scrape.set_allow_private_artwork_for_tests(true);

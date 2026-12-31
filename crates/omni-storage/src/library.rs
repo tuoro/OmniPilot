@@ -1366,30 +1366,44 @@ impl LibraryRepo {
         row.as_ref().map(item_from_row).transpose()
     }
 
-    /// 同盘挪动：按 `(root_id, dev, ino)` 原地更新旧条目的 `path`，完整保留条目 ID、
-    /// 锁定标记、播放进度、托管封面与字幕。新路径已被其他条目占用时返回
+    /// 同盘挪动：调用方显式选定旧条目 `item_id` 与旧路径 `old_path`，按
+    /// `(id, root_id, source_dev, source_ino, old_path)` 精确原地更新 `path`，完整保留
+    /// 条目 ID、锁定标记、播放进度、托管封面与字幕。
+    ///
+    /// 绝不按 inode 盲选低 ID 行：同 inode 可能存在多个活跃硬链接，调用方必须自行
+    /// 排除共享 inode 的歧义并传入确切的旧条目。新路径已被其他条目占用时返回
     /// [`StorageError::Conflict`]，绝不覆盖已有条目。
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_item_path_for_inode(
         &self,
+        item_id: i64,
         root_id: i64,
         dev: i64,
         ino: i64,
+        old_path: &str,
         new_path: &str,
     ) -> Result<Option<LibraryItem>, StorageError> {
         let mut tx = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         let select_sql = format!(
-            "SELECT {ITEM_COLUMNS} FROM library_items WHERE root_id = ? AND source_dev = ? AND source_ino = ? ORDER BY id ASC LIMIT 1"
+            "SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ? AND root_id = ? AND source_dev = ? AND source_ino = ? AND path = ?"
         );
         let row = sqlx::query(&select_sql)
+            .bind(item_id)
             .bind(root_id)
             .bind(dev)
             .bind(ino)
+            .bind(old_path)
             .fetch_optional(&mut *tx)
             .await?;
         let Some(row) = row else {
             return Ok(None);
         };
         let existing = item_from_row(&row)?;
+        if existing.id != item_id || existing.path != old_path {
+            return Err(StorageError::InvalidData(
+                "inode path update selected an unexpected library item".to_owned(),
+            ));
+        }
         if existing.path == new_path {
             tx.commit().await?;
             return Ok(Some(existing));
@@ -1409,21 +1423,51 @@ impl LibraryRepo {
         }
         let now = unix_now();
         sqlx::query(
-            "UPDATE library_items SET path = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ?",
+            "UPDATE library_items SET path = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ? AND root_id = ? AND source_dev = ? AND source_ino = ? AND path = ?",
         )
         .bind(new_path)
         .bind(now)
-        .bind(existing.id)
+        .bind(item_id)
+        .bind(root_id)
+        .bind(dev)
+        .bind(ino)
+        .bind(old_path)
         .execute(&mut *tx)
         .await?;
         let updated_sql = format!("SELECT {ITEM_COLUMNS} FROM library_items WHERE id = ?");
         let updated = sqlx::query(&updated_sql)
-            .bind(existing.id)
+            .bind(item_id)
             .fetch_optional(&mut *tx)
             .await?;
         let item = updated.as_ref().map(item_from_row).transpose()?;
         tx.commit().await?;
         Ok(item)
+    }
+
+    /// 仅更新条目封面路径（供扫描器在 `metadata_locked` 下刷新源目录本地封面）。
+    ///
+    /// 托管封面由锁定保护，绝不通过该入口写入；调用方必须已确认路径来自库根内
+    /// 本地发现。不修改任何文本/层级/锁定字段。
+    pub async fn update_item_artwork_paths(
+        &self,
+        item_id: i64,
+        poster_path: Option<&str>,
+        backdrop_path: Option<&str>,
+    ) -> Result<Option<LibraryItem>, StorageError> {
+        let now = unix_now();
+        let result = sqlx::query(
+            "UPDATE library_items SET poster_path = ?, backdrop_path = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ?",
+        )
+        .bind(poster_path)
+        .bind(backdrop_path)
+        .bind(now)
+        .bind(item_id)
+        .execute(self.pools.write())
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_item(item_id).await
     }
 
     /// 手动识别/托管刮削写入元数据并设置（或解除）`metadata_locked`。

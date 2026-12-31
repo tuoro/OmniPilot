@@ -38,8 +38,8 @@ pub use managed::{
     MANAGED_SUBTITLE_EXTENSIONS, MAX_MANAGED_IMAGE_BYTES, MAX_MANAGED_SUBTITLE_BYTES, artwork_dir,
     artwork_path, artwork_relative_path, ensure_managed_dirs, is_managed_artwork_path,
     is_managed_subtitle_path, managed_media_root, normalize_subtitle_extension, read_managed_file,
-    remove_managed_file, subtitle_item_dir, subtitle_item_relative_dir, subtitle_path,
-    subtitle_relative_path, subtitles_dir, validate_stored_name, write_managed_file,
+    remove_managed_file, remove_managed_item_dirs, subtitle_item_dir, subtitle_item_relative_dir,
+    subtitle_path, subtitle_relative_path, subtitles_dir, validate_stored_name, write_managed_file,
 };
 pub use nfo::{
     MAX_NFO_BYTES, NfoKind, NfoMetadata, parse_nfo_bytes, read_nfo_file, read_nfo_file_contained,
@@ -52,7 +52,8 @@ pub use probe::{
 pub use router::build_emby_router;
 pub use scanner::{
     MAX_SCAN_DEPTH, MAX_SCAN_DIRS, MAX_SCAN_ENTRIES, MAX_SCAN_FILES, ScanStats, scan_library_root,
-    scan_library_root as scan_root, scan_library_root_with_skip_paths,
+    scan_library_root as scan_root, scan_library_root_with_managed_media,
+    scan_library_root_with_skip_paths,
 };
 pub use stream::{
     LocalMediaFile, RangeOutcome, build_stream_response, media_content_type, normalize_root_path,

@@ -51,40 +51,60 @@ pub fn subtitle_content_type(format: &str) -> &'static str {
 ///
 /// 候选文件名必须为 `{media_stem}.<tokens>.<subtitle_ext>`（主干大小写敏感），
 /// 其中间 token 用于识别语言与 `forced`/`default` 标记。目录条目数、符号链接、
-/// 非普通文件与根目录 containment 都会被检查；任何读取错误都被静默忽略。
-#[must_use]
-pub fn discover_subtitles(media_path: &Path, root: &Path) -> Vec<ExternalSubtitle> {
+/// 非普通文件与根目录 containment 都会被检查。
+///
+/// 与旧版不同，`read_dir` 失败（权限/IO 等）不再伪装成“没有字幕”：仅当目录或
+/// 条目确实不存在（`NotFound`）时返回空列表，其它 I/O 错误原样返回，让增量扫描
+/// 保留旧字幕并计入 `file_errors`，避免瞬时权限错误清空已有字幕。
+pub fn discover_subtitles(
+    media_path: &Path,
+    root: &Path,
+) -> Result<Vec<ExternalSubtitle>, std::io::Error> {
     let Some(parent) = media_path.parent() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(stem) = media_path.file_stem().and_then(|stem| stem.to_str()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if stem.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // 媒体路径相对根目录的每一级组件都不得是 symlink/reparse point（即使指向根内）。
-    if crate::stream::ensure_no_symlink_components(root, media_path).is_err() {
-        return Vec::new();
+    // 符号链接/越界属于安全拒绝，按旧语义视为“无可发现字幕”；真实 I/O 错误上抛。
+    match crate::stream::ensure_no_symlink_components(root, media_path) {
+        Ok(()) => {}
+        Err(crate::EmbyError::Io(error)) => return Err(error),
+        Err(crate::EmbyError::NotFound)
+        | Err(crate::EmbyError::Forbidden)
+        | Err(crate::EmbyError::BadRequest) => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(std::io::Error::other(format!(
+                "subtitle containment check failed: {error}"
+            )));
+        }
     }
-    let Ok(canonical_root) = std::fs::canonicalize(root) else {
-        return Vec::new();
+    let canonical_root = match std::fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let Ok(canonical_parent) = std::fs::canonicalize(parent) else {
-        return Vec::new();
+    let canonical_parent = match std::fs::canonicalize(parent) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
     if !canonical_parent.starts_with(&canonical_root) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
     let prefix = format!("{stem}.");
     let mut found = Vec::new();
     for entry in entries.take(MAX_SUBTITLE_ENTRIES) {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
@@ -99,8 +119,10 @@ pub fn discover_subtitles(media_path: &Path, root: &Path) -> Vec<ExternalSubtitl
         let Some(format) = subtitle_format_from_extension(extension) else {
             continue;
         };
-        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
         if metadata.file_type().is_symlink()
             || crate::stream::has_reparse_point(&metadata)
@@ -119,7 +141,7 @@ pub fn discover_subtitles(media_path: &Path, root: &Path) -> Vec<ExternalSubtitl
         });
     }
     found.sort_by(|left, right| left.path.cmp(&right.path));
-    found
+    Ok(found)
 }
 
 /// 解析中间 token：首个可识别 token 决定语言，`forced`/`default` 决定标记。
@@ -243,7 +265,7 @@ mod tests {
         }
         std::fs::create_dir_all(dir.join("Movie.dir.ass")).expect("subtitle-named dir");
         let media = dir.join("Movie.mkv");
-        let found = discover_subtitles(&media, &dir);
+        let found = discover_subtitles(&media, &dir).expect("discover");
 
         let names: Vec<String> = found.iter().map(file_name).collect();
         assert_eq!(
@@ -295,7 +317,7 @@ mod tests {
 
         // Deterministic order is stable across repeated calls.
         assert_eq!(
-            discover_subtitles(&media, &dir),
+            discover_subtitles(&media, &dir).expect("discover"),
             found,
             "discovery order is deterministic"
         );
@@ -324,7 +346,7 @@ mod tests {
         ] {
             write_file(&dir, name);
         }
-        let found = discover_subtitles(&dir.join("Show.mkv"), &dir);
+        let found = discover_subtitles(&dir.join("Show.mkv"), &dir).expect("discover");
         assert_eq!(found.len(), 14);
 
         let hans = find(&found, "Show.zh-Hans.default.ass");
@@ -396,7 +418,7 @@ mod tests {
         ] {
             write_file(&dir, name);
         }
-        let found = discover_subtitles(&dir.join("Movie.mkv"), &dir);
+        let found = discover_subtitles(&dir.join("Movie.mkv"), &dir).expect("discover");
         assert!(found.is_empty());
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
@@ -410,12 +432,12 @@ mod tests {
         std::fs::create_dir_all(&outside).expect("create outside");
         write_file(&outside, "Movie.mkv");
         write_file(&outside, "Movie.zh.ass");
-        let found = discover_subtitles(&outside.join("Movie.mkv"), &root);
+        let found = discover_subtitles(&outside.join("Movie.mkv"), &root).expect("discover");
         assert!(found.is_empty());
 
         write_file(&root, "Movie.mkv");
         write_file(&root, "Movie.zh.ass");
-        let found = discover_subtitles(&root.join("Movie.mkv"), &root);
+        let found = discover_subtitles(&root.join("Movie.mkv"), &root).expect("discover");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].language.as_deref(), Some("zh"));
         std::fs::remove_dir_all(&base).expect("cleanup");
@@ -424,9 +446,21 @@ mod tests {
     #[test]
     fn missing_or_invalid_paths_never_panic() {
         let dir = temp_dir("missing");
-        assert!(discover_subtitles(&dir.join("Nope.mkv"), &dir).is_empty());
-        assert!(discover_subtitles(Path::new(""), &dir).is_empty());
-        assert!(discover_subtitles(&dir.join("Nope.mkv"), &dir.join("does-not-exist")).is_empty());
+        assert!(
+            discover_subtitles(&dir.join("Nope.mkv"), &dir)
+                .expect("missing")
+                .is_empty()
+        );
+        assert!(
+            discover_subtitles(Path::new(""), &dir)
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(
+            discover_subtitles(&dir.join("Nope.mkv"), &dir.join("does-not-exist"))
+                .expect("missing root")
+                .is_empty()
+        );
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -439,7 +473,7 @@ mod tests {
         std::fs::write(outside.join("target.srt"), b"x").expect("write target");
         std::os::unix::fs::symlink(outside.join("target.srt"), dir.join("Movie.en.srt"))
             .expect("create symlink");
-        let found = discover_subtitles(&dir.join("Movie.mkv"), &dir);
+        let found = discover_subtitles(&dir.join("Movie.mkv"), &dir).expect("discover");
         assert!(found.is_empty());
         std::fs::remove_dir_all(&dir).expect("cleanup");
         std::fs::remove_dir_all(&outside).expect("cleanup outside");
@@ -454,9 +488,16 @@ mod tests {
         write_file(&real, "Movie.mkv");
         write_file(&real, "Movie.zh.ass");
         std::os::unix::fs::symlink(&real, dir.join("alias")).expect("dir symlink");
-        assert_eq!(discover_subtitles(&real.join("Movie.mkv"), &dir).len(), 1);
+        assert_eq!(
+            discover_subtitles(&real.join("Movie.mkv"), &dir)
+                .expect("discover")
+                .len(),
+            1
+        );
         assert!(
-            discover_subtitles(&dir.join("alias").join("Movie.mkv"), &dir).is_empty(),
+            discover_subtitles(&dir.join("alias").join("Movie.mkv"), &dir)
+                .expect("symlink skip")
+                .is_empty(),
             "symlinked directory inside root must not be traversed"
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");

@@ -303,7 +303,14 @@ async fn inode_lookup_path_inheritance_and_metadata_lock() {
 
     // 同盘挪动：原地更新 path，保留 ID 与锁定标记。
     let moved = library
-        .update_item_path_for_inode(root.id, 7, 99, "/library/movies/new.mkv")
+        .update_item_path_for_inode(
+            item.id,
+            root.id,
+            7,
+            99,
+            "/library/movies/old.mkv",
+            "/library/movies/new.mkv",
+        )
         .await
         .expect("move")
         .expect("exists");
@@ -336,7 +343,14 @@ async fn inode_lookup_path_inheritance_and_metadata_lock() {
         .await
         .expect("occupied item");
     let conflict = library
-        .update_item_path_for_inode(root.id, 7, 99, "/library/movies/occupied.mkv")
+        .update_item_path_for_inode(
+            item.id,
+            root.id,
+            7,
+            99,
+            "/library/movies/new.mkv",
+            "/library/movies/occupied.mkv",
+        )
         .await;
     assert!(matches!(conflict, Err(StorageError::Conflict(_))));
 
@@ -369,4 +383,281 @@ async fn inode_lookup_path_inheritance_and_metadata_lock() {
     unlock.metadata_locked = true;
     let _ = unlock;
     let _ = database;
+}
+
+#[tokio::test]
+async fn default_subtitle_unique_index_is_enforced_at_database_level() {
+    let (database, _dir, library) = setup("unique-default").await;
+    let root = library
+        .create_root(&NewLibraryRoot {
+            name: "Movies".to_owned(),
+            kind: LibraryRootKind::Movies,
+            path: "/library/movies".to_owned(),
+            strm_enabled: false,
+            strm_allowed_hosts: Vec::new(),
+            enabled: true,
+        })
+        .await
+        .expect("root creates");
+    let item = library
+        .upsert_item(&NewLibraryItem::new(
+            root.id,
+            LibraryItemType::Movie,
+            "Movie",
+            "/library/movies/movie.mkv",
+        ))
+        .await
+        .expect("item creates");
+    let subtitles = LibrarySubtitleRepo::new(database.pool().clone());
+    subtitles
+        .create_subtitle(&NewLibrarySubtitle {
+            item_id: item.id,
+            stored_name: "first.srt".to_owned(),
+            format: "srt".to_owned(),
+            language: Some("zh".to_owned()),
+            title: None,
+            is_default: true,
+            is_forced: false,
+            file_size: 10,
+        })
+        .await
+        .expect("first default subtitle");
+
+    // 绕过 API 仓储直接插入第二条默认字幕，数据库部分唯一索引必须拒绝。
+    let error = sqlx::query(
+        "INSERT INTO library_subtitles (item_id, stored_name, format, is_default, is_forced, file_size, created_at) VALUES (?, ?, ?, 1, 0, 10, 1)",
+    )
+    .bind(item.id)
+    .bind("second.srt")
+    .bind("srt")
+    .execute(database.pool())
+    .await
+    .expect_err("database must reject a second default subtitle for one item");
+    let message = error.to_string();
+    assert!(
+        message.contains("UNIQUE") || message.contains("unique"),
+        "unexpected sqlite error: {message}"
+    );
+
+    // 同一 item 的第二条非默认字幕仍允许；不同 item 的默认字幕互不影响。
+    sqlx::query(
+        "INSERT INTO library_subtitles (item_id, stored_name, format, is_default, is_forced, file_size, created_at) VALUES (?, ?, ?, 0, 0, 10, 1)",
+    )
+    .bind(item.id)
+    .bind("second.srt")
+    .bind("srt")
+    .execute(database.pool())
+    .await
+    .expect("non-default subtitle allowed");
+    let other = library
+        .upsert_item(&NewLibraryItem::new(
+            root.id,
+            LibraryItemType::Movie,
+            "Other",
+            "/library/movies/other.mkv",
+        ))
+        .await
+        .expect("other item");
+    subtitles
+        .create_subtitle(&NewLibrarySubtitle {
+            item_id: other.id,
+            stored_name: "other.srt".to_owned(),
+            format: "srt".to_owned(),
+            language: None,
+            title: None,
+            is_default: true,
+            is_forced: false,
+            file_size: 10,
+        })
+        .await
+        .expect("other item default subtitle");
+}
+
+#[tokio::test]
+async fn inode_path_update_requires_exact_item_and_old_path() {
+    let (_database, _dir, library) = setup("inode-exact").await;
+    let root = library
+        .create_root(&NewLibraryRoot {
+            name: "Movies".to_owned(),
+            kind: LibraryRootKind::Movies,
+            path: "/library/movies".to_owned(),
+            strm_enabled: false,
+            strm_allowed_hosts: Vec::new(),
+            enabled: true,
+        })
+        .await
+        .expect("root creates");
+    let mut first_draft = NewLibraryItem::new(
+        root.id,
+        LibraryItemType::Movie,
+        "First",
+        "/library/movies/first.mkv",
+    );
+    first_draft.source_dev = Some(7);
+    first_draft.source_ino = Some(99);
+    let first = library.upsert_item(&first_draft).await.expect("first item");
+    let mut second_draft = NewLibraryItem::new(
+        root.id,
+        LibraryItemType::Movie,
+        "Second",
+        "/library/movies/second.mkv",
+    );
+    second_draft.source_dev = Some(7);
+    second_draft.source_ino = Some(99);
+    let second = library
+        .upsert_item(&second_draft)
+        .await
+        .expect("second item");
+
+    // 显式选中第二条：只更新第二条，第一条保持原路径（绝不按 inode 盲选最低 ID）。
+    let updated = library
+        .update_item_path_for_inode(
+            second.id,
+            root.id,
+            7,
+            99,
+            "/library/movies/second.mkv",
+            "/library/movies/moved-second.mkv",
+        )
+        .await
+        .expect("exact move")
+        .expect("second updated");
+    assert_eq!(updated.id, second.id);
+    assert_eq!(updated.path, "/library/movies/moved-second.mkv");
+    let first_after = library
+        .find_item_by_path(root.id, "/library/movies/first.mkv")
+        .await
+        .expect("first lookup")
+        .expect("first remains at original path");
+    assert_eq!(first_after.id, first.id);
+
+    // 旧路径不匹配（传入另一条路径）时必须返回 None，绝不更新。
+    let wrong_old_path = library
+        .update_item_path_for_inode(
+            first.id,
+            root.id,
+            7,
+            99,
+            "/library/movies/second.mkv",
+            "/library/movies/should-not-exist.mkv",
+        )
+        .await
+        .expect("mismatched old path");
+    assert!(wrong_old_path.is_none());
+    let wrong_item = library
+        .update_item_path_for_inode(
+            second.id,
+            root.id,
+            7,
+            99,
+            "/library/movies/first.mkv",
+            "/library/movies/first-moved.mkv",
+        )
+        .await
+        .expect("wrong item id with another item's old path");
+    assert!(wrong_item.is_none(), "old_path belongs to another item id");
+    assert!(
+        library
+            .find_item_by_path(root.id, "/library/movies/first.mkv")
+            .await
+            .expect("first lookup")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn locked_item_local_artwork_can_be_updated_without_unlocking_metadata() {
+    let (_database, _dir, library) = setup("local-art-lock").await;
+    let root = library
+        .create_root(&NewLibraryRoot {
+            name: "Movies".to_owned(),
+            kind: LibraryRootKind::Movies,
+            path: "/library/movies".to_owned(),
+            strm_enabled: false,
+            strm_allowed_hosts: Vec::new(),
+            enabled: true,
+        })
+        .await
+        .expect("root creates");
+    let item = library
+        .upsert_item(&NewLibraryItem::new(
+            root.id,
+            LibraryItemType::Movie,
+            "Movie",
+            "/library/movies/movie.mkv",
+        ))
+        .await
+        .expect("item creates");
+    let locked = library
+        .update_identity_locked(
+            item.id,
+            &LibraryIdentityUpdate {
+                parent_id: None,
+                item_type: LibraryItemType::Movie,
+                title: "Locked".to_owned(),
+                sort_title: "locked".to_owned(),
+                original_title: None,
+                overview: None,
+                year: None,
+                premiere_date: None,
+                season_number: None,
+                episode_number: None,
+                tmdb_id: Some("550".to_owned()),
+                imdb_id: None,
+                poster_path: Some("/library/movies/old/poster.jpg".to_owned()),
+                backdrop_path: None,
+                poster_url: None,
+                backdrop_url: None,
+                metadata_locked: true,
+            },
+        )
+        .await
+        .expect("lock")
+        .expect("exists");
+    let updated = library
+        .update_item_artwork_paths(
+            locked.id,
+            Some("/library/movies/new/poster.jpg"),
+            Some("/library/movies/new/fanart.jpg"),
+        )
+        .await
+        .expect("artwork update")
+        .expect("exists");
+    assert!(updated.metadata_locked);
+    assert_eq!(updated.title, "Locked");
+    assert_eq!(updated.tmdb_id.as_deref(), Some("550"));
+    assert_eq!(
+        updated.poster_path.as_deref(),
+        Some("/library/movies/new/poster.jpg")
+    );
+    assert_eq!(
+        updated.backdrop_path.as_deref(),
+        Some("/library/movies/new/fanart.jpg")
+    );
+}
+
+#[tokio::test]
+async fn migrations_fail_closed_when_foreign_key_violations_exist() {
+    let dir = TempDir::new("fk-check");
+    let url = format!("sqlite://{}", dir.path.join("fk.sqlite").display());
+    let database = Database::init(&url, 1).await.expect("initial init");
+    {
+        let mut connection = database.pool().acquire().await.expect("connection");
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *connection)
+            .await
+            .expect("disable fk for corruption fixture");
+        sqlx::query(
+            "INSERT INTO library_items (root_id, item_type, title, path, created_at, updated_at) VALUES (999999, 'Movie', 'Orphan', '/orphan.mkv', 1, 1)",
+        )
+        .execute(&mut *connection)
+        .await
+        .expect("insert orphan row");
+    }
+    database.close().await;
+    let result = Database::init(&url, 1).await;
+    assert!(
+        matches!(result, Err(StorageError::InvalidData(_))),
+        "Database::init must fail closed on foreign_key_check violations, got {result:?}"
+    );
 }

@@ -22,6 +22,10 @@ const ADMIN_PW: &str = "AdminPass123!";
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
+/// 扫描锁按 `root_id` 全局登记（进程内静态），各测试的根 ID 都从 1 开始；
+/// 串行化本文件内会触发扫描的用例，避免跨测试互相返回 409 `library_scan_in_progress`。
+static SCAN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -154,6 +158,7 @@ async fn emby_login(router: &Router, username: &str, password: &str) -> String {
 
 #[tokio::test]
 async fn managed_subtitles_upload_merge_download_delete_and_auth() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
     let app = TestApp::new("managed-subtitles").await;
     let (admin, _api_key) = app.bootstrap_admin("managed-subtitles").await;
     create_user(&app, &admin, "alice", "Passw0rd!123").await;
@@ -348,7 +353,64 @@ async fn managed_subtitles_upload_merge_download_delete_and_auth() {
         false
     );
 
-    // 校验错误：非法扩展名 / 路径穿越 / NUL / 超 8 MiB。
+    // PATCH 校验：language <= 32 字符、title <= 128 字符、均不得含控制字符；
+    // 边界值允许，`null` 清空也允许。
+    let patch_path = format!("{subtitles_path}/{second_id}");
+    for (field, value) in [
+        ("language", json!("a".repeat(33))),
+        ("language", json!("en\n")),
+        ("title", json!("b".repeat(129))),
+        ("title", json!("bad\u{0007}title")),
+    ] {
+        let invalid = app
+            .request(
+                Method::PATCH,
+                &patch_path,
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({ (field): value })),
+            )
+            .await;
+        assert_eq!(
+            invalid.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "PATCH {field} should be rejected: {}",
+            invalid.text()
+        );
+        assert!(
+            invalid.json()["details"].to_string().contains(field),
+            "PATCH {field} error must point at the field: {}",
+            invalid.text()
+        );
+    }
+    let boundary = app
+        .request(
+            Method::PATCH,
+            &patch_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "language": "a".repeat(32),
+                "title": "b".repeat(128)
+            })),
+        )
+        .await;
+    assert_eq!(boundary.status, StatusCode::OK, "{}", boundary.text());
+    let boundary_json = boundary.json();
+    assert_eq!(boundary_json["language"], "a".repeat(32));
+    assert_eq!(boundary_json["title"], "b".repeat(128));
+    let cleared = app
+        .request(
+            Method::PATCH,
+            &patch_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"language": null, "title": null})),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text());
+    let cleared_json = cleared.json();
+    assert_eq!(cleared_json["language"], Value::Null);
+    assert_eq!(cleared_json["title"], Value::Null);
+
+    // 校验错误：非法扩展名 / 路径穿越 / NUL / 超 8 MiB / 元数据字段。
     let bad_ext = app
         .request(
             Method::POST,
@@ -376,6 +438,53 @@ async fn managed_subtitles_upload_merge_download_delete_and_auth() {
         )
         .await;
     assert_eq!(nul.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // POST 元数据字段校验：language <= 32 字符、title <= 128 字符、均不得含控制字符。
+    for (field, value) in [
+        ("language", json!("a".repeat(33))),
+        ("language", json!("en\n")),
+        ("title", json!("b".repeat(129))),
+        ("title", json!("bad\u{0007}title")),
+    ] {
+        let mut payload = serde_json::Map::new();
+        payload.insert("file_name".to_owned(), json!("meta.srt"));
+        payload.insert("content_base64".to_owned(), json!(STANDARD.encode(b"1\n")));
+        payload.insert(field.to_owned(), value);
+        let invalid = app
+            .request(
+                Method::POST,
+                &subtitles_path,
+                Auth::Bearer(&admin.access_token),
+                Some(&Value::Object(payload)),
+            )
+            .await;
+        assert_eq!(
+            invalid.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "POST {field} should be rejected: {}",
+            invalid.text()
+        );
+        assert!(
+            invalid.json()["details"].to_string().contains(field),
+            "POST {field} error must point at the field: {}",
+            invalid.text()
+        );
+    }
+    let list = app
+        .request(
+            Method::GET,
+            &subtitles_path,
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(
+        list["managed"].as_array().expect("managed").len(),
+        2,
+        "rejected uploads must not create subtitle rows"
+    );
+
     let too_big = vec![b'a'; 8 * 1024 * 1024 + 1];
     let big = app
         .request(
@@ -389,6 +498,35 @@ async fn managed_subtitles_upload_merge_download_delete_and_auth() {
         )
         .await;
     assert_eq!(big.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 超过 11 MiB 的请求体在读取 body 阶段被路由限制拒绝（413），
+    // 而不是完整解析 JSON/Base64 之后才返回 422。
+    let oversized_raw = vec![b'a'; 9 * 1024 * 1024];
+    let oversized_body = serde_json::to_vec(&json!({
+        "file_name": "oversized.srt",
+        "content_base64": STANDARD.encode(&oversized_raw)
+    }))
+    .expect("oversized body serializes");
+    assert!(
+        oversized_body.len() > 11 * 1024 * 1024 && oversized_body.len() < 16 * 1024 * 1024,
+        "test body must sit between the new 11 MiB limit and the old 16 MiB limit: {}",
+        oversized_body.len()
+    );
+    let mut oversized_request = app.build_request(
+        Method::POST,
+        &subtitles_path,
+        Auth::Bearer(&admin.access_token),
+        None,
+    );
+    *oversized_request.body_mut() = Body::from(oversized_body);
+    let oversized = app.execute(oversized_request).await;
+    assert_eq!(
+        oversized.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        oversized.text()
+    );
+    assert_eq!(oversized.json()["code"], "payload_too_large");
 
     // 同目录本地字幕（无需重扫）与托管字幕实时合并。
     let local_path = dir.path().join("Sub Movie (2020).en.srt");
@@ -541,4 +679,285 @@ async fn managed_subtitles_upload_merge_download_delete_and_auth() {
         })
         .count();
     assert_eq!(local_count, 1);
+}
+
+#[tokio::test]
+async fn delete_subtitle_removes_db_row_before_best_effort_file_cleanup() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
+    let app = TestApp::new("subtitle-delete-order").await;
+    let (admin, _api_key) = app.bootstrap_admin("subtitle-delete-order").await;
+
+    let dir = TestDir::new("subtitle-delete-order");
+    let movie = dir.path().join("Delete Order (2020).mkv");
+    write_file(&movie, b"video bytes");
+    let root_id = create_library_root(&app, &admin, "Movies", "movies", dir.path()).await;
+    let scan = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/roots/{root_id}/scan"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.text());
+    let items = app
+        .state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items");
+    assert_eq!(items.len(), 1);
+    let item_id = items[0].id;
+
+    let subtitles_path = format!("/api/v1/library/items/{item_id}/subtitles");
+    let created = app
+        .request(
+            Method::POST,
+            &subtitles_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "file_name": "order.srt",
+                "content_base64": STANDARD.encode(b"1\n00:00:00,000 --> 00:00:01,000\norder\n")
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let created_json = created.json();
+    let sub_id = created_json["id"].as_i64().expect("subtitle id");
+    let stored_name = created_json["stored_name"]
+        .as_str()
+        .expect("stored name")
+        .to_owned();
+    let physical = app
+        .state
+        .managed_media_dir
+        .join("subtitles")
+        .join(item_id.to_string())
+        .join(&stored_name);
+    assert!(physical.is_file());
+
+    // 让物理删除必然失败：把目标文件替换成同名目录。
+    std::fs::remove_file(&physical).expect("physical file removes");
+    std::fs::create_dir_all(&physical).expect("blocking directory creates");
+
+    let delete = app
+        .request(
+            Method::DELETE,
+            &format!("{subtitles_path}/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(delete.status, StatusCode::NO_CONTENT, "{}", delete.text());
+
+    // DB 行先被删除，物理清理失败只记日志，不再产生“有行缺文件”的幽灵 404。
+    let remaining = omni_storage::LibrarySubtitleRepo::new(app.state.library.pools())
+        .get_subtitle(sub_id)
+        .await
+        .expect("subtitle row lookup");
+    assert!(
+        remaining.is_none(),
+        "DB row must be deleted even when physical cleanup fails"
+    );
+    assert!(
+        physical.is_dir(),
+        "failed physical cleanup is best-effort and leaves the blocker"
+    );
+    let list = app
+        .request(
+            Method::GET,
+            &subtitles_path,
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(list["managed"], json!([]));
+    let second_delete = app
+        .request(
+            Method::DELETE,
+            &format!("{subtitles_path}/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(second_delete.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn delete_root_cleans_managed_artwork_and_subtitle_dirs() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
+    let app = TestApp::new("root-delete-managed-cleanup").await;
+    let (admin, _api_key) = app.bootstrap_admin("root-delete-managed-cleanup").await;
+
+    let root_a_dir = TestDir::new("root-delete-a");
+    write_file(&root_a_dir.path().join("First Movie (2020).mkv"), b"video");
+    write_file(&root_a_dir.path().join("Second Movie (2021).mkv"), b"video");
+    let root_b_dir = TestDir::new("root-delete-b");
+    write_file(&root_b_dir.path().join("Other Movie (2022).mkv"), b"video");
+
+    let root_a = create_library_root(&app, &admin, "Delete Me", "movies", root_a_dir.path()).await;
+    let root_b = create_library_root(&app, &admin, "Keep Me", "movies", root_b_dir.path()).await;
+    for root_id in [root_a, root_b] {
+        let scan = app
+            .request(
+                Method::POST,
+                &format!("/api/v1/library/roots/{root_id}/scan"),
+                Auth::Bearer(&admin.access_token),
+                None,
+            )
+            .await;
+        assert_eq!(scan.status, StatusCode::OK, "{}", scan.text());
+    }
+
+    let items_a = app
+        .state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_a]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("root a items");
+    let items_b = app
+        .state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_b]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("root b items");
+    assert_eq!(items_a.len(), 2);
+    assert_eq!(items_b.len(), 1);
+    let item_a_ids: Vec<i64> = items_a.iter().map(|item| item.id).collect();
+    let item_b = items_b[0].id;
+
+    // 被删根的每个条目都有托管封面目录与托管字幕目录。
+    for item_id in &item_a_ids {
+        let artwork = app
+            .state
+            .managed_media_dir
+            .join("artwork")
+            .join(item_id.to_string());
+        std::fs::create_dir_all(&artwork).expect("artwork dir creates");
+        std::fs::write(artwork.join("poster.jpg"), b"poster").expect("poster writes");
+        std::fs::write(artwork.join("fanart.jpg"), b"backdrop").expect("backdrop writes");
+
+        let upload = app
+            .request(
+                Method::POST,
+                &format!("/api/v1/library/items/{item_id}/subtitles"),
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({
+                    "file_name": "a.srt",
+                    "content_base64": STANDARD.encode(b"1\n")
+                })),
+            )
+            .await;
+        assert_eq!(upload.status, StatusCode::CREATED, "{}", upload.text());
+        let stored = upload.json()["stored_name"]
+            .as_str()
+            .expect("stored name")
+            .to_owned();
+        let subtitle_dir = app
+            .state
+            .managed_media_dir
+            .join("subtitles")
+            .join(item_id.to_string());
+        assert!(subtitle_dir.join(stored).is_file());
+    }
+
+    // 保留根的条目同样有封面与字幕目录，删除其他根不得误删。
+    let artwork_b = app
+        .state
+        .managed_media_dir
+        .join("artwork")
+        .join(item_b.to_string());
+    std::fs::create_dir_all(&artwork_b).expect("b artwork creates");
+    std::fs::write(artwork_b.join("poster.jpg"), b"poster").expect("b poster writes");
+    let upload_b = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/items/{item_b}/subtitles"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "file_name": "b.srt",
+                "content_base64": STANDARD.encode(b"1\n")
+            })),
+        )
+        .await;
+    assert_eq!(upload_b.status, StatusCode::CREATED, "{}", upload_b.text());
+    let stored_b = upload_b.json()["stored_name"]
+        .as_str()
+        .expect("stored name")
+        .to_owned();
+    let subtitle_b_dir = app
+        .state
+        .managed_media_dir
+        .join("subtitles")
+        .join(item_b.to_string());
+    assert!(subtitle_b_dir.join(&stored_b).is_file());
+
+    let delete = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/library/roots/{root_a}"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(delete.status, StatusCode::NO_CONTENT, "{}", delete.text());
+
+    for item_id in &item_a_ids {
+        let artwork = app
+            .state
+            .managed_media_dir
+            .join("artwork")
+            .join(item_id.to_string());
+        let subtitles = app
+            .state
+            .managed_media_dir
+            .join("subtitles")
+            .join(item_id.to_string());
+        assert!(
+            !artwork.exists(),
+            "artwork dir for deleted-root item {item_id} must be removed"
+        );
+        assert!(
+            !subtitles.exists(),
+            "subtitle dir for deleted-root item {item_id} must be removed"
+        );
+        assert!(
+            app.state
+                .library
+                .get_item(*item_id)
+                .await
+                .expect("item lookup")
+                .is_none(),
+            "items of the deleted root must be gone"
+        );
+    }
+    assert!(
+        app.state
+            .library
+            .get_root(root_a)
+            .await
+            .expect("root lookup")
+            .is_none()
+    );
+    // 其他根的托管目录与条目不受影响。
+    assert!(artwork_b.join("poster.jpg").is_file());
+    assert!(subtitle_b_dir.join(&stored_b).is_file());
+    let kept = app
+        .state
+        .library
+        .get_item(item_b)
+        .await
+        .expect("item b lookup")
+        .expect("item b exists");
+    assert_eq!(kept.root_id, root_b);
 }

@@ -51,9 +51,10 @@ ALTER TABLE library_items ADD COLUMN metadata_locked INTEGER NOT NULL DEFAULT 0 
 -- 同盘挪动无损继承的身份键（Unix st_dev / st_ino；非 Unix 为 NULL）。
 ALTER TABLE library_items ADD COLUMN source_dev INTEGER;
 ALTER TABLE library_items ADD COLUMN source_ino INTEGER;
--- PR B 预留：下载任务/种子归属与失联时间（本次只建列，不写入）。
+-- PR B 预留：下载任务/种子归属与失联时间（本次只建列，不写入任何生命周期逻辑）。
 ALTER TABLE library_items ADD COLUMN downloader_id INTEGER REFERENCES downloaders(id) ON DELETE SET NULL;
 ALTER TABLE library_items ADD COLUMN torrent_hash TEXT;
+-- PR B 预留：失联标记/恢复生命周期（标记与清除）不在 PR A 范围内，本次仅建列。
 ALTER TABLE library_items ADD COLUMN missing_since INTEGER;
 
 CREATE INDEX IF NOT EXISTS ix_library_items_root_inode
@@ -80,3 +81,6 @@ CREATE TABLE library_subtitles (
 
 CREATE INDEX IF NOT EXISTS ix_library_subtitles_item
     ON library_subtitles (item_id, id ASC);
+-- 数据库级不变量：同一媒体条目最多只能有一条默认字幕。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_library_subtitles_one_default
+    ON library_subtitles (item_id) WHERE is_default = 1;

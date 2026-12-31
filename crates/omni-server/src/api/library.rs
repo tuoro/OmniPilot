@@ -11,7 +11,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use omni_emby::{EmbyError, normalize_strm_allowed_hosts};
-use omni_storage::{LibraryRoot, LibraryRootKind, LibraryRootPatch, NewLibraryRoot, StorageError};
+use omni_storage::{
+    LibraryItemFilter, LibraryRoot, LibraryRootKind, LibraryRootPatch, NewLibraryRoot, StorageError,
+};
 use serde::Deserialize;
 
 use crate::api::validation::{
@@ -308,12 +310,24 @@ pub(crate) async fn patch_root(
 }
 
 /// `DELETE /api/v1/library/roots/{id}`（超管，204）。
+///
+/// 先列出该根下全部条目 ID，删除根（级联删除条目）后逐个 best-effort 清理
+/// `{data_dir}/media/{artwork,subtitles}/{item_id}/` 托管目录；清理失败只记录日志，
+/// 不影响删除成功响应。
 pub(crate) async fn delete_root(
     State(state): State<AppState>,
     _admin: Superuser,
     path: Result<Path<i64>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| path_rejection())?;
+    let items = state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .map_err(map_library_error)?;
     let deleted = state
         .library
         .delete_root(id)
@@ -321,6 +335,21 @@ pub(crate) async fn delete_root(
         .map_err(map_library_error)?;
     if !deleted {
         return Err(ApiError::not_found("媒体库根目录不存在"));
+    }
+    let managed_media_dir = state.managed_media_dir.clone();
+    let item_ids: Vec<i64> = items.into_iter().map(|item| item.id).collect();
+    let cleanup = tokio::task::spawn_blocking(move || {
+        for item_id in item_ids {
+            if let Err(error) = omni_emby::remove_managed_item_dirs(&managed_media_dir, item_id) {
+                tracing::error!(
+                    "清理已删除媒体库根目录 {id} 的条目 {item_id} 托管目录失败: {error}"
+                );
+            }
+        }
+    })
+    .await;
+    if let Err(error) = cleanup {
+        tracing::error!("托管目录清理任务失败（根目录 {id}）: {error}");
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -338,9 +367,13 @@ pub(crate) async fn scan_root(
         .await
         .map_err(map_library_error)?
         .ok_or_else(|| ApiError::not_found("媒体库根目录不存在"))?;
-    let stats = omni_emby::scan_library_root(&state.library, &root)
-        .await
-        .map_err(map_emby_error)?;
+    let stats = omni_emby::scan_library_root_with_managed_media(
+        &state.library,
+        &root,
+        &state.managed_media_dir,
+    )
+    .await
+    .map_err(map_emby_error)?;
     Ok(Json(stats).into_response())
 }
 
@@ -443,6 +476,34 @@ pub(crate) async fn identify_item(
             "episode_number 必须为非负整数",
         ));
     }
+    // TV 识别必须得到明确的季/集号：请求缺省时沿用条目已有编号（对所有现有条目类型统一生效），
+    // 二者都没有则拒绝，绝不让引擎用 `unwrap_or(0)` 静默生成 S00E00。Movie 分支不需要这两个字段。
+    let mut season_number = request.season_number;
+    let mut episode_number = request.episode_number;
+    if request.media_type == omni_core::MediaType::Tv {
+        let existing = state
+            .library
+            .get_item(id)
+            .await
+            .map_err(map_library_error)?
+            .ok_or_else(|| ApiError::not_found("媒体库条目不存在"))?;
+        season_number = season_number.or(existing.season_number);
+        episode_number = episode_number.or(existing.episode_number);
+        if season_number.is_none() {
+            return Err(field_error(
+                "body",
+                "season_number",
+                "TV 手动识别必须提供 season_number，或条目已有季号",
+            ));
+        }
+        if episode_number.is_none() {
+            return Err(field_error(
+                "body",
+                "episode_number",
+                "TV 手动识别必须提供 episode_number，或条目已有集号",
+            ));
+        }
+    }
     let updated = state
         .scrape
         .identify_item(
@@ -450,8 +511,8 @@ pub(crate) async fn identify_item(
             omni_engine::IdentifyRequest {
                 media_type: request.media_type,
                 tmdb_id: request.tmdb_id,
-                season_number: request.season_number,
-                episode_number: request.episode_number,
+                season_number,
+                episode_number,
                 download_artwork: request.download_artwork,
                 lock: request.lock,
             },
@@ -473,8 +534,8 @@ pub(crate) async fn identify_item(
         "tmdb_id": updated.tmdb_id,
         "imdb_id": updated.imdb_id,
         "metadata_locked": updated.metadata_locked,
-        "poster_path": updated.poster_path,
-        "backdrop_path": updated.backdrop_path,
+        "has_poster": updated.poster_path.is_some(),
+        "has_backdrop": updated.backdrop_path.is_some(),
         "updated_at": updated.updated_at,
     }))
     .into_response())

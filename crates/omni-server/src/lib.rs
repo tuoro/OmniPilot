@@ -238,7 +238,9 @@ pub fn build_app(state: AppState) -> Router {
             &path("/library/items/{id}/subtitles"),
             get(api::subtitles::list_subtitles)
                 .post(api::subtitles::create_subtitle)
-                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    api::subtitles::MAX_SUBTITLE_UPLOAD_BODY_BYTES,
+                )),
         )
         .route(
             &path("/library/items/{id}/subtitles/{sub_id}"),

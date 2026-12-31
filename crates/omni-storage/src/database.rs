@@ -272,6 +272,17 @@ impl Database {
                 .await;
             result?;
             restore?;
+            // 迁移重建表期间临时关闭了外键；恢复 ON 后立即做一次防御性完整性校验，
+            // 发现孤儿引用时 fail-closed，绝不把损坏的库静默投入使用。
+            let violations = sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&mut *connection)
+                .await?;
+            if !violations.is_empty() {
+                return Err(StorageError::InvalidData(format!(
+                    "foreign key check failed after migrations: {} violation(s)",
+                    violations.len()
+                )));
+            }
         }
         let version_4_after = migration_version_applied(pool, 4).await?;
         Ok(version_4_after && (!version_4_before || legacy_tables_before))

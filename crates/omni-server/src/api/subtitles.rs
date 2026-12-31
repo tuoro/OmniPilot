@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody, JsonRejection, PathRejection};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -29,6 +29,44 @@ use crate::api::validation::{
 use crate::auth::Superuser;
 use crate::error::ApiError;
 use crate::state::AppState;
+
+/// 字幕上传路由的请求体上限（11 MiB）：8 MiB 原始字幕的 Base64（约 10.7 MiB）
+/// 加 JSON 封装开销，必须在读取 body 阶段就拒绝超限请求。
+pub(crate) const MAX_SUBTITLE_UPLOAD_BODY_BYTES: usize = 11 * 1024 * 1024;
+/// 托管字幕语言标签最大字符数。
+const MAX_SUBTITLE_LANGUAGE_CHARS: usize = 32;
+/// 托管字幕标题最大字符数。
+const MAX_SUBTITLE_TITLE_CHARS: usize = 128;
+
+fn validate_subtitle_metadata_text(
+    field: &str,
+    value: &str,
+    max_chars: usize,
+) -> Result<String, ApiError> {
+    if value.chars().any(char::is_control) {
+        return Err(field_error(
+            "body",
+            field,
+            format!("{field} 不能包含控制字符"),
+        ));
+    }
+    if value.chars().count() > max_chars {
+        return Err(field_error(
+            "body",
+            field,
+            format!("{field} 不能超过 {max_chars} 个字符"),
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+fn validate_subtitle_language(value: &str) -> Result<String, ApiError> {
+    validate_subtitle_metadata_text("language", value, MAX_SUBTITLE_LANGUAGE_CHARS)
+}
+
+fn validate_subtitle_title(value: &str) -> Result<String, ApiError> {
+    validate_subtitle_metadata_text("title", value, MAX_SUBTITLE_TITLE_CHARS)
+}
 
 fn map_subtitle_storage_error(error: StorageError) -> ApiError {
     match error {
@@ -97,9 +135,18 @@ pub(crate) async fn list_subtitles(
             .ok_or_else(|| ApiError::not_found("媒体库根目录不存在"))?;
         let item_path = item.path.clone();
         let root_path = root.path.clone();
+        let item_id = item.id;
         let local = tokio::task::spawn_blocking(move || {
+            let subtitles = match discover_subtitles(Path::new(&item_path), Path::new(&root_path)) {
+                Ok(subtitles) => subtitles,
+                Err(error) => {
+                    // 与旧语义保持一致：本地字幕发现失败不拖垮整个列表，仍返回托管字幕。
+                    tracing::warn!("discover local subtitles failed for item {item_id}: {error}");
+                    return Vec::new();
+                }
+            };
             let mut entries = Vec::new();
-            for subtitle in discover_subtitles(Path::new(&item_path), Path::new(&root_path)) {
+            for subtitle in subtitles {
                 let file_name = Path::new(&subtitle.path)
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -198,6 +245,23 @@ fn random_stored_name(extension: &str) -> Result<String, ApiError> {
     Ok(format!("{hex}.{extension}"))
 }
 
+/// 字幕上传请求体拒绝映射：body 超过路由限制时返回 413，其余 JSON 拒绝保持原有 422。
+fn map_create_subtitle_rejection(rejection: JsonRejection) -> ApiError {
+    if matches!(
+        rejection,
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::LengthLimitError(_)
+        ))
+    ) {
+        return ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "字幕上传请求体不能超过 11 MiB",
+        );
+    }
+    body_rejection()
+}
+
 /// `POST /api/v1/library/items/{id}/subtitles`（超管，201）：上传托管外挂字幕。
 pub(crate) async fn create_subtitle(
     State(state): State<AppState>,
@@ -206,9 +270,19 @@ pub(crate) async fn create_subtitle(
     payload: Result<Json<CreateSubtitleRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let AxumPath(id) = path.map_err(|_| path_rejection())?;
-    let Json(request) = payload.map_err(|_| body_rejection())?;
+    let Json(request) = payload.map_err(map_create_subtitle_rejection)?;
     let item = load_video_item(&state, id).await?;
     let format = validate_file_name(&request.file_name)?;
+    let language = request
+        .language
+        .as_deref()
+        .map(validate_subtitle_language)
+        .transpose()?;
+    let title = request
+        .title
+        .as_deref()
+        .map(validate_subtitle_title)
+        .transpose()?;
     let bytes = STANDARD
         .decode(request.content_base64.trim().as_bytes())
         .map_err(|_| field_error("body", "content_base64", "content_base64 不是合法的 Base64"))?;
@@ -226,15 +300,14 @@ pub(crate) async fn create_subtitle(
             "文本字幕不能包含 NUL 字节",
         ));
     }
+    let file_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
     let stored_name = random_stored_name(format)?;
     let relative = subtitle_relative_path(item.id, &stored_name);
     let managed_dir = state.managed_media_dir.clone();
-    let bytes_for_write = bytes.clone();
-    let write_result = tokio::task::spawn_blocking(move || {
-        write_managed_file(&managed_dir, &relative, &bytes_for_write)
-    })
-    .await
-    .map_err(ApiError::internal)?;
+    let write_result =
+        tokio::task::spawn_blocking(move || write_managed_file(&managed_dir, &relative, &bytes))
+            .await
+            .map_err(ApiError::internal)?;
     if let Err(error) = write_result {
         tracing::error!("write managed subtitle failed: {error}");
         return Err(ApiError::internal("写入托管字幕失败"));
@@ -244,11 +317,11 @@ pub(crate) async fn create_subtitle(
             item_id: item.id,
             stored_name: stored_name.clone(),
             format: format.to_owned(),
-            language: request.language,
-            title: request.title,
+            language,
+            title,
             is_default: request.is_default,
             is_forced: request.is_forced,
-            file_size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+            file_size,
         })
         .await;
     let created = match created {
@@ -288,6 +361,15 @@ pub(crate) async fn patch_subtitle(
 ) -> Result<Response, ApiError> {
     let AxumPath((item_id, sub_id)) = path.map_err(|_| path_rejection())?;
     let Json(request) = payload.map_err(|_| body_rejection())?;
+    // 三态：缺省保持原值；`null` 清空（允许）；字符串值需通过长度/控制字符校验。
+    let language = match request.language {
+        Some(Some(value)) => Some(Some(validate_subtitle_language(&value)?)),
+        other => other,
+    };
+    let title = match request.title {
+        Some(Some(value)) => Some(Some(validate_subtitle_title(&value)?)),
+        other => other,
+    };
     let item = load_video_item(&state, item_id).await?;
     let repo = LibrarySubtitleRepo::new(state.library.pools());
     let existing = repo
@@ -299,8 +381,8 @@ pub(crate) async fn patch_subtitle(
         return Err(ApiError::not_found("字幕不存在"));
     }
     let patch = LibrarySubtitlePatch {
-        language: request.language,
-        title: request.title,
+        language,
+        title,
         is_default: request.is_default,
         is_forced: request.is_forced,
     };
@@ -313,6 +395,9 @@ pub(crate) async fn patch_subtitle(
 }
 
 /// `DELETE /api/v1/library/items/{id}/subtitles/{sub_id}`（超管，204）。
+///
+/// 先删除数据库记录（避免“文件已删、行仍在”的幽灵 404），再 best-effort 清理物理文件；
+/// 物理清理失败只记录日志，不再影响删除成功响应。
 pub(crate) async fn delete_subtitle(
     State(state): State<AppState>,
     _admin: Superuser,
@@ -329,25 +414,34 @@ pub(crate) async fn delete_subtitle(
     if existing.item_id != item.id {
         return Err(ApiError::not_found("字幕不存在"));
     }
-    if !validate_stored_name(&existing.stored_name) {
-        return Err(ApiError::internal("托管字幕文件名非法"));
-    }
-    let managed_dir = state.managed_media_dir.clone();
-    let relative = subtitle_relative_path(item.id, &existing.stored_name);
-    let remove_result =
-        tokio::task::spawn_blocking(move || remove_managed_file(&managed_dir, &relative))
-            .await
-            .map_err(ApiError::internal)?;
-    if let Err(error) = remove_result {
-        tracing::error!("remove managed subtitle failed: {error}");
-        return Err(ApiError::internal("删除托管字幕文件失败"));
-    }
-    let deleted = repo
+    let Some(deleted) = repo
         .delete_subtitle(sub_id)
         .await
-        .map_err(map_subtitle_storage_error)?;
-    if deleted.is_none() {
+        .map_err(map_subtitle_storage_error)?
+    else {
         return Err(ApiError::not_found("字幕不存在"));
+    };
+    if !validate_stored_name(&deleted.stored_name) {
+        tracing::error!(
+            "托管字幕文件名非法，跳过物理清理（item {} subtitle {sub_id}）",
+            item.id
+        );
+    } else {
+        let managed_dir = state.managed_media_dir.clone();
+        let relative = subtitle_relative_path(item.id, &deleted.stored_name);
+        match tokio::task::spawn_blocking(move || remove_managed_file(&managed_dir, &relative))
+            .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::error!("remove managed subtitle file failed after DB delete: {error}");
+            }
+            Err(error) => {
+                tracing::error!(
+                    "remove managed subtitle file task failed after DB delete: {error}"
+                );
+            }
+        }
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

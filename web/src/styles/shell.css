@@ -1522,6 +1522,12 @@
     position: fixed;
   }
 
+  /* iPhone 会在 Safari 工具栏的上沿裁掉固定元素，贴底的几个不能有往下散的阴影，否则留下一条横线。 */
+  .app :is(.tabs, .orb),
+  .app.min .live:not(.ex) {
+    --g-sh: var(--g-near);
+  }
+
   .tabs {
     left: 20px;
     bottom: var(--tb);

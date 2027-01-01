@@ -8,8 +8,7 @@ use axum::response::{IntoResponse, Response};
 use omni_core::{MediaType, Page};
 use omni_engine::SubscribeError;
 use omni_storage::{
-    MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER, NewSubscription, StorageError, SubscriptionPatch,
-    SubscriptionStatus, unix_now,
+    NewSubscription, StorageError, SubscriptionPatch, SubscriptionStatus, unix_now,
 };
 use serde::Deserialize;
 
@@ -243,30 +242,6 @@ fn validate_interval(value: i64) -> Result<i64, ApiError> {
     Ok(value)
 }
 
-fn validate_episodes(episodes: &[u32]) -> Result<Vec<u32>, ApiError> {
-    if episodes.len() > MAX_DOWNLOADED_EPISODES {
-        return Err(field_error(
-            "body",
-            "downloaded_episodes",
-            format!("downloaded_episodes 不能超过 {MAX_DOWNLOADED_EPISODES} 条"),
-        ));
-    }
-    if episodes
-        .iter()
-        .any(|episode| *episode == 0 || i64::from(*episode) > MAX_EPISODE_NUMBER)
-    {
-        return Err(field_error(
-            "body",
-            "downloaded_episodes",
-            format!("downloaded_episodes 集号必须在 1 到 {MAX_EPISODE_NUMBER} 之间"),
-        ));
-    }
-    let mut normalized = episodes.to_vec();
-    normalized.sort_unstable();
-    normalized.dedup();
-    Ok(normalized)
-}
-
 fn map_subscribe_error(error: SubscribeError) -> ApiError {
     match error {
         SubscribeError::NotFound(message) => ApiError::not_found(message),
@@ -478,11 +453,7 @@ pub(crate) async fn patch_subscription(
         season: request.season,
         episode_offset: request.episode_offset,
         total_episodes: request.total_episodes,
-        downloaded_episodes: request
-            .downloaded_episodes
-            .as_deref()
-            .map(validate_episodes)
-            .transpose()?,
+        downloaded_episodes: request.downloaded_episodes,
         quality_filter: match request.quality_filter {
             None => None,
             Some(value) => Some(validate_filter(value.as_deref(), "quality_filter")?),

@@ -2474,47 +2474,46 @@ async fn pause_during_submit_is_not_overwritten_by_cas_writeback() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn oversized_merged_episode_set_never_submits_or_loops() {
+async fn long_history_keeps_downloading_after_one_thousand() {
     let feed_addr = spawn_feed(vec![FeedItem {
-        title: "Show Name S02E01 1080p WEB-DL",
+        title: "Show Name S02E1001 1080p WEB-DL",
         hash: HASH_E1_1080,
         seeders: 100,
         size: 2_000_000_000,
     }])
     .await;
     let (qb_addr, qb) = spawn_qb_mock().await;
-    let harness = Harness::new("episode-limit", ScraperConfig::default()).await;
+    let harness = Harness::new("episode-long", ScraperConfig::default()).await;
     let admin = harness.admin().await;
-    let site_id = add_site(&harness, "LimitSite", feed_addr).await;
+    let site_id = add_site(&harness, "LongSite", feed_addr).await;
     let downloader_id = add_qb_downloader(&harness, qb_addr).await;
     let mut input = tv_subscription(admin.id, downloader_id, site_id);
-    input.total_episodes = Some(1000);
-    input.downloaded_episodes = (1001..=2000).collect();
+    input.total_episodes = Some(1_001);
+    input.downloaded_episodes = (1..=1_000).collect();
     let record = harness
         .subscription_service
         .create(&admin, input)
         .await
         .expect("subscription creates");
-    for _ in 0..2 {
-        let result = harness
-            .subscription_service
-            .check_subscription(&admin, record.id)
-            .await
-            .expect("check");
-        assert!(result.checked, "{result:?}");
-        assert!(!result.submitted, "merged episodes exceed the hard limit");
-        assert_eq!(result.message, "no_candidates");
-        assert_eq!(qb.add_requests(), 0, "must never submit before validating");
-        let stored = harness
-            .subscriptions
-            .get_by_id(record.id)
-            .await
-            .expect("read")
-            .expect("exists");
-        assert_eq!(stored.status, SubscriptionStatus::Active);
-        assert_eq!(stored.downloaded_episodes.len(), 1000);
-        assert!(stored.next_check_at > 0);
-    }
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("check");
+    assert!(result.checked, "{result:?}");
+    assert!(result.submitted, "episode 1001 must still be downloadable");
+    assert_eq!(result.new_episodes, vec![1_001]);
+    assert!(result.completed);
+    assert_eq!(qb.add_requests(), 1);
+    let stored = harness
+        .subscriptions
+        .get_by_id(record.id)
+        .await
+        .expect("read")
+        .expect("exists");
+    assert_eq!(stored.status, SubscriptionStatus::Completed);
+    assert_eq!(stored.downloaded_episodes.len(), 1_001);
+    assert!(stored.downloaded_episodes.contains(&1_001));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

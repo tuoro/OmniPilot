@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use omni_clients::{
-    HttpClient, HttpMethod, MAX_RESPONSE_BYTES, MediaLibraryQuery, MediaServerClient,
+    ClientError, HttpClient, HttpMethod, MAX_RESPONSE_BYTES, MediaLibraryQuery, MediaServerClient,
     MediaServerControlRegistry, MediaServerHttpRequest, ProviderKind,
 };
 use omni_core::MediaType;
 use omni_storage::{MediaServerKind, MediaServerRecord};
-use serde_json::json;
+use serde_json::{Value, json};
 use support::{MockRequest, MockResponse, MockServer};
 use url::Url;
 
@@ -504,6 +504,173 @@ async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
             "{kind:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_unions_overlapping_ranges_without_losing_episodes() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/Items" => MockResponse::json(
+            200,
+            json!({ "Items": [{
+                "Id": "series-1",
+                "Name": "Show",
+                "Type": "Series",
+                "ProductionYear": 2020,
+                "ProviderIds": {}
+            }] }),
+        ),
+        "/Shows/series-1/Episodes" => MockResponse::json(
+            200,
+            json!({ "Items": [
+                {"Type": "Episode", "IndexNumber": 1, "IndexNumberEnd": 600, "ParentIndexNumber": 2, "LocationType": "FileSystem"},
+                {"Type": "Episode", "IndexNumber": 1, "IndexNumberEnd": 1000, "ParentIndexNumber": 2, "LocationType": "FileSystem"}
+            ] }),
+        ),
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=1_000).collect::<Vec<u32>>()
+    );
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_paginates_past_one_thousand() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/Items" => MockResponse::json(
+            200,
+            json!({ "Items": [{
+                "Id": "series-1",
+                "Name": "Show",
+                "Type": "Series",
+                "ProductionYear": 2020,
+                "ProviderIds": {}
+            }] }),
+        ),
+        "/Shows/series-1/Episodes" => {
+            let start: u32 = query_param(request, "StartIndex")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let items: Vec<Value> = (start + 1..=start + 1_000)
+                .take_while(|episode| *episode <= 1_100)
+                .map(|episode| {
+                    json!({
+                        "Type": "Episode",
+                        "IndexNumber": episode,
+                        "ParentIndexNumber": 2,
+                        "LocationType": "FileSystem"
+                    })
+                })
+                .collect();
+            MockResponse::json(200, json!({ "Items": items, "TotalRecordCount": 1_100 }))
+        }
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    let episodes = media.library_episodes(&season, 2).await.expect("episodes");
+    assert_eq!(episodes, (1..=1_100).collect::<Vec<u32>>());
+    let requests: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/Shows/series-1/Episodes")
+        .collect();
+    assert!(requests.len() >= 2, "must request a second page");
+    assert_eq!(
+        query_param(&requests[1], "StartIndex").as_deref(),
+        Some("1000")
+    );
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_rejects_missing_items() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/Items" => MockResponse::json(
+            200,
+            json!({ "Items": [{
+                "Id": "series-1",
+                "Name": "Show",
+                "Type": "Series",
+                "ProductionYear": 2020,
+                "ProviderIds": {}
+            }] }),
+        ),
+        "/Shows/series-1/Episodes" => MockResponse::json(200, json!({})),
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    let error = media
+        .library_episodes(&season, 2)
+        .await
+        .expect_err("missing Items is an invalid response");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn plex_episode_lookup_paginates_past_one_thousand() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/library/all" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "Metadata": [{
+                "type": "show",
+                "title": "Plex Show",
+                "year": 2020,
+                "ratingKey": "42",
+                "guid": "plex://show/xyz"
+            }] } }),
+        ),
+        "/library/metadata/42/children" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "Metadata": [
+                {"type": "season", "index": 2, "ratingKey": "422"}
+            ] } }),
+        ),
+        "/library/metadata/422/children" => {
+            let start: u32 = query_param(request, "X-Plex-Container-Start")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let items: Vec<Value> = (start + 1..=start + 1_000)
+                .take_while(|episode| *episode <= 1_100)
+                .map(|episode| {
+                    json!({
+                        "type": "episode",
+                        "parentIndex": 2,
+                        "index": episode,
+                        "Media": [{"id": 1}]
+                    })
+                })
+                .collect();
+            MockResponse::json(
+                200,
+                json!({ "MediaContainer": { "totalSize": 1_100, "Metadata": items } }),
+            )
+        }
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let media = client(MediaServerKind::Plex, &server.base_url());
+    let season = MediaLibraryQuery::new("Plex Show", Some(2020), MediaType::Tv, "douban", "1");
+    let episodes = media.library_episodes(&season, 2).await.expect("episodes");
+    assert_eq!(episodes, (1..=1_100).collect::<Vec<u32>>());
+    let requests: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/library/metadata/422/children")
+        .collect();
+    assert!(requests.len() >= 2, "must request a second page");
+    assert_eq!(
+        query_param(&requests[1], "X-Plex-Container-Start").as_deref(),
+        Some("1000")
+    );
 }
 
 #[tokio::test]

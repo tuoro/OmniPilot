@@ -1441,7 +1441,7 @@ async fn watch_overlap_active_source_conflict_and_template_extension_validation(
 }
 
 #[tokio::test]
-async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
+async fn list_due_skips_inactive_owners_and_episode_limits_follow_max_episode_number() {
     let (db, vault, _dir) = test_db("due-owner").await;
     let users = UserRepo::new(db.pool().clone(), vault.clone());
     let repo = SubscriptionRepo::new(db.pool().clone());
@@ -1515,7 +1515,58 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
     assert_eq!(due[0].id, active.id);
     assert!(inactive_ids.len() == 16);
 
-    // total_episodes 上限与 downloaded 上限统一为 1000。
+    let long = repo
+        .create(&NewSubscription {
+            user_id: active_user.id,
+            title: "Long Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: "long-show".to_owned(),
+            year: Some(2024),
+            season: Some(1),
+            episode_offset: 0,
+            total_episodes: Some(1_001),
+            downloaded_episodes: (1..=1_001).collect(),
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            next_check_at: None,
+            priority_profile_id: None,
+        })
+        .await
+        .expect("1001 episodes accepted");
+    assert_eq!(long.downloaded_episodes.len(), 1_001);
+
+    let max = repo
+        .create(&NewSubscription {
+            user_id: active_user.id,
+            title: "Max Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: "max-show".to_owned(),
+            year: Some(2024),
+            season: Some(1),
+            episode_offset: 0,
+            total_episodes: Some(10_000),
+            downloaded_episodes: (1..=10_000).collect(),
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            next_check_at: None,
+            priority_profile_id: None,
+        })
+        .await
+        .expect("10000 episodes accepted");
+    assert_eq!(max.downloaded_episodes.len(), 10_000);
+
     assert!(matches!(
         repo.create(&NewSubscription {
             user_id: active_user.id,
@@ -1526,7 +1577,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             year: Some(2024),
             season: Some(1),
             episode_offset: 0,
-            total_episodes: Some(1001),
+            total_episodes: Some(10_001),
             downloaded_episodes: Vec::new(),
             quality_filter: None,
             resolution_filter: None,
@@ -1541,18 +1592,18 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
         .await,
         Err(StorageError::InvalidData(_))
     ));
-    let max = repo
-        .create(&NewSubscription {
+    assert!(matches!(
+        repo.create(&NewSubscription {
             user_id: active_user.id,
-            title: "Max Show".to_owned(),
+            title: "Bad Episode Show".to_owned(),
             media_type: MediaType::Tv,
             media_source: "tmdb".to_owned(),
-            media_id: "max-show".to_owned(),
+            media_id: "bad-episode".to_owned(),
             year: Some(2024),
             season: Some(1),
             episode_offset: 0,
-            total_episodes: Some(1000),
-            downloaded_episodes: (1..=1000).collect(),
+            total_episodes: None,
+            downloaded_episodes: vec![0],
             quality_filter: None,
             resolution_filter: None,
             site_ids: Vec::new(),
@@ -1563,7 +1614,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             next_check_at: None,
             priority_profile_id: None,
         })
-        .await
-        .expect("1000 episodes accepted");
-    assert_eq!(max.downloaded_episodes.len(), 1000);
+        .await,
+        Err(StorageError::InvalidData(_))
+    ));
 }

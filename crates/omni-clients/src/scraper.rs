@@ -28,7 +28,7 @@ const DEFAULT_L2_MAX_ENTRIES: usize = 256;
 /// 每个 L1 条目的固定开销（键/值之外的近似结构体与指针成本）。
 const L1_ENTRY_OVERHEAD_BYTES: usize = 64;
 const RECOGNIZE_SEARCH_COUNT: u32 = 8;
-/// 空结果的 L1 过期时间（秒）；空结果不写 L2。
+/// 空结果的 L1 过期时间；空结果不写 L2。
 const EMPTY_RESULT_TTL: Duration = Duration::from_secs(600);
 
 /// 允许访问的媒体数据源集合。

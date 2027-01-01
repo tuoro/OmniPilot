@@ -8,16 +8,13 @@
 //! - 响应体受共享客户端 4 MiB 硬上限保护；错误文本在截断前完成 API Key 精确脱敏；
 //! - `Debug` 绝不输出 API Key。
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use moka::sync::Cache;
 use omni_core::MediaType;
-use omni_storage::{
-    MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER, MediaServerKind, MediaServerRecord,
-};
+use omni_storage::{MAX_EPISODE_NUMBER, MediaServerKind, MediaServerRecord};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use url::Url;
@@ -37,6 +34,8 @@ const MEDIA_SERVER_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(30 * 60)
 const LIBRARY_QUERY_LIMIT: usize = 50;
 /// Plex 搜索最多返回的候选条目数。
 const PLEX_SEARCH_LIMIT: usize = 25;
+/// 分集分页每页条数（保持在 4 MiB 响应上限内）。
+const EPISODE_PAGE_SIZE: usize = 1_000;
 
 /// 单个媒体服务器的有界控制状态：独立熔断器 + 单服务器并发信号量。
 #[derive(Debug)]
@@ -282,8 +281,8 @@ impl MediaServerClient {
         }
     }
 
-    /// 返回剧集某一季在库中真实存在（有文件）的集号，升序去重、最多
-    /// [`MAX_DOWNLOADED_EPISODES`] 个；电影仍用 [`Self::has_item`]。
+    /// 返回剧集某一季在库中真实存在（有文件）的集号，升序去重（上限
+    /// [`MAX_EPISODE_NUMBER`]）；电影仍用 [`Self::has_item`]。
     pub async fn library_episodes(
         &self,
         query: &MediaLibraryQuery,
@@ -447,6 +446,19 @@ impl MediaServerClient {
         }
     }
 
+    fn emby_items<'a>(&self, value: &'a Value) -> Result<&'a [Value], ClientError> {
+        value
+            .get("Items")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or_else(|| {
+                ClientError::InvalidResponse(format!(
+                    "{} Items response is missing Items",
+                    self.kind
+                ))
+            })
+    }
+
     async fn find_item_emby_like(
         &self,
         query: &MediaLibraryQuery,
@@ -462,13 +474,12 @@ impl MediaServerClient {
                 pairs.append_pair("Limit", &LIBRARY_QUERY_LIMIT.to_string());
             }
             let value = self.get_json(&url).await?;
-            if let Some(items) = value.get("Items").and_then(Value::as_array) {
-                if let Some(item) = items
-                    .iter()
-                    .find(|item| emby_item_matches(item, query, true))
-                {
-                    return Ok(Some(item.clone()));
-                }
+            if let Some(item) = self
+                .emby_items(&value)?
+                .iter()
+                .find(|item| emby_item_matches(item, query, true))
+            {
+                return Ok(Some(item.clone()));
             }
         }
         // 标题（+年份）回退。
@@ -482,15 +493,7 @@ impl MediaServerClient {
             pairs.append_pair("Limit", &LIBRARY_QUERY_LIMIT.to_string());
         }
         let value = self.get_json(&url).await?;
-        let items = value
-            .get("Items")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ClientError::InvalidResponse(format!(
-                    "{} Items response is missing Items",
-                    self.kind
-                ))
-            })?;
+        let items = self.emby_items(&value)?;
         Ok(items
             .iter()
             .find(|item| emby_item_matches(item, query, false))
@@ -508,28 +511,36 @@ impl MediaServerClient {
         let Some(series_id) = item.get("Id").and_then(Value::as_str) else {
             return Ok(Vec::new());
         };
-        let mut url = self.endpoint(&format!("/Shows/{series_id}/Episodes"))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("Season", &season.to_string());
-            pairs.append_pair("IsMissing", "false");
-            pairs.append_pair("Limit", &MAX_DOWNLOADED_EPISODES.to_string());
+        let mut episodes = Vec::new();
+        for start in (0..MAX_EPISODE_NUMBER as usize).step_by(EPISODE_PAGE_SIZE) {
+            let mut url = self.endpoint(&format!("/Shows/{series_id}/Episodes"))?;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("Season", &season.to_string());
+                pairs.append_pair("IsMissing", "false");
+                pairs.append_pair("StartIndex", &start.to_string());
+                pairs.append_pair("Limit", &EPISODE_PAGE_SIZE.to_string());
+            }
+            let value = self.get_json(&url).await?;
+            let items = self.emby_items(&value)?;
+            episodes.extend(episode_numbers(
+                items,
+                season,
+                "ParentIndexNumber",
+                "IndexNumber",
+                |item| {
+                    item.get("LocationType")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("virtual"))
+                },
+            ));
+            if items.len() < EPISODE_PAGE_SIZE {
+                break;
+            }
         }
-        let value = self.get_json(&url).await?;
-        let Some(items) = value.get("Items").and_then(Value::as_array) else {
-            return Ok(Vec::new());
-        };
-        Ok(episode_numbers(
-            items,
-            season,
-            "ParentIndexNumber",
-            "IndexNumber",
-            |item| {
-                item.get("LocationType")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("virtual"))
-            },
-        ))
+        episodes.sort_unstable();
+        episodes.dedup();
+        Ok(episodes)
     }
 
     async fn find_item_plex(
@@ -606,21 +617,26 @@ impl MediaServerClient {
     }
 
     async fn plex_children(&self, rating_key: &str) -> Result<Vec<Value>, ClientError> {
-        let mut url = self.endpoint(&format!("/library/metadata/{rating_key}/children"))?;
-        url.query_pairs_mut()
-            .append_pair("X-Plex-Container-Start", "0")
-            .append_pair(
-                "X-Plex-Container-Size",
-                &MAX_DOWNLOADED_EPISODES.to_string(),
-            );
-        let mut value = self.get_json(&url).await?;
-        match value
-            .pointer_mut("/MediaContainer/Metadata")
-            .map(Value::take)
-        {
-            Some(Value::Array(items)) => Ok(items),
-            _ => Ok(Vec::new()),
+        let mut items = Vec::new();
+        for start in (0..MAX_EPISODE_NUMBER as usize).step_by(EPISODE_PAGE_SIZE) {
+            let mut url = self.endpoint(&format!("/library/metadata/{rating_key}/children"))?;
+            url.query_pairs_mut()
+                .append_pair("X-Plex-Container-Start", &start.to_string())
+                .append_pair("X-Plex-Container-Size", &EPISODE_PAGE_SIZE.to_string());
+            let mut value = self.get_json(&url).await?;
+            let Some(Value::Array(page)) = value
+                .pointer_mut("/MediaContainer/Metadata")
+                .map(Value::take)
+            else {
+                break;
+            };
+            let last = page.len() < EPISODE_PAGE_SIZE;
+            items.extend(page);
+            if last {
+                break;
+            }
         }
+        Ok(items)
     }
 }
 
@@ -778,7 +794,7 @@ fn plex_find_item<'a>(value: &'a Value, query: &MediaLibraryQuery) -> Option<&'a
 }
 
 /// 分集条目里的集号：只留指定季、有文件的（缺季号的分不清归属，不算），一个文件含多集时
-/// 展开，升序去重并截到 [`MAX_DOWNLOADED_EPISODES`]。`IndexNumberEnd` 只有 Emby / Jellyfin 有，
+/// 展开，升序去重。`IndexNumberEnd` 只有 Emby / Jellyfin 有，
 /// 比开始集号小（含 0）时当作没有。
 fn episode_numbers(
     items: &[Value],
@@ -788,25 +804,26 @@ fn episode_numbers(
     has_no_file: impl Fn(&Value) -> bool,
 ) -> Vec<u32> {
     let number = |item: &Value, field: &str| item.get(field).and_then(Value::as_i64);
-    let mut episodes = BTreeSet::new();
+    let mut found = vec![false; MAX_EPISODE_NUMBER as usize + 1];
     for item in items {
         if number(item, season_field) != Some(season) || has_no_file(item) {
             continue;
         }
-        let Some(start) = number(item, index_field).filter(|start| *start >= 1) else {
+        let Some(start) =
+            number(item, index_field).filter(|start| (1..=MAX_EPISODE_NUMBER).contains(start))
+        else {
             continue;
         };
         let end = number(item, "IndexNumberEnd")
             .filter(|end| *end >= start)
             .unwrap_or(start)
             .min(MAX_EPISODE_NUMBER);
-        episodes.extend(
-            (start..=end)
-                .take(MAX_DOWNLOADED_EPISODES.saturating_sub(episodes.len()))
-                .filter_map(|episode| u32::try_from(episode).ok()),
-        );
+        found[start as usize..=end as usize].fill(true);
     }
-    episodes.into_iter().collect()
+    (0..)
+        .zip(found)
+        .filter_map(|(episode, hit)| hit.then_some(episode))
+        .collect()
 }
 
 #[cfg(test)]
@@ -830,11 +847,11 @@ mod tests {
         let elapsed = started.elapsed();
         assert_eq!(
             episodes,
-            (1..=MAX_DOWNLOADED_EPISODES as u32).collect::<Vec<u32>>()
+            (1..=MAX_EPISODE_NUMBER as u32).collect::<Vec<u32>>()
         );
         assert!(
             elapsed < std::time::Duration::from_secs(2),
-            "expansion must stop at {MAX_DOWNLOADED_EPISODES}, took {elapsed:?}"
+            "expansion must stop at {MAX_EPISODE_NUMBER}, took {elapsed:?}"
         );
     }
 }

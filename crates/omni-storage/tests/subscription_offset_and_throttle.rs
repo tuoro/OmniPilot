@@ -229,10 +229,13 @@ async fn episode_range_starts_after_positive_offset_and_validation_names_fields(
 
     let bad = new_subscription(user.id, "204", 2_001);
     assert_invalid_field(&repo, &bad, "episode_offset", "集数偏移").await;
-    let mut bad = new_subscription(user.id, "205", 0);
-    bad.total_episodes = Some(1_001);
-    assert_invalid_field(&repo, &bad, "total_episodes", "总集数").await;
+    let mut max = new_subscription(user.id, "205", 0);
+    max.total_episodes = Some(10_000);
+    repo.create(&max).await.expect("max total accepted");
     let mut bad = new_subscription(user.id, "206", 0);
+    bad.total_episodes = Some(10_001);
+    assert_invalid_field(&repo, &bad, "total_episodes", "总集数").await;
+    let mut bad = new_subscription(user.id, "207", 0);
     bad.downloaded_episodes = vec![0];
     assert_invalid_field(&repo, &bad, "downloaded_episodes", "集号").await;
 }

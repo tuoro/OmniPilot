@@ -578,6 +578,7 @@ impl PlaybackThrottleService {
         let _guard = self.inner.operation_lock.lock().await;
         let updated = self.inner.repo.update_config(&patch).await?;
         self.inner.runtime_lock().config = Some(updated.clone());
+        self.inner.http.downloader_controls().clear_rejected();
         self.inner.reset_schedule();
         if let Err(error) = self.inner.evaluate_locked().await {
             tracing::debug!("playback throttle immediate evaluate failed: {error}");
@@ -711,6 +712,10 @@ impl Inner {
     }
 
     async fn release_downloader_best_effort(&self, downloader_id: i64, action: &str) -> bool {
+        self.http
+            .downloader_controls()
+            .state(downloader_id)
+            .clear_credentials_rejected();
         let mut baselines = None;
         let result: Result<(), PlaybackThrottleError> = async {
             let record = self.downloaders.get_by_id(downloader_id).await?;

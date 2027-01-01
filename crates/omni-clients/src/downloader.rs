@@ -379,7 +379,7 @@ impl DownloaderControlRegistry {
         self.cache.invalidate(&downloader_id);
     }
 
-    /// 清除所有下载器的“账号密码被拒绝”标记（管理员手动操作后允许重新登录）。
+    /// 清除所有下载器的“账号密码被拒绝”标记：用户的操作要真的再登录一次。
     pub fn clear_rejected(&self) {
         for (_, state) in self.cache.iter() {
             state.clear_credentials_rejected();
@@ -612,7 +612,8 @@ impl DownloaderDriver {
         }
     }
 
-    /// 构造后台限速检查用驱动：请求绕过共享熔断器，由调用方自己的退避处理失败。
+    /// 构造限速检查用驱动：绕过共享熔断器，由调用方自己的退避处理失败；登录被拒后不再登录，
+    /// 用户触发的操作要先清掉标记。
     pub fn from_record_without_breaker(
         http: HttpClient,
         record: &DownloaderRecord,

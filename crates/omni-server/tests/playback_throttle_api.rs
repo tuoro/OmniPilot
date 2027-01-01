@@ -558,6 +558,23 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
     assert_eq!(accepted.json()["episode_offset"], 11);
     assert_eq!(accepted.json()["downloaded_episodes"], json!([1]));
 
+    let huge: Vec<u32> = (1..=10_000).collect();
+    let stored = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"downloaded_episodes": huge})),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.text());
+    assert_eq!(
+        stored.json()["downloaded_episodes"]
+            .as_array()
+            .map(Vec::len),
+        Some(10_000)
+    );
+
     let key = app
         .request(
             Method::POST,
@@ -607,8 +624,8 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
     assert_eq!(duplicate.status, StatusCode::OK, "{}", duplicate.text());
     let duplicate_body = duplicate.json();
     assert_eq!(
-        duplicate_body["error"]["code"], -32602,
-        "duplicate subscription must be invalid params: {duplicate_body}"
+        duplicate_body["result"]["isError"], true,
+        "duplicate subscription must be an execution error: {duplicate_body}"
     );
 
     for offset in [2_001_i64, -2_001] {

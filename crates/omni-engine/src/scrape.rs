@@ -486,7 +486,7 @@ impl ScrapeService {
         }
 
         if options.tmdb_id.is_some() && !options.dry_run && !selected.is_empty() {
-            // 显式 tmdb_id 的手动刮削：只有真正有待写入条目时才清空 L1，立刻重新查询上游元数据。
+            // 显式 tmdb_id 的手动刮削：只有真正有待写入条目时才清空 L1；L2 里的正确结果仍直接复用。
             self.scraper.invalidate_all();
         }
 
@@ -2087,7 +2087,7 @@ impl ScrapeService {
             .ok_or_else(|| ScrapeError::NotFound("媒体库根目录不存在".to_owned()))?;
         validate_root_kind(&root)?;
         let managed = self.managed_dir()?;
-        // 手动识别：校验全部通过后清空 L1，保证立刻重新查询上游元数据。
+        // 手动识别：校验全部通过后清空 L1（含空结果）；L2 正缓存仍直接命中，不重查上游。
         self.scraper.invalidate_all();
         let type_name = if request.media_type == MediaType::Movie {
             "movie"

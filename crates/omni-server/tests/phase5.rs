@@ -1978,12 +1978,12 @@ async fn movie_patch_accepts_null_season_and_storage_validation_keeps_fields() {
         (
             json!({"total_episodes": 0}),
             "total_episodes",
-            "总集数必须在 1 到 1000 之间",
+            "总集数必须在 1 到 10000 之间",
         ),
         (
-            json!({"total_episodes": 1001}),
+            json!({"total_episodes": 10001}),
             "total_episodes",
-            "总集数必须在 1 到 1000 之间",
+            "总集数必须在 1 到 10000 之间",
         ),
     ] {
         let response = app

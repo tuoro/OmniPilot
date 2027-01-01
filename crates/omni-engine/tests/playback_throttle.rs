@@ -4709,6 +4709,155 @@ async fn manual_restore_recovers_from_rejected_login() {
     assert_eq!(fixture.mock.state().regular_up, 0);
 }
 
+async fn reject_background_login(fixture: &Fixture) {
+    {
+        let mut state = fixture.mock.state();
+        state.password = "wrong-password".to_owned();
+        state.cookie = "rotated-session".to_owned();
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fixture.service.tick().await.expect("rejected relogin");
+    assert_eq!(fixture.mock.state().login_requests, 2);
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+}
+
+#[tokio::test]
+async fn user_disable_releases_after_rejected_background_login() {
+    let fixture = setup_with_interval("rejected-disable", Duration::from_millis(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    reject_background_login(&fixture).await;
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            enabled: Some(false),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("disable");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "disabling must attempt one login"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "disabling must release the limit"
+    );
+}
+
+#[tokio::test]
+async fn user_deselect_releases_after_rejected_background_login() {
+    let fixture = setup_with_interval("rejected-deselect", Duration::from_millis(5), 0, 0).await;
+    let (other_id, _) = add_qb_downloader(&fixture.harness, QbMock::new(0, 0), "other").await;
+    let mut config = enabled_config(10_000, 256);
+    config.downloader_ids = Some(vec![fixture.downloader_id]);
+    fixture.service.update_config(config).await.expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    reject_background_login(&fixture).await;
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            downloader_ids: Some(vec![other_id]),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("deselect");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "deselecting must attempt one login"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "deselecting must release the limit"
+    );
+}
+
+#[tokio::test]
+async fn user_delete_releases_after_rejected_background_login() {
+    let fixture = setup_with_interval("rejected-delete", Duration::from_millis(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    reject_background_login(&fixture).await;
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    assert!(
+        fixture
+            .service
+            .delete_downloader(fixture.downloader_id)
+            .await
+            .expect("delete")
+    );
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "deleting must attempt one login"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "deleting must release the old downloader"
+    );
+}
+
+#[tokio::test]
+async fn user_endpoint_change_releases_old_after_rejected_background_login() {
+    let fixture = setup_with_interval("rejected-endpoint", Duration::from_millis(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    reject_background_login(&fixture).await;
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    let new_mock = QbMock::new(0, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    let updated = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                base_url: Some(format!("http://{new_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("downloader exists");
+    assert_eq!(updated.id, fixture.downloader_id);
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "changing the endpoint must attempt one login on the old downloader"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "changing the endpoint must release the old downloader"
+    );
+}
+
 #[tokio::test]
 async fn login_5xx_keeps_retrying_without_rejection() {
     let fixture = setup_with_interval("login-5xx", Duration::from_millis(5), 0, 0).await;

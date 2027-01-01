@@ -22,16 +22,12 @@ const SUBSCRIPTION_COLUMNS: &str = "id, user_id, title, media_type, media_source
     site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
     next_check_at, last_error, created_at, updated_at, priority_profile_id, episode_offset";
 
-/// 已下载集数 JSON 数组的硬上限。
-pub const MAX_DOWNLOADED_EPISODES: usize = 1_000;
 /// 站点 ID 列表的硬上限。
 pub const MAX_SUBSCRIPTION_SITE_IDS: usize = 200;
 /// 订阅检查间隔下限（秒）。
 pub const MIN_CHECK_INTERVAL_SECS: i64 = 300;
 /// 订阅检查间隔上限（秒）。
 pub const MAX_CHECK_INTERVAL_SECS: i64 = 604_800;
-/// 总集数上限。
-pub const MAX_TOTAL_EPISODES: i64 = 1_000;
 /// 单集集号上限。
 pub const MAX_EPISODE_NUMBER: i64 = 10_000;
 /// 订阅集数偏移的绝对值上限。
@@ -349,9 +345,9 @@ fn validate_total_episodes(
 ) -> Result<Option<i64>, StorageError> {
     match total {
         None => Ok(None),
-        Some(value) if !(1..=MAX_TOTAL_EPISODES).contains(&value) => {
+        Some(value) if !(1..=MAX_EPISODE_NUMBER).contains(&value) => {
             Err(StorageError::InvalidData(format!(
-                "total_episodes: 总集数必须在 1 到 {MAX_TOTAL_EPISODES} 之间"
+                "total_episodes: 总集数必须在 1 到 {MAX_EPISODE_NUMBER} 之间"
             )))
         }
         Some(value) if episode_range(episode_offset, value).is_none() => {
@@ -364,11 +360,6 @@ fn validate_total_episodes(
 }
 
 fn validate_episodes(episodes: &[u32]) -> Result<Vec<u32>, StorageError> {
-    if episodes.len() > MAX_DOWNLOADED_EPISODES {
-        return Err(StorageError::InvalidData(format!(
-            "downloaded_episodes: 已下载集数不能超过 {MAX_DOWNLOADED_EPISODES} 条"
-        )));
-    }
     let mut normalized = Vec::with_capacity(episodes.len());
     for episode in episodes {
         let value = i64::from(*episode);

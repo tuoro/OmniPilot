@@ -1434,10 +1434,9 @@ async fn create_subscription(
             let message = truncate_text(&error.to_string(), 512);
             match error {
                 SubscribeError::InvalidInput { .. }
-                | SubscribeError::Conflict(_)
-                | SubscribeError::Storage(
-                    StorageError::InvalidData(_) | StorageError::Conflict(_),
-                ) => ToolError::InvalidParams(message),
+                | SubscribeError::Storage(StorageError::InvalidData(_)) => {
+                    ToolError::InvalidParams(message)
+                }
                 _ => ToolError::Execution(message),
             }
         })?;

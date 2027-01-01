@@ -17,9 +17,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use omni_clients::{HttpClient, MediaLibraryQuery, MediaServerClient};
 use omni_core::{Event, EventBus, MediaType};
 use omni_storage::{
-    CheckStateUpdate, DownloadTaskRepo, DownloaderRepo, MAX_DOWNLOADED_EPISODES,
-    MAX_EPISODE_NUMBER, MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription,
-    PriorityProfileRecord, PriorityProfileRepo, StorageError, SubscriptionPatch,
+    CheckStateUpdate, DownloadTaskRepo, DownloaderRepo, MAX_EPISODE_NUMBER, MediaServerRepo,
+    NewSubscription, PriorityProfileRecord, PriorityProfileRepo, StorageError, SubscriptionPatch,
     SubscriptionRecord, SubscriptionRepo, SubscriptionStatus, User, UserRepo, episode_range,
     unix_now,
 };
@@ -647,30 +646,11 @@ impl SubscriptionService {
                 .await;
         };
 
-        // 4. 提交前校验合并后的集数上限，并重新确认订阅仍为 active（未被暂停/删除/修改）。
+        // 4. 合并集数并重新确认订阅仍为 active（未被暂停/删除/修改）。
         let mut episodes = record.downloaded_episodes.clone();
         episodes.extend(plan.new_episodes.iter().copied());
         episodes.sort_unstable();
         episodes.dedup();
-        if episodes.len() > MAX_DOWNLOADED_EPISODES {
-            let message = "episode_limit";
-            return self
-                .finish(
-                    record.clone(),
-                    record.downloaded_episodes.clone(),
-                    CheckOutcome {
-                        library_hit: false,
-                        submitted: false,
-                        torrent_title: None,
-                        info_hash: None,
-                        new_episodes: Vec::new(),
-                        message: message.to_owned(),
-                        status: SubscriptionStatus::Active,
-                        last_error: Some(message.to_owned()),
-                    },
-                )
-                .await;
-        }
         let current = self
             .subscriptions
             .get_by_id(record.id)
@@ -787,7 +767,8 @@ impl SubscriptionService {
                 Ok(client) => match record.season {
                     Some(season) => client.library_episodes(&query, season).await.map(|found| {
                         record.downloaded_episodes.extend(found);
-                        normalize_episodes(&mut record.downloaded_episodes);
+                        record.downloaded_episodes.sort_unstable();
+                        record.downloaded_episodes.dedup();
                         is_completed(record, &record.downloaded_episodes)
                     }),
                     None => client.has_item(&query).await,
@@ -989,12 +970,6 @@ fn join_episodes(episodes: &[u32]) -> Option<String> {
     }
 }
 
-fn normalize_episodes(episodes: &mut Vec<u32>) {
-    episodes.sort_unstable();
-    episodes.dedup();
-    episodes.truncate(MAX_DOWNLOADED_EPISODES);
-}
-
 fn is_completed(record: &SubscriptionRecord, episodes: &[u32]) -> bool {
     match record.media_type {
         MediaType::Movie => true,
@@ -1079,33 +1054,27 @@ fn plan_candidate(
         let raw_end = meta.and_then(|meta| meta.end_episode);
         if let Some(raw_begin) = raw_begin {
             let raw_end = raw_end.unwrap_or(raw_begin);
-            // 发布标题中的集号按订阅偏移换算为逻辑集号；越界/溢出/非正集号
-            // 一律视为不匹配，绝不 panic 或写入负集号。
+            // 发布标题中的集号按订阅偏移换算为逻辑集号；只取有效范围内的部分，
+            // 溢出或完全越界视为不匹配，绝不 panic 或写入负集号。
             let offset = record.episode_offset;
-            let begin = raw_begin.checked_add(offset)?;
-            let end = raw_end.checked_add(offset)?;
             let wanted =
                 episode_range(offset, record.total_episodes.unwrap_or(MAX_EPISODE_NUMBER))?;
-            if begin < i64::from(*wanted.start())
-                || end < begin
-                || end > MAX_EPISODE_NUMBER
-                || end - begin >= MAX_DOWNLOADED_EPISODES as i64
-            {
-                return None;
-            }
-            for episode in begin..=end {
-                let episode = u32::try_from(episode).ok()?;
-                if wanted.contains(&episode) && !downloaded.contains(&episode) {
-                    new_episodes.push(episode);
-                }
-            }
+            let begin = raw_begin
+                .checked_add(offset)?
+                .max(i64::from(*wanted.start()));
+            let end = raw_end.checked_add(offset)?.min(i64::from(*wanted.end()));
+            new_episodes.extend(
+                (begin..=end)
+                    .filter_map(|episode| u32::try_from(episode).ok())
+                    .filter(|episode| !downloaded.contains(episode)),
+            );
             if new_episodes.is_empty() {
                 return None;
             }
             episodes_text = join_episodes(&new_episodes);
         } else {
             match record.total_episodes {
-                Some(total) if (1..=MAX_TOTAL_EPISODES).contains(&total) => {
+                Some(total) => {
                     new_episodes.extend(
                         episode_range(record.episode_offset, total)?
                             .filter(|episode| !downloaded.contains(episode)),
@@ -1123,15 +1092,6 @@ fn plan_candidate(
                 }
             }
         }
-    }
-
-    if record
-        .downloaded_episodes
-        .len()
-        .saturating_add(new_episodes.len())
-        > MAX_DOWNLOADED_EPISODES
-    {
-        return None;
     }
     let torrent_title = torrent
         .title
@@ -1431,15 +1391,37 @@ mod tests {
     }
 
     #[test]
-    fn normalize_episodes_sorts_dedups_and_truncates() {
-        let mut episodes = vec![3, 1, 2, 2];
-        normalize_episodes(&mut episodes);
-        assert_eq!(episodes, vec![1, 2, 3]);
-        let mut many: Vec<u32> = (1..=1_005).rev().collect();
-        normalize_episodes(&mut many);
-        assert_eq!(many.len(), MAX_DOWNLOADED_EPISODES);
-        assert_eq!(many.first().copied(), Some(1));
-        assert_eq!(many.last().copied(), Some(1_000));
+    fn long_season_history_and_totals_are_not_capped_at_one_thousand() {
+        let mut record = tv_record(0, (1..=1_000).collect());
+        record.total_episodes = Some(1_100);
+        let plan = plan_candidate(&context(1_001, None), &record, false, None)
+            .expect("episode 1001 must still be downloadable");
+        assert_eq!(plan.new_episodes, vec![1_001]);
+        let plan = plan_candidate(&season_pack_context(), &record, false, None)
+            .expect("remaining season episodes must still be downloadable");
+        assert_eq!(plan.new_episodes, (1_001..=1_100).collect::<Vec<_>>());
+
+        let mut record = tv_record(0, (1..=1_100).collect());
+        record.total_episodes = Some(1_100);
+        assert!(is_completed(&record, &record.downloaded_episodes));
+        assert!(plan_candidate(&context(1_101, None), &record, false, None).is_none());
+    }
+
+    #[test]
+    fn maximum_episode_number_is_supported_with_unknown_total() {
+        let mut record = tv_record(0, (1..=9_999).collect());
+        record.total_episodes = Some(10_000);
+        let plan = plan_candidate(&context(10_000, None), &record, false, None)
+            .expect("episode 10000 must still be downloadable");
+        assert_eq!(plan.new_episodes, vec![10_000]);
+
+        let record = tv_record(0, Vec::new());
+        let plan = plan_candidate(&context(10_000, None), &record, false, None)
+            .expect("episode 10000 with unknown total");
+        assert_eq!(plan.new_episodes, vec![10_000]);
+        let plan = plan_candidate(&season_pack_context(), &record, false, None)
+            .expect("unknown total still plans a season pack");
+        assert!(plan.new_episodes.is_empty());
     }
 
     #[test]
@@ -1473,6 +1455,47 @@ mod tests {
         let plan = plan_candidate(&context(13, Some(14)), &record, false, None)
             .expect("candidate matches");
         assert_eq!(plan.new_episodes, vec![2]);
+    }
+
+    #[test]
+    fn episode_range_below_lower_bound_keeps_valid_part() {
+        let record = tv_record(-12, Vec::new());
+        let plan = plan_candidate(&context(12, Some(13)), &record, false, None)
+            .expect("episode 0 is dropped but episode 1 remains");
+        assert_eq!(plan.new_episodes, vec![1]);
+        let plan = plan_candidate(&context(12, Some(14)), &record, false, None)
+            .expect("valid part of a lower-bound range remains");
+        assert_eq!(plan.new_episodes, vec![1, 2]);
+    }
+
+    #[test]
+    fn empty_history_with_offsets_and_unknown_total_stays_within_max() {
+        let mut record = tv_record(2_000, Vec::new());
+        record.total_episodes = Some(10_000);
+        let plan = plan_candidate(&season_pack_context(), &record, false, None)
+            .expect("positive offset pack");
+        assert_eq!(plan.new_episodes.len(), 8_000);
+        assert_eq!(plan.new_episodes.first(), Some(&2_001));
+        assert_eq!(plan.new_episodes.last(), Some(&10_000));
+
+        let mut record = tv_record(-2_000, Vec::new());
+        record.total_episodes = Some(10_000);
+        let plan = plan_candidate(&season_pack_context(), &record, false, None)
+            .expect("negative offset pack");
+        assert_eq!(plan.new_episodes.len(), 10_000);
+        assert_eq!(plan.new_episodes.first(), Some(&1));
+        assert_eq!(plan.new_episodes.last(), Some(&10_000));
+
+        let record = tv_record(2_000, Vec::new());
+        let plan = plan_candidate(&context(1, None), &record, false, None)
+            .expect("unknown total with positive offset");
+        assert_eq!(plan.new_episodes, vec![2_001]);
+
+        let record = tv_record(-2_000, Vec::new());
+        let plan = plan_candidate(&context(2_001, None), &record, false, None)
+            .expect("negative offset leaves episode 1");
+        assert_eq!(plan.new_episodes, vec![1]);
+        assert!(plan_candidate(&context(1, None), &record, false, None).is_none());
     }
 
     #[test]
@@ -1534,10 +1557,14 @@ mod tests {
             .expect("raw 12000 shifted to 10000");
         assert_eq!(plan.new_episodes, vec![10_000]);
         assert!(plan_candidate(&context(13_000, None), &record, false, None).is_none());
-        assert!(plan_candidate(&context(12_000, Some(12_001)), &record, false, None).is_none());
+        let plan = plan_candidate(&context(12_000, Some(12_001)), &record, false, None)
+            .expect("episode above 10000 is dropped but episode 10000 remains");
+        assert_eq!(plan.new_episodes, vec![10_000]);
         let record = tv_record(12, Vec::new());
         assert!(plan_candidate(&context(0, None), &record, false, None).is_none());
         let record = tv_record(-13, Vec::new());
-        assert!(plan_candidate(&context(13, Some(14)), &record, false, None).is_none());
+        let plan = plan_candidate(&context(13, Some(14)), &record, false, None)
+            .expect("episode 0 is dropped but episode 1 remains");
+        assert_eq!(plan.new_episodes, vec![1]);
     }
 }

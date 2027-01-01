@@ -133,7 +133,9 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                 "SID=sid-old".to_owned()
             };
             return if state.modern {
+                // 反向代理可能附带自己的 `SID`，不能当成 qBittorrent 的会话。
                 MockResponse::new(204)
+                    .header("Set-Cookie", "SID=proxy; Path=/")
                     .header("Set-Cookie", &format!("{}; HttpOnly; Path=/", state.cookie))
             } else {
                 MockResponse::text(200, "Ok.")

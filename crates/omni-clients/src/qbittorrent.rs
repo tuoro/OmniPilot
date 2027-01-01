@@ -146,7 +146,7 @@ impl QBittorrentClient {
             ));
         }
         let mut sid: Option<String> = None;
-        let mut fallback: Option<String> = None;
+        let mut legacy: Option<String> = None;
         for header in response.header_values("set-cookie") {
             let pair = header.split(';').next().unwrap_or("").trim();
             let Some((name, value)) = pair.split_once('=') else {
@@ -155,15 +155,16 @@ impl QBittorrentClient {
             if value.is_empty() || pair.chars().any(char::is_control) || pair.len() > 4096 {
                 continue;
             }
-            if name.eq_ignore_ascii_case("SID") {
+            // 新版名字优先：旧名 `SID` 太常见，可能是反向代理自己的 Cookie。
+            if name.to_ascii_uppercase().starts_with("QBT_SID") {
                 sid = Some(pair.to_owned());
                 break;
             }
-            if name.to_ascii_uppercase().starts_with("QBT_SID") {
-                fallback = Some(pair.to_owned());
+            if name.eq_ignore_ascii_case("SID") {
+                legacy = Some(pair.to_owned());
             }
         }
-        let Some(cookie) = sid.or(fallback) else {
+        let Some(cookie) = sid.or(legacy) else {
             return Err(ClientError::InvalidResponse(
                 "qBittorrent login succeeded without a session cookie".to_owned(),
             ));

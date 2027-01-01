@@ -39,11 +39,13 @@ export const ICON_NAMES = [
   'filter',
   'more',
   'minus',
+  'user',
 ] as const
 
 export type IconName = (typeof ICON_NAMES)[number]
 
 const ICONS: Record<IconName, string> = {
+  user: '<circle cx="12" cy="8.4" r="3.9"/><path d="M4.800 19.800c.9-3.700 3.800-5.600 7.200-5.600s6.300 1.900 7.200 5.600"/>',
   home: '<path d="M4 10.8 12 4l8 6.8M6 9.4V18.6c0 .8.6 1.4 1.4 1.4h9.2c.8 0 1.4-.6 1.4-1.4V9.4"/>',
   search: '<circle cx="10.7" cy="10.7" r="6.4"/><path d="m15.5 15.5 4.9 4.9"/>',
   track:

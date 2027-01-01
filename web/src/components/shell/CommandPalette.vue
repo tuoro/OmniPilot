@@ -467,7 +467,7 @@ const actionItems = computed<PaletteItem[]>(() => {
       label: '管理优先级方案',
       hint: '前往控制中心',
       icon: 'filter',
-      run: () => goPage('/control'),
+      run: () => goPage('/control/profiles'),
     })
   }
   items.push(

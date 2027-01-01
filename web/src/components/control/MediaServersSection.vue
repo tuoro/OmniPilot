@@ -1,17 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { errorMessage, mediaServersApi } from '../../api/client'
-import type { MediaServerRecord, MediaServerTestResult } from '../../api/types'
+import type { MediaServerRecord } from '../../api/types'
 import { mediaServerKindLabel } from '../../lib/admin'
+import { useConnectionTest } from '../../lib/connectionTest'
 import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
 import Badge from '../Badge.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
-import AdminDeleteConfirm from './AdminDeleteConfirm.vue'
+import AdminRow from './AdminRow.vue'
 import MediaServerEditSheet from './MediaServerEditSheet.vue'
 
 type ListState = 'loading' | 'error' | 'empty' | 'ready'
-type TestPhase = 'idle' | 'loading' | 'success' | 'error'
 
 const servers = ref<MediaServerRecord[]>([])
 const loaded = ref(false)
@@ -28,10 +28,6 @@ const editing = ref<MediaServerRecord | null>(null)
 
 const toggling = reactive(new Set<number>())
 const rowErrors = reactive<Record<number, string>>({})
-const testPhases = reactive<Record<number, TestPhase>>({})
-const testResults = reactive<Record<number, MediaServerTestResult>>({})
-const testErrors = reactive<Record<number, string>>({})
-const testTimers = new Map<number, number>()
 const deletingId = ref<number | null>(null)
 const deleteErrors = reactive<Record<number, string>>({})
 
@@ -87,68 +83,7 @@ async function toggleActive(item: MediaServerRecord, next: boolean): Promise<voi
   }
 }
 
-function testLabel(id: number): string {
-  const phase = testPhases[id] ?? 'idle'
-  if (phase === 'loading') return '测试中…'
-  if (phase === 'error') return '连接失败'
-  if (phase === 'success') return '已连接'
-  return '测试连接'
-}
-
-function testIcon(id: number): 'check' | 'x' | undefined {
-  const phase = testPhases[id] ?? 'idle'
-  if (phase === 'success') return 'check'
-  if (phase === 'error') return 'x'
-  return undefined
-}
-
-function testNote(id: number): string {
-  const result = testResults[id]
-  if (result) {
-    if (result.ok) {
-      const name = result.server_name ? ` · ${result.server_name}` : ''
-      const version = result.version ? ` · ${result.version}` : ''
-      return `连接成功${name}${version} · ${result.elapsed_ms} ms`
-    }
-    return `连接失败 · ${result.elapsed_ms} ms${result.message.trim() ? ` · ${result.message.trim()}` : ''}`
-  }
-  return testErrors[id] ?? ''
-}
-
-function testOk(id: number): boolean {
-  return testResults[id]?.ok === true
-}
-
-function scheduleRevert(id: number): void {
-  const existing = testTimers.get(id)
-  if (existing !== undefined) window.clearTimeout(existing)
-  const timer = window.setTimeout(() => {
-    testTimers.delete(id)
-    if (testPhases[id] === 'error') testPhases[id] = 'idle'
-  }, 2000)
-  testTimers.set(id, timer)
-}
-
-async function testServer(item: MediaServerRecord): Promise<void> {
-  if (testPhases[item.id] === 'loading') return
-  delete testErrors[item.id]
-  delete testResults[item.id]
-  testPhases[item.id] = 'loading'
-  try {
-    const result = await mediaServersApi.test(item.id)
-    testResults[item.id] = result
-    if (result.ok) {
-      testPhases[item.id] = 'success'
-    } else {
-      testPhases[item.id] = 'error'
-      scheduleRevert(item.id)
-    }
-  } catch (error) {
-    testErrors[item.id] = errorMessage(error, '测试连接失败')
-    testPhases[item.id] = 'error'
-    scheduleRevert(item.id)
-  }
-}
+const { notes: testNotes, run: runTest } = useConnectionTest((id) => mediaServersApi.test(id))
 
 async function removeItem(item: MediaServerRecord): Promise<void> {
   if (deletingId.value !== null) return
@@ -168,10 +103,6 @@ onMounted(() => {
   void loadServers()
 })
 
-onBeforeUnmount(() => {
-  for (const timer of testTimers.values()) window.clearTimeout(timer)
-  testTimers.clear()
-})
 </script>
 
 <template>
@@ -205,55 +136,32 @@ onBeforeUnmount(() => {
       @retry="loadServers"
     >
       <div class="admin-list">
-        <article v-for="item in servers" :key="item.id" class="admin-row">
-          <div class="admin-row-main">
-            <div class="admin-row-title">
-              <span class="admin-row-name">{{ item.name }}</span>
-              <Badge :label="mediaServerKindLabel(item.kind)" />
-            </div>
-            <div class="admin-row-meta">
-              <span class="mono">{{ item.base_url }}</span>
-              <span v-if="!item.is_active">已停用</span>
-            </div>
-          </div>
-
-          <div class="admin-row-actions">
+        <AdminRow
+          v-for="item in servers"
+          :key="item.id"
+          :name="item.name"
+          :dim="!item.is_active"
+          :actions="[{ label: '测试连接', icon: 'link', run: () => void runTest(item.id) }]"
+          :note="testNotes[item.id]"
+          :error="rowErrors[item.id] || deleteErrors[item.id]"
+          :delete-note="`删除媒体服务器「${item.name}」后无法恢复，入库将不再刷新它。`"
+          :deleting="deletingId === item.id"
+          @edit="openEdit(item)"
+          @delete="removeItem(item)"
+        >
+          <template #badges>
+            <Badge :label="mediaServerKindLabel(item.kind)" />
+          </template>
+          <span>{{ item.base_url }}</span>
+          <template #control>
             <ToggleSwitch
               :model-value="item.is_active"
               :ariaLabel="`${item.name} 启用开关`"
               :disabled="toggling.has(item.id)"
               @update:model-value="(next: boolean) => toggleActive(item, next)"
             />
-            <AppButton
-              :label="testLabel(item.id)"
-              :icon="testIcon(item.id)"
-              variant="sec"
-              size="xs"
-              :state="testPhases[item.id] === 'loading' ? 'loading' : testPhases[item.id] === 'error' ? 'error' : 'idle'"
-              loading-text="测试中…"
-              error-text="连接失败"
-              @click="testServer(item)"
-            />
-            <span
-              v-if="testNote(item.id)"
-              class="admin-test-result"
-              :class="testOk(item.id) ? 'good' : 'warn'"
-            >
-              {{ testNote(item.id) }}
-            </span>
-            <AppButton label="编辑" variant="sec" size="xs" @click="openEdit(item)" />
-            <AdminDeleteConfirm
-              :busy="deletingId === item.id"
-              :error="deleteErrors[item.id] ?? ''"
-              :note="`删除媒体服务器「${item.name}」后无法恢复，入库将不再刷新它。`"
-              @confirm="removeItem(item)"
-            />
-          </div>
-
-          <div v-if="rowErrors[item.id]" class="admin-row-detail">
-            <p class="control-inline-error" role="alert">{{ rowErrors[item.id] }}</p>
-          </div>
-        </article>
+          </template>
+        </AdminRow>
       </div>
     </AsyncState>
 

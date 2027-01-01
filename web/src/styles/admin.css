@@ -25,88 +25,6 @@
   border-top: 1px solid var(--line);
 }
 
-.admin-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 6px 18px;
-  padding: 13px 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.admin-row-main {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.admin-row-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.admin-row-name {
-  font-size: var(--fs16);
-  font-weight: var(--w3);
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-
-.admin-row-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 12px;
-  min-width: 0;
-  font-size: var(--fs13);
-  line-height: 1.5;
-  color: var(--t2);
-}
-
-.admin-row-meta .mono,
-.sheet.admin-sheet .admin-row-meta .mono {
-  overflow-wrap: anywhere;
-}
-
-.admin-row-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.admin-row-detail {
-  grid-column: 1 / -1;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.admin-test-result,
-.sheet.admin-sheet .admin-test-result {
-  font-size: var(--fs13);
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.admin-test-result.good {
-  color: var(--good);
-}
-
-.admin-test-result.warn {
-  color: var(--warn);
-}
-
-.admin-test-result .t3 {
-  color: var(--t3);
-}
-
 .admin-link,
 .sheet.admin-sheet .admin-link {
   color: var(--t1);
@@ -119,17 +37,6 @@
 .admin-link:hover,
 .sheet.admin-sheet .admin-link:hover {
   text-decoration-color: var(--t1);
-}
-
-.admin-priority {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.admin-priority .ib {
-  width: 32px;
-  height: 32px;
 }
 
 .admin-delete,
@@ -284,126 +191,187 @@
   width: 100%;
 }
 
-/* ---------- 系统设置 ---------- */
+/* ---------- 列表行 ---------- */
 
-.settings-group {
-  margin-top: 28px;
-}
-
-.settings-group:first-of-type {
-  margin-top: 0;
-}
-
-.settings-group-title {
-  margin: 0 0 4px;
-  font-size: var(--fs16);
-  font-weight: var(--w3);
-  line-height: 1.4;
-}
-
-.settings-group-note {
-  margin: 0 0 10px;
-  font-size: var(--fs13);
-  line-height: 1.5;
-  color: var(--t3);
-}
-
-.setting-row {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 14px 0;
+.admin-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 16px;
   border-bottom: 1px solid var(--line);
 }
 
-.setting-head {
+.admin-row-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 68px;
+  padding: 11px 0;
+  text-align: left;
+  transition: opacity var(--f);
+}
+
+.admin-row.dim .admin-row-main {
+  opacity: 0.5;
+}
+
+.admin-row-title,
+.admin-row-meta {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
   min-width: 0;
 }
 
-.setting-label {
-  font-size: var(--fs14);
-  font-weight: var(--w3);
-  line-height: 1.4;
+.admin-row-title {
+  gap: 9px;
 }
 
-.setting-key {
-  font-size: var(--fs13);
-  color: var(--t3);
+.admin-row-name {
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.35;
   overflow-wrap: anywhere;
 }
 
-.setting-desc {
+.admin-row-order {
+  order: -1;
+  min-width: 1.3em;
+  color: var(--t3);
+  font-size: var(--fs14);
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-row-meta {
+  flex-wrap: wrap;
+  gap: 1px 14px;
+  color: var(--t3);
   font-size: var(--fs13);
   line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.admin-row-order ~ .admin-row-meta,
+.control-sites .admin-row-meta {
+  padding-left: calc(1.3em * 14 / 13 + 9px);
+}
+
+.admin-path.to::before {
+  content: '→';
+  margin-right: 8px;
+}
+
+.admin-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.admin-row-actions .ib {
   color: var(--t2);
 }
 
-.setting-controls {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  flex-wrap: wrap;
+.admin-row-detail {
+  grid-column: 1 / -1;
 }
 
-.setting-controls .field {
+.admin-row-detail .admin-hint {
+  padding-bottom: 12px;
+}
+
+.control-sites .admin-row-detail .admin-hint {
+  padding-left: calc(1.3em * 14 / 13 + 9px);
+}
+
+.admin-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  margin-bottom: 12px;
+  padding: 12px 14px 12px 18px;
+  border-radius: 18px;
+  background: var(--fill);
+  color: var(--t2);
+  font-size: var(--fs14);
+  line-height: 1.5;
+}
+
+.admin-confirm > div {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
+/* ---------- 设置项 ---------- */
+
+.setting-row {
+  border-bottom: 1px solid var(--line);
+}
+
+.setting-line {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 60px;
+}
+
+.setting-label {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+}
+
+.setting-value {
+  min-width: 0;
+  max-width: 62%;
+  color: var(--t3);
+  font-size: var(--fs14);
+}
+
+.setting-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 2px 0 16px;
+}
+
+.setting-edit .field {
   flex: 1 1 260px;
   min-width: 0;
 }
 
-.setting-controls .setting-toggle {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  font-size: var(--fs14);
+.setting-edit .btn {
+  height: 44px;
 }
 
-.setting-controls > .btn {
-  flex: none;
-}
-
-.setting-clear {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.setting-clear-panel {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 14px;
-  background: var(--fill);
-}
-
-.setting-clear-text {
-  font-size: var(--fs13);
-  line-height: 1.5;
-  color: var(--t2);
-}
-
-.setting-clear-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+.setting-edit .admin-hint {
+  flex: 1 0 100%;
 }
 
 @container app (max-width: 700px) {
-  .admin-row {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 8px;
+  .admin-head-actions {
+    width: 100%;
   }
 
-  .admin-row-actions {
-    justify-content: flex-start;
+  .admin-head-actions .btn {
+    flex: 1;
+  }
+
+  .admin-head-note {
+    flex: 1 0 100%;
+  }
+
+  .admin-confirm {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .admin-confirm .btn {
+    flex: 1;
   }
 
   .admin-delete,
@@ -457,11 +425,11 @@
     flex: 1 0 100%;
   }
 
-  .setting-controls .field {
+  .setting-edit .field {
     flex: 1 0 100%;
   }
 
-  .setting-controls > .btn {
-    flex: 1 1 0;
+  .setting-edit .btn {
+    flex: 1;
   }
 }

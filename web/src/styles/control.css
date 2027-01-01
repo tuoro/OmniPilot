@@ -20,8 +20,100 @@
   letter-spacing: -0.01em;
 }
 
-.control-page .sct {
-  margin-top: 52px;
+/* 左边分区、右边内容；手机先列表，点进去再看内容。 */
+.cc {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 940px);
+  gap: clamp(36px, 5cqw, 76px);
+  align-items: start;
+}
+
+.cc-nav {
+  position: sticky;
+  top: calc(var(--sat) + 104px);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-left: -14px;
+}
+
+.cc-mark {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 60px;
+  border-radius: 20px;
+  background: var(--fill2);
+  transform: translateY(calc(var(--i) * 64px));
+  transition: transform var(--b) var(--spring);
+}
+
+.cc-item {
+  position: relative;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-content: center;
+  column-gap: 14px;
+  height: 60px;
+  padding: 0 14px;
+  border-radius: 20px;
+  color: var(--t2);
+  transition: color var(--f);
+}
+
+.cc-item > svg:first-child {
+  grid-row: 1 / 3;
+  align-self: center;
+  font-size: 22px;
+}
+
+.cc-item:hover,
+.cc-item.on {
+  color: var(--t1);
+}
+
+.cc-label {
+  font-size: var(--fs16);
+  font-weight: var(--w3);
+  line-height: 1.35;
+}
+
+.cc-now {
+  color: var(--t3);
+  font-size: var(--fs13);
+  line-height: 1.4;
+}
+
+.cc-now:empty {
+  display: none;
+}
+
+.cc-now.warn {
+  color: var(--warn);
+}
+
+.cc-body {
+  min-height: 60cqh;
+}
+
+.cc-enter-active {
+  transition: opacity var(--f), transform var(--b) var(--spring);
+}
+
+.cc-leave-active {
+  transition: opacity 70ms;
+}
+
+.cc-enter-from {
+  opacity: 0;
+  transform: translateY(8px);
+}
+
+.cc-leave-to {
+  opacity: 0;
+}
+
+.control-page .sct + .sct {
+  margin-top: 56px;
 }
 
 .control-page .sh {
@@ -413,7 +505,7 @@
 
 .control-page .module-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
 }
 
@@ -1055,8 +1147,62 @@
     font-size: var(--fs34);
   }
 
-  .control-page .sct {
-    margin-top: 38px;
+  .control-page .ph.sub {
+    margin-bottom: 14px;
+  }
+
+  .cc-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 44px;
+    margin-left: -6px;
+    color: var(--t2);
+    font-size: var(--fs16);
+  }
+
+  .cc-back svg {
+    font-size: 22px;
+  }
+
+  .cc {
+    display: block;
+  }
+
+  .cc-nav {
+    position: static;
+    gap: 0;
+    margin: 0;
+  }
+
+  .cc-item {
+    grid-template-columns: 24px auto minmax(0, 1fr) 18px;
+    align-items: center;
+    height: 64px;
+    padding: 0;
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+    color: var(--t1);
+  }
+
+  .cc-item > svg:first-child {
+    grid-row: auto;
+    color: var(--t2);
+  }
+
+  .cc-now {
+    font-size: var(--fs14);
+    text-align: right;
+  }
+
+  .cc-go {
+    grid-column: 4;
+    color: var(--t3);
+    font-size: 18px;
+  }
+
+  .control-page .sct + .sct {
+    margin-top: 44px;
   }
 
   .control-page .mcp-toolbar .btn {

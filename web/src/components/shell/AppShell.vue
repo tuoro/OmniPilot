@@ -258,7 +258,7 @@ onBeforeUnmount(() => {
       <div id="page" class="page" @scroll.capture.passive="onPageScroll">
         <RouterView v-slot="{ Component }">
           <Transition name="page">
-            <component :is="Component" :key="route.path" />
+            <component :is="Component" :key="String(route.name)" />
           </Transition>
         </RouterView>
       </div>

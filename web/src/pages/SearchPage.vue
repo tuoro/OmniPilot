@@ -1460,7 +1460,7 @@ onBeforeUnmount(() => {
           </template>
           <template v-else-if="enabledSites.length === 0">
             <span>还没有启用的站点，请管理员先到控制中心添加站点。</span>
-            <RouterLink v-if="isSuperuser" class="rec-link" :to="{ name: 'control' }">
+            <RouterLink v-if="isSuperuser" class="rec-link" :to="{ name: 'control', params: { section: 'sites' } }">
               去添加站点
             </RouterLink>
           </template>
@@ -1718,7 +1718,7 @@ onBeforeUnmount(() => {
             <template v-if="emptyStateKind === 'sites'">
               <p>还没有启用的站点。</p>
               <p class="t3">请管理员先到控制中心添加站点，再回来搜索。</p>
-              <RouterLink v-if="isSuperuser" class="btn sec sm" :to="{ name: 'control' }">
+              <RouterLink v-if="isSuperuser" class="btn sec sm" :to="{ name: 'control', params: { section: 'sites' } }">
                 去添加站点
               </RouterLink>
             </template>
@@ -1788,14 +1788,14 @@ onBeforeUnmount(() => {
           等所有站点返回后就能换方案
         </p>
         <hr />
-        <RouterLink class="pop-item" :to="{ name: 'control' }" @click="menu = null">
+        <RouterLink class="pop-item" :to="{ name: 'control', params: { section: 'profiles' } }" @click="menu = null">
           <span>管理方案</span>
           <Icon name="right" />
         </RouterLink>
       </template>
       <template v-else>
         <p class="t3">还没有优先级方案，现在用的是内置评分。</p>
-        <RouterLink class="pop-item" :to="{ name: 'control' }" @click="menu = null">
+        <RouterLink class="pop-item" :to="{ name: 'control', params: { section: 'profiles' } }" @click="menu = null">
           <span>去控制中心管理方案</span>
           <Icon name="right" />
         </RouterLink>
@@ -1857,7 +1857,7 @@ onBeforeUnmount(() => {
       </template>
       <template v-else>
         <p class="t3">还没有可用的下载器，请管理员先到控制中心添加。</p>
-        <RouterLink class="pop-item" :to="{ name: 'control' }" @click="menu = null">
+        <RouterLink class="pop-item" :to="{ name: 'control', params: { section: 'downloads' } }" @click="menu = null">
           <span>去控制中心</span>
           <Icon name="right" />
         </RouterLink>

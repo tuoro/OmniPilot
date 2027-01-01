@@ -207,7 +207,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="control-mcp" aria-labelledby="control-mcp-title">
+  <section class="sct control-mcp" aria-labelledby="control-mcp-title">
     <div class="sh">
       <h2 id="control-mcp-title">接入 AI 助手</h2>
       <span class="s">助手通过 MCP 搜片、追更、推送下载，权限由密钥决定</span>

@@ -2,6 +2,8 @@
 
 **单二进制、纯 Rust 编写的自托管媒体中枢与 AI 原生（MCP-First）自动化平台。**
 
+**[在线演示](https://tuoro.github.io/OmniPilot/)**：在浏览器里直接操作同一套网页界面。数据都是示例，不会真的搜索或下载，刷新后恢复原样。
+
 一个极轻的二进制文件即可同时提供：官方 Web 界面、多站点聚合搜源与确定性评分、自动追更与下载入库整理、原生 MCP AI 助手接入，以及可选开启的内置纯直出媒体服务端（**Emby** / **OpenSubsonic** / **Audiobookshelf**）。
 
 - **100% 纯 Rust 后端**（全局 `unsafe_code = "forbid"`，`mimalloc` 分配器，稳态内存约 ~30 MB）

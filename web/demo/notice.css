@@ -1,0 +1,28 @@
+.demo-notice {
+  position: fixed;
+  z-index: 200;
+  left: 50%;
+  bottom: calc(env(safe-area-inset-bottom) + 28px);
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  padding: 11px 18px;
+  border: 0;
+  border-radius: 999px;
+  background: #1d1d1ff2;
+  color: #fff;
+  font: inherit;
+  font-size: var(--fs14);
+  line-height: 1.45;
+  transform: translateX(-50%);
+  transition: opacity 0.3s;
+  cursor: pointer;
+}
+.demo-notice.is-leaving {
+  opacity: 0;
+}
+@media (max-width: 700px) {
+  .demo-notice {
+    /* 让开底部导航和下载进度。 */
+    bottom: calc(env(safe-area-inset-bottom) + 168px);
+  }
+}

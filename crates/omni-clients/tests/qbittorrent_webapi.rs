@@ -375,7 +375,7 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
             torrent["seeding_time_limit"] = json!(120);
             torrent["inactive_seeding_time_limit"] = json!(240);
             torrent["share_limit_action"] = json!("Stop");
-            torrent["share_limits_mode"] = json!("Custom");
+            torrent["share_limits_mode"] = json!("MatchAll");
         }
         {
             let mut guard = state.lock().expect("lock");
@@ -413,7 +413,7 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
             );
             assert_eq!(
                 forms[0].get("shareLimitsMode").map(String::as_str),
-                Some("Custom")
+                Some("MatchAll")
             );
         } else {
             assert_eq!(

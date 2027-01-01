@@ -169,7 +169,9 @@ impl PlaybackSessionTracker {
         };
         entry.client_ip = client_ip;
         entry.is_lan = is_lan_ip(client_ip);
-        entry.bitrate_bps = bitrate_bps;
+        if let Some(bitrate) = bitrate_bps {
+            entry.bitrate_bps = Some(bitrate);
+        }
         entry.expires_at = now + self.ttl;
         entry.last_seen = now;
         true
@@ -224,12 +226,6 @@ impl PlaybackSessionTracker {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// 注册表容量上限。
-    #[must_use]
-    pub fn max_sessions(&self) -> usize {
-        self.max_sessions
     }
 }
 

@@ -499,19 +499,20 @@ impl MediaScraper {
         if let Some(client) = douban {
             let start = page.saturating_sub(1).saturating_mul(count);
             let key = format!(
-                "{CACHE_KEY_VERSION}:{SOURCE_DOUBAN}:search:kind={}:sources={sources_token}:q={title}:page={page}:count={count}:base={:016x}",
+                "{CACHE_KEY_VERSION}:{SOURCE_DOUBAN}:search_filtered:kind={}:sources={sources_token}:q={title}:page={page}:count={count}:base={:016x}",
                 kind.cache_token(),
                 fingerprint(client.base_url())
             );
             let query = title.to_owned();
             let result = self
                 .cached::<SearchPage, _, _>(&key, SOURCE_DOUBAN, move || async move {
-                    client.search_movie(&query, start, count).await
+                    let mut found = client.search_movie(&query, start, count).await?;
+                    filter_search_kind(&mut found.results, kind);
+                    Ok(found)
                 })
                 .await;
             match result {
                 Ok(mut found) => {
-                    filter_search_kind(&mut found.results, kind);
                     found.results.truncate(count as usize);
                     if !found.results.is_empty() {
                         return Ok(found);

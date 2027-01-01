@@ -1015,26 +1015,23 @@ async fn item_play(
     )))
 }
 
-/// 解析 `ino` 对应的音频文件路径：单文件条目只允许 `ino = 0`；多文件条目取排序后
-/// 第 `ino` 个子 Audio 条目。
-async fn resolve_audio_path(
+/// 解析 `ino` 对应的音频条目：单文件条目只允许 `ino = 0` 并返回父条目本身；
+/// 多文件条目取排序后第 `ino` 个子 Audio 条目。路径与码率都从选中的条目取。
+async fn resolve_audio_item(
     state: &AbsState,
     item: &LibraryItem,
     ino: u32,
-) -> Result<String, AbsError> {
+) -> Result<LibraryItem, AbsError> {
     let children = load_children(state, item).await?;
     if children.is_empty() {
         return if ino == 0 {
-            Ok(item.path.clone())
+            Ok(item.clone())
         } else {
             Err(AbsError::NotFound)
         };
     }
     let index = usize::try_from(ino).map_err(|_| AbsError::NotFound)?;
-    children
-        .get(index)
-        .map(|child| child.path.clone())
-        .ok_or(AbsError::NotFound)
+    children.get(index).cloned().ok_or(AbsError::NotFound)
 }
 
 async fn item_file(
@@ -1048,7 +1045,8 @@ async fn item_file(
     let item_id = parse_item_id(&id)?;
     let ino = ino.trim().parse::<u32>().map_err(|_| AbsError::NotFound)?;
     let (item, root) = load_book(&state, item_id).await?;
-    let path = resolve_audio_path(&state, &item, ino).await?;
+    let entry = resolve_audio_item(&state, &item, ino).await?;
+    let path = entry.path.clone();
     let filename = sanitize_filename(&basename(&path));
     let permit = acquire_stream_permit(&state)?;
     let root_path = root.path.clone();
@@ -1078,7 +1076,7 @@ async fn item_file(
     );
     if method != Method::HEAD && response.status().is_success() {
         let session_key = abs_playback_session_key(&auth);
-        let bitrate = estimate_bitrate_bps(&item);
+        let bitrate = estimate_bitrate_bps(&entry);
         let ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
         response = wrap_playback_response(
             response,

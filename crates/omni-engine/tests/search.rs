@@ -44,6 +44,7 @@ struct TestEnv {
     _dir: TempDir,
     _db: Database,
     engine: SearchEngine,
+    scraper: MediaScraper,
     sites: SiteRepo,
     stats: SiteStatisticRepo,
 }
@@ -63,11 +64,12 @@ async fn test_env_with(config: ScraperConfig) -> TestEnv {
     let stats = SiteStatisticRepo::new(pool.clone());
     let scraper = MediaScraper::new(config, MetadataCacheRepo::new(pool)).expect("scraper builds");
     let http = HttpClient::new(8, 4).expect("http client builds");
-    let engine = SearchEngine::new(http, sites.clone(), stats.clone(), scraper);
+    let engine = SearchEngine::new(http, sites.clone(), stats.clone(), scraper.clone());
     TestEnv {
         _dir: dir,
         _db: db,
         engine,
+        scraper,
         sites,
         stats,
     }
@@ -1786,6 +1788,102 @@ async fn reidentify_torrent_supports_explicit_and_recognized_identity() {
     let listed = env.engine.torrent_cache().list(None, None, false);
     assert_eq!(listed.data[0].media_source.as_deref(), Some("tmdb"));
     assert_eq!(listed.data[0].media_type, Some(MediaType::Movie));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reidentify_torrent_clears_empty_detail_cache() {
+    let empty_detail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let detail_hits = Arc::new(AtomicUsize::new(0));
+    let base = tmdb_server();
+    let tmdb = MockServer::start({
+        let empty_detail = Arc::clone(&empty_detail);
+        let detail_hits = Arc::clone(&detail_hits);
+        move |path, query| {
+            if path == "/movie/550" {
+                detail_hits.fetch_add(1, Ordering::SeqCst);
+                if empty_detail.load(Ordering::SeqCst) {
+                    MockReply::json(json!({"id": 550}))
+                } else {
+                    MockReply::json(json!({
+                        "id": 550,
+                        "title": "Fight Club",
+                        "original_title": "Fight Club",
+                        "release_date": "1999-10-15"
+                    }))
+                }
+            } else {
+                base(path, query)
+            }
+        }
+    })
+    .await;
+    let env = test_env_with(tmdb_config(format!("http://127.0.0.1:{}", tmdb.port()))).await;
+    let site = MockServer::start(rss_server(
+        vec![FeedItem::new("Fight Club 1999 1080p BluRay 中字", 1, 30)],
+        Duration::ZERO,
+    ))
+    .await;
+    add_rss_site(
+        &env.sites,
+        "ReidentifySite",
+        "127.0.0.1",
+        site.port(),
+        1,
+        None,
+        10,
+    )
+    .await;
+
+    env.engine
+        .search_title(title_query("Fight Club"))
+        .await
+        .expect("search completes");
+    let listed = env.engine.torrent_cache().list(None, None, false);
+    assert_eq!(listed.count, 1);
+    let domain = listed.data[0].domain.clone();
+    let hash = listed.data[0].hash.clone();
+
+    let explicit = Some(("tmdb".to_owned(), "550".to_owned()));
+    let first = env
+        .engine
+        .reidentify_torrent(&domain, &hash, explicit.clone())
+        .await
+        .expect("reidentify ok")
+        .expect("entry exists");
+    assert_eq!(first.media_id.as_deref(), Some("550"));
+    assert_eq!(detail_hits.load(Ordering::SeqCst), 1);
+
+    let invalid = env
+        .engine
+        .reidentify_torrent(&domain, &hash, Some(("tmdb".to_owned(), " ".to_owned())))
+        .await
+        .expect_err("incomplete explicit identity must fail");
+    assert!(matches!(invalid, SearchError::InvalidQuery(_)));
+
+    empty_detail.store(false, Ordering::SeqCst);
+    let still_cached = env
+        .scraper
+        .detail("tmdb", "550", None)
+        .await
+        .expect("cached empty detail");
+    assert!(
+        still_cached.title.trim().is_empty(),
+        "validation failure must not clear the cache"
+    );
+    assert_eq!(detail_hits.load(Ordering::SeqCst), 1);
+
+    let second = env
+        .engine
+        .reidentify_torrent(&domain, &hash, explicit)
+        .await
+        .expect("reidentify ok")
+        .expect("entry exists");
+    assert_eq!(second.media_name.as_deref(), Some("Fight Club"));
+    assert_eq!(
+        detail_hits.load(Ordering::SeqCst),
+        2,
+        "manual reidentify must clear empty L1 and refetch detail"
+    );
 }
 
 // ---------------------------------------------------------------------------

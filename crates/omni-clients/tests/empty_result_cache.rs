@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use omni_clients::{ClientError, DoubanConfig, MediaScraper, ScraperConfig, TmdbConfig};
+use omni_clients::{
+    ClientError, DoubanConfig, MediaScraper, MediaSources, ScraperConfig, TmdbConfig,
+};
+use omni_core::MediaType;
 use omni_storage::{Database, MetadataCacheRepo};
 use serde_json::json;
 use support::{MockResponse, MockServer, TempDir, test_repo};
@@ -276,4 +279,75 @@ async fn legacy_empty_l2_entry_is_treated_as_miss() {
         "legacy empty L2 entry must be treated as a miss"
     );
     assert_eq!(second.results[0].title, "Fight Club");
+}
+
+fn douban_only(server: &MockServer) -> ScraperConfig {
+    ScraperConfig {
+        tmdb: None,
+        douban: DoubanConfig {
+            base_url: server.base_url(),
+            enabled: true,
+            ..DoubanConfig::default()
+        },
+        cache_ttl: Duration::from_secs(60),
+        l2_max_entries: 64,
+        ..ScraperConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn douban_filtered_empty_result_is_cached_in_l1_only_and_refetches_after_invalidate() {
+    let tv_only = Arc::new(AtomicBool::new(false));
+    let server = MockServer::start({
+        let tv_only = Arc::clone(&tv_only);
+        move |_| {
+            if tv_only.load(Ordering::SeqCst) {
+                MockResponse::json(
+                    200,
+                    json!({
+                        "subjects": [{"id": 1, "title": "三体", "type": "tv", "year": "2023"}]
+                    }),
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    json!({
+                        "subjects": [{"id": 2, "title": "三体", "type": "movie", "year": "2023"}]
+                    }),
+                )
+            }
+        }
+    })
+    .await;
+    let (repo, _dir) = test_repo("douban-filtered-empty").await;
+    let scraper = MediaScraper::new(douban_only(&server), repo.clone()).expect("scraper builds");
+
+    let first = scraper
+        .search_with_sources("三体", Some("tv"), 1, 8, MediaSources::douban_only())
+        .await
+        .expect("filtered empty search succeeds");
+    assert!(first.results.is_empty());
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(
+        repo.count().await.expect("count"),
+        0,
+        "filtered empty result must not be persisted to L2"
+    );
+
+    let second = scraper
+        .search_with_sources("三体", Some("tv"), 1, 8, MediaSources::douban_only())
+        .await
+        .expect("filtered empty result is an L1 hit");
+    assert!(second.results.is_empty());
+    assert_eq!(server.request_count(), 1);
+
+    tv_only.store(true, Ordering::SeqCst);
+    scraper.invalidate_all();
+    let refetched = scraper
+        .search_with_sources("三体", Some("tv"), 1, 8, MediaSources::douban_only())
+        .await
+        .expect("invalidate forces a refetch");
+    assert_eq!(refetched.results.len(), 1);
+    assert_eq!(refetched.results[0].media_type, MediaType::Tv);
+    assert_eq!(server.request_count(), 2);
 }

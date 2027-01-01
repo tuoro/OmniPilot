@@ -2281,6 +2281,70 @@ async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
 }
 
 #[tokio::test]
+async fn abs_multi_file_playback_uses_track_bitrate_and_progress_preserves_it() {
+    let h = harness_with_options(
+        Arc::new(FakeAuth),
+        TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies"),
+        Duration::from_secs(90),
+    )
+    .await;
+    let token = login(&h.router, USERNAME, CORRECT_PASSWORD).await.json()["user"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let auth = bearer(&token);
+    let tracker = h
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
+
+    let streamed = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", h.multi_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        Some("bytes=0-10"),
+    )
+    .await;
+    assert_eq!(streamed.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = axum::body::to_bytes(streamed.into_body(), usize::MAX)
+        .await
+        .expect("range body");
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].bitrate_bps,
+        Some(240),
+        "multi-file playback must use the selected track's bitrate"
+    );
+
+    let progress = send_with_peer(
+        &h.router,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", h.multi_id),
+        Some(&auth),
+        Some(br#"{"currentTime": 5.0}"#.to_vec()),
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(progress.status(), StatusCode::OK);
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].bitrate_bps,
+        Some(240),
+        "progress refresh must not reset a known bitrate to unknown"
+    );
+}
+
+#[tokio::test]
 async fn abs_untrusted_peer_cannot_spoof_lan_with_forwarded_for() {
     let h = harness_with_options(
         Arc::new(FakeAuth),

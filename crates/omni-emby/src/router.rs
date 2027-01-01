@@ -86,8 +86,8 @@ impl FromRequestParts<EmbyState> for EmbyAuthContext {
         state: &EmbyState,
     ) -> Result<Self, Self::Rejection> {
         let headers = &parts.headers;
-        // fail-closed：一旦出现任何显式认证头（即使为空、非 UTF-8、重复或 scheme 非法），
-        // 直接 401，绝不静默回退到 `?api_key=`。
+        // 显式认证头一旦携带令牌即 fail-closed：为空、非 UTF-8、重复、scheme 非法或彼此
+        // 冲突时直接 401，绝不静默回退到 `?api_key=`；只出现不带 Token 键的信息头时仍回退。
         let token = match extract_explicit_token(headers)? {
             Some(token) => token,
             None => unique_query_param(parts.uri.query().unwrap_or_default(), "api_key")?

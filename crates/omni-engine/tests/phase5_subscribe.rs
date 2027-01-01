@@ -682,7 +682,65 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn episode_offset_change_remaps_downloaded_episodes_and_skips_resubmission() {
+async fn offset_change_keeps_downloaded_episodes_and_submits_new_episode() {
+    let feed_addr = spawn_feed(vec![FeedItem {
+        title: "Show Name S01E01 1080p WEB-DL",
+        hash: HASH_OFFSET,
+        seeders: 100,
+        size: 2_000_000_000,
+    }])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("episode-offset-keeps-history", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "OffsetSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.season = Some(1);
+    input.total_episodes = Some(24);
+    input.downloaded_episodes = (1..=12).collect();
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+
+    let updated = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                episode_offset: Some(12),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("offset update");
+    assert_eq!(updated.episode_offset, 12);
+    assert_eq!(
+        updated.downloaded_episodes,
+        (1..=12).collect::<Vec<u32>>(),
+        "changing the offset must not shift recorded downloaded episodes"
+    );
+
+    let checked = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("check after offset change");
+    assert!(checked.checked, "{checked:?}");
+    assert!(checked.submitted, "{checked:?}");
+    assert_eq!(checked.new_episodes, vec![13], "{checked:?}");
+    assert_eq!(
+        checked.subscription.downloaded_episodes,
+        (1..=13).collect::<Vec<u32>>()
+    );
+    assert_eq!(qb.add_requests(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offset_change_after_download_records_shifted_episode_without_second_torrent() {
     let feed_addr = spawn_feed(vec![FeedItem {
         title: "Show Name S01E13 1080p WEB-DL",
         hash: HASH_OFFSET,
@@ -691,7 +749,7 @@ async fn episode_offset_change_remaps_downloaded_episodes_and_skips_resubmission
     }])
     .await;
     let (qb_addr, qb) = spawn_qb_mock().await;
-    let harness = Harness::new("episode-offset-change", ScraperConfig::default()).await;
+    let harness = Harness::new("episode-offset-same-release", ScraperConfig::default()).await;
     let admin = harness.admin().await;
     let site_id = add_site(&harness, "OffsetSite", feed_addr).await;
     let downloader_id = add_qb_downloader(&harness, qb_addr).await;
@@ -727,7 +785,11 @@ async fn episode_offset_change_remaps_downloaded_episodes_and_skips_resubmission
         .await
         .expect("offset update");
     assert_eq!(updated.episode_offset, -12);
-    assert_eq!(updated.downloaded_episodes, vec![1]);
+    assert_eq!(
+        updated.downloaded_episodes,
+        vec![13],
+        "changing the offset must not shift recorded downloaded episodes"
+    );
 
     let second = harness
         .subscription_service
@@ -735,13 +797,17 @@ async fn episode_offset_change_remaps_downloaded_episodes_and_skips_resubmission
         .await
         .expect("second check");
     assert!(second.checked, "{second:?}");
-    assert!(!second.submitted, "{second:?}");
-    assert!(second.new_episodes.is_empty(), "{second:?}");
-    assert_eq!(second.subscription.downloaded_episodes, vec![1]);
+    assert!(second.submitted, "{second:?}");
+    assert_eq!(second.new_episodes, vec![1], "{second:?}");
+    assert_eq!(
+        second.subscription.downloaded_episodes,
+        vec![1, 13],
+        "{second:?}"
+    );
     assert_eq!(
         qb.add_requests(),
         1,
-        "same release must not be submitted twice: {second:?}"
+        "same release must not be added twice to the downloader: {second:?}"
     );
 }
 

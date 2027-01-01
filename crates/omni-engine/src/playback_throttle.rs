@@ -427,7 +427,12 @@ impl PlaybackThrottleService {
         let removed = self.inner.downloaders.delete(downloader_id).await?;
         self.inner.http.evict_downloader(downloader_id);
         self.inner.runtime_lock().downloaders.remove(&downloader_id);
-        self.inner.refresh_has_states().await?;
+        if let Err(error) = self.inner.refresh_has_states().await {
+            tracing::warn!(
+                downloader_id,
+                "playback throttle state refresh after downloader delete failed: {error}"
+            );
+        }
         Ok(removed)
     }
 
@@ -495,13 +500,7 @@ impl PlaybackThrottleService {
     ) -> Result<PlaybackThrottleStatus, PlaybackThrottleError> {
         let _guard = self.inner.operation_lock.lock().await;
         let updated = self.inner.repo.update_config(&patch).await?;
-        {
-            let mut runtime = self.inner.runtime_lock();
-            runtime.config = Some(updated.clone());
-            if !updated.enabled {
-                runtime.manual_release = false;
-            }
-        }
+        self.inner.runtime_lock().config = Some(updated.clone());
         self.inner.reset_schedule();
         if let Err(error) = self.inner.evaluate_locked().await {
             tracing::debug!("playback throttle immediate evaluate failed: {error}");
@@ -627,6 +626,8 @@ impl Inner {
             let (Some(record), Some(state)) = (record, state) else {
                 return Ok(());
             };
+            // 释放前淘汰熔断器状态，避免熔断打开时跳过唯一一次放手机会。
+            self.http.evict_downloader(downloader_id);
             baselines = Some(state.ledgers.map(|ledger| ledger.baseline));
             self.reconcile_downloader(&record, Some(&state), Target::default())
                 .await
@@ -689,7 +690,7 @@ impl Inner {
         let snapshots = self.sessions.snapshot();
         let (has_states, manual_release) = {
             let mut runtime = self.runtime_lock();
-            if runtime.manual_release && snapshots.is_empty() {
+            if runtime.manual_release && (snapshots.is_empty() || !config.enabled) {
                 runtime.manual_release = false;
             }
             (runtime.has_states, runtime.manual_release)

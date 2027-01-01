@@ -423,6 +423,8 @@ impl ScrapeService {
 
         if options.tmdb_id.is_some() {
             validate_tmdb_scope(&options, &candidates)?;
+            // 显式 tmdb_id 的手动刮削：校验全部通过后清空 L1，立刻重新查询上游元数据。
+            self.scraper.invalidate_all();
         }
 
         // 混合根 / 托管模式：已有 `metadata_locked = 1` 条目保持原类型（电影/剧集）。
@@ -2082,6 +2084,8 @@ impl ScrapeService {
             .ok_or_else(|| ScrapeError::NotFound("媒体库根目录不存在".to_owned()))?;
         validate_root_kind(&root)?;
         let managed = self.managed_dir()?;
+        // 手动识别：校验全部通过后清空 L1，保证立刻重新查询上游元数据。
+        self.scraper.invalidate_all();
         let type_name = if request.media_type == MediaType::Movie {
             "movie"
         } else {

@@ -948,6 +948,55 @@ async fn corrupt_ledger_errors_reconcile_without_writes_and_keeps_row() {
 }
 
 #[tokio::test]
+async fn delete_downloader_releases_when_circuit_is_open() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert!(repo_state(&fixture).await.is_some());
+
+    fixture.mock.state().fail_preferences = true;
+    for _ in 0..5 {
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("failing reconcile");
+    }
+    assert_eq!(
+        fixture
+            .harness
+            .http
+            .downloader_controls()
+            .state(fixture.downloader_id)
+            .breaker
+            .state(),
+        CircuitState::Open,
+        "five consecutive failures must open the circuit"
+    );
+
+    fixture.mock.state().fail_preferences = false;
+    assert!(
+        fixture
+            .service
+            .delete_downloader(fixture.downloader_id)
+            .await
+            .expect("delete")
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "delete must evict the open circuit and restore the limit before removing the ledger"
+    );
+    assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
 async fn delete_downloader_succeeds_with_corrupt_ledger() {
     let fixture = setup().await;
     seed_corrupt_ledger(&fixture).await;
@@ -974,6 +1023,47 @@ async fn delete_downloader_succeeds_with_corrupt_ledger() {
             .await
             .expect("count ledger rows");
     assert_eq!(rows, 0, "delete must cascade the corrupt ledger row");
+}
+
+#[tokio::test]
+async fn delete_downloader_ignores_another_corrupt_ledger() {
+    let fixture = setup().await;
+    let (other_id, _other_addr) =
+        add_qb_downloader(&fixture.harness, QbMock::new(0, 0), "qb-other").await;
+    sqlx::query(
+        "INSERT INTO playback_throttle_state (downloader_id, ledger_json) VALUES (?, 'not-json')",
+    )
+    .bind(other_id)
+    .execute(fixture.harness.db.pool())
+    .await
+    .expect("seed corrupt ledger for other downloader");
+
+    assert!(
+        fixture
+            .service
+            .delete_downloader(fixture.downloader_id)
+            .await
+            .expect("delete must succeed even when another ledger is corrupt")
+    );
+    assert!(
+        fixture
+            .harness
+            .downloaders
+            .get_by_id(fixture.downloader_id)
+            .await
+            .expect("get downloader")
+            .is_none()
+    );
+    assert!(
+        fixture
+            .harness
+            .downloaders
+            .get_by_id(other_id)
+            .await
+            .expect("get other downloader")
+            .is_some(),
+        "the unrelated downloader must remain"
+    );
 }
 
 #[tokio::test]
@@ -1864,6 +1954,47 @@ async fn manual_release_survives_config_change_until_feature_toggled_off() {
         .expect("re-enable");
     fixture.service.tick().await.expect("new round applies");
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+}
+
+#[tokio::test]
+async fn restore_while_disabled_applies_immediately_when_reenabled() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+
+    fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            enabled: Some(false),
+            ..enabled_config(10_000, 256)
+        })
+        .await
+        .expect("disable");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+
+    fixture
+        .service
+        .restore_all()
+        .await
+        .expect("restore while disabled");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("re-enable");
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        TARGET_UP,
+        "manual release taken while disabled must not survive re-enable"
+    );
 }
 
 #[tokio::test]

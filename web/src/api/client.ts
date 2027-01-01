@@ -54,9 +54,6 @@ import type {
   OrganizeResult,
   Page,
   PageQuery,
-  PlaybackThrottleCheck,
-  PlaybackThrottlePatch,
-  PlaybackThrottleStatus,
   PriorityProfileCreateRequest,
   PriorityProfilePatchRequest,
   PriorityProfileView,
@@ -685,42 +682,6 @@ export const systemApi = {
     return apiRequest<void>(`/system/settings/${encodeURIComponent(key)}`, {
       ...options,
       method: 'DELETE',
-    })
-  },
-}
-
-const THROTTLE_PATH = '/system/playback-throttle'
-
-/** 保存和恢复会当场联系每台下载器，连不上时要等它超时。 */
-const THROTTLE_TIMEOUT_MS = 60_000
-
-export const playbackThrottleApi = {
-  status(options: ApiRequestOptions = {}): Promise<PlaybackThrottleStatus> {
-    return apiRequest<PlaybackThrottleStatus>(THROTTLE_PATH, { ...options, method: 'GET' })
-  },
-  update(
-    patch: PlaybackThrottlePatch,
-    options: ApiRequestOptions = {},
-  ): Promise<PlaybackThrottleStatus> {
-    return apiRequest<PlaybackThrottleStatus>(THROTTLE_PATH, {
-      timeoutMs: THROTTLE_TIMEOUT_MS,
-      ...options,
-      method: 'PATCH',
-      body: patch,
-    })
-  },
-  check(options: ApiRequestOptions = {}): Promise<{ downloaders: PlaybackThrottleCheck[] }> {
-    return apiRequest<{ downloaders: PlaybackThrottleCheck[] }>(`${THROTTLE_PATH}/preflight`, {
-      timeoutMs: THROTTLE_TIMEOUT_MS,
-      ...options,
-      method: 'POST',
-    })
-  },
-  restore(options: ApiRequestOptions = {}): Promise<PlaybackThrottleStatus> {
-    return apiRequest<PlaybackThrottleStatus>(`${THROTTLE_PATH}/restore`, {
-      timeoutMs: THROTTLE_TIMEOUT_MS,
-      ...options,
-      method: 'POST',
     })
   },
 }

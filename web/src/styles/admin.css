@@ -376,108 +376,6 @@
   transform: rotate(90deg);
 }
 
-/* ---------- 现在的状态 ---------- */
-
-/* 整页只有正在发生的事有底色。 */
-.now-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-bottom: 8px;
-}
-
-.now-card.busy {
-  gap: 14px;
-  margin-bottom: 22px;
-  padding: 18px;
-  border-radius: 24px;
-  background: var(--card);
-  box-shadow: var(--card-sh);
-}
-
-.now-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.now-title {
-  color: var(--t2);
-  font-size: var(--fs17);
-  font-weight: var(--w2);
-  line-height: 1.35;
-}
-
-.now-card.busy .now-title {
-  color: var(--t1);
-  font-size: var(--fs17);
-  font-weight: var(--w3);
-}
-
-.now-sub {
-  margin-top: 2px;
-  color: var(--t2);
-  font-size: var(--fs14);
-}
-
-.now-limits {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.now-limits > div {
-  display: flex;
-  align-items: baseline;
-  gap: 16px;
-}
-
-.now-limits dt {
-  flex: 1;
-  min-width: 0;
-  color: var(--t2);
-  font-size: var(--fs14);
-}
-
-.now-limits dd {
-  font-size: var(--fs17);
-  font-weight: var(--w3);
-  font-variant-numeric: tabular-nums;
-}
-
-.now-limits dd span {
-  color: var(--t3);
-  font-weight: var(--w1);
-}
-
-/* 卡片放进 Fold 里时，给阴影和间距留位置。 */
-.card-fold {
-  margin: 0 -20px;
-}
-
-.card-fold > div {
-  padding: 0 20px;
-}
-
-.setting-note {
-  padding-bottom: 14px;
-}
-
-.setting-picks {
-  display: flex;
-  flex: 1 1 260px;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  min-height: 44px;
-}
-
-.setting-picks .admin-hint {
-  flex: 1 0 100%;
-}
-
 .setting-edit {
   display: flex;
   flex-wrap: wrap;
@@ -560,8 +458,7 @@
     flex: 1 0 100%;
   }
 
-  .setting-edit .field,
-  .setting-picks {
+  .setting-edit .field {
     flex: 1 0 100%;
   }
 }

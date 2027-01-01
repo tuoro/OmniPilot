@@ -824,7 +824,7 @@ impl TransmissionClient {
             if key.starts_with("speed-limit-") {
                 arguments.insert(format!("{key}-enabled"), Value::Bool(update.enabled));
             }
-            arguments.insert(key.to_owned(), json!(tr_update_kib(update.bytes)));
+            arguments.insert(key.to_owned(), json!(bytes_to_kilobytes(update.bytes)));
         }
         if arguments.is_empty() {
             return Ok(());
@@ -926,15 +926,7 @@ fn tr_alt_limit(value_kib: Option<i64>) -> SpeedLimit {
     }
 }
 
-/// 更新方向限速时换算 KiB/s：保留禁用态非零预设值（仅 0 保持 0）。
-fn tr_update_kib(bytes: u64) -> u64 {
-    if bytes == 0 {
-        0
-    } else {
-        bytes_to_kilobytes(bytes)
-    }
-}
-
+/// 写入方向限速：0 关闭并保留预设值，非零按 KiB/s 取整。
 fn apply_limit_args(
     arguments: &mut Map<String, Value>,
     download_limit: Option<u64>,

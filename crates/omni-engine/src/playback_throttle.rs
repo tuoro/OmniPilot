@@ -238,29 +238,33 @@ fn plan_direction(
     }
 }
 
+/// 冷却：保持最后一次值；播放结束后才开始计到期时间，播放中到期时间为 `None`。
 #[derive(Debug, Default)]
 struct Cooldown {
-    held: Option<(u64, Instant)>,
+    held: Option<(u64, Option<Instant>)>,
 }
 
 impl Cooldown {
     fn desired(&mut self, desired: Option<u64>, now: Instant, cooldown: Duration) -> Option<u64> {
         if let Some(value) = desired {
-            self.held = Some((value, now));
+            self.held = Some((value, None));
             return Some(value);
         }
-        if let Some((value, at)) = self.held {
-            if now.saturating_duration_since(at) < cooldown {
-                return Some(value);
+        let (value, expires_at) = self.held?;
+        let expires_at = match expires_at {
+            Some(at) => at,
+            None => {
+                let at = now + cooldown;
+                self.held = Some((value, Some(at)));
+                at
             }
-        }
-        self.held = None;
-        None
+        };
+        (now < expires_at).then_some(value)
     }
 
-    fn remaining(&self, now: Instant, cooldown: Duration) -> Option<u64> {
-        let (_, at) = self.held?;
-        let remaining = cooldown.saturating_sub(now.saturating_duration_since(at));
+    fn remaining(&self, now: Instant) -> Option<u64> {
+        let (_, expires_at) = self.held?;
+        let remaining = expires_at?.saturating_duration_since(now);
         (!remaining.is_zero()).then(|| remaining.as_secs().max(1))
     }
 
@@ -482,11 +486,10 @@ impl PlaybackThrottleService {
         let config = self.inner.config().await?;
         let (restore_pending_secs, snapshots) = {
             let runtime = self.inner.runtime_lock();
-            let cooldown = Duration::from_secs(u64::try_from(config.cooldown_secs).unwrap_or(45));
             let now = Instant::now();
             let pending = [
-                runtime.upload_cooldown.remaining(now, cooldown),
-                runtime.download_cooldown.remaining(now, cooldown),
+                runtime.upload_cooldown.remaining(now),
+                runtime.download_cooldown.remaining(now),
             ]
             .into_iter()
             .flatten()
@@ -559,14 +562,14 @@ impl Inner {
         self.runtime_lock().downloaders.remove(&downloader_id);
     }
 
-    /// 管理员操作后立即重试：清掉冷却、退避和熔断，否则离线期间积累的失败会挡住这一次。
+    /// 管理员操作后立即重试：清掉冷却、退避与全部下载器熔断（包括功能关闭时
+    /// 预检连续失败打开的熔断），否则离线期间积累的失败会挡住这一次。
     fn reset_schedule(&self) {
+        self.http.downloader_controls().clear();
         let mut runtime = self.runtime_lock();
         runtime.upload_cooldown.clear();
         runtime.download_cooldown.clear();
-        for (downloader_id, _) in runtime.downloaders.drain() {
-            self.http.evict_downloader(downloader_id);
-        }
+        runtime.downloaders.clear();
     }
 
     async fn tick(&self) -> Result<(), PlaybackThrottleError> {
@@ -904,15 +907,14 @@ impl Inner {
         states: &[PlaybackThrottleState],
     ) -> Result<Vec<PlaybackThrottleDownloaderStatus>, PlaybackThrottleError> {
         let records = self.downloaders.list_all().await?;
-        let state_by_id: HashMap<i64, PlaybackThrottleState> = states
+        let state_by_id: HashMap<i64, &PlaybackThrottleState> = states
             .iter()
-            .cloned()
             .map(|state| (state.downloader_id, state))
             .collect();
         let runtime = self.runtime_lock();
         let mut result = Vec::new();
         for record in records {
-            let state = state_by_id.get(&record.id);
+            let state = state_by_id.get(&record.id).copied();
             if !config.targets(&record) && state.is_none() {
                 continue;
             }
@@ -1197,19 +1199,32 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_holds_last_value_per_direction() {
+    fn cooldown_holds_last_value_and_counts_down_only_after_playback_ends() {
         let now = Instant::now();
         let cooldown = Duration::from_secs(45);
         let mut value = Cooldown::default();
         assert_eq!(value.desired(Some(100), now, cooldown), Some(100));
         assert_eq!(
-            value.desired(None, now + Duration::from_secs(44), cooldown),
+            value.remaining(now + Duration::from_secs(30)),
+            None,
+            "playing must not report a restore countdown"
+        );
+        assert_eq!(
+            value.desired(Some(100), now + Duration::from_secs(30), cooldown),
+            Some(100)
+        );
+        let ended = now + Duration::from_secs(44);
+        assert_eq!(value.desired(None, ended, cooldown), Some(100));
+        assert_eq!(value.remaining(ended), Some(45));
+        assert_eq!(
+            value.desired(None, ended + Duration::from_secs(44), cooldown),
             Some(100)
         );
         assert_eq!(
-            value.desired(None, now + Duration::from_secs(46), cooldown),
+            value.desired(None, ended + Duration::from_secs(46), cooldown),
             None
         );
+        assert_eq!(value.remaining(ended + Duration::from_secs(46)), None);
     }
 
     #[test]

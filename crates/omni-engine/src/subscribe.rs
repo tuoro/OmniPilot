@@ -452,6 +452,33 @@ impl SubscriptionService {
             }
         };
 
+        // 0. 历史已覆盖全部集数：无需访问媒体库或搜索，直接完结。电影不走这里
+        //    （`is_completed` 对电影恒为真），避免“没找到电影”被误判完结。
+        if record.media_type == MediaType::Tv
+            && is_completed(
+                record.media_type,
+                &record.downloaded_episodes,
+                record.total_episodes,
+            )
+        {
+            return self
+                .finish(
+                    record.clone(),
+                    record.downloaded_episodes.clone(),
+                    CheckOutcome {
+                        library_hit: false,
+                        submitted: false,
+                        torrent_title: None,
+                        info_hash: None,
+                        new_episodes: Vec::new(),
+                        message: "episodes_complete".to_owned(),
+                        status: SubscriptionStatus::Completed,
+                        last_error: None,
+                    },
+                )
+                .await;
+        }
+
         // 1. 活跃媒体服务器快速判重（离线优雅降级）。
         let library_hit = self.library_contains(&record).await;
         if library_hit {

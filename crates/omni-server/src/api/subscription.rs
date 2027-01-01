@@ -316,6 +316,8 @@ fn map_subscribe_error(error: SubscribeError) -> ApiError {
                     "priority_profile_id",
                     "priority_profile_id 不存在或无效",
                 )
+            } else if let Some(message) = message.strip_prefix("downloaded_episodes: ") {
+                field_error("body", "downloaded_episodes", message)
             } else {
                 field_error("body", "request", message)
             }
@@ -466,6 +468,10 @@ pub(crate) async fn get_subscription(
 }
 
 /// `PATCH /api/v1/subscriptions/{id}`。
+///
+/// 修改 `episode_offset` 且已有下载历史时，必须同时提交 `downloaded_episodes`
+/// （之前填错了就按新偏移换算，只影响以后的发布就原样提交），否则返回 422
+/// （字段 `downloaded_episodes`）。
 pub(crate) async fn patch_subscription(
     State(state): State<AppState>,
     auth: AuthUser,

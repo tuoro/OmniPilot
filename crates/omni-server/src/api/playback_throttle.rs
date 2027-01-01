@@ -234,11 +234,13 @@ pub(crate) async fn preflight_playback_throttle(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let request: PlaybackThrottlePreflightRequest = parse_optional_body(&body, "request")?;
-    if let Some(ids) = request.downloader_ids.as_deref() {
-        validate_downloader_ids(ids)?;
-    }
+    let downloader_ids = request
+        .downloader_ids
+        .as_deref()
+        .map(validate_downloader_ids)
+        .transpose()?;
     let entries: Vec<PlaybackThrottlePreflightEntry> = service(&state)
-        .preflight(request.downloader_ids)
+        .preflight(downloader_ids)
         .await
         .map_err(map_error)?;
     Ok(Json(json!({ "downloaders": entries })).into_response())

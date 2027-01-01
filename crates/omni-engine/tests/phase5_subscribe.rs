@@ -568,6 +568,205 @@ async fn tv_subscription_submits_each_episode_once_and_completes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_history_completes_tv_without_search_but_not_movie() {
+    let feed_addr = spawn_feed(Vec::new()).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("history-complete", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "EmptySite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+
+    let mut tv = tv_subscription(admin.id, downloader_id, site_id);
+    tv.total_episodes = Some(2);
+    tv.downloaded_episodes = vec![1, 2];
+    let tv = harness
+        .subscription_service
+        .create(&admin, tv)
+        .await
+        .expect("tv creates");
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, tv.id)
+        .await
+        .expect("tv check");
+    assert!(result.checked, "{result:?}");
+    assert!(!result.submitted, "{result:?}");
+    assert!(result.completed, "{result:?}");
+    assert_eq!(result.message, "episodes_complete");
+    assert_eq!(result.subscription.status, SubscriptionStatus::Completed);
+    assert_eq!(result.subscription.downloaded_episodes, vec![1, 2]);
+    assert_eq!(qb.add_requests(), 0);
+
+    let mut movie = tv_subscription(admin.id, downloader_id, site_id);
+    movie.title = "No Such Movie".to_owned();
+    movie.media_type = MediaType::Movie;
+    movie.media_id = "555".to_owned();
+    movie.season = None;
+    movie.total_episodes = None;
+    movie.downloaded_episodes = Vec::new();
+    let movie = harness
+        .subscription_service
+        .create(&admin, movie)
+        .await
+        .expect("movie creates");
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, movie.id)
+        .await
+        .expect("movie check");
+    assert!(result.checked, "{result:?}");
+    assert!(!result.submitted, "{result:?}");
+    assert!(
+        !result.completed,
+        "movie without candidates must stay active: {result:?}"
+    );
+    assert_eq!(result.message, "no_candidates");
+    assert_eq!(result.subscription.status, SubscriptionStatus::Active);
+    assert_eq!(qb.add_requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correcting_wrong_offset_shifts_history_and_completes() {
+    let wrong_feed = spawn_feed(vec![FeedItem {
+        title: "Show Name S02E02 1080p WEB-DL",
+        hash: HASH_OFFSET,
+        seeders: 100,
+        size: 2_000_000_000,
+    }])
+    .await;
+    let fixed_feed = spawn_feed(vec![FeedItem {
+        title: "Show Name S02E03 1080p WEB-DL",
+        hash: HASH_E1_1080,
+        seeders: 100,
+        size: 2_000_000_000,
+    }])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("offset-correct-history", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let wrong_site = add_site(&harness, "WrongOffsetSite", wrong_feed).await;
+    let fixed_site = add_site(&harness, "FixedOffsetSite", fixed_feed).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let mut input = tv_subscription(admin.id, downloader_id, wrong_site);
+    input.total_episodes = Some(2);
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+
+    // 偏移一开始填错为 0：E02 被记成第 2 集。
+    let first = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("first check");
+    assert!(first.submitted, "{first:?}");
+    assert_eq!(first.new_episodes, vec![2]);
+    assert_eq!(first.subscription.downloaded_episodes, vec![2]);
+    assert_eq!(first.subscription.status, SubscriptionStatus::Active);
+
+    // 修正偏移为 -1，并把旧记录第 2 集按新偏移换算成第 1 集。
+    let updated = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                episode_offset: Some(-1),
+                downloaded_episodes: Some(vec![1]),
+                site_ids: Some(vec![fixed_site]),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("offset correction");
+    assert_eq!(updated.episode_offset, -1);
+    assert_eq!(updated.downloaded_episodes, vec![1]);
+
+    // E03 换算为第 2 集，补齐后正常完结。
+    let second = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("second check");
+    assert!(second.submitted, "{second:?}");
+    assert_eq!(second.new_episodes, vec![2]);
+    assert_eq!(second.subscription.downloaded_episodes, vec![1, 2]);
+    assert_eq!(second.subscription.status, SubscriptionStatus::Completed);
+    assert!(second.completed, "{second:?}");
+    assert_eq!(qb.add_requests(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renumbering_second_half_keeps_first_half_history_and_completes() {
+    let feed_addr = spawn_feed(vec![
+        FeedItem {
+            title: "Show Name S02E01 1080p WEB-DL",
+            hash: HASH_E1_1080,
+            seeders: 100,
+            size: 2_000_000_000,
+        },
+        FeedItem {
+            title: "Show Name S02E02 1080p WEB-DL",
+            hash: HASH_E2_1080,
+            seeders: 100,
+            size: 2_000_000_000,
+        },
+    ])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("offset-renumber-history", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "RenumberSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.total_episodes = Some(4);
+    input.downloaded_episodes = vec![1, 2];
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+
+    // 后半季从 E01 重新编号：偏移 +2，前半季记录原样提交。
+    let updated = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                episode_offset: Some(2),
+                downloaded_episodes: Some(vec![1, 2]),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("offset renumber");
+    assert_eq!(updated.episode_offset, 2);
+    assert_eq!(updated.downloaded_episodes, vec![1, 2]);
+
+    // E01 -> 3、E02 -> 4：后半季照常下载，最终正常完结。
+    let first = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("first check");
+    assert!(first.submitted, "{first:?}");
+    assert_eq!(first.subscription.status, SubscriptionStatus::Active);
+    let second = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("second check");
+    assert!(second.submitted, "{second:?}");
+    assert_eq!(second.subscription.downloaded_episodes, vec![1, 2, 3, 4]);
+    assert_eq!(second.subscription.status, SubscriptionStatus::Completed);
+    assert!(second.completed, "{second:?}");
+    assert_eq!(qb.add_requests(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
     struct Case {
         name: &'static str,
@@ -712,6 +911,7 @@ async fn offset_change_keeps_downloaded_episodes_and_submits_new_episode() {
             record.id,
             &SubscriptionPatch {
                 episode_offset: Some(12),
+                downloaded_episodes: Some((1..=12).collect()),
                 ..SubscriptionPatch::default()
             },
         )
@@ -779,6 +979,7 @@ async fn offset_change_after_download_records_shifted_episode_without_second_tor
             record.id,
             &SubscriptionPatch {
                 episode_offset: Some(-12),
+                downloaded_episodes: Some(vec![13]),
                 ..SubscriptionPatch::default()
             },
         )

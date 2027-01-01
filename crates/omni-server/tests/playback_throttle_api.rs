@@ -235,6 +235,20 @@ async fn playback_throttle_endpoints_require_superuser_and_reject_unknown_fields
     assert_eq!(body["config"]["downloader_ids"][0], downloader_id);
     assert_eq!(body["config"]["wan_safety_factor"], 1.5);
     assert_no_secret_leak(&response.text());
+    let preflight = app
+        .request(
+            Method::POST,
+            "/api/v1/system/playback-throttle/preflight",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"downloader_ids": [downloader_id, downloader_id]})),
+        )
+        .await;
+    assert_eq!(preflight.status, StatusCode::OK, "{}", preflight.text());
+    assert_eq!(
+        preflight.json()["downloaders"].as_array().map(Vec::len),
+        Some(1),
+        "duplicate downloader_ids must be deduplicated"
+    );
     let response = app
         .request(
             Method::PATCH,
@@ -410,6 +424,58 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
         .await;
     assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.text());
     assert_eq!(fetched.json()["episode_offset"], 12);
+
+    let with_history = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"downloaded_episodes": [2]})),
+        )
+        .await;
+    assert_eq!(
+        with_history.status,
+        StatusCode::OK,
+        "{}",
+        with_history.text()
+    );
+    let rejected = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"episode_offset": 11})),
+        )
+        .await;
+    assert_eq!(
+        rejected.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        rejected.text()
+    );
+    let body = rejected.json();
+    assert_eq!(body["code"], "validation_error", "{body}");
+    assert_eq!(
+        body["details"][0]["location"],
+        json!(["body", "downloaded_episodes"]),
+        "{body}"
+    );
+    let message = body["details"][0]["message"].as_str().expect("message");
+    assert!(
+        message.contains("修改集数偏移时，请同时提交已下载集数"),
+        "{message}"
+    );
+    let accepted = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"episode_offset": 11, "downloaded_episodes": [1]})),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text());
+    assert_eq!(accepted.json()["episode_offset"], 11);
+    assert_eq!(accepted.json()["downloaded_episodes"], json!([1]));
 
     let key = app
         .request(

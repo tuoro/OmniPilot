@@ -204,7 +204,7 @@ pub struct SubscriptionPatch {
     pub year: Option<Option<i64>>,
     /// 新季号。
     pub season: Option<Option<i64>>,
-    /// 新集数偏移。
+    /// 新集数偏移；已有下载历史时变更须同时提交 `downloaded_episodes`。
     pub episode_offset: Option<i64>,
     /// 新总集数。
     pub total_episodes: Option<Option<i64>>,
@@ -1007,7 +1007,19 @@ fn merge_patch(
         None => validate_season(media_type, existing.season)?,
     };
     let episode_offset = match patch.episode_offset {
-        Some(value) => validate_episode_offset(value)?,
+        Some(value) => {
+            let value = validate_episode_offset(value)?;
+            if value != existing.episode_offset
+                && !existing.downloaded_episodes.is_empty()
+                && patch.downloaded_episodes.is_none()
+            {
+                return Err(StorageError::InvalidData(
+                    "downloaded_episodes: 修改集数偏移时，请同时提交已下载集数：之前填错了就按新偏移换算，只影响以后的发布就原样提交"
+                        .to_owned(),
+                ));
+            }
+            value
+        }
         None => existing.episode_offset,
     };
     let total_episodes = match patch.total_episodes {

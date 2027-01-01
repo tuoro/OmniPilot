@@ -162,6 +162,72 @@ async fn episode_offset_round_trip_and_range_validation() {
     assert_eq!(fetched.episode_offset, -2_000);
 }
 
+#[tokio::test]
+async fn offset_change_with_history_requires_downloaded_episodes() {
+    let (db, vault, _dir) = test_db("offset-history").await;
+    let user = create_user(&db, &vault, "alice").await;
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let mut input = new_subscription(user.id, "101", 0);
+    input.downloaded_episodes = vec![2];
+    let created = repo.create(&input).await.expect("create");
+
+    let error = repo
+        .update(
+            created.id,
+            Some(user.id),
+            &SubscriptionPatch {
+                episode_offset: Some(-1),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("offset change with history must require downloaded_episodes");
+    assert!(matches!(&error, StorageError::InvalidData(_)), "{error:?}");
+    let StorageError::InvalidData(message) = error else {
+        unreachable!("checked above");
+    };
+    assert!(
+        message.contains("修改集数偏移时，请同时提交已下载集数"),
+        "{message}"
+    );
+    assert!(message.contains("之前填错了就按新偏移换算"), "{message}");
+    assert!(message.contains("只影响以后的发布就原样提交"), "{message}");
+
+    let unchanged = repo
+        .update(created.id, Some(user.id), &patch_offset(0))
+        .await
+        .expect("offset unchanged")
+        .expect("exists");
+    assert_eq!(unchanged.episode_offset, 0);
+    assert_eq!(unchanged.downloaded_episodes, vec![2]);
+
+    let converted = repo
+        .update(
+            created.id,
+            Some(user.id),
+            &SubscriptionPatch {
+                episode_offset: Some(-1),
+                downloaded_episodes: Some(vec![1]),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("offset change with history")
+        .expect("exists");
+    assert_eq!(converted.episode_offset, -1);
+    assert_eq!(converted.downloaded_episodes, vec![1]);
+
+    let mut empty = new_subscription(user.id, "102", 0);
+    empty.downloaded_episodes = Vec::new();
+    let empty = repo.create(&empty).await.expect("create empty");
+    let updated = repo
+        .update(empty.id, Some(user.id), &patch_offset(5))
+        .await
+        .expect("offset change with empty history")
+        .expect("exists");
+    assert_eq!(updated.episode_offset, 5);
+}
+
 async fn create_downloader(db: &Database, vault: &CredentialVault, name: &str) -> i64 {
     let repo = DownloaderRepo::new(db.pool().clone(), vault.clone());
     repo.create(&NewDownloader {

@@ -2286,7 +2286,7 @@ async fn unicode_search_genre_and_indexed_artist_id_use_rust_normalized_columns(
 
 #[tokio::test]
 async fn subsonic_download_head_and_scrobble_lifecycle() {
-    let fixture = setup().await;
+    let fixture = setup_with_ttl(Duration::from_millis(400)).await;
     let tracker = fixture
         .state
         .playback_sessions
@@ -2360,7 +2360,9 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
         snapshot[0].session_key
     );
 
-    // submission=false 续期。
+    // submission=false 续期：睡过原 TTL 的一半后续期，再睡过剩余一半；
+    // 若不续期，会话会在第二次睡眠中过期。
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let renew = send(
         &fixture.router,
         Method::GET,
@@ -2374,7 +2376,12 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
     .await;
     assert_eq!(renew.status(), StatusCode::OK);
     let _ = body_bytes(renew).await;
-    assert_eq!(tracker.len(), 1);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        tracker.len(),
+        1,
+        "submission=false must renew the existing session past its TTL"
+    );
 
     // 旧条目的 submission=true 到达时，正在播的会话仍然保留。
     let submitted = send(

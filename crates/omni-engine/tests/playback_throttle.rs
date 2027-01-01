@@ -682,6 +682,11 @@ async fn wan_applies_reserved_upload_target_and_restores_after_cooldown() {
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(stored.ledgers[0].baseline.map(|limit| limit.bytes), Some(0));
     assert_eq!(stored.ledgers[0].applied, Some(TARGET_UP));
+    let playing = fixture.service.status().await.expect("status");
+    assert_eq!(
+        playing.restore_pending_secs, None,
+        "playing must not report a restore countdown"
+    );
 
     fixture.tracker.clear();
     fixture.service.tick().await.expect("cooldown start");
@@ -1032,6 +1037,48 @@ async fn restore_all_and_disable_release_immediately_after_circuit_opens() {
         assert!(
             all_states(&fixture.harness).await.is_empty(),
             "{label}: ledger must be cleared"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reset_clears_circuit_opened_by_preflight_while_disabled() {
+    for use_update in [false, true] {
+        let label = if use_update {
+            "preflight-circuit-update"
+        } else {
+            "preflight-circuit-restore"
+        };
+        let fixture = setup_with_interval(label, Duration::from_millis(5), 0, 0).await;
+        fixture.mock.state().fail_preferences = true;
+        for _ in 0..5 {
+            let entries = fixture
+                .service
+                .preflight(Some(vec![fixture.downloader_id]))
+                .await
+                .expect("preflight");
+            assert!(!entries[0].ok, "{label}: preflight must fail");
+        }
+        let controls = fixture.harness.http.downloader_controls();
+        assert_eq!(
+            controls.state(fixture.downloader_id).breaker.state(),
+            CircuitState::Open,
+            "{label}: five failed preflights must open the circuit"
+        );
+        fixture.mock.state().fail_preferences = false;
+        if use_update {
+            fixture
+                .service
+                .update_config(enabled_config(10_000, 256))
+                .await
+                .expect("enable");
+        } else {
+            fixture.service.restore_all().await.expect("restore");
+        }
+        assert_eq!(
+            controls.state(fixture.downloader_id).breaker.state(),
+            CircuitState::Closed,
+            "{label}: reset must clear every downloader's circuit"
         );
     }
 }
@@ -2181,6 +2228,68 @@ async fn delete_downloader_releases_inside_service_lock() {
     );
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn restore_countdown_tracks_each_direction_independently() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(both_config())
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    lan_session(&fixture);
+    fixture.service.tick().await.expect("apply both");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().regular_dl, 500 * 1024);
+    assert_eq!(
+        fixture
+            .service
+            .status()
+            .await
+            .expect("status")
+            .restore_pending_secs,
+        None,
+        "both directions playing must not report a restore countdown"
+    );
+
+    fixture.tracker.end("wan");
+    fixture.service.tick().await.expect("wan ends");
+    assert!(
+        fixture
+            .service
+            .status()
+            .await
+            .expect("status")
+            .restore_pending_secs
+            .is_some(),
+        "upload direction must still count down while LAN playback continues"
+    );
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().regular_dl, 500 * 1024);
+
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("upload restores while LAN plays");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_eq!(
+        fixture.mock.state().regular_dl,
+        500 * 1024,
+        "download direction must stay limited while LAN playback continues"
+    );
+    assert_eq!(
+        fixture
+            .service
+            .status()
+            .await
+            .expect("status")
+            .restore_pending_secs,
+        None
+    );
 }
 
 #[tokio::test]

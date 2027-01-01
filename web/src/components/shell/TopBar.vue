@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
+import BrandMark from '../BrandMark.vue'
 import Icon from '../Icon.vue'
 import EnginePopover from './EnginePopover.vue'
 import { Glass } from '../../lib/glass'
@@ -87,10 +88,7 @@ onBeforeUnmount(() => {
 <template>
   <header class="top">
     <button class="brand" type="button" aria-label="OmniPilot 首页" @click="goHome">
-      <svg viewBox="0 0 32 32" aria-hidden="true">
-        <circle cx="16" cy="16" r="13.2" fill="none" stroke="currentColor" stroke-width="2.6" />
-        <path d="M5.100 20.900A12 12 0 0 0 26.900 11.100z" fill="currentColor" />
-      </svg>
+      <BrandMark />
       <span>OmniPilot</span>
     </button>
 

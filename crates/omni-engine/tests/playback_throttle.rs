@@ -922,13 +922,7 @@ async fn corrupt_ledger_errors_reconcile_without_writes_and_keeps_row() {
         .await
         .expect("enable");
     wan_session(&fixture, 8_000_000);
-    sqlx::query(
-        "INSERT INTO playback_throttle_state (downloader_id, ledger_json) VALUES (?, 'not-json')",
-    )
-    .bind(fixture.downloader_id)
-    .execute(fixture.harness.db.pool())
-    .await
-    .expect("seed corrupt ledger");
+    seed_corrupt_ledger(&fixture).await;
     let requests_before = fixture.mock.state().requests.len();
     let error = fixture
         .service
@@ -951,6 +945,74 @@ async fn corrupt_ledger_errors_reconcile_without_writes_and_keeps_row() {
     .await
     .expect("raw row");
     assert_eq!(raw, "not-json");
+}
+
+#[tokio::test]
+async fn delete_downloader_succeeds_with_corrupt_ledger() {
+    let fixture = setup().await;
+    seed_corrupt_ledger(&fixture).await;
+    assert!(
+        fixture
+            .service
+            .delete_downloader(fixture.downloader_id)
+            .await
+            .expect("delete must not be blocked by corrupt ledger")
+    );
+    assert!(
+        fixture
+            .harness
+            .downloaders
+            .get_by_id(fixture.downloader_id)
+            .await
+            .expect("get downloader")
+            .is_none()
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM playback_throttle_state WHERE downloader_id = ?")
+            .bind(fixture.downloader_id)
+            .fetch_one(fixture.harness.db.pool())
+            .await
+            .expect("count ledger rows");
+    assert_eq!(rows, 0, "delete must cascade the corrupt ledger row");
+}
+
+#[tokio::test]
+async fn update_address_with_corrupt_ledger_keeps_row_and_limit_error() {
+    let fixture = setup().await;
+    seed_corrupt_ledger(&fixture).await;
+    let updated = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                base_url: Some("http://127.0.0.1:1".to_owned()),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update must not be blocked by corrupt ledger")
+        .expect("downloader exists");
+    assert_eq!(updated.base_url, "http://127.0.0.1:1");
+    let error = fixture
+        .service
+        .tick()
+        .await
+        .expect_err("limit engine must keep reporting corrupt ledger");
+    assert!(
+        matches!(
+            error,
+            omni_engine::PlaybackThrottleError::Storage(omni_storage::StorageError::CorruptData(_))
+        ),
+        "{error:?}"
+    );
+    let raw: String = sqlx::query_scalar(
+        "SELECT ledger_json FROM playback_throttle_state WHERE downloader_id = ?",
+    )
+    .bind(fixture.downloader_id)
+    .fetch_one(fixture.harness.db.pool())
+    .await
+    .expect("raw row");
+    assert_eq!(raw, "not-json", "corrupt ledger must be kept");
 }
 
 fn assert_eq_original(fixture: &Fixture) {
@@ -1443,6 +1505,55 @@ async fn all_states(harness: &Harness) -> Vec<PlaybackThrottleState> {
         .list_states()
         .await
         .expect("states")
+}
+
+async fn seed_corrupt_ledger(fixture: &Fixture) {
+    sqlx::query(
+        "INSERT INTO playback_throttle_state (downloader_id, ledger_json) VALUES (?, 'not-json')",
+    )
+    .bind(fixture.downloader_id)
+    .execute(fixture.harness.db.pool())
+    .await
+    .expect("seed corrupt ledger");
+}
+
+fn transfer_info_reads(fixture: &Fixture) -> usize {
+    fixture
+        .mock
+        .requests()
+        .iter()
+        .filter(|request| request.as_str() == "GET /api/v2/transfer/info")
+        .count()
+}
+
+async fn fail_into_backoff(fixture: &Fixture) {
+    wan_session(fixture, 8_000_000);
+    fixture.mock.state().fail_transfer_info = true;
+    for _ in 0..5 {
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("failing reconcile");
+    }
+    fixture.mock.state().fail_transfer_info = false;
+}
+
+async fn assert_update_clears_backoff(fixture: &Fixture, patch: DownloaderPatch) {
+    let reads_before = transfer_info_reads(fixture);
+    fixture
+        .service
+        .update_downloader(fixture.downloader_id, &patch)
+        .await
+        .expect("update")
+        .expect("downloader exists");
+    fixture.service.tick().await.expect("immediate retry");
+    assert_eq!(
+        transfer_info_reads(fixture),
+        reads_before + 1,
+        "update must clear stale backoff and retry immediately"
+    );
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
 }
 
 async fn update_downloader_address(
@@ -2433,6 +2544,100 @@ async fn rename_does_not_wait_for_throttle_operation_lock() {
         started.elapsed()
     );
     tick.await.expect("join").expect("tick");
+}
+
+#[tokio::test]
+async fn password_update_clears_stale_failure_backoff() {
+    let fixture = setup().await;
+    fail_into_backoff(&fixture).await;
+    assert_update_clears_backoff(
+        &fixture,
+        DownloaderPatch {
+            password: Some(Some("new-password".to_owned())),
+            ..DownloaderPatch::default()
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn timeout_update_clears_stale_failure_backoff() {
+    let fixture = setup().await;
+    fail_into_backoff(&fixture).await;
+    assert_update_clears_backoff(
+        &fixture,
+        DownloaderPatch {
+            timeout_secs: Some(10),
+            ..DownloaderPatch::default()
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn reenable_clears_stale_failure_backoff() {
+    let fixture = setup().await;
+    fail_into_backoff(&fixture).await;
+    fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                is_active: Some(false),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("disable")
+        .expect("downloader exists");
+    assert_update_clears_backoff(
+        &fixture,
+        DownloaderPatch {
+            is_active: Some(true),
+            ..DownloaderPatch::default()
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rename_reconciles_once_without_writing() {
+    let fixture = setup_with_interval("rename-read-only", Duration::from_secs(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let reads_before = transfer_info_reads(&fixture);
+    let writes_before = fixture.mock.state().set_preferences.len();
+    fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                name: Some("renamed".to_owned()),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("rename")
+        .expect("downloader exists");
+    fixture.service.tick().await.expect("tick after rename");
+    assert_eq!(
+        transfer_info_reads(&fixture),
+        reads_before + 1,
+        "rename must trigger at most one extra reconcile read"
+    );
+    assert_eq!(
+        fixture.mock.state().set_preferences.len(),
+        writes_before,
+        "rename must not write limits"
+    );
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
 }
 
 #[tokio::test]

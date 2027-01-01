@@ -416,10 +416,8 @@ impl PlaybackThrottleService {
         downloader_id: i64,
     ) -> Result<bool, PlaybackThrottleError> {
         let _guard = self.inner.operation_lock.lock().await;
-        let state = self.inner.repo.get_state(downloader_id).await?;
-        let record = self.inner.downloaders.get_by_id(downloader_id).await?;
         self.inner
-            .release_downloader_best_effort(record.as_ref(), state.as_ref(), "delete")
+            .release_downloader_best_effort(downloader_id, "delete")
             .await;
         let removed = self.inner.downloaders.delete(downloader_id).await?;
         self.inner.http.evict_downloader(downloader_id);
@@ -429,7 +427,8 @@ impl PlaybackThrottleService {
     }
 
     /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新；放手失败只记
-    /// warn 并保留账本，新地址若是同一台机器仍能还原。其他字段不必等锁。
+    /// warn 并保留账本，新地址若是同一台机器仍能还原。其他字段不必等锁；任何更新都清
+    /// 运行态，丢弃旧退避。
     pub async fn update_downloader(
         &self,
         downloader_id: i64,
@@ -445,18 +444,13 @@ impl PlaybackThrottleService {
             None
         };
         if endpoint_changed {
-            // 等锁期间记录可能又变过，按最新记录放手。
-            let state = self.inner.repo.get_state(downloader_id).await?;
-            let record = self.inner.downloaders.get_by_id(downloader_id).await?;
             self.inner
-                .release_downloader_best_effort(record.as_ref(), state.as_ref(), "update")
+                .release_downloader_best_effort(downloader_id, "update")
                 .await;
         }
         let updated = self.inner.downloaders.update(downloader_id, patch).await?;
         self.inner.http.evict_downloader(downloader_id);
-        if endpoint_changed {
-            self.inner.runtime_lock().downloaders.remove(&downloader_id);
-        }
+        self.inner.runtime_lock().downloaders.remove(&downloader_id);
         Ok(updated)
     }
 
@@ -620,22 +614,23 @@ impl Inner {
         }
     }
 
-    async fn release_downloader_best_effort(
-        &self,
-        record: Option<&DownloaderRecord>,
-        state: Option<&PlaybackThrottleState>,
-        action: &str,
-    ) {
-        let (Some(record), Some(state)) = (record, state) else {
-            return;
-        };
-        if let Err(error) = self
-            .reconcile_downloader(record, Some(state), Target::default())
-            .await
-        {
+    async fn release_downloader_best_effort(&self, downloader_id: i64, action: &str) {
+        let mut baselines = None;
+        let result: Result<(), PlaybackThrottleError> = async {
+            let record = self.downloaders.get_by_id(downloader_id).await?;
+            let state = self.repo.get_state(downloader_id).await?;
+            let (Some(record), Some(state)) = (record, state) else {
+                return Ok(());
+            };
+            baselines = Some(state.ledgers.map(|ledger| ledger.baseline));
+            self.reconcile_downloader(&record, Some(&state), Target::default())
+                .await
+        }
+        .await;
+        if let Err(error) = result {
             tracing::warn!(
-                downloader_id = record.id,
-                baselines = ?state.ledgers.map(|ledger| ledger.baseline),
+                downloader_id,
+                baselines = ?baselines,
                 "playback throttle release before downloader {action} failed: {error}"
             );
         }

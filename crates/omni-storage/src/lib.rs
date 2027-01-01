@@ -96,6 +96,7 @@ pub use subscription::{
     CheckStateUpdate, MAX_CHECK_INTERVAL_SECS, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
     MAX_EPISODE_OFFSET, MAX_SUBSCRIPTION_SITE_IDS, MAX_TOTAL_EPISODES, MIN_CHECK_INTERVAL_SECS,
     NewSubscription, SubscriptionPatch, SubscriptionRecord, SubscriptionRepo, SubscriptionStatus,
+    validate_episode_offset,
 };
 pub use system_settings::{
     PUBLIC_SETTING_KEYS, SystemSettingsRepo, is_public_setting_key, is_sensitive_setting_key,

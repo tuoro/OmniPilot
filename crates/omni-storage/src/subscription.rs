@@ -318,7 +318,8 @@ fn validate_season(
     }
 }
 
-fn validate_episode_offset(value: i64) -> Result<i64, StorageError> {
+/// 校验并返回订阅集数偏移（HTTP / MCP / 引擎共用）。
+pub fn validate_episode_offset(value: i64) -> Result<i64, StorageError> {
     if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&value) {
         return Err(StorageError::InvalidData(format!(
             "subscription episode_offset must be between -{MAX_EPISODE_OFFSET} and {MAX_EPISODE_OFFSET}"

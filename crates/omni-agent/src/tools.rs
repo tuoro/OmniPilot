@@ -16,7 +16,7 @@ use omni_engine::{
 use omni_music::{MusicSearchKind, MusicService};
 use omni_storage::{
     DownloadStatus, NewSubscription, PriorityProfileRepo, SubscriptionStatus, TransferRecordRepo,
-    TransferStatus, User,
+    TransferStatus, User, validate_episode_offset,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1347,6 +1347,8 @@ async fn create_subscription(
         #[serde(default)]
         season: Option<i64>,
         #[serde(default)]
+        episode_offset: Option<i64>,
+        #[serde(default)]
         total_episodes: Option<i64>,
         #[serde(default)]
         quality_filter: Option<String>,
@@ -1400,6 +1402,8 @@ async fn create_subscription(
             "site_ids cannot exceed 64".to_owned(),
         ));
     }
+    let episode_offset = validate_episode_offset(args.episode_offset.unwrap_or(0))
+        .map_err(|error| ToolError::InvalidParams(truncate_text(&error.to_string(), 256)))?;
     let input = NewSubscription {
         user_id: user.id,
         title,
@@ -1408,7 +1412,7 @@ async fn create_subscription(
         media_id,
         year: args.year,
         season: args.season,
-        episode_offset: 0,
+        episode_offset,
         total_episodes: args.total_episodes,
         downloaded_episodes: Vec::new(),
         quality_filter: args.quality_filter,

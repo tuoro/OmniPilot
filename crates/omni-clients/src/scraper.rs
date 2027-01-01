@@ -374,16 +374,13 @@ impl MediaScraper {
     ///
     /// 不影响 L2 正缓存；空结果只存在于 L1，因此手动重新识别会立刻重新查询。
     pub fn invalidate_all(&self) {
-        let l1 = {
-            let mut runtime = self
-                .inner
-                .runtime
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            runtime.generation = runtime.generation.wrapping_add(1);
-            Arc::clone(&runtime.l1)
-        };
-        l1.invalidate_all();
+        let mut runtime = self
+            .inner
+            .runtime
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        runtime.generation = runtime.generation.wrapping_add(1);
+        runtime.l1 = Arc::new(build_l1(&runtime.state.config));
     }
 
     /// 共享底层 [`HttpClient`]（站点搜索等子系统复用同一连接池与 TLS 配置）。
@@ -1632,5 +1629,31 @@ mod tests {
         let entry = L1Entry::new("{}".to_owned(), EMPTY_RESULT_TTL);
         let remaining = entry.expires_at.saturating_duration_since(Instant::now());
         assert!(remaining > Duration::from_secs(599) && remaining <= Duration::from_secs(600));
+    }
+
+    #[tokio::test]
+    async fn invalidate_all_detaches_stale_l1_handle_before_late_empty_write() {
+        let (scraper, dir) = test_scraper(ScraperConfig::default()).await;
+        let (stale_l1, generation) = {
+            let runtime = scraper.runtime_read();
+            (Arc::clone(&runtime.l1), runtime.generation)
+        };
+        assert!(
+            scraper.inner.l1_for_generation(generation).is_some(),
+            "in-flight leader can still obtain its generation's L1 handle"
+        );
+        scraper.invalidate_all();
+        stale_l1
+            .insert(
+                "stale-key".to_owned(),
+                L1Entry::new("{\"empty\":true}".to_owned(), EMPTY_RESULT_TTL),
+            )
+            .await;
+        let current_l1 = Arc::clone(&scraper.runtime_read().l1);
+        assert!(
+            current_l1.get("stale-key").await.is_none(),
+            "an in-flight empty result from before invalidate_all must not enter current L1"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

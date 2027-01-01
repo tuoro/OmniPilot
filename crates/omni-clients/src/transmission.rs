@@ -795,7 +795,7 @@ impl TransmissionClient {
                 speed_bps: stats.download_speed.max(0).unsigned_abs(),
             },
             bypass_risks: Vec::new(),
-            utp_rate_limited: raw.utp_enabled,
+            utp_rate_limited: None,
             tcp_overhead_limited: None,
         })
     }
@@ -1100,8 +1100,6 @@ struct TrSessionRaw {
     speed_limit_down: Option<i64>,
     #[serde(rename = "speed-limit-down-enabled")]
     speed_limit_down_enabled: Option<bool>,
-    #[serde(rename = "utp-enabled")]
-    utp_enabled: Option<bool>,
     #[serde(rename = "alt-speed-up")]
     alt_speed_up: Option<i64>,
     #[serde(rename = "alt-speed-down")]

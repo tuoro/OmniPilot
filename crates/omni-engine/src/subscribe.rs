@@ -21,6 +21,7 @@ use omni_storage::{
     MAX_EPISODE_OFFSET, MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription,
     PriorityProfileRecord, PriorityProfileRepo, StorageError, SubscriptionPatch,
     SubscriptionRecord, SubscriptionRepo, SubscriptionStatus, User, UserRepo, unix_now,
+    validate_episode_offset,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -235,14 +236,14 @@ impl SubscriptionService {
             ));
         }
         input.user_id = actor.id;
-        if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&input.episode_offset) {
-            return Err(invalid(
+        validate_episode_offset(input.episode_offset).map_err(|_| {
+            invalid(
                 "episode_offset",
                 format!(
                     "episode_offset must be between -{MAX_EPISODE_OFFSET} and {MAX_EPISODE_OFFSET}"
                 ),
-            ));
-        }
+            )
+        })?;
         self.validate_downloader(input.downloader_id).await?;
         self.subscriptions
             .create(&input)
@@ -261,14 +262,14 @@ impl SubscriptionService {
             self.validate_downloader(Some(downloader_id)).await?;
         }
         if let Some(offset) = patch.episode_offset {
-            if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&offset) {
-                return Err(invalid(
+            validate_episode_offset(offset).map_err(|_| {
+                invalid(
                     "episode_offset",
                     format!(
                         "episode_offset must be between -{MAX_EPISODE_OFFSET} and {MAX_EPISODE_OFFSET}"
                     ),
-                ));
-            }
+                )
+            })?;
         }
         self.subscriptions
             .update(id, Self::owner_filter(actor), patch)

@@ -736,7 +736,7 @@ async fn get_starred2(state: &SubsonicState, user_id: i64) -> Result<Node, ApiEr
 
 fn subsonic_playback_session_key(user_id: i64, params: &Params, client_ip: IpAddr) -> String {
     let client = params.get("c").unwrap_or("");
-    format!("subsonic:{user_id}:{client}:{}", client_ip.to_canonical())
+    format!("subsonic:{user_id}:{}:{client}", client_ip.to_canonical())
 }
 
 async fn stream_response(
@@ -982,16 +982,33 @@ mod tests {
         let ip: std::net::IpAddr = "203.0.113.7".parse().expect("ip");
         assert_eq!(
             subsonic_playback_session_key(7, &params(&[]), ip),
-            "subsonic:7::203.0.113.7"
+            "subsonic:7:203.0.113.7:"
         );
         assert_eq!(
             subsonic_playback_session_key(7, &params(&[("c", "app")]), ip),
-            "subsonic:7:app:203.0.113.7"
+            "subsonic:7:203.0.113.7:app"
         );
         let mapped: std::net::IpAddr = "::ffff:203.0.113.7".parse().expect("ip");
         assert_eq!(
             subsonic_playback_session_key(7, &params(&[]), mapped),
-            "subsonic:7::203.0.113.7"
+            "subsonic:7:203.0.113.7:"
+        );
+    }
+
+    #[test]
+    fn playback_session_key_keeps_distinct_ips_when_client_is_long() {
+        let tracker = omni_core::PlaybackSessionTracker::new();
+        let long_client = "x".repeat(200);
+        let first: std::net::IpAddr = "203.0.113.7".parse().expect("ip");
+        let second: std::net::IpAddr = "198.51.100.8".parse().expect("ip");
+        for ip in [first, second] {
+            let key = subsonic_playback_session_key(7, &params(&[("c", long_client.as_str())]), ip);
+            tracker.report(key, ip, Some(1_000_000));
+        }
+        assert_eq!(
+            tracker.snapshot().len(),
+            2,
+            "different source IPs must not merge after 128-byte key truncation"
         );
     }
 }

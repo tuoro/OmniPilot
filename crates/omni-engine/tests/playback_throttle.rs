@@ -800,7 +800,7 @@ async fn crash_before_set_cleans_up_without_leaving_limit() {
     fixture.tracker.clear();
     let restarted = restart_service(&fixture);
     restarted.tick().await.expect("recovery");
-    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_four(&fixture, 0, 0, 0, 0);
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -824,7 +824,10 @@ async fn crash_after_set_before_applied_record_restores_baseline() {
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(stored.ledgers[0].target, Some(TARGET_UP));
     assert_eq!(stored.ledgers[0].applied, None);
+    assert_eq!(stored.ledgers[2].target, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[2].applied, None);
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().alt_up, TARGET_UP);
 
     sqlx::query("DROP TRIGGER fail_applied")
         .execute(fixture.harness.db.pool())
@@ -857,12 +860,15 @@ async fn crash_release_before_restore_write_retries_on_restart() {
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(stored.ledgers[0].target, None);
     assert_eq!(stored.ledgers[0].applied, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[2].target, None);
+    assert_eq!(stored.ledgers[2].applied, Some(TARGET_UP));
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().alt_up, TARGET_UP);
 
     fixture.mock.state().fail_set_preferences = false;
     let restarted = restart_service(&fixture);
     restarted.tick().await.expect("recovery");
-    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_four(&fixture, 0, 0, 0, 0);
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -890,9 +896,12 @@ async fn crash_release_after_restore_write_clears_state_on_restart() {
         .await
         .expect("restore attempt");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_eq!(fixture.mock.state().alt_up, 0);
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(stored.ledgers[0].target, None);
     assert_eq!(stored.ledgers[0].applied, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[2].target, None);
+    assert_eq!(stored.ledgers[2].applied, Some(TARGET_UP));
 
     sqlx::query("DROP TRIGGER fail_clear_applied")
         .execute(fixture.harness.db.pool())
@@ -945,7 +954,7 @@ async fn corrupt_ledger_errors_reconcile_without_writes_and_keeps_row() {
 }
 
 fn assert_eq_original(fixture: &Fixture) {
-    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_four(fixture, 0, 0, 0, 0);
 }
 
 #[tokio::test]

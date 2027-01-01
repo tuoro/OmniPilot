@@ -2355,8 +2355,8 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
 
     assert!(
         snapshot[0].session_key.starts_with("subsonic:")
-            && snapshot[0].session_key.ends_with(":127.0.0.1"),
-        "Subsonic key must be subsonic:<user>:<c>:<ip>, got {}",
+            && snapshot[0].session_key.contains(":127.0.0.1:"),
+        "Subsonic key must be subsonic:<user>:<ip>:<c>, got {}",
         snapshot[0].session_key
     );
 
@@ -2525,7 +2525,7 @@ async fn subsonic_trusted_proxy_missing_or_invalid_xff_and_head_register_no_sess
         snapshot[0].session_key.starts_with("subsonic:")
             && snapshot[0]
                 .session_key
-                .ends_with(":TestClient:203.0.113.10"),
+                .ends_with(":203.0.113.10:TestClient"),
         "unexpected session key: {}",
         snapshot[0].session_key
     );

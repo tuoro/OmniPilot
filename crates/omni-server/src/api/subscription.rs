@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use omni_core::{MediaType, Page};
 use omni_engine::SubscribeError;
 use omni_storage::{
-    NewSubscription, StorageError, SubscriptionPatch, SubscriptionStatus, unix_now,
+    MAX_EPISODE_OFFSET, NewSubscription, StorageError, SubscriptionPatch, SubscriptionStatus,
+    unix_now, validate_episode_offset as validate_episode_offset_value,
 };
 use serde::Deserialize;
 
@@ -26,7 +27,6 @@ const MAX_FILTER_CHARS: usize = 128;
 const MAX_SITE_IDS: usize = 200;
 const MAX_SAVE_PATH_BYTES: usize = 1_024;
 const MAX_TOTAL_EPISODES: i64 = 1_000;
-const MAX_EPISODE_OFFSET: i64 = 2_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -260,14 +260,13 @@ fn validate_save_path(raw: Option<&str>) -> Result<Option<String>, ApiError> {
 }
 
 fn validate_episode_offset(value: i64) -> Result<i64, ApiError> {
-    if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&value) {
-        return Err(field_error(
+    validate_episode_offset_value(value).map_err(|_| {
+        field_error(
             "body",
             "episode_offset",
             format!("episode_offset 必须在 -{MAX_EPISODE_OFFSET} 到 {MAX_EPISODE_OFFSET} 之间"),
-        ));
-    }
-    Ok(value)
+        )
+    })
 }
 
 fn validate_interval(value: i64) -> Result<i64, ApiError> {

@@ -3,6 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use omni_storage::MAX_EPISODE_OFFSET;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -330,6 +331,12 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "media_id": {"type": "string"},
                 "year": {"type": "integer"},
                 "season": {"type": "integer"},
+                "episode_offset": {
+                    "type": "integer",
+                    "minimum": -MAX_EPISODE_OFFSET,
+                    "maximum": MAX_EPISODE_OFFSET,
+                    "default": 0
+                },
                 "total_episodes": {"type": "integer"},
                 "quality_filter": {"type": "string"},
                 "resolution_filter": {"type": "string"},

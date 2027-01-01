@@ -105,6 +105,11 @@ fn scopes_parse_render_and_tool_specs_are_complete() {
         tool_input_schema("create_subscription")["required"],
         json!(["title", "media_type", "media_source", "media_id"])
     );
+    let create_schema = tool_input_schema("create_subscription");
+    assert_eq!(
+        create_schema["properties"]["episode_offset"],
+        json!({"type": "integer", "minimum": -2000, "maximum": 2000, "default": 0})
+    );
 }
 
 #[test]

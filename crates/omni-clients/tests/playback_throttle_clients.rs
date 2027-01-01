@@ -342,6 +342,7 @@ async fn transmission_snapshot_uses_decimal_kb_and_alt_zero_means_stop() {
         "Transmission alt 0 is a stop cap, not unlimited"
     );
     assert_eq!(snapshot.upload.alt.limit_cap(), Some(0));
+    assert_eq!(snapshot.utp_rate_limited, None);
     assert_eq!(
         snapshot.download.alt,
         SpeedLimit {

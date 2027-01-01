@@ -20,6 +20,25 @@ async fn create_user(app: &TestApp, admin_token: &str, name: &str, password: &st
     response.json()["id"].as_i64().expect("user id")
 }
 
+async fn mcp_create_subscription(
+    app: &TestApp,
+    raw_key: &str,
+    arguments: Value,
+) -> common::HttpResponse {
+    app.request(
+        Method::POST,
+        "/api/v1/mcp",
+        Auth::Bearer(raw_key),
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "create_subscription", "arguments": arguments}
+        })),
+    )
+    .await
+}
+
 fn assert_no_secret_leak(body: &str) {
     for needle in [
         "sup3r-secret-downloader-password",
@@ -391,6 +410,59 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
         .await;
     assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.text());
     assert_eq!(fetched.json()["episode_offset"], 12);
+
+    let key = app
+        .request(
+            Method::POST,
+            "/api/v1/mcp/keys",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"name": "offset-writer", "scopes": ["subscriptions:write"]})),
+        )
+        .await;
+    assert_eq!(key.status, StatusCode::CREATED, "{}", key.text());
+    let raw_key = key.json()["raw_key"].as_str().expect("raw key").to_owned();
+    let mcp_created = mcp_create_subscription(
+        &app,
+        &raw_key,
+        json!({
+            "title": "MCP Show",
+            "media_type": "tv",
+            "media_source": "tmdb",
+            "media_id": "1000",
+            "season": 1,
+            "episode_offset": -12
+        }),
+    )
+    .await;
+    assert_eq!(mcp_created.status, StatusCode::OK, "{}", mcp_created.text());
+    let body = mcp_created.json();
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let payload: Value = serde_json::from_str(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text"),
+    )
+    .expect("record json");
+    assert_eq!(payload["episode_offset"], -12);
+
+    for offset in [2_001_i64, -2_001] {
+        let response = mcp_create_subscription(
+            &app,
+            &raw_key,
+            json!({
+                "title": "MCP Bad",
+                "media_type": "tv",
+                "media_source": "tmdb",
+                "media_id": "1001",
+                "season": 1,
+                "episode_offset": offset
+            }),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        let body = response.json();
+        assert_eq!(body["error"]["code"], -32602, "offset {offset}: {body}");
+    }
 }
 
 mod startup_recovery {

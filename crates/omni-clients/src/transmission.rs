@@ -20,9 +20,8 @@ use url::Url;
 use crate::downloader::{
     AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlState,
     DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES,
-    SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot,
-    credentials_fingerprint, endpoint_url, is_success, normalize_hash, sanitize_excerpt,
-    sanitize_torrent_relative_path, status_error,
+    SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url,
+    is_success, normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -37,7 +36,6 @@ pub struct TransmissionClient {
     authorization: Option<String>,
     timeout: Duration,
     state: std::sync::Arc<DownloaderControlState>,
-    credentials: u64,
     bypass_breaker: bool,
 }
 
@@ -85,7 +83,7 @@ impl TransmissionClient {
         } else {
             None
         };
-        let state = http.downloader_controls().state(record.id);
+        let state = http.downloader_controls().state(record);
         Ok(Self {
             http,
             downloader_id: record.id,
@@ -94,7 +92,6 @@ impl TransmissionClient {
             authorization,
             timeout: Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs()),
             state,
-            credentials: credentials_fingerprint(record),
             bypass_breaker: false,
         })
     }
@@ -133,7 +130,7 @@ impl TransmissionClient {
         .map_err(|error| ClientError::Serialization(error.to_string()))?;
         let mut attempts = 0_u8;
         loop {
-            if self.bypass_breaker && self.state.credentials_rejected(self.credentials) {
+            if self.bypass_breaker && self.state.credentials_rejected() {
                 return Err(ClientError::AuthRejected(
                     "Transmission authentication rejected".to_owned(),
                 ));
@@ -153,6 +150,7 @@ impl TransmissionClient {
                 .http
                 .downloader_request(DownloaderHttpRequest {
                     downloader_id: self.downloader_id,
+                    control: self.state.as_ref(),
                     method: HttpMethod::Post,
                     url: &self.rpc_url,
                     headers: &headers,
@@ -164,7 +162,7 @@ impl TransmissionClient {
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
             if response.status == 401 || response.status == 403 {
-                self.state.mark_credentials_rejected(self.credentials);
+                self.state.mark_credentials_rejected();
                 return Err(ClientError::AuthRejected(format!(
                     "Transmission authentication rejected (HTTP {})",
                     response.status

@@ -54,6 +54,7 @@ pub use downloader::{
     MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_PATH_BYTES, MAX_SNAPSHOT_TIMEOUT_SECS,
     MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
     TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot,
+    normalize_downloader_endpoint,
 };
 pub use error::ClientError;
 pub use http::{

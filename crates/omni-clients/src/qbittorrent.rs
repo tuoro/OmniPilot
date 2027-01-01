@@ -23,9 +23,8 @@ use crate::downloader::{
     AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlState,
     DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS,
     MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
-    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, credentials_fingerprint,
-    endpoint_url, is_success, normalize_hash, sanitize_filename, sanitize_torrent_relative_path,
-    status_error,
+    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success,
+    normalize_hash, sanitize_filename, sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, HttpMethod};
@@ -42,7 +41,6 @@ pub struct QBittorrentClient {
     password: Option<String>,
     timeout: Duration,
     state: std::sync::Arc<DownloaderControlState>,
-    credentials: u64,
     bypass_breaker: bool,
 }
 
@@ -78,7 +76,7 @@ impl QBittorrentClient {
                 "invalid qbittorrent base_url".to_owned(),
             ));
         }
-        let state = http.downloader_controls().state(record.id);
+        let state = http.downloader_controls().state(record);
         Ok(Self {
             http,
             downloader_id: record.id,
@@ -87,7 +85,6 @@ impl QBittorrentClient {
             password: record.password.clone(),
             timeout: Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs()),
             state,
-            credentials: credentials_fingerprint(record),
             bypass_breaker: false,
         })
     }
@@ -130,6 +127,7 @@ impl QBittorrentClient {
             .http
             .downloader_request(DownloaderHttpRequest {
                 downloader_id: self.downloader_id,
+                control: self.state.as_ref(),
                 method: HttpMethod::Post,
                 url: &url,
                 headers: &headers,
@@ -141,7 +139,7 @@ impl QBittorrentClient {
             .await
             .map_err(|error| error.redact_secrets(&secrets))?;
         if matches!(response.status, 401 | 403) {
-            self.state.mark_credentials_rejected(self.credentials);
+            self.state.mark_credentials_rejected();
             return Err(ClientError::AuthRejected(format!(
                 "qBittorrent login rejected (HTTP {})",
                 response.status
@@ -158,7 +156,7 @@ impl QBittorrentClient {
         let body = String::from_utf8_lossy(&response.body);
         let trimmed = body.trim();
         if trimmed.eq_ignore_ascii_case("Fails.") || trimmed.starts_with("Fails") {
-            self.state.mark_credentials_rejected(self.credentials);
+            self.state.mark_credentials_rejected();
             return Err(ClientError::AuthRejected(
                 "qBittorrent login rejected: invalid credentials".to_owned(),
             ));
@@ -193,7 +191,7 @@ impl QBittorrentClient {
 
     async fn ensure_login(&self, failed_cookie: Option<&str>) -> Result<(), ClientError> {
         let _guard = self.state.lock_qb_login().await;
-        if self.bypass_breaker && self.state.credentials_rejected(self.credentials) {
+        if self.bypass_breaker && self.state.credentials_rejected() {
             return Err(ClientError::AuthRejected(
                 "qBittorrent login rejected".to_owned(),
             ));
@@ -263,6 +261,7 @@ impl QBittorrentClient {
                 .http
                 .downloader_request(DownloaderHttpRequest {
                     downloader_id: self.downloader_id,
+                    control: self.state.as_ref(),
                     method,
                     url: &url,
                     headers: &headers,

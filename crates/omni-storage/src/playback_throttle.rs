@@ -118,6 +118,8 @@ pub struct PlaybackThrottleState {
     pub downloader_id: i64,
     /// 四个通道账本。
     pub ledgers: [ThrottleLedger; 4],
+    /// 账本记的是哪个地址（规范化后），换地址后第一次检查据此认出新机器。
+    pub endpoint: String,
 }
 
 impl PlaybackThrottleState {
@@ -127,6 +129,7 @@ impl PlaybackThrottleState {
         Self {
             downloader_id,
             ledgers: std::array::from_fn(|_| ThrottleLedger::default()),
+            endpoint: String::new(),
         }
     }
 
@@ -139,7 +142,7 @@ impl PlaybackThrottleState {
 
 const CONFIG_COLUMNS: &str = "id, enabled, total_upload_kib, wan_safety_factor, \
     min_upload_floor_kib, lan_download_limit_kib, cooldown_secs, downloader_ids_json, updated_at";
-const STATE_COLUMNS: &str = "downloader_id, ledger_json";
+const STATE_COLUMNS: &str = "downloader_id, ledger_json, endpoint";
 
 /// 校验并归一化下载器编号白名单（正整数、去重、最多 64 项）。
 pub fn validate_downloader_ids(ids: &[i64]) -> Result<Vec<i64>, StorageError> {
@@ -196,6 +199,7 @@ fn state_from_row(row: &SqliteRow) -> Result<PlaybackThrottleState, StorageError
     Ok(PlaybackThrottleState {
         downloader_id: row.try_get("downloader_id")?,
         ledgers: parse_ledgers(&json)?,
+        endpoint: row.try_get("endpoint")?,
     })
 }
 
@@ -237,7 +241,7 @@ impl PlaybackThrottleRepo {
             Some(ids) => validate_downloader_ids(ids)?,
             None => existing.downloader_ids,
         };
-        let merged = PlaybackThrottleConfig {
+        let mut merged = PlaybackThrottleConfig {
             enabled: patch.enabled.unwrap_or(existing.enabled),
             total_upload_kib: patch.total_upload_kib.unwrap_or(existing.total_upload_kib),
             wan_safety_factor: patch
@@ -278,6 +282,7 @@ impl PlaybackThrottleRepo {
             StorageError::InvalidData(format!("invalid downloader_ids JSON: {error}"))
         })?;
         let updated_at = unix_now().max(existing.updated_at.saturating_add(1));
+        merged.updated_at = updated_at;
         sqlx::query(
             "INSERT INTO playback_throttle_config \
              (id, enabled, total_upload_kib, wan_safety_factor, min_upload_floor_kib, \
@@ -302,11 +307,8 @@ impl PlaybackThrottleRepo {
         .bind(updated_at)
         .execute(&mut *transaction)
         .await?;
-        let sql = format!("SELECT {CONFIG_COLUMNS} FROM playback_throttle_config WHERE id = 1");
-        let row = sqlx::query(&sql).fetch_one(&mut *transaction).await?;
-        let updated = config_from_row(&row)?;
         transaction.commit().await?;
-        Ok(updated)
+        Ok(merged)
     }
 
     /// 读取单个下载器账本。
@@ -337,11 +339,14 @@ impl PlaybackThrottleRepo {
         })?;
         let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO playback_throttle_state (downloader_id, ledger_json) VALUES (?, ?) \
-             ON CONFLICT(downloader_id) DO UPDATE SET ledger_json = excluded.ledger_json",
+            "INSERT INTO playback_throttle_state (downloader_id, ledger_json, endpoint) \
+             VALUES (?, ?, ?) \
+             ON CONFLICT(downloader_id) DO UPDATE SET ledger_json = excluded.ledger_json, \
+             endpoint = excluded.endpoint",
         )
         .bind(state.downloader_id)
         .bind(&ledger_json)
+        .bind(&state.endpoint)
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;

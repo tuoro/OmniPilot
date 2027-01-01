@@ -1,15 +1,14 @@
 //! 下载器驱动抽象、有界控制状态与会话缓存。
 //!
-//! 每个下载器（按数据库主键隔离）拥有：
+//! 每份下载器身份（类型 + 规范化地址 + 账号密码）拥有：
 //! - 单下载器并发信号量（上限 4）；
 //! - 独立熔断器；
 //! - 有界认证会话缓存（qBittorrent SID Cookie / Transmission Session-Id，
 //!   TTL 30 分钟，随控制状态一起按 moka 容量 64 淘汰）。
 //!
-//! 控制状态只保存在内存，下载器配置变更/删除时由调用方驱逐对应条目。
+//! 控制状态只保存在内存，按身份隔离；旧身份上晚到的请求只会写回旧身份那份状态。
 
 use std::fmt;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -210,15 +209,51 @@ impl SessionSlot {
 struct DownloaderSessions {
     qb_cookie: Option<SessionSlot>,
     tr_session_id: Option<SessionSlot>,
-    rejected_credentials: Option<u64>,
+    credentials_rejected: bool,
 }
 
-/// 账号密码的指纹，只在内存里比较。“被拒绝”跟着账号密码走：改密码前发出的请求
-/// 不管什么时候返回，都影响不到新密码。
-pub(crate) fn credentials_fingerprint(record: &DownloaderRecord) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (&record.username, &record.password).hash(&mut hasher);
-    hasher.finish()
+/// 规范化下载器基地址：去掉末尾斜杠，Transmission 去掉 `/transmission/rpc`。
+#[must_use]
+pub fn normalize_downloader_endpoint(kind: DownloaderKind, raw: &str) -> String {
+    let parsed = Url::parse(raw).map_or_else(|_| raw.to_owned(), |url| url.to_string());
+    let trimmed = parsed.trim_end_matches('/');
+    if kind == DownloaderKind::Transmission {
+        trimmed
+            .strip_suffix("/transmission/rpc")
+            .unwrap_or(trimmed)
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 下载器身份：类型、规范化地址与账号密码都相同，才共用一份控制状态。
+#[derive(PartialEq, Eq, Hash)]
+struct DownloaderIdentity {
+    kind: DownloaderKind,
+    endpoint: String,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+impl From<&DownloaderRecord> for DownloaderIdentity {
+    fn from(record: &DownloaderRecord) -> Self {
+        Self {
+            kind: record.kind,
+            endpoint: normalize_downloader_endpoint(record.kind, &record.base_url),
+            username: record.username.clone(),
+            password: record.password.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for DownloaderIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DownloaderIdentity")
+            .field("kind", &self.kind)
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 单个下载器的控制状态：熔断器、并发信号量与有界会话缓存。
@@ -291,23 +326,23 @@ impl DownloaderControlState {
             value: Zeroizing::new(cookie),
             expires_at: Instant::now() + DOWNLOADER_SESSION_TTL,
         });
-        sessions.rejected_credentials = None;
+        sessions.credentials_rejected = false;
     }
 
-    /// 这份账号密码是否刚被下载器拒绝（后台路径据此不再自动登录）。
+    /// 这份身份的账号密码是否刚被下载器拒绝（后台路径据此不再自动登录）。
     #[must_use]
-    pub fn credentials_rejected(&self, credentials: u64) -> bool {
-        self.lock_sessions().rejected_credentials == Some(credentials)
+    pub fn credentials_rejected(&self) -> bool {
+        self.lock_sessions().credentials_rejected
     }
 
-    /// 记住这份账号密码刚被拒绝。
-    pub fn mark_credentials_rejected(&self, credentials: u64) {
-        self.lock_sessions().rejected_credentials = Some(credentials);
+    /// 记住这份身份的账号密码刚被拒绝。
+    pub fn mark_credentials_rejected(&self) {
+        self.lock_sessions().credentials_rejected = true;
     }
 
     /// 清除“账号密码被拒绝”标记（登录成功或管理员手动操作后）。
     pub fn clear_credentials_rejected(&self) {
-        self.lock_sessions().rejected_credentials = None;
+        self.lock_sessions().credentials_rejected = false;
     }
 
     /// 清除 qBittorrent Cookie（403/401 或配置变更时）。
@@ -315,7 +350,7 @@ impl DownloaderControlState {
         self.lock_sessions().qb_cookie = None;
     }
 
-    /// 获取 qBittorrent 登录互斥锁（按 `downloader_id` 隔离，异步 single-flight）。
+    /// 获取 qBittorrent 登录互斥锁（按身份隔离，异步 single-flight）。
     pub async fn lock_qb_login(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.login_lock).lock_owned().await
     }
@@ -350,10 +385,10 @@ impl DownloaderControlState {
     }
 }
 
-/// 按下载器 ID 隔离的有界控制状态缓存（moka 容量 64）。
+/// 按下载器身份隔离的有界控制状态缓存（moka 容量 64）。
 #[derive(Debug, Clone)]
 pub struct DownloaderControlRegistry {
-    cache: Cache<i64, Arc<DownloaderControlState>>,
+    cache: Cache<DownloaderIdentity, Arc<DownloaderControlState>>,
 }
 
 impl DownloaderControlRegistry {
@@ -367,16 +402,16 @@ impl DownloaderControlRegistry {
         }
     }
 
-    /// 取得（或创建）下载器的控制状态。
+    /// 取得（或创建）这条记录所指下载器的控制状态。
     #[must_use]
-    pub fn state(&self, downloader_id: i64) -> Arc<DownloaderControlState> {
+    pub fn state(&self, record: &DownloaderRecord) -> Arc<DownloaderControlState> {
         self.cache
-            .get_with(downloader_id, || Arc::new(DownloaderControlState::new()))
+            .get_with(record.into(), || Arc::new(DownloaderControlState::new()))
     }
 
-    /// 淘汰单个下载器的控制状态（含会话缓存与熔断状态）。
-    pub fn evict(&self, downloader_id: i64) {
-        self.cache.invalidate(&downloader_id);
+    /// 淘汰这条记录所指下载器的控制状态（含会话缓存与熔断状态）。
+    pub fn evict(&self, record: &DownloaderRecord) {
+        self.cache.invalidate(&DownloaderIdentity::from(record));
     }
 
     /// 清除所有下载器的“账号密码被拒绝”标记：用户的操作要真的再登录一次。
@@ -818,11 +853,31 @@ pub(crate) fn is_success(response: &DownloaderHttpResponse) -> bool {
 mod tests {
     use super::*;
 
+    fn record(id: i64) -> DownloaderRecord {
+        DownloaderRecord {
+            id,
+            name: format!("mock-{id}"),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: format!("http://127.0.0.1:{id}"),
+            username: Some("admin".to_owned()),
+            password: Some("secret".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: false,
+            is_active: true,
+            timeout_secs: 5,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
     #[test]
     fn control_registry_is_bounded_and_sessions_expire() {
         let registry = DownloaderControlRegistry::new();
         for id in 1..=100 {
-            let state = registry.state(id);
+            let state = registry.state(&record(id));
             state.set_qb_cookie(format!("SID=value-{id}"));
             state.set_tr_session_id(format!("tr-{id}"));
         }
@@ -831,11 +886,11 @@ mod tests {
             registry.cache.policy().time_to_idle().is_none(),
             "rejected credentials must not expire while idle"
         );
-        let state = registry.state(100);
+        let state = registry.state(&record(100));
         assert!(state.qb_cookie().is_some());
         assert!(state.tr_session_id().is_some());
-        registry.evict(100);
-        let fresh = registry.state(100);
+        registry.evict(&record(100));
+        let fresh = registry.state(&record(100));
         assert!(fresh.qb_cookie().is_none());
         assert!(fresh.tr_session_id().is_none());
         let debug = format!("{state:?}");
@@ -861,8 +916,10 @@ mod tests {
     fn debug_of_request_and_source_redacts_secrets() {
         let url = Url::parse("http://127.0.0.1:8080/api").expect("url");
         let headers = [("Cookie", "SID=super-secret")];
+        let state = DownloaderControlState::new();
         let request = crate::http::DownloaderHttpRequest {
             downloader_id: 1,
+            control: &state,
             method: crate::http::HttpMethod::Post,
             url: &url,
             headers: &headers,

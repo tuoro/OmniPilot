@@ -23,7 +23,7 @@
 
 - `DownloaderRecord` 自定义 `Debug` 与 `Serialize`：`password` 非空时输出 `"[REDACTED]"`，空/NULL 输出 `null`。
 - `DownloaderRepo::create`：先插入 `password = NULL` 取得 `id`，再在**同一事务**内用 `CredentialVault::encrypt_field("downloaders", "password", id, ...)` 回写密文；AAD 精确为 `omnipilot:v1:downloaders:password:{id}`。SQLite 主文件与 WAL 中无明文密码。
-- `DownloaderRepo::update`：缺省密码或 `"[REDACTED]"` 保留旧密文；`null` 显式清空；新值重新加密。任何更新/删除由 API 层调用 `HttpClient::evict_downloader(id)` 驱逐会话缓存。
+- `DownloaderRepo::update(id, patch, clear_throttle_state)`：缺省密码或 `"[REDACTED]"` 保留旧密文；`null` 显式清空；新值重新加密；`clear_throttle_state` 为真时在同一事务内删除限速账本。更新和删除都会驱逐这台下载器的会话缓存。
 - 读取时对非空密码强制校验 `enc:v1:` 前缀并按行 AAD 解密，篡改、错密钥、跨行密文挪用全部 fail-closed。
 - `DownloadTaskRepo::upsert` / `upsert_owned`：按 `(downloader_id, info_hash)` 幂等；`upsert` 等价于 `upsert_owned(task, false)`。事务内先查既有行：其他用户任务在 `allow_takeover=false` 时**零写入回滚**并返回 `StorageError::Conflict`；同 owner 或 `allow_takeover=true` 才更新内容字段（`created_at` 始终保留，显式接管同时写入 `user_id`）。`DownloadService` 使用 `upsert_owned(&new_task, actor.is_superuser)` 并把存储冲突映射为 `409 download_task_exists`，不再依赖写入后的归属检查。
 - `DownloadTaskRepo::update_status` / `update_fields`：更新条件绑定 `(downloader_id, info_hash, user_id, id)`；仅当调用方加载并校验过的任务快照仍指向同一记录时才写入，0 行影响返回 `Ok(None)`，杜绝远端操作在途期间任务被删除重建或接管后的 TOCTOU 改写。
@@ -46,7 +46,7 @@
 
 - `DownloaderDriver` 枚举统一 qBittorrent / Transmission 的 `test_connection / add_torrent / list_torrents / pause / resume / delete / update`。
 - `HttpClient` 新增 `ProviderKind::Downloader`（独立数据源信号量），复用共享 `reqwest` 客户端（rustls、同源/标准升级重定向、4 MiB 流式上限）。
-- `DownloaderControlRegistry`（`moka` 硬容量 64；凭据拒绝标记随控制状态保留，不按空闲时间淘汰）按 `downloader_id` 隔离：
+- `DownloaderControlRegistry`（`moka` 硬容量 64；凭据拒绝标记随控制状态保留，不按空闲时间淘汰）按下载器身份（类型 + 规范化地址 + 账号密码）隔离：
   - 单下载器 `Semaphore(4)`；
   - `CircuitBreaker`；
   - 有界会话缓存（qB Cookie / Transmission Session-Id，TTL 30 分钟）。
@@ -55,7 +55,7 @@
 
 ### 2.3 qBittorrent WebUI API v2
 
-- `POST /api/v2/auth/login` 表单登录，缓存 `SID`（兼容 `QBT_SID*` 命名）；登录与 401/403 重登由按 `downloader_id` 隔离的异步互斥锁 single-flight 串行化：并发冷启动只登录一次，并发 403 仅首个请求真正重登，其余请求复用已刷新的 `SID` 后重试；每个请求**最多重试 1 次**。
+- `POST /api/v2/auth/login` 表单登录，缓存 `SID`（兼容 `QBT_SID*` 命名）；登录与 401/403 重登由按下载器身份隔离的异步互斥锁 single-flight 串行化：并发冷启动只登录一次，并发 403 仅首个请求真正重登，其余请求复用已刷新的 `SID` 后重试；每个请求**最多重试 1 次**。
 - `GET /api/v2/app/version`（测试连接）、`GET /api/v2/torrents/info`（归一化状态/速度/进度/ETA/大小/路径/分类/标签）。
 - `POST /api/v2/torrents/add`：磁力链走表单 `urls`；`.torrent` 走纯 Rust 构造的 `multipart/form-data`（`torrents` 原始字节 + `savepath/category/tags/paused/ratioLimit/seedingTimeLimit/dlLimit/upLimit`）。
 - **提交前预查（G1）**：解析出 `expected_hash`（magnet 提取全部合法 `xt` 候选；hybrid `.torrent` 同时暴露 v1 与完整 v2 hash）后先 `GET /api/v2/torrents/info?hashes=<hash>`（hash 经规范校验并用表单编码构造 query）；命中（大小写不敏感；`hash`/`infohash_v1` 仅精确，仅 `infohash_v2` 允许 40 位截断前缀）立即返回 `duplicate: true` 与既有任务 `info_hash/name`，**不调用 `POST /torrents/add`**，避免真实 qBittorrent 对重复种子返回 `200 Ok.`（不暴露 duplicate 信号；旧版可能返回 `Fails.`）绕过认领防护或修改既有 tracker/tag；首查为空时用其余 `xt` 与 64 位截断 40 位前缀回退预查，仍未命中后无条件用字段感知谓词扫描未过滤列表的 `infohash_v1/v2`（覆盖纯 btih 与混合 btih+btmh，保证与 accepted 后扫描完全对称）；查询为空才执行 add，并保留原失败/`Fails.` 后按列表兜底判重。accepted add 后再从未过滤列表解析 qB 实际 TorrentID（hybrid/v2-only 为截断 v2 40 位）作为 outcome 的规范 `info_hash`，保证首次任务键与后续 duplicate/list/pause/delete 一致；引擎在调用下载器前对全部候选 hash（magnet 全部 `xt`、hybrid v1/v2、64 位及其 40 位截断前缀）做本地归属预检查，防止远端条目缺失时先 POST 再 409 的副作用。

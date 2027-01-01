@@ -734,7 +734,7 @@ async fn get_starred2(state: &SubsonicState, user_id: i64) -> Result<Node, ApiEr
 
 fn subsonic_playback_session_key(user_id: i64, params: &Params, client_ip: IpAddr) -> String {
     let client = params.get("c").unwrap_or("");
-    format!("subsonic:{user_id}:{}:{client}", client_ip.to_canonical())
+    format!("subsonic:{user_id}:{}|{client}", client_ip.to_canonical())
 }
 
 async fn stream_response(
@@ -981,16 +981,23 @@ mod tests {
         let ip: std::net::IpAddr = "203.0.113.7".parse().expect("ip");
         assert_eq!(
             subsonic_playback_session_key(7, &params(&[]), ip),
-            "subsonic:7:203.0.113.7:"
+            "subsonic:7:203.0.113.7|"
         );
         assert_eq!(
             subsonic_playback_session_key(7, &params(&[("c", "app")]), ip),
-            "subsonic:7:203.0.113.7:app"
+            "subsonic:7:203.0.113.7|app"
         );
         let mapped: std::net::IpAddr = "::ffff:203.0.113.7".parse().expect("ip");
         assert_eq!(
             subsonic_playback_session_key(7, &params(&[]), mapped),
-            "subsonic:7:203.0.113.7:"
+            "subsonic:7:203.0.113.7|"
+        );
+        let first: std::net::IpAddr = "::1".parse().expect("ip");
+        let second: std::net::IpAddr = "::1:2".parse().expect("ip");
+        assert_ne!(
+            subsonic_playback_session_key(7, &params(&[("c", "2:app")]), first),
+            subsonic_playback_session_key(7, &params(&[("c", "app")]), second),
+            "IPv6 and client names containing colons must not collide"
         );
     }
 

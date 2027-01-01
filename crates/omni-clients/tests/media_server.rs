@@ -726,8 +726,8 @@ async fn plex_episode_lookup_reads_only_target_season() {
             .iter()
             .filter(|request| request.path == "/library/metadata/42/children")
             .count(),
-        1,
-        "the unnumbered All episodes pseudo-season must not be read as a season"
+        2,
+        "short page without total must try once more, then stop on the repeated page"
     );
     let season_list = requests
         .iter()
@@ -804,5 +804,290 @@ async fn plex_episode_lookup_reads_only_target_season() {
             .await
             .expect("fallback episodes"),
         vec![4]
+    );
+}
+
+fn emby_episode_page(
+    request: &MockRequest,
+    cap: usize,
+    total: usize,
+    reported_total: Option<usize>,
+    season_for: impl Fn(usize) -> (i64, i64),
+) -> MockResponse {
+    let start = query_param(request, "StartIndex")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let items: Vec<Value> = (start..start.saturating_add(cap).min(total))
+        .map(|index| {
+            let (season, episode) = season_for(index);
+            json!({
+                "Id": format!("episode-{index}"),
+                "Type": "Episode",
+                "IndexNumber": episode,
+                "ParentIndexNumber": season,
+                "LocationType": "FileSystem"
+            })
+        })
+        .collect();
+    let mut body = json!({ "Items": items });
+    if let Some(reported_total) = reported_total {
+        body["TotalRecordCount"] = json!(reported_total);
+    }
+    MockResponse::json(200, body)
+}
+
+async fn emby_series_server(
+    handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
+) -> MockServer {
+    MockServer::start(move |request| match request.path.as_str() {
+        "/Items" => MockResponse::json(
+            200,
+            json!({ "Items": [{
+                "Id": "series-1",
+                "Name": "Show",
+                "Type": "Series",
+                "ProductionYear": 2020,
+                "ProviderIds": {}
+            }] }),
+        ),
+        "/Shows/series-1/Episodes" => handler(request),
+        _ => MockResponse::new(404),
+    })
+    .await
+}
+
+fn episode_requests(server: &MockServer) -> usize {
+    server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/Shows/series-1/Episodes")
+        .count()
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_keeps_paging_when_server_caps_page_size() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 500, 600, Some(600), |index| (2, index as i64 + 1))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=600).collect::<Vec<u32>>()
+    );
+    assert_eq!(episode_requests(&server), 2, "500 + 100 reaches the total");
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_keeps_paging_without_total_until_empty() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 500, 600, None, |index| (2, index as i64 + 1))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=600).collect::<Vec<u32>>()
+    );
+    assert_eq!(
+        episode_requests(&server),
+        3,
+        "500 + 100 + empty page must stop"
+    );
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_stops_when_server_repeats_a_page() {
+    let server = emby_series_server(|request| {
+        let mut request = request.clone();
+        request.target.clone_from(&request.path);
+        emby_episode_page(&request, 500, 500, None, |index| (2, index as i64 + 1))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=500).collect::<Vec<u32>>()
+    );
+    assert_eq!(
+        episode_requests(&server),
+        2,
+        "one repeated page is enough to detect ignored paging"
+    );
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_reports_an_endless_server_instead_of_a_partial_result() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 1, usize::MAX, None, |index| (2, index as i64 + 1))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert!(matches!(
+        media.library_episodes(&season, 2).await,
+        Err(ClientError::InvalidResponse(_))
+    ));
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_stops_at_exact_total_multiple() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 1000, 1000, Some(1000), |index| {
+            (2, index as i64 + 1)
+        })
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=1000).collect::<Vec<u32>>()
+    );
+    assert_eq!(episode_requests(&server), 1, "total is already reached");
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_stops_on_empty_page_when_total_is_too_high() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 500, 900, Some(1200), |index| (2, index as i64 + 1))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=900).collect::<Vec<u32>>()
+    );
+    assert_eq!(episode_requests(&server), 3, "500 + 400 + empty");
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_pages_past_ten_thousand_whole_show_items() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 1000, 12_000, Some(12_000), |index| {
+            if index < 11_000 {
+                (1, (index % 1000) as i64 + 1)
+            } else {
+                (2, (index - 11_000) as i64 + 1)
+            }
+        })
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=1000).collect::<Vec<u32>>(),
+        "the requested season may start after ten thousand whole-show items"
+    );
+    assert_eq!(episode_requests(&server), 12);
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_advances_by_actual_page_size() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 1, 5, Some(5), |index| (2, index as i64 + 1))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=5).collect::<Vec<u32>>()
+    );
+    assert_eq!(episode_requests(&server), 5);
+    let starts: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/Shows/series-1/Episodes")
+        .map(|request| query_param(&request, "StartIndex"))
+        .collect();
+    assert_eq!(
+        starts,
+        (0..5)
+            .map(|start| Some(start.to_string()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_empty_library_stops_immediately() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 500, 0, Some(0), |index| (2, index as i64 + 1))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert!(
+        media
+            .library_episodes(&season, 2)
+            .await
+            .expect("episodes")
+            .is_empty()
+    );
+    assert_eq!(episode_requests(&server), 1);
+}
+
+#[tokio::test]
+async fn plex_episode_lookup_keeps_paging_when_server_caps_page_size() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/library/all" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "Metadata": [{
+                "type": "show",
+                "title": "Plex Show",
+                "year": 2020,
+                "ratingKey": "42",
+                "guid": "plex://show/xyz"
+            }] } }),
+        ),
+        "/library/metadata/42/children" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "totalSize": 1, "Metadata": [
+                {"type": "season", "index": 2, "ratingKey": "422"}
+            ] } }),
+        ),
+        "/library/metadata/422/children" => {
+            let start: u32 = query_param(request, "X-Plex-Container-Start")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let items: Vec<Value> = (start + 1..=start + 500)
+                .take_while(|episode| *episode <= 600)
+                .map(|episode| {
+                    json!({
+                        "type": "episode",
+                        "parentIndex": 2,
+                        "index": episode,
+                        "Media": [{"id": 1}]
+                    })
+                })
+                .collect();
+            MockResponse::json(
+                200,
+                json!({ "MediaContainer": { "totalSize": 600, "Metadata": items } }),
+            )
+        }
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let media = client(MediaServerKind::Plex, &server.base_url());
+    let season = MediaLibraryQuery::new("Plex Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        (1..=600).collect::<Vec<u32>>()
+    );
+    let requests: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/library/metadata/422/children")
+        .collect();
+    assert_eq!(requests.len(), 2, "500 + 100 reaches totalSize");
+    assert_eq!(
+        query_param(&requests[1], "X-Plex-Container-Start").as_deref(),
+        Some("500")
     );
 }

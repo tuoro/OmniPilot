@@ -36,6 +36,8 @@ const LIBRARY_QUERY_LIMIT: usize = 50;
 const PLEX_SEARCH_LIMIT: usize = 25;
 /// 分集分页每页条数（保持在 4 MiB 响应上限内）。
 const EPISODE_PAGE_SIZE: usize = 1_000;
+/// 一次最多翻多少页；翻不完就报错，不拿半截结果当全部。
+const MAX_LIBRARY_PAGES: usize = 1_000;
 
 /// 单个媒体服务器的有界控制状态：独立熔断器 + 单服务器并发信号量。
 #[derive(Debug)]
@@ -512,32 +514,32 @@ impl MediaServerClient {
             return Ok(Vec::new());
         };
         let mut episodes = Vec::new();
-        for start in (0..MAX_EPISODE_NUMBER as usize).step_by(EPISODE_PAGE_SIZE) {
-            let mut url = self.endpoint(&format!("/Shows/{series_id}/Episodes"))?;
-            {
-                let mut pairs = url.query_pairs_mut();
-                pairs.append_pair("Season", &season.to_string());
-                pairs.append_pair("IsMissing", "false");
-                pairs.append_pair("StartIndex", &start.to_string());
-                pairs.append_pair("Limit", &EPISODE_PAGE_SIZE.to_string());
-            }
-            let value = self.get_json(&url).await?;
-            let items = self.emby_items(&value)?;
-            episodes.extend(episode_numbers(
-                items,
-                season,
-                "ParentIndexNumber",
-                "IndexNumber",
-                |item| {
-                    item.get("LocationType")
-                        .and_then(Value::as_str)
-                        .is_some_and(|kind| kind.eq_ignore_ascii_case("virtual"))
-                },
-            ));
-            if items.len() < EPISODE_PAGE_SIZE {
-                break;
-            }
-        }
+        self.each_page(
+            |start| {
+                let mut url = self.endpoint(&format!("/Shows/{series_id}/Episodes"))?;
+                url.query_pairs_mut()
+                    .append_pair("Season", &season.to_string())
+                    .append_pair("IsMissing", "false")
+                    .append_pair("StartIndex", &start.to_string())
+                    .append_pair("Limit", &EPISODE_PAGE_SIZE.to_string());
+                Ok(url)
+            },
+            |value| Ok((self.emby_items(value)?, value.get("TotalRecordCount"))),
+            |items| {
+                episodes.extend(episode_numbers(
+                    items,
+                    season,
+                    "ParentIndexNumber",
+                    "IndexNumber",
+                    |item| {
+                        item.get("LocationType")
+                            .and_then(Value::as_str)
+                            .is_some_and(|kind| kind.eq_ignore_ascii_case("virtual"))
+                    },
+                ));
+            },
+        )
+        .await?;
         episodes.sort_unstable();
         episodes.dedup();
         Ok(episodes)
@@ -617,26 +619,58 @@ impl MediaServerClient {
     }
 
     async fn plex_children(&self, rating_key: &str) -> Result<Vec<Value>, ClientError> {
-        let mut items = Vec::new();
-        for start in (0..MAX_EPISODE_NUMBER as usize).step_by(EPISODE_PAGE_SIZE) {
-            let mut url = self.endpoint(&format!("/library/metadata/{rating_key}/children"))?;
-            url.query_pairs_mut()
-                .append_pair("X-Plex-Container-Start", &start.to_string())
-                .append_pair("X-Plex-Container-Size", &EPISODE_PAGE_SIZE.to_string());
-            let mut value = self.get_json(&url).await?;
-            let Some(Value::Array(page)) = value
-                .pointer_mut("/MediaContainer/Metadata")
-                .map(Value::take)
-            else {
-                break;
-            };
-            let last = page.len() < EPISODE_PAGE_SIZE;
-            items.extend(page);
-            if last {
-                break;
+        let mut children = Vec::new();
+        self.each_page(
+            |start| {
+                let mut url = self.endpoint(&format!("/library/metadata/{rating_key}/children"))?;
+                url.query_pairs_mut()
+                    .append_pair("X-Plex-Container-Start", &start.to_string())
+                    .append_pair("X-Plex-Container-Size", &EPISODE_PAGE_SIZE.to_string());
+                Ok(url)
+            },
+            |value| {
+                let items = value
+                    .pointer("/MediaContainer/Metadata")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                Ok((items, value.pointer("/MediaContainer/totalSize")))
+            },
+            |items| children.extend_from_slice(items),
+        )
+        .await?;
+        Ok(children)
+    }
+
+    /// 按实际返回的条数往后翻：服务器给的可以比要求的少。读到总数、空页，或者服务器
+    /// 不理会翻页参数、又给了同一页时停下。
+    async fn each_page(
+        &self,
+        url_for: impl Fn(usize) -> Result<Url, ClientError>,
+        items_and_total: impl Fn(&Value) -> Result<(&[Value], Option<&Value>), ClientError>,
+        mut visit: impl FnMut(&[Value]),
+    ) -> Result<(), ClientError> {
+        let mut start = 0;
+        let mut previous_first = None;
+        for _ in 0..MAX_LIBRARY_PAGES {
+            let value = self.get_json(&url_for(start)?).await?;
+            let (items, total) = items_and_total(&value)?;
+            if items.is_empty() || items.first() == previous_first.as_ref() {
+                return Ok(());
             }
+            visit(items);
+            start += items.len();
+            if total
+                .and_then(Value::as_u64)
+                .is_some_and(|total| start as u64 >= total)
+            {
+                return Ok(());
+            }
+            previous_first = items.first().cloned();
         }
-        Ok(items)
+        Err(ClientError::InvalidResponse(format!(
+            "{} keeps returning more pages",
+            self.kind
+        )))
     }
 }
 

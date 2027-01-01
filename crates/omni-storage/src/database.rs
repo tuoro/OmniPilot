@@ -1584,6 +1584,18 @@ mod tests {
             .execute(&pool)
             .await
             .expect("legacy subscriptions");
+            sqlx::query(
+                "INSERT INTO subscriptions \
+                 (user_id, title, media_type, media_source, media_id, season, total_episodes, \
+                  downloaded_episodes_json, status, check_interval_secs, next_check_at, \
+                  created_at, updated_at) \
+                 VALUES \
+                 (1, 'Legacy Paused', 'tv', 'tmdb', 'legacy-paused', NULL, 12, '[1,2,3]', \
+                  'paused', 3600, 1, 1, 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("legacy paused subscription");
             pool.close().await;
         }
         let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
@@ -1598,7 +1610,7 @@ mod tests {
         assert_eq!(active.0, "paused");
         assert_eq!(
             active.1.as_deref(),
-            Some("请填写季号（有下载记录的还需确认已下载集数和总集数）后恢复订阅")
+            Some("请填写季号（并确认已下载集数和总集数）后恢复订阅")
         );
         let completed: (String, Option<String>) = sqlx::query_as(
             "SELECT status, last_error FROM subscriptions WHERE media_id = 'legacy-done'",
@@ -1608,6 +1620,76 @@ mod tests {
         .expect("completed row");
         assert_eq!(completed.0, "completed");
         assert_eq!(completed.1, None);
+
+        let paused: (String, Option<String>, Option<i64>, String, Option<i64>) = sqlx::query_as(
+            "SELECT status, last_error, total_episodes, downloaded_episodes_json, season \
+             FROM subscriptions WHERE media_id = 'legacy-paused'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("paused row");
+        assert_eq!(paused.0, "paused");
+        assert_eq!(paused.1, None, "already paused rows keep their diagnostics");
+        assert_eq!(paused.2, Some(12));
+        assert_eq!(paused.3, "[1,2,3]");
+        assert_eq!(paused.4, None);
+
+        use crate::subscription::{SubscriptionPatch, SubscriptionRepo, SubscriptionStatus};
+        let repo = SubscriptionRepo::new(database.pool().clone());
+        let paused_id: i64 =
+            sqlx::query_scalar("SELECT id FROM subscriptions WHERE media_id = 'legacy-paused'")
+                .fetch_one(database.pool())
+                .await
+                .expect("paused id");
+        let error = repo
+            .resume(paused_id, Some(1))
+            .await
+            .expect_err("resume still requires a season");
+        assert!(error.to_string().contains("必须指定季号"), "{error}");
+        let missing = repo
+            .update(
+                paused_id,
+                Some(1),
+                &SubscriptionPatch {
+                    season: Some(Some(1)),
+                    status: Some(SubscriptionStatus::Active),
+                    ..SubscriptionPatch::default()
+                },
+            )
+            .await
+            .expect_err("changing season requires submitting history and total");
+        assert!(
+            missing.to_string().contains("downloaded_episodes"),
+            "{missing}"
+        );
+        let restored = repo
+            .update(
+                paused_id,
+                Some(1),
+                &SubscriptionPatch {
+                    season: Some(Some(1)),
+                    downloaded_episodes: Some(vec![1, 2, 3]),
+                    total_episodes: Some(Some(12)),
+                    status: Some(SubscriptionStatus::Active),
+                    ..SubscriptionPatch::default()
+                },
+            )
+            .await
+            .expect("fill season and activate")
+            .expect("paused exists");
+        assert_eq!(restored.status, SubscriptionStatus::Active);
+        assert_eq!(restored.season, Some(1));
+        assert_eq!(restored.downloaded_episodes, vec![1, 2, 3]);
+        assert_eq!(restored.total_episodes, Some(12));
+        assert_eq!(restored.last_error, None);
+        let due = repo
+            .list_due(crate::unix_now() + 1, 64)
+            .await
+            .expect("due subscriptions");
+        assert!(
+            due.iter().any(|record| record.id == paused_id),
+            "restored subscription must be schedulable"
+        );
         database.close().await;
     }
 

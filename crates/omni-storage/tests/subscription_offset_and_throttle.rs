@@ -480,8 +480,26 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
         .expect("config update");
     assert!(updated.enabled);
     assert_eq!(updated.downloader_ids, vec![downloader_id]);
+    assert_eq!(
+        updated.updated_at,
+        repo.get_config().await.expect("config read").updated_at,
+        "update_config must return the timestamp it wrote"
+    );
+    let later = repo
+        .update_config(&PlaybackThrottleConfigPatch {
+            total_upload_kib: Some(12_000),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("second config update");
+    assert!(later.updated_at > updated.updated_at);
+    assert_eq!(
+        later.updated_at,
+        repo.get_config().await.expect("config read").updated_at
+    );
 
     let mut state = PlaybackThrottleState::new(downloader_id);
+    state.endpoint = "http://127.0.0.1:18080".to_owned();
     state.ledgers[0] = ThrottleLedger {
         baseline: Some(SpeedLimit {
             bytes: 500_000,

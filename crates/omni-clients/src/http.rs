@@ -266,8 +266,10 @@ pub enum HttpMethod {
 /// `Debug` 只输出方法、下载器 ID、请求头名称与请求体长度；URL、请求头值与
 /// 请求体（可能含 password/凭据表单）一律不输出。
 pub struct DownloaderHttpRequest<'a> {
-    /// 下载器主键（隔离并发、熔断与会话缓存）。
+    /// 下载器主键（只用于错误标签）。
     pub downloader_id: i64,
+    /// 调用方客户端自己持有的控制状态（并发、熔断与会话缓存）。
+    pub control: &'a crate::downloader::DownloaderControlState,
     /// 请求方法。
     pub method: HttpMethod,
     /// 目标 URL（同源重定向由共享客户端强制）。
@@ -436,15 +438,10 @@ impl HttpClient {
         })
     }
 
-    /// 下载器控制状态注册表（按 `downloader_id` 隔离熔断、并发与会话缓存）。
+    /// 下载器控制状态注册表（按身份隔离熔断、并发与会话缓存）。
     #[must_use]
     pub fn downloader_controls(&self) -> Arc<crate::downloader::DownloaderControlRegistry> {
         Arc::clone(&self.inner.downloader_controls)
-    }
-
-    /// 淘汰单个下载器的熔断/并发/认证会话缓存（下载器配置变更或删除后调用）。
-    pub fn evict_downloader(&self, downloader_id: i64) {
-        self.inner.downloader_controls.evict(downloader_id);
     }
 
     /// 下载器 RPC 请求：单下载器并发（4）→ 下载器数据源并发 → 全局并发，
@@ -457,7 +454,7 @@ impl HttpClient {
         &self,
         request: DownloaderHttpRequest<'_>,
     ) -> Result<DownloaderHttpResponse, ClientError> {
-        let state = self.inner.downloader_controls.state(request.downloader_id);
+        let state = request.control;
         let secrets = collect_downloader_secrets(&request);
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let deadline = Instant::now() + request.timeout;
@@ -473,7 +470,7 @@ impl HttpClient {
             Some(permit)
         };
         let outcome = self
-            .downloader_request_inner(&state, &request, deadline)
+            .downloader_request_inner(state, &request, deadline)
             .await;
         if let Some(permit) = permit {
             match &outcome {

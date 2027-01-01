@@ -658,16 +658,9 @@ impl DownloaderRepo {
     }
 
     /// 原子地部分更新下载器；下载器不存在返回 `Ok(None)`。
+    ///
+    /// `clear_throttle_state` 为真时在同一事务内删除其限速账本。
     pub async fn update(
-        &self,
-        id: i64,
-        patch: &DownloaderPatch,
-    ) -> Result<Option<DownloaderRecord>, StorageError> {
-        self.update_clearing_throttle_state(id, patch, false).await
-    }
-
-    /// 原子地部分更新下载器；`clear_throttle_state` 为真时在同一事务内删除其限速账本。
-    pub async fn update_clearing_throttle_state(
         &self,
         id: i64,
         patch: &DownloaderPatch,

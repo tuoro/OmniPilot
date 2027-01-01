@@ -19,13 +19,14 @@ VALUES (1, CAST(strftime('%s', 'now') AS INTEGER));
 
 CREATE TABLE playback_throttle_state (
     downloader_id INTEGER PRIMARY KEY REFERENCES downloaders(id) ON DELETE CASCADE,
-    ledger_json TEXT NOT NULL
+    ledger_json TEXT NOT NULL,
+    endpoint TEXT NOT NULL
 );
 
 -- 剧集订阅必须有季号：旧库中无季号的 active 剧集订阅先暂停，用户补季号后恢复。
 -- completed 订阅保持终态不动。
 UPDATE subscriptions
 SET status = 'paused',
-    last_error = '请填写季号（有下载记录的还需确认已下载集数和总集数）后恢复订阅',
+    last_error = '请填写季号（并确认已下载集数和总集数）后恢复订阅',
     updated_at = CAST(strftime('%s', 'now') AS INTEGER)
 WHERE media_type = 'tv' AND season IS NULL AND status = 'active';

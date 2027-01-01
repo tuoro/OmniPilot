@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures_util::future::join_all;
 use omni_clients::{
     ClientError, DirectionSnapshot, DownloaderDriver, HttpClient, QB_TCP_OVERHEAD_NOT_LIMITED,
-    QB_UTP_RATE_NOT_LIMITED, TransferSnapshot,
+    QB_UTP_RATE_NOT_LIMITED, TransferSnapshot, normalize_downloader_endpoint,
 };
 use omni_core::{PlaybackSessionTracker, SpeedLimit};
 use omni_storage::{
@@ -22,7 +22,6 @@ use omni_storage::{
 use serde::Serialize;
 use thiserror::Error;
 use tokio::task::JoinHandle;
-use url::Url;
 
 /// 单路未知码率 WAN 会话的兜底码率（12 Mbps）。
 const DEFAULT_WAN_BITRATE_BPS: u64 = 12_000_000;
@@ -180,26 +179,11 @@ struct DirectionPlan {
     write: Option<SpeedLimit>,
 }
 
-/// 规范化基地址：解析成功用解析后的字符串，失败用原文，最后统一去掉末尾斜杠；
-/// 只有 Transmission 的完整 RPC 路径需要剥掉。
-fn normalize_base_url(kind: DownloaderKind, raw: &str) -> String {
-    let parsed = Url::parse(raw).map_or_else(|_| raw.to_owned(), |url| url.to_string());
-    let trimmed = parsed.trim_end_matches('/');
-    if kind == DownloaderKind::Transmission {
-        trimmed
-            .strip_suffix("/transmission/rpc")
-            .unwrap_or(trimmed)
-            .to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// 下载器端点去重键：按类型 + 规范化基地址。
 fn endpoint_key(record: &DownloaderRecord) -> (DownloaderKind, String) {
     (
         record.kind,
-        normalize_base_url(record.kind, &record.base_url),
+        normalize_downloader_endpoint(record.kind, &record.base_url),
     )
 }
 
@@ -215,7 +199,10 @@ fn updated_endpoint(
         .as_deref()
         .map(str::trim)
         .unwrap_or(record.base_url.as_str());
-    (next_kind, normalize_base_url(next_kind, next_base_url))
+    (
+        next_kind,
+        normalize_downloader_endpoint(next_kind, next_base_url),
+    )
 }
 
 /// 把目标放到 `written` 末尾，最多保留 [`MAX_THROTTLE_WRITTEN`] 个。
@@ -481,13 +468,16 @@ impl PlaybackThrottleService {
         downloader_id: i64,
     ) -> Result<bool, PlaybackThrottleError> {
         let _guard = self.inner.operation_lock.lock().await;
+        let old = self.inner.downloaders.get_by_id(downloader_id).await?;
         self.inner
             .release_downloader_best_effort(downloader_id, "delete")
             .await;
         let result = self.inner.downloaders.delete(downloader_id).await;
         self.inner.clear_runtime(downloader_id);
         let removed = result?;
-        self.inner.http.evict_downloader(downloader_id);
+        if let Some(old) = &old {
+            self.inner.http.downloader_controls().evict(old);
+        }
         if let Err(error) = self.inner.refresh_has_states().await {
             tracing::warn!(
                 downloader_id,
@@ -532,11 +522,16 @@ impl PlaybackThrottleService {
         let result = self
             .inner
             .downloaders
-            .update_clearing_throttle_state(downloader_id, patch, clear_throttle_state)
+            .update(downloader_id, patch, clear_throttle_state)
             .await;
         self.inner.clear_runtime(downloader_id);
         let updated = result?;
-        self.inner.http.evict_downloader(downloader_id);
+        if let Some(updated) = &updated {
+            // 新的也清：改回用过的地址时，那里可能还留着旧请求晚到的“被拒绝”。
+            let controls = self.inner.http.downloader_controls();
+            controls.evict(&old);
+            controls.evict(updated);
+        }
         Ok(updated)
     }
 
@@ -712,13 +707,15 @@ impl Inner {
     }
 
     async fn release_downloader_best_effort(&self, downloader_id: i64, action: &str) -> bool {
-        self.http
-            .downloader_controls()
-            .state(downloader_id)
-            .clear_credentials_rejected();
         let mut baselines = None;
         let result: Result<(), PlaybackThrottleError> = async {
             let record = self.downloaders.get_by_id(downloader_id).await?;
+            if let Some(record) = &record {
+                self.http
+                    .downloader_controls()
+                    .state(record)
+                    .clear_credentials_rejected();
+            }
             let state = self.repo.get_state(downloader_id).await?;
             let (Some(record), Some(state)) = (record, state) else {
                 return Ok(());
@@ -873,6 +870,17 @@ impl Inner {
         let mut next = state
             .cloned()
             .unwrap_or_else(|| PlaybackThrottleState::new(record.id));
+        let (_, endpoint) = endpoint_key(record);
+        if next.endpoint != endpoint {
+            // 换了地址：读到的是我们写过的限速，就是同一台，接着用旧账本；否则是另一台，
+            // 重新记原值。另一台自己的限速恰好等于写过的数值时分不出来，当成同一台。
+            for (ledger, current) in next.ledgers.iter_mut().zip(current) {
+                if !current.enabled || !ledger.written.contains(&current.bytes) {
+                    *ledger = ThrottleLedger::default();
+                }
+            }
+            next.endpoint = endpoint;
+        }
         let mut writes = [None; 4];
         for (index, (current, desired)) in current.into_iter().zip(desired).enumerate() {
             let plan = plan_direction(next.ledgers[index].clone(), current, desired);
@@ -1472,14 +1480,14 @@ mod tests {
     #[test]
     fn normalize_base_url_strips_rpc_path_only_for_transmission() {
         assert_eq!(
-            normalize_base_url(
+            normalize_downloader_endpoint(
                 DownloaderKind::Transmission,
                 "http://host:9091/transmission/rpc/"
             ),
             "http://host:9091"
         );
         assert_eq!(
-            normalize_base_url(
+            normalize_downloader_endpoint(
                 DownloaderKind::Qbittorrent,
                 "http://host:8080/transmission/rpc/"
             ),

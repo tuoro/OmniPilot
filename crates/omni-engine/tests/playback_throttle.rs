@@ -19,10 +19,10 @@ use axum::routing::{get, post};
 use common::{Harness, spawn_router};
 use omni_clients::{CircuitState, ScraperConfig};
 use omni_core::{PlaybackSessionTracker, SpeedLimit, is_lan_ip};
-use omni_engine::PlaybackThrottleService;
+use omni_engine::{LiveDownloadQuery, PlaybackThrottleService};
 use omni_storage::{
-    DownloaderKind, DownloaderPatch, DownloaderRecord, NewDownloader, PlaybackThrottleConfigPatch,
-    PlaybackThrottleRepo, PlaybackThrottleState, ThrottleLedger,
+    DownloaderKind, DownloaderPatch, DownloaderRecord, NewDownloader, NewUser,
+    PlaybackThrottleConfigPatch, PlaybackThrottleRepo, PlaybackThrottleState, ThrottleLedger,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -317,6 +317,7 @@ struct Fixture {
     harness: Harness,
     mock: QbMock,
     downloader_id: i64,
+    record: DownloaderRecord,
     tracker: PlaybackSessionTracker,
     service: PlaybackThrottleService,
 }
@@ -349,6 +350,12 @@ async fn setup_with_interval(
         .await
         .expect("downloader creates")
         .id;
+    let record = harness
+        .downloaders
+        .get_by_id(downloader_id)
+        .await
+        .expect("downloader record")
+        .expect("downloader exists");
     let tracker = PlaybackSessionTracker::new();
     let service = PlaybackThrottleService::new(
         PlaybackThrottleRepo::new(harness.db.pool().clone()),
@@ -361,6 +368,7 @@ async fn setup_with_interval(
         harness,
         mock,
         downloader_id,
+        record,
         tracker,
         service,
     }
@@ -1153,7 +1161,7 @@ async fn restore_all_and_disable_release_immediately_after_circuit_opens() {
                 .harness
                 .http
                 .downloader_controls()
-                .state(fixture.downloader_id)
+                .state(&fixture.record)
                 .breaker
                 .state(),
             CircuitState::Open,
@@ -1207,7 +1215,8 @@ async fn delete_downloader_ignores_another_corrupt_ledger() {
     let (other_id, _other_addr) =
         add_qb_downloader(&fixture.harness, QbMock::new(0, 0), "qb-other").await;
     sqlx::query(
-        "INSERT INTO playback_throttle_state (downloader_id, ledger_json) VALUES (?, 'not-json')",
+        "INSERT INTO playback_throttle_state (downloader_id, ledger_json, endpoint) \
+         VALUES (?, 'not-json', '')",
     )
     .bind(other_id)
     .execute(fixture.harness.db.pool())
@@ -2529,7 +2538,8 @@ async fn all_states(harness: &Harness) -> Vec<PlaybackThrottleState> {
 
 async fn seed_corrupt_ledger(fixture: &Fixture) {
     sqlx::query(
-        "INSERT INTO playback_throttle_state (downloader_id, ledger_json) VALUES (?, 'not-json')",
+        "INSERT INTO playback_throttle_state (downloader_id, ledger_json, endpoint) \
+         VALUES (?, 'not-json', '')",
     )
     .bind(fixture.downloader_id)
     .execute(fixture.harness.db.pool())
@@ -2564,7 +2574,7 @@ fn trip_circuit(fixture: &Fixture) {
         .harness
         .http
         .downloader_controls()
-        .state(fixture.downloader_id);
+        .state(&fixture.record);
     for _ in 0..5 {
         state.breaker.record_failure();
     }
@@ -2590,7 +2600,7 @@ async fn fail_into_open_circuit(fixture: &Fixture) {
             .harness
             .http
             .downloader_controls()
-            .state(fixture.downloader_id)
+            .state(&fixture.record)
             .breaker
             .state(),
         CircuitState::Open,
@@ -3344,6 +3354,7 @@ async fn duplicate_address_has_single_owner_and_restores_cleanly() {
                 is_active: Some(false),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("disable owner");
@@ -3423,6 +3434,7 @@ async fn duplicate_address_has_single_owner_and_restores_cleanly() {
                 is_active: Some(true),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("re-enable first");
@@ -3651,6 +3663,233 @@ async fn update_address_offline_other_machine_keeps_its_own_limit() {
     assert_eq!(new_mock.state().alt_up, 0);
     confirm_restore(&fixture).await;
     assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn update_address_offline_new_unlimited_machine_is_limited_as_new() {
+    let fixture = setup_with_interval(
+        "offline-new-unlimited-qb",
+        Duration::from_millis(40),
+        20_000 * 1024,
+        0,
+    )
+    .await;
+    let new_mock = QbMock::new(0, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    fixture.mock.state().fail_preferences = true;
+
+    let updated = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                base_url: Some(format!("http://{new_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("exists");
+    assert_eq!(updated.id, fixture.downloader_id);
+    fixture.service.tick().await.expect("reconcile new machine");
+    assert_eq!(
+        new_mock.state().regular_up,
+        TARGET_UP,
+        "an unlimited new machine is another machine, not the user switching the limit off"
+    );
+
+    fixture.tracker.clear();
+    fixture
+        .service
+        .restore_all()
+        .await
+        .expect("restore new machine");
+    assert_eq!(
+        new_mock.state().regular_up,
+        0,
+        "restore must use the new machine's own baseline"
+    );
+    confirm_restore(&fixture).await;
+    assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn update_address_offline_new_unlimited_transmission_machine_is_limited_as_new() {
+    let (_harness, old_mock, downloader_id, tracker, service) = setup_transmission(
+        "offline-new-unlimited-tr",
+        json!({
+            "version": "4.0.6",
+            "speed-limit-up": 20_000,
+            "speed-limit-up-enabled": true,
+            "speed-limit-down": 0,
+            "speed-limit-down-enabled": false,
+            "alt-speed-up": 0,
+            "alt-speed-down": 0,
+            "alt-speed-enabled": false
+        }),
+    )
+    .await;
+    let new_mock = TrMock::new(json!({
+        "version": "4.0.6",
+        "speed-limit-up": 0,
+        "speed-limit-up-enabled": false,
+        "speed-limit-down": 0,
+        "speed-limit-down-enabled": false,
+        "alt-speed-up": 0,
+        "alt-speed-down": 0,
+        "alt-speed-enabled": false
+    }));
+    let new_addr = spawn_transmission_mock(new_mock.clone()).await;
+    service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
+    service.tick().await.expect("old applies");
+    assert_eq!(
+        old_mock.state().session["speed-limit-up-enabled"],
+        json!(true)
+    );
+    old_mock.state().fail_set = true;
+
+    let updated = service
+        .update_downloader(
+            downloader_id,
+            &DownloaderPatch {
+                base_url: Some(format!("http://{new_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("exists");
+    assert_eq!(updated.id, downloader_id);
+    service.tick().await.expect("reconcile new machine");
+    assert_eq!(
+        new_mock.state().session["speed-limit-up-enabled"],
+        json!(true),
+        "unlimited Transmission must be limited as a new machine"
+    );
+
+    tracker.clear();
+    service.restore_all().await.expect("restore new machine");
+    assert_eq!(
+        new_mock.state().session["speed-limit-up-enabled"],
+        json!(false),
+        "restore must use the new machine's own baseline"
+    );
+    assert_eq!(new_mock.state().session["speed-limit-up"], json!(0));
+}
+
+#[tokio::test]
+async fn update_address_offline_disabled_transmission_preset_matching_written_is_new() {
+    let (_harness, old_mock, downloader_id, tracker, service) = setup_transmission(
+        "offline-disabled-preset-tr",
+        json!({
+            "version": "4.0.6",
+            "speed-limit-up": 20_000,
+            "speed-limit-up-enabled": true,
+            "speed-limit-down": 0,
+            "speed-limit-down-enabled": false,
+            "alt-speed-up": 0,
+            "alt-speed-down": 0,
+            "alt-speed-enabled": false
+        }),
+    )
+    .await;
+    service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
+    service.tick().await.expect("old applies");
+    let written = old_mock.state().session["speed-limit-up"].clone();
+    assert_eq!(
+        old_mock.state().session["speed-limit-up-enabled"],
+        json!(true)
+    );
+    old_mock.state().fail_set = true;
+    let new_mock = TrMock::new(json!({
+        "version": "4.0.6",
+        "speed-limit-up": written,
+        "speed-limit-up-enabled": false,
+        "speed-limit-down": 0,
+        "speed-limit-down-enabled": false,
+        "alt-speed-up": 0,
+        "alt-speed-down": 0,
+        "alt-speed-enabled": false
+    }));
+    let new_addr = spawn_transmission_mock(new_mock.clone()).await;
+    service
+        .update_downloader(
+            downloader_id,
+            &DownloaderPatch {
+                base_url: Some(format!("http://{new_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("exists");
+    service.tick().await.expect("reconcile new machine");
+    assert_eq!(
+        new_mock.state().session["speed-limit-up-enabled"],
+        json!(true),
+        "a disabled preset equal to our written value is not our write"
+    );
+}
+
+#[tokio::test]
+async fn update_address_offline_survives_restart_before_first_reconcile() {
+    let fixture = setup_with_interval(
+        "offline-new-unlimited-restart",
+        Duration::from_millis(40),
+        20_000 * 1024,
+        0,
+    )
+    .await;
+    let new_mock = QbMock::new(0, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    fixture.mock.state().fail_preferences = true;
+
+    let updated = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                base_url: Some(format!("http://{new_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("exists");
+    assert_eq!(updated.id, fixture.downloader_id);
+    let restarted = restart_service(&fixture);
+    restarted
+        .tick()
+        .await
+        .expect("restart reconciles new machine");
+    assert_eq!(
+        new_mock.state().regular_up,
+        TARGET_UP,
+        "persisted ledger must still recognise the new machine after restart"
+    );
 }
 
 #[tokio::test]
@@ -4375,7 +4614,7 @@ async fn background_check_failures_do_not_open_user_circuit() {
             .harness
             .http
             .downloader_controls()
-            .state(fixture.downloader_id)
+            .state(&fixture.record)
             .breaker
             .state(),
         CircuitState::Closed,
@@ -4858,6 +5097,218 @@ async fn user_endpoint_change_releases_old_after_rejected_background_login() {
     );
 }
 
+/// 改走以后，旧地址晚到的“被拒绝”不能留到改回来的那天。
+#[tokio::test]
+async fn returning_to_a_used_address_logs_in_again() {
+    let fixture = setup_with_interval("return-address", Duration::from_millis(5), 0, 0).await;
+    let other = spawn_qb_mock(QbMock::new(0, 0)).await;
+    let move_to = async |base_url: String| {
+        let patch = DownloaderPatch {
+            base_url: Some(base_url),
+            ..DownloaderPatch::default()
+        };
+        fixture
+            .service
+            .update_downloader(fixture.downloader_id, &patch)
+            .await
+            .expect("update")
+            .expect("downloader exists");
+    };
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    move_to(format!("http://{other}")).await;
+    fixture
+        .harness
+        .http
+        .downloader_controls()
+        .state(&fixture.record)
+        .mark_credentials_rejected();
+    move_to(fixture.record.base_url.clone()).await;
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+}
+
+#[tokio::test]
+async fn user_deactivate_downloader_releases_after_rejected_background_login() {
+    let fixture = setup_with_interval("rejected-deactivate", Duration::from_millis(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    reject_background_login(&fixture).await;
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                is_active: Some(false),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("deactivate")
+        .expect("downloader exists");
+    fixture.service.tick().await.expect("release deactivated");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "deactivating must attempt one login"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "deactivating must release the limit"
+    );
+}
+
+#[tokio::test]
+async fn user_kind_change_releases_old_after_rejected_background_login() {
+    let fixture = setup_with_interval("rejected-kind-change", Duration::from_millis(5), 0, 0).await;
+    let tr_mock = TrMock::new(json!({
+        "version": "4.0.6",
+        "speed-limit-up": 0,
+        "speed-limit-up-enabled": false,
+        "speed-limit-down": 0,
+        "speed-limit-down-enabled": false,
+        "alt-speed-up": 0,
+        "alt-speed-down": 0,
+        "alt-speed-enabled": false
+    }));
+    let tr_addr = spawn_transmission_mock(tr_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    reject_background_login(&fixture).await;
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                kind: Some(DownloaderKind::Transmission),
+                base_url: Some(format!("http://{tr_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("kind update")
+        .expect("downloader exists");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "changing kind must attempt one login on the old downloader"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "changing kind must release the old downloader"
+    );
+    fixture.service.tick().await.expect("apply new kind");
+    assert_eq!(
+        tr_mock.state().session["speed-limit-up-enabled"],
+        json!(true),
+        "the new kind must apply the limit normally"
+    );
+}
+
+#[tokio::test]
+async fn user_config_change_retries_rejected_login_once() {
+    let fixture =
+        setup_with_interval("rejected-config-change", Duration::from_millis(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    reject_background_login(&fixture).await;
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    fixture
+        .service
+        .update_config(enabled_config(12_000, 256))
+        .await
+        .expect("change config");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "changing config must attempt one login"
+    );
+    fixture.service.tick().await.expect("next tick");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "background must reuse the session after the user action"
+    );
+}
+
+#[tokio::test]
+async fn user_open_downloads_page_recovers_after_rejected_login() {
+    let fixture =
+        setup_with_interval("rejected-open-downloads", Duration::from_millis(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    reject_background_login(&fixture).await;
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    let user = fixture
+        .harness
+        .users
+        .create(&NewUser {
+            name: "viewer".to_owned(),
+            email: None,
+            hashed_password: None,
+            is_active: true,
+            is_superuser: false,
+            avatar: None,
+            is_otp: false,
+            otp_secret: None,
+        })
+        .await
+        .expect("user creates");
+    fixture
+        .harness
+        .downloads
+        .list_live_downloads(
+            &user,
+            &LiveDownloadQuery {
+                downloader_id: Some(fixture.downloader_id),
+                status: None,
+                page: 1,
+                page_size: 20,
+            },
+        )
+        .await
+        .expect("downloads page");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "opening the downloads page must attempt one login"
+    );
+    fixture.service.tick().await.expect("background after page");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "background must reuse the session from the downloads page"
+    );
+}
+
 #[tokio::test]
 async fn login_5xx_keeps_retrying_without_rejection() {
     let fixture = setup_with_interval("login-5xx", Duration::from_millis(5), 0, 0).await;
@@ -5089,9 +5540,16 @@ async fn in_flight_qb_login_success_does_not_seed_replaced_session() {
         .expect("password update");
     fixture.mock.gate.release.notify_one();
     tick.await.expect("join").expect("old tick");
+    let record = fixture
+        .harness
+        .downloaders
+        .get_by_id(fixture.downloader_id)
+        .await
+        .expect("downloader record")
+        .expect("downloader exists");
     let controls = fixture.harness.http.downloader_controls();
     assert!(
-        controls.state(fixture.downloader_id).qb_cookie().is_none(),
+        controls.state(&record).qb_cookie().is_none(),
         "the old login cookie must stay on the replaced state"
     );
 }
@@ -5144,11 +5602,17 @@ async fn check_in_flight_transmission(old_password_works: bool) {
     mock.gate.release.notify_one();
     tick.await.expect("join").expect("old tick");
     assert_eq!(mock.state().set_arguments.is_empty(), !old_password_works);
+    let record = harness
+        .downloaders
+        .get_by_id(downloader_id)
+        .await
+        .expect("downloader record")
+        .expect("downloader exists");
     assert!(
         harness
             .http
             .downloader_controls()
-            .state(downloader_id)
+            .state(&record)
             .tr_session_id()
             .is_none(),
         "the old handshake must not seed the replaced state"

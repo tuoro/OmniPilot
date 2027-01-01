@@ -846,3 +846,106 @@ async fn rejected_old_password_does_not_block_the_new_one() {
         driver(&new).transfer_snapshot().await.expect("new");
     }
 }
+
+/// 地址更新后，按旧地址记录晚一步创建的客户端必须只写旧地址那份状态。
+#[tokio::test]
+async fn late_old_endpoint_client_does_not_reject_or_seed_the_new_endpoint() {
+    for legacy in [false, true] {
+        let old_state = std::sync::Arc::new(std::sync::Mutex::new(QbAuthState {
+            legacy,
+            password: "other-password".to_owned(),
+            cookie: format!("old-cookie-{legacy}"),
+            ban_duration: std::time::Duration::from_secs(3600),
+            ..QbAuthState::default()
+        }));
+        let old_handler = std::sync::Arc::clone(&old_state);
+        let old = MockServer::start(move |request| qb_auth_handler(&old_handler, request)).await;
+        let new_state = std::sync::Arc::new(std::sync::Mutex::new(QbAuthState {
+            legacy,
+            password: "shared-password".to_owned(),
+            cookie: format!("new-cookie-{legacy}"),
+            ban_duration: std::time::Duration::from_secs(3600),
+            ..QbAuthState::default()
+        }));
+        let new_handler = std::sync::Arc::clone(&new_state);
+        let new = MockServer::start(move |request| qb_auth_handler(&new_handler, request)).await;
+        let http = HttpClient::new(8, 4).expect("http client");
+        let mut old_record = record(DownloaderKind::Qbittorrent, &old.base_url());
+        old_record.password = Some("shared-password".to_owned());
+        let mut new_record = old_record.clone();
+        new_record.base_url = new.base_url();
+
+        // 旧地址登录被拒（401 / legacy Fails.），不能把新地址标成被拒绝。
+        let old_driver =
+            DownloaderDriver::from_record(http.clone(), &old_record).expect("old driver");
+        let error = old_driver
+            .transfer_snapshot()
+            .await
+            .expect_err("old address rejects shared credentials");
+        assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+        let new_background =
+            DownloaderDriver::from_record_without_breaker(http.clone(), &new_record)
+                .expect("new driver");
+        new_background
+            .transfer_snapshot()
+            .await
+            .expect("new endpoint must still log in");
+        assert_eq!(
+            new_state.lock().expect("lock").login_requests,
+            1,
+            "new endpoint must log in exactly once"
+        );
+
+        // 旧地址登录成功时，写下的 Cookie 也不能落到新地址的状态。
+        old_state.lock().expect("lock").password = "shared-password".to_owned();
+        old_driver
+            .transfer_snapshot()
+            .await
+            .expect("old address now accepts credentials");
+        let new_user = DownloaderDriver::from_record(http, &new_record).expect("new user driver");
+        new_user
+            .test_connection()
+            .await
+            .expect("new endpoint keeps its own session");
+        assert_eq!(
+            new_state.lock().expect("lock").login_requests,
+            1,
+            "old address cookie must not replace the new endpoint session"
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_old_endpoint_failures_do_not_open_new_endpoint_circuit() {
+    let old = MockServer::start(|request| {
+        if request.path == "/api/v2/auth/login" {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=old; HttpOnly; Path=/")
+        } else {
+            MockResponse::text(500, "fail")
+        }
+    })
+    .await;
+    let new_state = std::sync::Arc::new(std::sync::Mutex::new(QbAuthState {
+        password: "shared-password".to_owned(),
+        cookie: "new-cookie".to_owned(),
+        ban_duration: std::time::Duration::from_secs(3600),
+        ..QbAuthState::default()
+    }));
+    let new_handler = std::sync::Arc::clone(&new_state);
+    let new = MockServer::start(move |request| qb_auth_handler(&new_handler, request)).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let mut old_record = record(DownloaderKind::Qbittorrent, &old.base_url());
+    old_record.password = Some("shared-password".to_owned());
+    let mut new_record = old_record.clone();
+    new_record.base_url = new.base_url();
+
+    for _ in 0..5 {
+        let driver = DownloaderDriver::from_record(http.clone(), &old_record).expect("old");
+        assert!(driver.transfer_snapshot().await.is_err());
+    }
+    let new_driver = DownloaderDriver::from_record(http, &new_record).expect("new");
+    new_driver
+        .test_connection()
+        .await
+        .expect("old address circuit must not block the new endpoint");
+}

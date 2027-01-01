@@ -449,6 +449,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
                 is_active: Some(false),
                 timeout_secs: Some(30),
             },
+            false,
         )
         .await
         .expect("update")
@@ -493,6 +494,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
                 is_active: Some(true),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("reactivate")
@@ -514,6 +516,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
                 is_default: Some(false),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("clear default")
@@ -530,7 +533,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
     assert_eq!(defaults, 0);
 
     assert!(
-        repo.update(9_999, &DownloaderPatch::default())
+        repo.update(9_999, &DownloaderPatch::default(), false)
             .await
             .expect("update missing")
             .is_none()
@@ -710,6 +713,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: None,
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("update")
@@ -729,6 +733,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: Some(Some("[REDACTED]".to_owned())),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("update")
@@ -748,6 +753,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: Some(Some("replacement-password".to_owned())),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("update")
@@ -774,6 +780,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: Some(None),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("update")
@@ -805,6 +812,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: Some(Some("missing".to_owned())),
                 ..DownloaderPatch::default()
             },
+            false
         )
         .await
         .expect("update missing")
@@ -838,6 +846,7 @@ async fn downloader_name_conflict_is_case_insensitive_and_names_are_trimmed() {
                 name: Some("alpha".to_owned()),
                 ..DownloaderPatch::default()
             },
+            false
         )
         .await,
         Err(StorageError::DownloaderNameConflict(_))
@@ -849,6 +858,7 @@ async fn downloader_name_conflict_is_case_insensitive_and_names_are_trimmed() {
                 name: Some("  BETA  ".to_owned()),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("rename own row")
@@ -867,6 +877,7 @@ async fn downloader_name_conflict_is_case_insensitive_and_names_are_trimmed() {
                 name: Some("   ".to_owned()),
                 ..DownloaderPatch::default()
             },
+            false
         )
         .await,
         Err(StorageError::InvalidData(_))
@@ -934,6 +945,7 @@ async fn downloader_base_url_and_tag_validation_reject_invalid_input() {
                 base_url: Some("http://user@host".to_owned()),
                 ..DownloaderPatch::default()
             },
+            false
         )
         .await,
         Err(StorageError::InvalidData(_))
@@ -2233,6 +2245,7 @@ async fn path_mappings_validation_normalization_and_persistence() {
                 }]),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("replace mappings")
@@ -2246,7 +2259,7 @@ async fn path_mappings_validation_normalization_and_persistence() {
     );
 
     let kept = repo
-        .update(created.id, &DownloaderPatch::default())
+        .update(created.id, &DownloaderPatch::default(), false)
         .await
         .expect("keep mappings")
         .expect("exists");
@@ -2259,6 +2272,7 @@ async fn path_mappings_validation_normalization_and_persistence() {
                 path_mappings: Some(Vec::new()),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("clear mappings")

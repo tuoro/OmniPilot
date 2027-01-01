@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import {
   downloadsApi,
@@ -13,6 +13,7 @@ import {
 } from '../api/client'
 import type {
   DownloaderChoice,
+  MediaInfo,
   MediaType,
   PriorityProfileView,
   RecognizeContext,
@@ -25,11 +26,15 @@ import AppButton from '../components/AppButton.vue'
 import Fold from '../components/Fold.vue'
 import Icon from '../components/Icon.vue'
 import Popover from '../components/Popover.vue'
-import PosterCard from '../components/PosterCard.vue'
 import Sheet from '../components/Sheet.vue'
+import HeroStage from '../components/home/HeroStage.vue'
+import type { HeroSlide } from '../components/home/types'
+import PosterFan, { type FanPoster } from '../components/search/PosterFan.vue'
+import SameTitlePicker from '../components/search/SameTitlePicker.vue'
 import SearchFilterPanel from '../components/search/SearchFilterPanel.vue'
 import SearchResultRow from '../components/search/SearchResultRow.vue'
-import { getMediaInfo } from '../lib/mediaCache'
+import { ambientImageUrl, heroImageUrl, imageUrl, posterUrl } from '../lib/images'
+import { getMediaInfo, peekMediaInfo } from '../lib/mediaCache'
 import {
   SORT_OPTIONS,
   activeFilterCount,
@@ -41,6 +46,7 @@ import {
   isRetryableSiteError,
   isWholeSeason,
   localFilterResults,
+  mediaRef,
   mediaStreamUrl,
   parseRouteSearch,
   parseSearchStreamEvent,
@@ -63,8 +69,10 @@ import {
   type StreamTargetOptions,
 } from '../lib/search'
 import { buildDownloadRequest } from '../lib/sources'
+import { setPageAmbient } from '../stores/ambient'
 import { useAuth } from '../stores/auth'
-import { useLive, type WaitingMovie } from '../stores/live'
+import { detailTargetFromMedia, openDetail } from '../stores/detail'
+import { useLive } from '../stores/live'
 
 /* ---------- 基础状态 ---------- */
 
@@ -77,11 +85,8 @@ interface SearchLane {
   name: string
   siteId: number | null
   status: 'running' | 'done' | 'failed'
-  elapsedMs: number
-  count: number
   errorCode: string
   startedAt: number
-  retrying: boolean
 }
 
 interface StartOptions {
@@ -93,7 +98,7 @@ interface StartOptions {
 const route = useRoute()
 const { isSuperuser } = useAuth()
 const live = useLive()
-const { sites, profiles, downloaders, downloads, waitingMovies, referenceLoaded, refreshDownloads } = live
+const { sites, profiles, downloaders, downloads, subscriptions, waitingMovies, referenceLoaded, refreshDownloads } = live
 
 const enabledSites = computed<SiteOption[]>(() => sites.value.filter((site) => site.is_active !== false))
 const enabledDownloaders = computed<DownloaderChoice[]>(() =>
@@ -130,8 +135,6 @@ const activeSearchId = ref('')
 const cacheMode = ref<CacheMode>('ok')
 const profileResults = ref<SearchContext[]>([])
 const shownResults = ref<SearchContext[]>([])
-const extraResults = ref<SearchContext[]>([])
-const retryRejected = ref(0)
 const schemeExcluded = ref(0)
 const filterExcluded = ref(0)
 const fullTotal = ref(0)
@@ -303,27 +306,10 @@ function stopTickIfIdle(): void {
   if (!hasRunningLane()) stopTick()
 }
 
-function laneElapsed(lane: SearchLane): number {
-  if (lane.status === 'running') return Math.max(0, Math.round(now.value - lane.startedAt))
-  return lane.elapsedMs
-}
-
 function laneProgress(lane: SearchLane): number {
   if (lane.status === 'done' || lane.status === 'failed') return 1
   const elapsed = Math.max(0, now.value - lane.startedAt)
   return Math.min(0.97, 1 - Math.exp(-elapsed / 900))
-}
-
-function laneStatusText(lane: SearchLane): string {
-  if (lane.status === 'running') {
-    return lane.retrying ? `重试中 · ${laneElapsed(lane)} ms` : `${laneElapsed(lane)} ms`
-  }
-  if (lane.status === 'done') return `${lane.elapsedMs} ms · ${lane.count} 条`
-  return siteErrorLabel(lane.errorCode)
-}
-
-function canRetryLane(lane: SearchLane): boolean {
-  return lane.status === 'failed' && !lane.retrying && isRetryableSiteError(lane.errorCode)
 }
 
 function fillPlaceholders(): void {
@@ -344,10 +330,10 @@ watch(enabledSites, fillPlaceholders)
 /* ---------- SSE 生命周期 ---------- */
 
 let stream: EventSource | null = null
-const retryStreams = new Map<string, EventSource>()
+let retryStream: EventSource | null = null
 let runSeq = 0
 let prepareSeq = 0
-// 结果视图代数：单站重试开始/合并时自增，使进行中的 /search/last 重算与 afterDone 失效。
+// 结果视图代数：重试开始/合并时自增，使进行中的 /search/last 重算与 afterDone 失效。
 let viewGen = 0
 
 function closeStream(): void {
@@ -358,17 +344,12 @@ function closeStream(): void {
   stream = null
 }
 
-function closeRetry(key: string): void {
-  const es = retryStreams.get(key)
-  if (!es) return
-  es.onmessage = null
-  es.onerror = null
-  es.close()
-  retryStreams.delete(key)
-}
-
-function closeRetries(): void {
-  for (const key of [...retryStreams.keys()]) closeRetry(key)
+function closeRetry(): void {
+  if (!retryStream) return
+  retryStream.onmessage = null
+  retryStream.onerror = null
+  retryStream.close()
+  retryStream = null
 }
 
 function laneForSite(name: string): SearchLane {
@@ -386,15 +367,21 @@ function laneForSite(name: string): SearchLane {
     name,
     siteId: site?.id ?? null,
     status: 'running',
-    elapsedMs: 0,
-    count: 0,
     errorCode: '',
     startedAt: performance.now(),
-    retrying: false,
   }
   lanes.value.push(lane)
   ensureTick()
   return lane
+}
+
+function failRunningLanes(code: string): void {
+  for (const lane of lanes.value) {
+    if (lane.status !== 'running') continue
+    lane.status = 'failed'
+    lane.errorCode = code
+  }
+  stopTickIfIdle()
 }
 
 function applyLocalView(): void {
@@ -417,11 +404,8 @@ function handleStart(searchId: string, total: number): void {
       name: site?.name ?? '',
       siteId: site?.id ?? null,
       status: 'running',
-      elapsedMs: 0,
-      count: 0,
       errorCode: '',
       startedAt: performance.now(),
-      retrying: false,
     })
   }
   lanes.value = list
@@ -429,15 +413,12 @@ function handleStart(searchId: string, total: number): void {
   ensureTick()
 }
 
-function handleSite(siteName: string | null, elapsedMs: number, rawCount: number, error: string | null): void {
+function handleSite(siteName: string | null, error: string | null): void {
   const name = siteName?.trim() || '未知站点'
   const lane = laneForSite(name)
   if (lane.siteId === null) {
     lane.siteId = enabledSites.value.find((entry) => entry.name === name)?.id ?? null
   }
-  lane.elapsedMs = elapsedMs
-  lane.count = rawCount
-  lane.retrying = false
   if (error) {
     lane.status = 'failed'
     lane.errorCode = error
@@ -467,22 +448,15 @@ function handleDone(
   closeStream()
   status.value = 'done'
   viewGen += 1
-  for (const lane of lanes.value) {
-    if (lane.status === 'running' && !lane.retrying) {
-      lane.status = 'failed'
-      lane.errorCode = 'incomplete'
-    }
-  }
-  stopTickIfIdle()
+  failRunningLanes('incomplete')
   activeSearchId.value = searchId
   const episode = activeTarget.value?.episode ?? null
-  const doneItems = filterByEpisode(results, episode)
-  const merged = dedupeResults([...doneItems, ...extraResults.value])
-  schemeExcluded.value = rejected + retryRejected.value
+  const merged = dedupeResults(filterByEpisode(results, episode))
+  schemeExcluded.value = rejected
   profileResults.value = merged
   profileTotal.value = merged.length
   fullTotal.value = merged.length + schemeExcluded.value
-  cacheMode.value = extraResults.value.length > 0 ? 'broken' : 'ok'
+  cacheMode.value = 'ok'
   applyLocalView()
   if (expandedKey.value && !shownResults.value.some((item) => resultKey(item) === expandedKey.value)) {
     expandedKey.value = null
@@ -493,13 +467,7 @@ function handleDone(
 function handleErrorEvent(code: string, message: string): void {
   closeStream()
   status.value = 'error'
-  for (const lane of lanes.value) {
-    if (lane.status === 'running' && !lane.retrying) {
-      lane.status = 'failed'
-      lane.errorCode = 'incomplete'
-    }
-  }
-  stopTickIfIdle()
+  failRunningLanes('incomplete')
   runError.value = searchErrorLabel(code, message)
 }
 
@@ -509,7 +477,7 @@ function handleStreamEvent(event: NonNullable<ReturnType<typeof parseSearchStrea
     return
   }
   if (event.type === 'site') {
-    handleSite(event.page.site_name, event.elapsed_ms, event.raw_count, event.page.error)
+    handleSite(event.page.site_name, event.page.error)
     return
   }
   if (event.type === 'result') {
@@ -558,13 +526,7 @@ async function handleStreamError(token: number, es: EventSource): Promise<void> 
     es.close()
   }
   status.value = 'error'
-  for (const lane of lanes.value) {
-    if (lane.status === 'running' && !lane.retrying) {
-      lane.status = 'failed'
-      lane.errorCode = 'network'
-    }
-  }
-  stopTickIfIdle()
+  failRunningLanes('network')
   runError.value = '连接中断了，正在确认登录状态…'
   try {
     // EventSource 不暴露 HTTP 状态：用普通 Bearer 请求区分 401 与网络 / 并发上限（最多 4 个）。
@@ -607,7 +569,7 @@ async function fetchAllLast(params: SearchLastParams): Promise<SearchContext[]> 
 
 async function recomputeFromLast(token: number, searchId = activeSearchId.value): Promise<void> {
   if (status.value !== 'done') return
-  if (cacheMode.value !== 'ok' || retryStreams.size > 0) {
+  if (cacheMode.value !== 'ok' || retryStream) {
     applyLocalView()
     return
   }
@@ -618,7 +580,7 @@ async function recomputeFromLast(token: number, searchId = activeSearchId.value)
     const context: SearchLastContext = await searchApi.lastContext()
     if (req !== recomputeSeq || token !== runSeq) return
     if (status.value !== 'done') return
-    if (gen !== viewGen || retryStreams.size > 0) {
+    if (gen !== viewGen || retryStream) {
       applyLocalView()
       return
     }
@@ -635,7 +597,7 @@ async function recomputeFromLast(token: number, searchId = activeSearchId.value)
       buildLastQuery(emptyFilters(), profileId, sortKey.value, sortAsc.value),
     )
     if (req !== recomputeSeq || token !== runSeq) return
-    if (gen !== viewGen || cacheMode.value !== 'ok' || retryStreams.size > 0) {
+    if (gen !== viewGen || cacheMode.value !== 'ok' || retryStream) {
       applyLocalView()
       return
     }
@@ -646,7 +608,7 @@ async function recomputeFromLast(token: number, searchId = activeSearchId.value)
         buildLastQuery(filters.value, profileId, sortKey.value, sortAsc.value),
       )
       if (req !== recomputeSeq || token !== runSeq) return
-      if (gen !== viewGen || cacheMode.value !== 'ok' || retryStreams.size > 0) {
+      if (gen !== viewGen || cacheMode.value !== 'ok' || retryStream) {
         applyLocalView()
         return
       }
@@ -686,7 +648,7 @@ async function afterDone(token: number, searchId: string): Promise<void> {
   }
   if (token !== runSeq || status.value !== 'done' || activeSearchId.value !== searchId) return
   // 期间若有单站重试开始/合并，缓存已不再代表整轮结果，放弃本次重算。
-  if (gen !== viewGen || retryStreams.size > 0) return
+  if (gen !== viewGen || retryStream) return
   if (context.diagnostics?.search_id !== searchId) {
     cacheMode.value = 'unavailable'
     return
@@ -743,7 +705,7 @@ async function startSearch(
   preparing.value = false
   const token = ++runSeq
   closeStream()
-  closeRetries()
+  closeRetry()
   stopTick()
   clearRecomputeTimer()
   recomputeSeq += 1
@@ -760,8 +722,6 @@ async function startSearch(
   lanes.value = []
   profileResults.value = []
   shownResults.value = []
-  extraResults.value = []
-  retryRejected.value = 0
   schemeExcluded.value = 0
   filterExcluded.value = 0
   fullTotal.value = 0
@@ -776,7 +736,7 @@ async function startSearch(
   selectedProfileId.value = options.profileId ?? null
   if (!options.keepFilters) filters.value = emptyFilters()
   if (!options.keepSort) {
-    sortKey.value = 'score'
+    sortKey.value = target.byName ? 'seeders' : 'score'
     sortAsc.value = false
   }
   try {
@@ -837,138 +797,90 @@ function retryCurrentSearch(): void {
   })
 }
 
-/* ---------- 单站重试 ---------- */
+/* ---------- 重试没有返回的站点 ---------- */
 
-function mergeRetryIntoView(items: SearchContext[]): void {
-  if (status.value === 'done' || status.value === 'error') {
-    viewGen += 1
-    const merged = dedupeResults([...profileResults.value, ...items])
-    profileResults.value = merged
-    profileTotal.value = merged.length
-    fullTotal.value = merged.length + schemeExcluded.value
-    cacheMode.value = 'broken'
-    applyLocalView()
+const failedLanes = computed(() => lanes.value.filter((lane) => lane.status === 'failed'))
+const retryableLanes = computed(() =>
+  status.value === 'done' && sitesReturned.value === totalSiteCount.value
+    ? failedLanes.value.filter((lane) => lane.siteId !== null && isRetryableSiteError(lane.errorCode))
+    : [],
+)
+const laneSummary = computed(() => {
+  if (sitesReturned.value < totalSiteCount.value) {
+    return `已返回 ${sitesReturned.value} / ${totalSiteCount.value} 个站点`
   }
+  const failed = failedLanes.value
+  if (failed.length === 0) return `${totalSiteCount.value} 个站点全部返回`
+  const names = failed.map((lane) => lane.name || '站点')
+  if (failed.length === 1) return `${names[0]} ${siteErrorLabel(failed[0]?.errorCode)}`
+  return failed.length === 2 ? `${names.join('、')}没有返回` : `${failed.length} 个站点没有返回`
+})
+
+function mergeRetryIntoView(items: SearchContext[], rejected: number): void {
+  viewGen += 1
+  const merged = dedupeResults([...profileResults.value, ...items])
+  schemeExcluded.value += rejected
+  profileResults.value = merged
+  profileTotal.value = merged.length
+  fullTotal.value = merged.length + schemeExcluded.value
+  cacheMode.value = 'broken'
+  applyLocalView()
 }
 
-async function retryLane(lane: SearchLane): Promise<void> {
+async function retryFailedSites(): Promise<void> {
   const target = activeTarget.value
-  if (!target || lane.status !== 'failed' || lane.retrying) return
-  if (!isRetryableSiteError(lane.errorCode)) return
-  let siteId = lane.siteId
-  if (siteId === null) siteId = enabledSites.value.find((entry) => entry.name === lane.name)?.id ?? null
-  if (siteId === null) {
-    recomputeError.value = '找不到这个站点，无法重试'
-    return
-  }
-  lane.siteId = siteId
-  closeRetry(lane.key)
+  const failed = retryableLanes.value
+  if (!target || failed.length === 0) return
+  closeRetry()
   viewGen += 1
   const token = runSeq
-  lane.status = 'running'
-  lane.retrying = true
-  lane.startedAt = performance.now()
-  lane.elapsedMs = 0
-  lane.count = 0
-  lane.errorCode = ''
-  ensureTick()
   const options: StreamTargetOptions = {
     mediaType: target.mediaType,
     season: target.season,
     profileId: selectedProfileId.value,
-    sites: [siteId],
+    sites: failed.flatMap((lane) => lane.siteId ?? []),
   }
-  const url =
-    target.mode === 'media' && target.mediaSource && target.mediaId
-      ? mediaStreamUrl(target.mediaSource, target.mediaId, options)
-      : titleStreamUrl(target.keyword, options)
+  for (const lane of failed) {
+    lane.status = 'running'
+    lane.startedAt = performance.now()
+    lane.errorCode = ''
+  }
+  ensureTick()
   try {
-    // 单站重试同样是 EventSource，打开前续期资源 Cookie。
+    // 重试同样是 EventSource，打开前续期资源 Cookie。
     await ensureResourceCookie()
   } catch (error) {
-    if (token !== runSeq) return
-    lane.retrying = false
-    lane.status = 'failed'
-    lane.errorCode = isUnauthorized(error) ? 'unauthorized' : 'network'
-    stopTickIfIdle()
+    if (token === runSeq) failRunningLanes(isUnauthorized(error) ? 'unauthorized' : 'network')
     return
   }
   if (token !== runSeq) return
-  const es = new EventSource(url)
-  retryStreams.set(lane.key, es)
-  let siteSeen = false
-  let siteError: string | null = null
+  const es = new EventSource(
+    target.mode === 'media' && target.mediaSource && target.mediaId
+      ? mediaStreamUrl(target.mediaSource, target.mediaId, options)
+      : titleStreamUrl(target.keyword, options),
+  )
+  retryStream = es
   es.onmessage = (event: MessageEvent) => {
-    if (token !== runSeq || retryStreams.get(lane.key) !== es) return
-    const data = typeof event.data === 'string' ? event.data : ''
-    const parsed = parseSearchStreamEvent(data)
-    if (!parsed) return
-    if (parsed.type === 'site') {
-      siteSeen = true
-      siteError = parsed.page.error
-      lane.elapsedMs = parsed.elapsed_ms
-      lane.count = parsed.raw_count
-      if (parsed.page.error) {
-        lane.status = 'failed'
-        lane.errorCode = parsed.page.error
-        lane.retrying = false
-        closeRetry(lane.key)
-        stopTickIfIdle()
-      } else {
-        lane.status = 'done'
-        lane.errorCode = ''
-      }
-      return
-    }
-    if (parsed.type === 'done') {
-      closeRetry(lane.key)
-      lane.retrying = false
-      if (siteError) {
-        lane.status = 'failed'
-        lane.errorCode = siteError
-      } else {
-        lane.status = 'done'
-        lane.errorCode = ''
-        if (!siteSeen) {
-          lane.elapsedMs = 0
-          lane.count = parsed.results.length
-        }
-      }
-      const items = filterByEpisode(parsed.results, target.episode)
-      const rejected = rejectionCount(parsed.diagnostics, 'priority_filter')
-      if (status.value === 'done' || status.value === 'error') {
-        schemeExcluded.value += rejected
-      } else {
-        retryRejected.value += rejected
-      }
-      extraResults.value = dedupeResults([...extraResults.value, ...items])
-      mergeRetryIntoView(items)
-      stopTickIfIdle()
-      return
-    }
-    if (parsed.type === 'error') {
-      closeRetry(lane.key)
-      lane.retrying = false
-      lane.status = 'failed'
-      lane.errorCode = parsed.code
-      stopTickIfIdle()
+    if (token !== runSeq || retryStream !== es) return
+    const parsed = parseSearchStreamEvent(typeof event.data === 'string' ? event.data : '')
+    if (parsed?.type === 'site') {
+      handleSite(parsed.page.site_name, parsed.page.error)
+    } else if (parsed?.type === 'done') {
+      closeRetry()
+      failRunningLanes('incomplete')
+      mergeRetryIntoView(
+        filterByEpisode(parsed.results, target.episode),
+        rejectionCount(parsed.diagnostics, 'priority_filter'),
+      )
+    } else if (parsed?.type === 'error') {
+      closeRetry()
+      failRunningLanes(parsed.code)
     }
   }
   es.onerror = () => {
-    if (token !== runSeq || retryStreams.get(lane.key) !== es) return
-    closeRetry(lane.key)
-    lane.retrying = false
-    lane.status = 'failed'
-    lane.errorCode = 'network'
-    stopTickIfIdle()
-    void usersApi
-      .me()
-      .then(() => {
-        if (token === runSeq) lane.errorCode = 'network'
-      })
-      .catch((error: unknown) => {
-        if (token === runSeq) lane.errorCode = isUnauthorized(error) ? 'unauthorized' : 'network'
-      })
+    if (token !== runSeq || retryStream !== es) return
+    closeRetry()
+    failRunningLanes('network')
   }
 }
 
@@ -1121,8 +1033,9 @@ async function pushRow(row: SearchRow): Promise<void> {
     return
   }
   const target = activeTarget.value
-  const info = row.item.media_info
-  const meta = row.item.meta_info
+  // 按名称搜到的可能是音乐或有声书，不把站点标题里猜出来的影片信息带给下载记录。
+  const info = byName.value ? null : row.item.media_info
+  const meta = byName.value ? null : row.item.meta_info
   const mediaType: MediaType =
     target?.mediaType === 'tv' || target?.mediaType === 'movie'
       ? target.mediaType
@@ -1191,23 +1104,230 @@ function toggleRow(key: string): void {
 
 /* ---------- 等待片源海报墙 ---------- */
 
-function searchWaitingMovie(movie: WaitingMovie): void {
-  const target: SearchTarget = {
-    mode: 'media',
-    keyword: movie.title,
-    mediaType: 'movie',
-    mediaSource: movie.source,
-    mediaId: movie.mediaId,
-    season: null,
-    episode: null,
-    title: movie.title,
-    year: movie.year,
+/* ---------- 影片大图与海报 ---------- */
+
+const FAN_SIZE = 7
+
+const mediaInfos = reactive(new Map<string, MediaInfo | null>())
+
+function mediaInfoOf(source: string, type: MediaType, id: string): MediaInfo | null {
+  return mediaInfos.get(`${source}:${type}:${id}`) ?? peekMediaInfo(source, type, id)
+}
+
+async function loadMediaInfo(source: string, type: MediaType, id: string): Promise<void> {
+  const key = `${source}:${type}:${id}`
+  if (mediaInfos.has(key)) return
+  mediaInfos.set(key, null)
+  mediaInfos.set(key, await getMediaInfo(source, type, id))
+}
+
+/** 用户自己的影片：等片源的电影在前，正在追更的剧在后。 */
+const fanTargets = computed(() => {
+  const list: Array<FanPoster & { target: SearchTarget }> = []
+  const add = (target: SearchTarget, caption: string, poster: string | null): void => {
+    const key = `${target.mediaSource}:${target.mediaId}`
+    if (!poster || list.length >= FAN_SIZE || list.some((item) => item.key === key)) return
+    list.push({ key, title: target.title, caption, poster, target })
   }
-  inputValue.value = movie.title
+  const base = { mode: 'media' as const, episode: null }
+  for (const movie of waitingMovies.value) {
+    add(
+      { ...base, keyword: movie.title, title: movie.title, mediaType: 'movie', mediaSource: movie.source, mediaId: movie.mediaId, season: null, year: movie.year },
+      '等待片源',
+      movie.poster,
+    )
+  }
+  for (const show of subscriptions.value) {
+    if (show.media_type !== 'tv' || list.length >= FAN_SIZE) continue
+    add(
+      { ...base, keyword: show.title, title: show.title, mediaType: 'tv', mediaSource: show.media_source, mediaId: show.media_id, season: show.season, year: show.year ? String(show.year) : null },
+      show.season ? `正在追更第 ${show.season} 季` : '正在追更',
+      posterUrl(mediaInfoOf(show.media_source, 'tv', show.media_id)?.poster_path),
+    )
+  }
+  return list
+})
+
+function pickFan(key: string): void {
+  const target = fanTargets.value.find((item) => item.key === key)?.target
+  if (!target) return
+  inputValue.value = target.title
   pinnedTarget.value = target
-  pinnedTitle.value = movie.title
-  inputError.value = ''
-  void startSearch(target, movie.title)
+  pinnedTitle.value = target.title
+  void startSearch(target, target.title)
+}
+
+/** 搜索前跟着输入框认出的影片走，继续打字时保留上一部直到认出新的；开始搜索后固定为正在搜的那一部。 */
+const film = computed<MediaInfo | null>(() => {
+  const target = activeTarget.value
+  if (status.value === 'idle' || !target) {
+    const info = recognition.value?.data.media_info ?? null
+    const ref = info && mediaRef(info)
+    return ref ? (mediaInfoOf(ref.source, info.type, ref.id) ?? info) : info
+  }
+  if (!target.mediaSource || !target.mediaId) return null
+  const type = target.mediaType ?? 'unknown'
+  return (
+    mediaInfoOf(target.mediaSource, type, target.mediaId) ??
+    sameFilms.value.find((info) => mediaRef(info)?.key === `${target.mediaSource}:${type}:${target.mediaId}`) ??
+    null
+  )
+})
+const filmKey = computed(() => (film.value ? (mediaRef(film.value)?.key ?? '') : ''))
+
+/* 同名影片：片名认对了，但可能不是用户想要的那一部。 */
+
+const SAME_LIMIT = 8
+const sameFilms = shallowRef<MediaInfo[]>([])
+
+function plainTitle(title: string | null | undefined): string {
+  return (title ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+}
+
+watch(filmKey, async (key) => {
+  const info = film.value
+  if (sameFilms.value.some((item) => mediaRef(item)?.key === key)) return
+  sameFilms.value = []
+  if (!info || !key) return
+  const page = await mediaApi.search({ title: info.title, page_size: 20 }).catch(() => null)
+  if (!page || filmKey.value !== key) return
+  const names = [info.title, info.original_title].map(plainTitle).filter(Boolean)
+  const others = page.items.filter(
+    (item) =>
+      mediaRef(item) !== null &&
+      mediaRef(item)?.key !== key &&
+      [item.title, item.original_title].some((title) => names.includes(plainTitle(title))),
+  )
+  if (others.length > 0) sameFilms.value = [info, ...others].slice(0, SAME_LIMIT)
+})
+
+/** 换成另一部同名影片：没搜过只换画面，搜过就重新找它的片源。 */
+function pickFilm(info: MediaInfo): void {
+  const ref = mediaRef(info)
+  if (!ref || ref.key === filmKey.value) return
+  void loadMediaInfo(ref.source, info.type, ref.id)
+  const target = activeTarget.value
+  if (status.value === 'idle' || !target) {
+    if (recognition.value) {
+      recognition.value = {
+        ...recognition.value,
+        data: { ...recognition.value.data, media_info: info },
+      }
+    }
+    return
+  }
+  const tv = info.type === 'tv'
+  searchPinned({
+    ...target,
+    title: info.title,
+    mediaType: info.type,
+    mediaSource: ref.source,
+    mediaId: ref.id,
+    season: tv ? target.season : null,
+    episode: tv ? target.episode : null,
+    year: info.year,
+  })
+}
+
+function searchPinned(target: SearchTarget): void {
+  const text = status.value === 'idle' ? trimmedInput.value : displayQuery.value
+  pinnedTarget.value = target
+  pinnedTitle.value = text
+  void startSearch(target, text)
+}
+
+const byName = computed(() => status.value !== 'idle' && activeTarget.value?.byName === true)
+
+function searchByName(): void {
+  const text = status.value === 'idle' ? trimmedInput.value : displayQuery.value
+  if (utf8Bytes(text) > 512) {
+    inputError.value = '关键词太长了，最多 512 字节'
+    return
+  }
+  searchPinned(titleTarget(text, { byName: true }))
+}
+
+function searchAsFilm(): void {
+  pinnedTarget.value = null
+  pinnedTitle.value = ''
+  void runSearchFromInput(displayQuery.value)
+}
+
+watch(
+  activeTarget,
+  (target) => {
+    if (target?.mediaSource && target.mediaId) {
+      void loadMediaInfo(target.mediaSource, target.mediaType ?? 'unknown', target.mediaId)
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => subscriptions.value.filter((show) => show.media_type === 'tv').slice(0, FAN_SIZE),
+  (shows) => shows.forEach((show) => void loadMediaInfo(show.media_source, 'tv', show.media_id)),
+  { immediate: true },
+)
+
+/** 大图或标题上正在显示的片名；输入框认出别的影片时才另外提示。 */
+const stageTitle = computed(
+  () => film.value?.title ?? (status.value === 'idle' ? '' : activeTarget.value?.title || displayQuery.value),
+)
+
+const bestRow = computed(() => rows.value.find((row) => row.best) ?? null)
+
+const bestNote = computed(() => {
+  const row = bestRow.value
+  if (!row) return ''
+  const parts = [row.siteName, row.sizeText, `${row.seeders} 做种`, row.promoLabel].filter(Boolean)
+  return `${status.value === 'searching' ? '目前最佳' : '最佳片源'}：${parts.join(' · ')}`
+})
+
+const filmSlides = computed<HeroSlide[]>(() => {
+  const info = film.value
+  if (!info || (!info.backdrop_path && !info.poster_path)) return []
+  const idle = status.value === 'idle'
+  const row = bestRow.value
+  const push = row ? pushStates[row.key] : undefined
+  const pushed = row !== null && isPushed(row)
+  const season = idle ? recognition.value?.data.meta_info.begin_season : activeTarget.value?.season
+  const slide: HeroSlide = {
+    key: `${info.source}:${info.tmdb_id ?? info.douban_id}`,
+    title: info.title,
+    poster: imageUrl(info.poster_path, 'w780'),
+    backdrop: heroImageUrl(info.backdrop_path),
+    meta: [
+      [info.type === 'tv' ? '剧集' : '电影', season ? `第 ${season} 季` : ''].filter(Boolean).join(' · '),
+      info.genres.slice(0, 2).join(' · '),
+      info.year ?? '',
+      info.runtime ? `${info.runtime} 分钟` : '',
+      info.vote_average ? `${info.source === 'douban' ? '豆瓣' : 'TMDB'} ${info.vote_average.toFixed(1)}` : '',
+    ].filter(Boolean),
+    badges: row?.badges ?? [],
+    line: info.tagline || info.overview || '',
+    primaryLabel: pushed ? '已推送' : row ? '推送最佳片源' : idle ? '搜索片源' : '没有片源',
+    primaryIcon: pushed ? 'check' : row ? 'get' : idle ? 'search' : undefined,
+    primaryLoadingText: row ? '推送中' : '正在找片源',
+    primaryState: row
+      ? push?.phase === 'loading' ? 'loading' : 'idle'
+      : preparing.value || status.value === 'searching' ? 'loading' : 'idle',
+    primaryDisabled: pushed || (!row && !idle),
+    secondaryLabel: '详情',
+    note: idle ? `${enabledSites.value.length} 个站点同时搜索` : bestNote.value,
+    errorText: push?.phase === 'error' ? push.error || '推送失败' : undefined,
+  }
+  return [slide]
+})
+
+function onFilmPrimary(): void {
+  if (bestRow.value) void pushRow(bestRow.value)
+  else void onSubmit()
+}
+
+function onFilmDetail(): void {
+  if (!film.value) return
+  const target = detailTargetFromMedia(film.value, { season: activeTarget.value?.season })
+  if (target) openDetail(target)
 }
 
 /* ---------- 路由查询参数联动 ---------- */
@@ -1263,6 +1383,12 @@ watch(phone, (value) => {
   if (!value) sheetOpen.value = false
 })
 
+watch(
+  () => ambientImageUrl(film.value?.poster_path) ?? fanTargets.value[0]?.poster,
+  (image) => setPageAmbient('search', image),
+  { immediate: true },
+)
+
 onMounted(() => {
   phoneQuery = window.matchMedia('(max-width: 700px)')
   phone.value = phoneQuery.matches
@@ -1275,7 +1401,7 @@ onBeforeUnmount(() => {
   recomputeSeq += 1
   recognitionSeq += 1
   closeStream()
-  closeRetries()
+  closeRetry()
   stopTick()
   clearRecomputeTimer()
   if (recognitionTimer !== undefined) {
@@ -1287,14 +1413,25 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="search-page">
-    <div class="wrap">
-      <header class="ph">
-        <div>
-          <h1>搜源</h1>
-        </div>
-      </header>
+  <div class="search-page" :class="{ film: filmSlides.length > 0, run: status !== 'idle' }">
+    <Transition name="film">
+      <HeroStage
+        v-if="filmSlides.length > 0"
+        :slides="filmSlides"
+        :active-index="0"
+        @primary="onFilmPrimary"
+        @secondary="onFilmDetail"
+      >
+        <template v-if="phone && sameFilms.length > 0" #line>
+          <SameTitlePicker :films="sameFilms" :active="filmKey" @pick="pickFilm" />
+        </template>
+        <SameTitlePicker v-if="!phone && sameFilms.length > 0" :films="sameFilms" :active="filmKey" @pick="pickFilm" />
+      </HeroStage>
+    </Transition>
 
+    <div class="wrap">
+      <header class="sfh" :class="{ dk: filmSlides.length > 0 }">
+        <h1>搜源</h1>
       <form class="sf glass" role="search" @submit.prevent="onSubmit">
         <Icon name="search" />
         <input
@@ -1323,7 +1460,7 @@ onBeforeUnmount(() => {
           </template>
           <template v-else-if="enabledSites.length === 0">
             <span>还没有启用的站点，请管理员先到控制中心添加站点。</span>
-            <RouterLink v-if="isSuperuser" class="rec-link" :to="{ name: 'control' }">
+            <RouterLink v-if="isSuperuser" class="rec-link" :to="{ name: 'control', params: { section: 'sites' } }">
               去添加站点
             </RouterLink>
           </template>
@@ -1334,7 +1471,16 @@ onBeforeUnmount(() => {
         <template v-else-if="recognitionLoading">
           <span class="t3">正在识别…</span>
         </template>
-        <template v-else-if="recLine">
+        <template v-else-if="byName">
+          <template v-if="recognition?.data.media_info">
+            <span>要找影片《{{ recognition.data.media_info.title }}》？</span>
+            <button type="button" class="rec-link" @click="searchAsFilm">按影片搜</button>
+          </template>
+        </template>
+        <button v-else-if="recLine?.title === stageTitle && film" type="button" class="rec-link" @click="searchByName">
+          不是影片，按名称搜
+        </button>
+        <template v-else-if="recLine && recLine.title !== stageTitle">
           <span>识别为</span>
           <b>{{ recLine.title }}</b>
           <span v-for="(token, index) in recLine.tokens" :key="`${token}-${index}`" class="rec-token">
@@ -1344,6 +1490,7 @@ onBeforeUnmount(() => {
       </div>
 
       <p v-if="inputError" class="search-input-error bad" role="alert">{{ inputError }}</p>
+      </header>
 
       <div v-if="status !== 'idle'" class="search-run">
         <div v-if="runError" class="search-error" role="alert">
@@ -1377,30 +1524,33 @@ onBeforeUnmount(() => {
           />
         </div>
 
-        <div v-if="lanes.length > 0" class="ln" aria-label="站点搜索进度">
-          <div
-            v-for="lane in lanes"
-            :key="lane.key"
-            :class="{ ok: lane.status === 'done', er: lane.status === 'failed' }"
-          >
-            <b>{{ lane.name || '站点' }}</b>
-            <div class="tk" aria-hidden="true">
-              <i :style="{ '--p': laneProgress(lane) }"></i>
-            </div>
-            <span class="ln-st">
-              {{ laneStatusText(lane) }}
-              <button
-                v-if="canRetryLane(lane)"
-                type="button"
-                class="ln-retry"
-                :disabled="lane.retrying"
-                @click="retryLane(lane)"
-              >
-                重试
-              </button>
+        <template v-if="filmSlides.length === 0">
+          <h2 class="run-title">{{ stageTitle }}</h2>
+          <p class="run-sub">
+            {{ byName ? '按名称搜索。音乐和有声书下载后，需要自己放进对应的库' : '没有匹配到影片资料，按片名搜索' }}
+          </p>
+        </template>
+
+        <template v-if="lanes.length > 0">
+          <div class="sp">
+            <span class="sp-bar" aria-hidden="true">
+              <i
+                v-for="lane in lanes"
+                :key="lane.key"
+                :class="{ er: lane.status === 'failed' }"
+                :style="{ '--p': laneProgress(lane) }"
+              ></i>
             </span>
+            <span
+              class="sp-text num"
+              role="status"
+              :class="{ er: failedLanes.length > 0 && sitesReturned === totalSiteCount }"
+            >{{ laneSummary }}</span>
+            <button v-if="retryableLanes.length > 0" type="button" class="sp-retry" @click="retryFailedSites">
+              重试
+            </button>
           </div>
-        </div>
+        </template>
 
         <div class="tb">
           <div class="chs tb-quick">
@@ -1416,6 +1566,7 @@ onBeforeUnmount(() => {
               <span v-if="filterCount > 0" class="chip-n">{{ filterCount }}</span>
             </button>
             <button
+              v-if="!byName"
               type="button"
               class="chip"
               :class="{ on: quickActive('4k') }"
@@ -1425,6 +1576,7 @@ onBeforeUnmount(() => {
               <Icon v-if="quickActive('4k')" name="check" />4K
             </button>
             <button
+              v-if="!byName"
               type="button"
               class="chip"
               :class="{ on: quickActive('remux') }"
@@ -1434,6 +1586,7 @@ onBeforeUnmount(() => {
               <Icon v-if="quickActive('remux')" name="check" />REMUX
             </button>
             <button
+              v-if="!byName"
               type="button"
               class="chip"
               :class="{ on: quickActive('dv') }"
@@ -1519,11 +1672,8 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="cnl num">
-          <b>{{ rows.length }} 条</b>
-          <template v-if="totalSiteCount > 0">
-            <span class="sep" aria-hidden="true">·</span>
-            <span>已返回 {{ sitesReturned }} / {{ totalSiteCount }} 个站点</span>
-          </template>
+          <b v-if="rows.length > 0 || status !== 'searching'">{{ rows.length }} 条</b>
+          <span v-else>等第一个站点返回</span>
           <template v-if="schemeExcluded > 0">
             <span class="sep" aria-hidden="true">·</span>
             <span>方案排除 {{ schemeExcluded }} 条</span>
@@ -1541,9 +1691,9 @@ onBeforeUnmount(() => {
           <SearchFilterPanel v-model="filters" :sites="enabledSites" />
         </Fold>
 
-        <div class="rh" aria-hidden="true">
-          <span>评分</span>
-          <span>片源</span>
+        <div class="rh" :class="{ plain: byName }" aria-hidden="true">
+          <span v-if="!byName">评分</span>
+          <span>{{ byName ? '名称' : '片源' }}</span>
           <span>站点</span>
           <span class="e">体积</span>
           <span class="e">做种</span>
@@ -1559,6 +1709,7 @@ onBeforeUnmount(() => {
             :expanded="expandedKey === row.key"
             :pushed="isPushed(row)"
             :push-state="pushStates[row.key]"
+            :plain="byName"
             @toggle="toggleRow(row.key)"
             @push="pushRow(row)"
           />
@@ -1567,7 +1718,7 @@ onBeforeUnmount(() => {
             <template v-if="emptyStateKind === 'sites'">
               <p>还没有启用的站点。</p>
               <p class="t3">请管理员先到控制中心添加站点，再回来搜索。</p>
-              <RouterLink v-if="isSuperuser" class="btn sec sm" :to="{ name: 'control' }">
+              <RouterLink v-if="isSuperuser" class="btn sec sm" :to="{ name: 'control', params: { section: 'sites' } }">
                 去添加站点
               </RouterLink>
             </template>
@@ -1581,31 +1732,20 @@ onBeforeUnmount(() => {
             </template>
             <template v-else>
               <p>没有找到片源。</p>
-              <p class="t3">换一个片名，或者直接粘贴完整的种子名试试。</p>
+              <p class="t3">换一个{{ byName ? '名称' : '片名' }}，或者直接粘贴完整的种子名试试。</p>
+              <AppButton v-if="film" label="不是影片，按名称搜" variant="sec" size="sm" @click="searchByName" />
             </template>
           </div>
         </div>
       </div>
 
-      <section v-else class="sct search-wait">
-        <div class="sh">
-          <h2>等待片源的影片</h2>
-          <span v-if="waitingMovies.length > 0" class="s">{{ waitingMovies.length }} 部</span>
-        </div>
-        <div v-if="waitingMovies.length > 0" class="wall">
-          <PosterCard
-            v-for="movie in waitingMovies"
-            :key="movie.key"
-            :title="movie.title"
-            subtitle="找片源"
-            :src="movie.poster"
-            @click="searchWaitingMovie(movie)"
-          />
-        </div>
-        <p v-else class="search-wait-empty t2">
-          现在没有等待片源的影片。搜一部电影或剧集，结果会出现在这里。
-        </p>
-      </section>
+      <Transition name="film">
+        <PosterFan
+          v-if="status === 'idle' && filmSlides.length === 0 && fanTargets.length > 2"
+          :items="fanTargets"
+          @pick="pickFan"
+        />
+      </Transition>
     </div>
 
     <Sheet :open="sheetOpen" ariaLabel="筛选" @update:open="sheetOpen = $event">
@@ -1648,14 +1788,14 @@ onBeforeUnmount(() => {
           等所有站点返回后就能换方案
         </p>
         <hr />
-        <RouterLink class="pop-item" :to="{ name: 'control' }" @click="menu = null">
+        <RouterLink class="pop-item" :to="{ name: 'control', params: { section: 'profiles' } }" @click="menu = null">
           <span>管理方案</span>
           <Icon name="right" />
         </RouterLink>
       </template>
       <template v-else>
         <p class="t3">还没有优先级方案，现在用的是内置评分。</p>
-        <RouterLink class="pop-item" :to="{ name: 'control' }" @click="menu = null">
+        <RouterLink class="pop-item" :to="{ name: 'control', params: { section: 'profiles' } }" @click="menu = null">
           <span>去控制中心管理方案</span>
           <Icon name="right" />
         </RouterLink>
@@ -1670,7 +1810,7 @@ onBeforeUnmount(() => {
       @update:open="(open: boolean) => setMenuOpen('sort', open)"
     >
       <button
-        v-for="option in SORT_OPTIONS"
+        v-for="option in SORT_OPTIONS.filter((entry) => !byName || entry.key !== 'score')"
         :key="option.key"
         type="button"
         class="pop-item"
@@ -1717,7 +1857,7 @@ onBeforeUnmount(() => {
       </template>
       <template v-else>
         <p class="t3">还没有可用的下载器，请管理员先到控制中心添加。</p>
-        <RouterLink class="pop-item" :to="{ name: 'control' }" @click="menu = null">
+        <RouterLink class="pop-item" :to="{ name: 'control', params: { section: 'downloads' } }" @click="menu = null">
           <span>去控制中心</span>
           <Icon name="right" />
         </RouterLink>

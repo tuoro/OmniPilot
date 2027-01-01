@@ -25,7 +25,7 @@ function applyTheme(value: Theme): void {
   if (typeof document === 'undefined') return
   document.documentElement.dataset.skin = value
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
-  if (meta) meta.content = value === 'light' ? '#f3f3f6' : '#060608'
+  if (meta) meta.content = value === 'light' ? '#fafafc' : '#060608'
   try {
     localStorage.setItem(STORAGE_KEY, value)
   } catch {

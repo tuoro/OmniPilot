@@ -34,7 +34,7 @@ const shellChildren: RouteRecordRaw[] = [
     meta: { page: 'music' },
   },
   {
-    path: 'control',
+    path: 'control/:section?',
     name: 'control',
     component: () => import('./pages/ControlPage.vue'),
     meta: { page: 'control' },

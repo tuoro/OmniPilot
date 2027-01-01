@@ -93,6 +93,16 @@ export const referenceLoaded = ref(false)
 
 export const completion = ref<CompletionState | null>(null)
 
+/** 这部影片已知的发布名，用来提取画质徽章：先看下载任务，再看最近入库的源文件。 */
+export function releaseNameOf(source: string, mediaType: string, id: string): string {
+  const same = (item: { media_source?: string | null; media_id?: string | null; media_type?: string | null }) =>
+    item.media_source === source && item.media_id === id && (item.media_type === 'tv') === (mediaType === 'tv')
+  const download = downloads.value.find((item) => same(item) && item.status !== 'deleted')
+  if (download) return download.title
+  const transfer = transfers.value.find((item) => same(item) && item.status === 'completed')
+  return transfer?.source_path.split('/').pop() ?? ''
+}
+
 /* ---------- 等待片源的影片（搜源页海报墙复用） ---------- */
 
 export interface WaitingMovie {

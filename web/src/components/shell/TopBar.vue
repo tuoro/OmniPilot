@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
+import BrandMark from '../BrandMark.vue'
 import Icon from '../Icon.vue'
 import EnginePopover from './EnginePopover.vue'
 import { Glass } from '../../lib/glass'
+import { PALETTE_KEY } from '../../lib/platform'
 import { SHELL_PAGES, SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/shellPages'
 import { useShell } from '../../stores/shell'
 import { useAuth } from '../../stores/auth'
@@ -12,7 +14,6 @@ const route = useRoute()
 const router = useRouter()
 const { paletteOpen, engineOpen } = useShell()
 const { engineOnline, userInitial } = useAuth()
-const modKey = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 
 const navRef = ref<HTMLElement | null>(null)
 const searchRef = ref<HTMLElement | null>(null)
@@ -87,10 +88,7 @@ onBeforeUnmount(() => {
 <template>
   <header class="top">
     <button class="brand" type="button" aria-label="OmniPilot 首页" @click="goHome">
-      <svg viewBox="0 0 32 32" aria-hidden="true">
-        <circle cx="16" cy="16" r="13.2" fill="none" stroke="currentColor" stroke-width="2.6" />
-        <path d="M5.100 20.900A12 12 0 0 0 26.900 11.100z" fill="currentColor" />
-      </svg>
+      <BrandMark />
       <span>OmniPilot</span>
     </button>
 
@@ -123,7 +121,7 @@ onBeforeUnmount(() => {
       >
         <Icon name="search" />
         <span>搜索或粘贴</span>
-        <kbd>{{ modKey }}</kbd>
+        <kbd>{{ PALETTE_KEY }}</kbd>
       </button>
       <button
         ref="avatarRef"

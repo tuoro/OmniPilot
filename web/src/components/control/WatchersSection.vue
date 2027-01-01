@@ -7,7 +7,7 @@ import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
 import Badge from '../Badge.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
-import AdminDeleteConfirm from './AdminDeleteConfirm.vue'
+import AdminRow from './AdminRow.vue'
 import WatcherEditSheet from './WatcherEditSheet.vue'
 
 type ListState = 'loading' | 'error' | 'empty' | 'ready'
@@ -126,38 +126,29 @@ onMounted(() => {
       @retry="loadWatchers"
     >
       <div class="admin-list">
-        <article v-for="item in watchers" :key="item.id" class="admin-row">
-          <div class="admin-row-main">
-            <div class="admin-row-title">
-              <span class="admin-row-name">{{ item.name }}</span>
-              <Badge :label="transferModeLabel(item.transfer_mode)" />
-              <span v-if="!item.is_active" class="t3">已停用</span>
-            </div>
-            <div class="admin-row-meta">
-              <span class="mono">{{ item.source_dir }} → {{ item.target_dir }}</span>
-            </div>
-          </div>
-
-          <div class="admin-row-actions">
+        <AdminRow
+          v-for="item in watchers"
+          :key="item.id"
+          :name="item.name"
+          :dim="!item.is_active"
+          :error="rowErrors[item.id] || deleteErrors[item.id]"
+          :delete-note="`删除目录监控「${item.name}」后无法恢复，已经入库的文件不受影响。`"
+          :deleting="deletingId === item.id"
+          @edit="openEdit(item)"
+          @delete="removeItem(item)"
+        >
+          <template #badges><Badge :label="transferModeLabel(item.transfer_mode)" /></template>
+          <span class="admin-path"><span><bdi dir="ltr">{{ item.source_dir }}</bdi></span></span>
+          <span class="admin-path to"><span><bdi dir="ltr">{{ item.target_dir }}</bdi></span></span>
+          <template #control>
             <ToggleSwitch
               :model-value="item.is_active"
               :ariaLabel="`${item.name} 启用开关`"
               :disabled="toggling.has(item.id)"
               @update:model-value="(next: boolean) => toggleActive(item, next)"
             />
-            <AppButton label="编辑" variant="sec" size="xs" @click="openEdit(item)" />
-            <AdminDeleteConfirm
-              :busy="deletingId === item.id"
-              :error="deleteErrors[item.id] ?? ''"
-              :note="`删除目录监控「${item.name}」后无法恢复，已经入库的文件不受影响。`"
-              @confirm="removeItem(item)"
-            />
-          </div>
-
-          <div v-if="rowErrors[item.id]" class="admin-row-detail">
-            <p class="control-inline-error" role="alert">{{ rowErrors[item.id] }}</p>
-          </div>
-        </article>
+          </template>
+        </AdminRow>
       </div>
     </AsyncState>
 

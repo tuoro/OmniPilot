@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import BrandMark from '../components/BrandMark.vue'
 import AmbientLight from '../components/shell/AmbientLight.vue'
 import AppButton from '../components/AppButton.vue'
 import AuthThemeToggle from '../components/AuthThemeToggle.vue'
 import TextField from '../components/TextField.vue'
 import { ApiError, errorMessage, extractFieldErrors } from '../api/client'
 import { amb } from '../lib/ambient'
+import { AUTH_AMBIENT } from '../lib/ambientArt'
 import { sanitizeRedirect } from '../lib/redirect'
 import { bootstrapAuth, useAuth } from '../stores/auth'
 
@@ -121,7 +123,7 @@ function onBrowserOnline(): void {
 
 onMounted(() => {
   document.title = '登录 · OmniPilot'
-  amb('home', 0.34)
+  amb(AUTH_AMBIENT, 0.34)
   window.addEventListener('online', onBrowserOnline)
 })
 
@@ -137,17 +139,7 @@ onBeforeUnmount(() => {
   <div class="auth">
     <main class="auth-card glass pan" aria-labelledby="login-title">
       <div class="brand auth-brand">
-        <svg viewBox="0 0 32 32" aria-hidden="true">
-          <circle
-            cx="16"
-            cy="16"
-            r="13.200"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.600"
-          />
-          <path d="M5.100 20.900A12 12 0 0 0 26.900 11.100z" fill="currentColor" />
-        </svg>
+        <BrandMark />
         <span>OmniPilot</span>
       </div>
 

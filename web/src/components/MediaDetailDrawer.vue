@@ -49,6 +49,7 @@ import {
   transferModeLabel,
 } from '../lib/status'
 import {
+  releaseBadges,
   bestSource,
   buildDownloadRequest,
   downloaderLabel,
@@ -60,6 +61,7 @@ import {
 import { applyDetailAmbient } from '../stores/ambient'
 import { closeDetail, detailOpen, detailRevision, detailTarget, type DetailTarget } from '../stores/detail'
 import {
+  releaseNameOf,
   downloads,
   downloaders,
   profiles,
@@ -125,6 +127,11 @@ const poster = computed(() => posterUrl(info.value?.poster_path))
 const backdrop = computed(
   () => backdropUrl(info.value?.backdrop_path) ?? posterUrl(info.value?.poster_path),
 )
+
+const badges = computed(() => {
+  const current = target.value
+  return current ? releaseBadges(releaseNameOf(current.source, current.mediaType, current.id)) : []
+})
 
 const metaLine = computed(() => {
   const media = info.value
@@ -858,7 +865,7 @@ onBeforeUnmount(() => {
 
 <template>
   <Drawer :open="detailOpen" :ariaLabel="ariaLabel" @update:open="onDrawerToggle">
-    <button class="ib glass md-close" type="button" aria-label="关闭" @click="closeDetail">
+    <button class="ib glass md-close dk" type="button" aria-label="关闭" @click="closeDetail">
       <Icon name="x" />
     </button>
     <AsyncState
@@ -901,8 +908,8 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="md-body">
-          <div class="md-badges">
-            <BadgeList :labels="info.genres" />
+          <div v-if="badges.length > 0" class="md-badges">
+            <BadgeList :labels="badges" />
           </div>
           <p v-if="info.overview" class="md-overview">{{ info.overview }}</p>
 

@@ -32,6 +32,17 @@ export function formatDateTime(value: Date | string | number): string {
   return `${formatDate(date)} ${hours}:${minutes}`
 }
 
+/** 今天 08:51 / 昨天 21:05 / 2026年12月28日 22:17。 */
+export function formatMoment(value: Date | string | number, now = new Date()): string {
+  const date = toDate(value)
+  if (!date) return '—'
+  const text = formatDateTime(date)
+  const clock = text.slice(text.lastIndexOf(' ') + 1)
+  if (date.toDateString() === now.toDateString()) return `今天 ${clock}`
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  return date.toDateString() === yesterday.toDateString() ? `昨天 ${clock}` : text
+}
+
 /** Formats a number with U+2212 for negatives and grouped thousands. */
 export function formatNumber(value: number): string {
   const safe = Number.isFinite(value) ? value : 0
@@ -116,7 +127,7 @@ export function formatClock(unixSeconds: number, now = new Date()): string {
 /** 日期时间：始终带年份，例如 2026年12月30日 08:51。 */
 export function formatDateTimeSeconds(unixSeconds: number): string {
   if (!Number.isFinite(unixSeconds) || unixSeconds <= 0) return '—'
-  return formatDateTime(unixSeconds)
+  return formatMoment(unixSeconds)
 }
 
 /** 巡检间隔：每小时 / 每 6 小时 / 每天。 */

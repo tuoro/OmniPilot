@@ -52,7 +52,7 @@ export function ink(): void {
   if (light) {
     const seen = new Set<HTMLElement>()
     const addImage = (image: HTMLImageElement): void => {
-      if (seen.has(image)) return
+      if (seen.has(image) || image.closest('.film-leave-active')) return
       seen.add(image)
       things.push({ e: image, image, r: image.getBoundingClientRect() })
     }
@@ -78,13 +78,11 @@ export function ink(): void {
 
   const hero = !isPhone() ? document.querySelector<HTMLImageElement>('.hr button.on img') : null
   const focus = Number.parseFloat(hero?.dataset.focus ?? '') || 0.5
-  const over = app.classList.contains('onpic')
-  const veiled = document.querySelector<HTMLElement>('.edge')?.classList.contains('on') ?? false
 
   const lum = (g: DOMRect, W = 12, H = 4): number => {
     const kx = W / g.width
     const ky = H / g.height
-    probe.fillStyle = '#f3f3f6'
+    probe.fillStyle = '#fafafc'
     probe.fillRect(0, 0, W, H)
     for (const thing of things) {
       const r = thing.r
@@ -159,8 +157,7 @@ export function ink(): void {
     const row = Array.from(app.querySelectorAll<HTMLElement>(on)).filter(
       (element) => !element.classList.contains('pi'),
     )
-    const average = count > 0 ? sum / count : 0
-    const value = veiled && on === '.top' ? (over ? average * 0.6 : average * 0.6 + 0.38) : average
+    const value = count > 0 ? sum / count : 0
     const wasDark = row[0]?.classList.contains('dk') ?? false
     const dark = count > 0 && (value < 0.46 || (wasDark && value <= 0.54))
     row.forEach((element) => element.classList.toggle('dk', dark))

@@ -31,7 +31,7 @@
   padding: 0 20px;
   border-radius: 22px;
   font-weight: var(--w3);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   white-space: nowrap;
   transition: transform var(--f) var(--spring), background var(--f), color var(--f), opacity var(--f),
     width var(--b) var(--spring);
@@ -92,7 +92,7 @@
 .btn.xs {
   height: 28px;
   padding: 0 12px;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   border-radius: 14px;
   gap: 5px;
 }
@@ -101,7 +101,7 @@
   height: 48px;
   border-radius: 24px;
   padding: 0 24px;
-  font-size: var(--fs16);
+  font-size: var(--fs17);
 }
 
 .btn.header {
@@ -122,7 +122,7 @@
   border-radius: 50%;
   display: inline-grid;
   place-items: center;
-  font-size: var(--fs18);
+  font-size: var(--ic18);
   color: var(--t1);
   flex: none;
   transition: transform var(--f) var(--spring), background var(--f);
@@ -276,7 +276,7 @@
 }
 
 .chip svg {
-  font-size: var(--fs16);
+  font-size: var(--ic18);
 }
 
 .chip.on {
@@ -304,7 +304,7 @@
 
 .stp-default {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   white-space: nowrap;
 }
 
@@ -323,7 +323,7 @@
   display: grid;
   place-items: center;
   color: var(--t2);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
 }
 
 .stp button:hover {
@@ -361,7 +361,7 @@
 
 .field-label {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .fld {
@@ -420,7 +420,7 @@
 
 .field-error {
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 /* ---------- fold ---------- */
@@ -601,7 +601,7 @@
   display: grid;
   place-items: center;
   color: var(--t3);
-  font-size: var(--fs26);
+  font-size: var(--ic26);
 }
 
 .po .cp {
@@ -617,7 +617,7 @@
 .po .cp span {
   display: block;
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .po.square .pi {
@@ -634,7 +634,7 @@
 }
 
 .po.square .cp b {
-  font-size: var(--fs16);
+  font-size: var(--fs17);
 }
 
 /* ---------- wide card ---------- */
@@ -693,7 +693,7 @@
   display: grid;
   place-items: center;
   color: var(--t3);
-  font-size: var(--fs26);
+  font-size: var(--ic26);
 }
 
 .wide-card .sc {
@@ -780,7 +780,7 @@
   height: 26px;
   border-radius: 7px;
   overflow: hidden;
-  font: var(--w2) var(--fs13) / 26px var(--sans);
+  font: var(--w2) var(--fs14) / 26px var(--sans);
   font-style: normal;
   text-align: center;
   color: var(--t3);
@@ -802,6 +802,10 @@
 .mx .ep.d {
   color: var(--t1);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 45%, transparent);
+}
+
+[data-skin="light"] .mx .ep.d {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 12%, transparent);
 }
 
 .mx .ep.d::before {
@@ -953,13 +957,13 @@
 .bk .bkl-item span {
   color: var(--t3);
   grid-column: 1 / -1;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .bk .fn {
   margin-top: 14px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 /* ---------- popover ---------- */
@@ -989,7 +993,7 @@
 
 .pop p {
   padding: 4px 12px 6px;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .pop .pop-item {
@@ -1010,7 +1014,7 @@
 }
 
 .pop .pop-item svg {
-  font-size: var(--fs18);
+  font-size: var(--ic18);
 }
 
 .pop .pop-item.two-line {
@@ -1024,7 +1028,7 @@
 
 .pop .pop-item.two-line small {
   display: block;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t2);
   line-height: 1.4;
   margin-top: 2px;
@@ -1186,9 +1190,9 @@
   }
 
   .seg button {
-    flex: 1 1 0;
+    flex: 1 1 auto;
     min-width: 0;
-    padding: 0 11px;
+    padding: 0 8px;
   }
 
   .field-compact .fld,
@@ -1197,7 +1201,7 @@
   }
 
   .field .fld input {
-    font-size: var(--fs16);
+    font-size: var(--fs17);
   }
 
   .stp {
@@ -1210,7 +1214,7 @@
   }
 
   .stp input {
-    font-size: var(--fs16);
+    font-size: var(--fs17);
   }
 
   .promo-none {
@@ -1222,7 +1226,7 @@
   }
 
   .sc0 b {
-    font-size: var(--fs18);
+    font-size: var(--fs17);
   }
 
   .score-best {

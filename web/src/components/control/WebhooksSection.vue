@@ -13,7 +13,6 @@ import {
 import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
 import Fold from '../Fold.vue'
-import Icon from '../Icon.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
 import type { IconName } from '../Icon.vue'
 import AdminDeleteConfirm from './AdminDeleteConfirm.vue'
@@ -210,7 +209,7 @@ onBeforeUnmount(() => {
             <span class="s">事件发生时向你的地址发送 POST</span>
           </div>
           <div class="admin-head-actions">
-            <AppButton label="添加 Webhook" icon="plus" variant="pri" size="sm" @click="openCreate" />
+            <AppButton label="添加 Webhook" icon="plus" variant="sec" size="sm" @click="openCreate" />
           </div>
         </div>
 
@@ -309,7 +308,6 @@ onBeforeUnmount(() => {
       </div>
 
       <aside class="webhook-contract">
-        <span class="webhook-contract-icon" aria-hidden="true"><Icon name="ai" /></span>
         <h2>让 AI 帮你写插件</h2>
         <p>
           插件是独立运行的小服务：接收 Webhook，需要时再调用 OmniPilot 的接口。复制这份契约交给
@@ -319,7 +317,7 @@ onBeforeUnmount(() => {
         <AppButton
           label="复制插件开发契约"
           icon="copy"
-          variant="pri"
+          variant="sec"
           @click="copyContract"
         />
         <p v-if="contractState === 'copied'" class="webhook-copy-feedback good" role="status">

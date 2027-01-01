@@ -25,13 +25,15 @@ import {
   type EpisodeView,
 } from '../lib/episodes'
 import { formatClock, formatDate, formatInterval } from '../lib/format'
-import { backdropUrl, posterUrl } from '../lib/images'
+import { ambientImageUrl, backdropUrl, posterUrl } from '../lib/images'
 import { getMediaInfo, mediaCacheKey, peekMediaInfo } from '../lib/mediaCache'
+import { PALETTE_KEY } from '../lib/platform'
 import {
   formatRequirement,
   resolutionConflict,
   subscriptionCheckMessage,
 } from '../lib/status'
+import { setPageAmbient } from '../stores/ambient'
 import { useAuth } from '../stores/auth'
 import { openDetail } from '../stores/detail'
 import {
@@ -302,6 +304,16 @@ function imageForSub(sub: SubscriptionRecord): string | null {
   const src = backdropUrl(info?.backdrop_path) ?? posterUrl(info?.poster_path)
   return src && !failedImages.has(src) ? src : null
 }
+
+watch(
+  () => {
+    const first = visibleSubscriptions.value[0]
+    const info = first ? mediaInfoFor(first.media_source, first.media_type, first.media_id) : null
+    return ambientImageUrl(info?.poster_path)
+  },
+  (image) => setPageAmbient('track', image),
+  { immediate: true },
+)
 
 function onImageError(event: Event): void {
   const target = event.target
@@ -705,7 +717,7 @@ onBeforeUnmount(() => {
             <Icon name="track" />
           </span>
           <p class="async-title">
-            <span class="track-empty-wide">还没有追更。搜一部片子，或按 ⌘K 粘贴片名。</span>
+            <span class="track-empty-wide">还没有追更。搜一部片子，或按 {{ PALETTE_KEY }} 粘贴片名。</span>
             <span class="track-empty-phone">还没有追更。搜一部片子。</span>
           </p>
         </template>

@@ -4,6 +4,9 @@ import AppButton from '../AppButton.vue'
 import BadgeList from '../BadgeList.vue'
 import { Glass } from '../../lib/glass'
 import { HeroRenderer } from '../../lib/hero'
+import { heroFade } from '../../lib/tint'
+import { heroVisible } from '../../stores/shell'
+import { useTheme } from '../../stores/theme'
 import type { HeroSlide } from './types'
 
 const props = withDefaults(
@@ -47,6 +50,19 @@ const displayImage = computed(() => {
   return isPhone.value ? (slide.poster ?? slide.backdrop) : (slide.backdrop ?? slide.poster)
 })
 
+const { theme } = useTheme()
+/** 浅色下大图下缘的颜色，跟着当前影片走。 */
+const fade = ref('')
+watch(
+  [displayImage, theme],
+  async ([image, skin]) => {
+    if (!image || skin !== 'light') return
+    const value = await heroFade(image)
+    if (displayImage.value === image) fade.value = value
+  },
+  { immediate: true },
+)
+
 function computeActive(): boolean {
   if (typeof document !== 'undefined' && document.hidden) return false
   const section = sectionRef.value
@@ -62,13 +78,14 @@ function syncActive(): void {
 function showCurrent(): void {
   const slide = current.value
   if (!slide || isPhone.value) return
-  void renderer.show(slide.key, slide.backdrop, null, 0.5)
+  void renderer.show(slide.key, slide.backdrop ?? slide.poster, null, 0.5)
 }
 
 function preloadAll(): void {
   if (isPhone.value) return
   for (const slide of props.slides) {
-    if (slide.backdrop) renderer.preload(slide.key, slide.backdrop, null, 0.5)
+    const image = slide.backdrop ?? slide.poster
+    if (image) renderer.preload(slide.key, image, null, 0.5)
   }
 }
 
@@ -142,7 +159,7 @@ watch(
 )
 
 watch(
-  () => current.value?.backdrop,
+  () => current.value?.backdrop ?? current.value?.poster,
   () => {
     imageFailed.value = false
     showCurrent()
@@ -158,6 +175,7 @@ watch(
 )
 
 onMounted(async () => {
+  heroVisible.value = true
   mediaQuery = window.matchMedia('(max-width: 700px)')
   isPhone.value = mediaQuery.matches
   mediaQuery.addEventListener('change', onPhoneChange)
@@ -170,6 +188,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  heroVisible.value = false
   if (preloadTimer !== undefined) {
     window.clearTimeout(preloadTimer)
     preloadTimer = undefined
@@ -187,7 +206,16 @@ onBeforeUnmount(() => {
     class="hero dk"
     @pointermove="onPointerMove"
   >
-    <div class="hm" :class="{ failed: imageFailed }">
+    <Transition name="hf">
+      <div
+        v-if="theme === 'light'"
+        :key="fade"
+        class="hf"
+        :style="{ background: fade }"
+        aria-hidden="true"
+      ></div>
+    </Transition>
+    <div class="hm" :class="{ failed: imageFailed, soft: !isPhone && !current?.backdrop }">
       <img
         v-if="displayImage && !imageFailed"
         :src="displayImage"
@@ -199,8 +227,8 @@ onBeforeUnmount(() => {
         @error="onImageError"
       />
       <canvas v-if="!isPhone" ref="canvasRef" aria-hidden="true"></canvas>
+      <div class="hs" aria-hidden="true"></div>
     </div>
-    <div class="hs" aria-hidden="true"></div>
 
     <div v-if="current" class="hc">
       <h1 class="hero-title">{{ current.title }}</h1>
@@ -208,7 +236,7 @@ onBeforeUnmount(() => {
         <span v-for="item in current.meta" :key="item">{{ item }}</span>
         <BadgeList :labels="current.badges" />
       </div>
-      <p class="hero-line">{{ current.overview }}</p>
+      <slot name="line"><p class="hero-line">{{ current.line }}</p></slot>
       <div class="ac">
         <AppButton
           :label="current.primaryLabel"
@@ -236,7 +264,7 @@ onBeforeUnmount(() => {
       <p v-if="current.errorText" class="hero-error" role="alert">{{ current.errorText }}</p>
     </div>
 
-    <div class="hr" role="tablist" aria-label="精选">
+    <div v-if="slides.length > 1" class="hr" role="tablist" aria-label="精选">
       <button
         v-for="(slide, index) in slides"
         :key="slide.key"
@@ -257,5 +285,6 @@ onBeforeUnmount(() => {
         <i :style="index === activeIndex ? { '--p': String(progress) } : undefined"></i>
       </button>
     </div>
+    <slot />
   </section>
 </template>

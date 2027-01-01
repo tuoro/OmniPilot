@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ensureResourceCookie, errorMessage, musicApi } from '../../api/client'
 import type { ScannedAudioFile } from '../../api/types'
 import AppButton from '../AppButton.vue'
 import Icon from '../Icon.vue'
 import TextField from '../TextField.vue'
-import { formatDateTime, formatNumber } from '../../lib/format'
+import { formatMoment, formatNumber } from '../../lib/format'
 import {
   buildAlbumGroup,
   formatAudioQuality,
@@ -16,6 +16,7 @@ import {
   type AlbumGroup,
   type MusicLibraryCache,
 } from '../../lib/music'
+import { setPageAmbient } from '../../stores/ambient'
 import AlbumDetail from './AlbumDetail.vue'
 
 const props = defineProps<{ userId: number | null }>()
@@ -27,7 +28,12 @@ const scanError = ref<string | null>(null)
 const pathError = ref<string | null>(null)
 const cookieReady = ref(false)
 const coverEpoch = ref(0)
-const failedCovers = reactive(new Set<string>())
+/** 封面失败次数；短暂的失败隔一会儿重试，超过上限才显示占位。 */
+const coverFailures = reactive(new Map<string, number>())
+const COVER_RETRY_DELAYS = [2000, 8000]
+const coverTimers = new Set<number>()
+/** 已经扫描过时目录输入框收起来，点「更换目录」才出现。 */
+const editingPath = ref(false)
 
 /** 当前打开的专辑以打开那一刻的文件路径快照为准，标签改写后详情也不会跳走。 */
 const openPaths = ref<string[] | null>(null)
@@ -62,7 +68,7 @@ const currentAlbum = computed(() =>
 )
 
 const savedAtText = computed(() =>
-  cache.value ? formatDateTime(new Date(cache.value.savedAt)) : '',
+  cache.value ? formatMoment(new Date(cache.value.savedAt)) : '',
 )
 
 watch(pathInput, (value) => {
@@ -79,7 +85,8 @@ function loadForUser(id: number | null): void {
   openPaths.value = null
   scanError.value = null
   pathError.value = null
-  failedCovers.clear()
+  resetCovers()
+  editingPath.value = false
   cookieReady.value = false
   cookieGeneration += 1
   if (id === null) {
@@ -135,7 +142,8 @@ async function runScan(): Promise<void> {
     const next: MusicLibraryCache = { path, savedAt: Date.now(), scan: result }
     cache.value = next
     pathInput.value = path
-    failedCovers.clear()
+    editingPath.value = false
+    resetCovers()
     coverEpoch.value += 1
     persist()
   } catch (error) {
@@ -159,9 +167,39 @@ function closeAlbum(): void {
   scrollToTop()
 }
 
-function onCoverError(path: string): void {
-  failedCovers.add(path)
+function resetCovers(): void {
+  coverTimers.forEach((timer) => window.clearTimeout(timer))
+  coverTimers.clear()
+  coverFailures.clear()
 }
+
+/** 正在等待重试或已经放弃的封面都先显示占位。 */
+function onCoverError(path: string): void {
+  const failures = Math.floor(coverFailures.get(path) ?? 0)
+  coverFailures.set(path, failures + 0.5)
+  const delay = COVER_RETRY_DELAYS[failures]
+  if (delay === undefined) return
+  const timer = window.setTimeout(() => {
+    coverTimers.delete(timer)
+    coverFailures.set(path, failures + 1)
+  }, delay)
+  coverTimers.add(timer)
+}
+
+function showCover(track: ScannedAudioFile): boolean {
+  return cookieReady.value && Number.isInteger(coverFailures.get(track.path) ?? 0)
+}
+
+onBeforeUnmount(resetCovers)
+
+watch(
+  () => {
+    const track = (currentAlbum.value ?? groups.value[0])?.firstTrack
+    return track && showCover(track) ? musicApi.coverUrl(track.path) : null
+  },
+  (image) => setPageAmbient('music', image),
+  { immediate: true },
+)
 
 onMounted(() => {
   loadForUser(props.userId)
@@ -191,16 +229,31 @@ watch(
     <header class="ph">
       <div>
         <h1>音乐</h1>
-        <p class="music-lead">扫描服务器上的音乐目录，按专辑查看并写回标签。</p>
+        <p v-if="cache && scan" class="music-lead num" :title="scan.root">
+          {{ formatNumber(scan.total_files) }} 首曲目，{{ savedAtText }} 扫描
+          <template v-if="scan.skipped > 0">，跳过 {{ formatNumber(scan.skipped) }} 个条目</template>
+        </p>
+        <p v-else class="music-lead">扫描服务器上的音乐目录，按专辑查看并写回标签。</p>
+      </div>
+      <div v-if="cache && scan && !editingPath" class="music-actions">
+        <AppButton label="更换目录" variant="sec" size="sm" :disabled="scanning" @click="editingPath = true" />
+        <AppButton
+          label="扫描资料库"
+          icon="scan"
+          variant="sec"
+          size="sm"
+          :state="scanning ? 'loading' : 'idle'"
+          loading-text="扫描中…"
+          :disabled="scanning"
+          @click="runScan"
+        />
       </div>
     </header>
 
     <section class="music-library" aria-label="本地资料库">
-      <h2 class="music-section-title">本地资料库</h2>
-
       <p v-if="scanError" class="music-inline-error" role="alert">{{ scanError }}</p>
 
-      <form class="music-scan" novalidate @submit.prevent="runScan">
+      <form v-if="!cache || !scan || editingPath" class="music-scan" novalidate @submit.prevent="runScan">
         <TextField
           v-model="pathInput"
           class="music-scan-field"
@@ -222,17 +275,9 @@ watch(
         />
       </form>
 
-      <div v-if="cache && scan" class="music-summary">
-        <p class="music-summary-line">
-          <span>上次扫描 <b class="num">{{ savedAtText }}</b></span>
-          <span><b class="num">{{ formatNumber(scan.total_files) }}</b> 首曲目</span>
-          <span>跳过 <b class="num">{{ formatNumber(scan.skipped) }}</b> 个条目</span>
-        </p>
-        <p class="music-summary-path" :title="scan.root">{{ scan.root }}</p>
-        <p v-if="scan.truncated" class="music-summary-warn" role="status">
-          只返回了前 2000 个文件，超过的部分请分目录扫描
-        </p>
-      </div>
+      <p v-if="scan?.truncated" class="music-summary-warn" role="status">
+        只返回了前 2000 个文件，超过的部分请分目录扫描
+      </p>
 
       <div v-if="!cache || !scan" class="music-empty">
         <span class="music-empty-icon" aria-hidden="true"><Icon name="disc" /></span>
@@ -246,44 +291,42 @@ watch(
         <p class="music-empty-desc">换一个包含音频文件的目录再扫描。</p>
       </div>
 
-      <div v-else class="music-wall-wrap">
-        <div class="music-wall">
-          <button
-            v-for="group in groups"
-            :key="group.key"
-            type="button"
-            class="music-card"
-            :disabled="scanning"
-            @click="openAlbum(group)"
-          >
-            <span class="music-card-cover">
-              <span class="music-cover-fallback" aria-hidden="true"><Icon name="disc" /></span>
-              <img
-                v-if="cookieReady && !failedCovers.has(group.firstTrack.path)"
-                :key="`${coverEpoch}:${group.firstTrack.path}`"
-                :src="musicApi.coverUrl(group.firstTrack.path)"
-                crossorigin="anonymous"
-                loading="lazy"
-                decoding="async"
-                :alt="group.title"
-                @error="onCoverError(group.firstTrack.path)"
-              />
+      <div v-else class="music-wall">
+        <button
+          v-for="group in groups"
+          :key="group.key"
+          type="button"
+          class="music-card"
+          :disabled="scanning"
+          @click="openAlbum(group)"
+        >
+          <span class="music-card-cover">
+            <span class="music-cover-fallback" aria-hidden="true"><Icon name="disc" /></span>
+            <img
+              v-if="showCover(group.firstTrack)"
+              :key="`${coverEpoch}:${group.firstTrack.path}`"
+              :src="musicApi.coverUrl(group.firstTrack.path)"
+              crossorigin="anonymous"
+              loading="lazy"
+              decoding="async"
+              :alt="group.title"
+              @error="onCoverError(group.firstTrack.path)"
+            />
+          </span>
+          <span class="music-card-body">
+            <b class="music-card-title">{{ group.title }}</b>
+            <span class="music-card-artist">
+              {{
+                group.unknown
+                  ? `${formatNumber(group.files.length)} 首曲目缺少标签`
+                  : group.artist
+              }}
             </span>
-            <span class="music-card-body">
-              <b class="music-card-title">{{ group.title }}</b>
-              <span class="music-card-artist">
-                {{
-                  group.unknown
-                    ? `${formatNumber(group.files.length)} 首曲目缺少标签`
-                    : group.artist
-                }}
-              </span>
-              <em class="music-card-quality">{{
-                formatAudioQuality(group.firstTrack.tags, group.firstTrack.path)
-              }}</em>
-            </span>
-          </button>
-        </div>
+            <em class="music-card-quality">{{
+              formatAudioQuality(group.firstTrack.tags, group.firstTrack.path)
+            }}</em>
+          </span>
+        </button>
       </div>
     </section>
   </div>

@@ -493,6 +493,7 @@ mod tests {
         let resolved = proxies.resolve_client_ip(ip("10.0.0.2"), &[&header]);
         assert_eq!(resolved, ip("10.0.0.1"));
     }
+
     #[test]
     fn strict_resolution_is_fail_closed_for_trusted_proxies() {
         let proxies = TrustedProxies::parse("10.0.0.0/8").expect("valid");

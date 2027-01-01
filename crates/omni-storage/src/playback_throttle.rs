@@ -1,7 +1,7 @@
 //! 播放智能限速配置与每下载器账本持久化仓储。
 //!
-//! 状态表只保存崩溃恢复所需的账本（基线、目标、已确认值、待恢复种子），
-//! 不保存运行态校验结果。所有写操作均在写连接池上使用 `BEGIN IMMEDIATE` 事务。
+//! 状态表只保存崩溃恢复所需的账本（用户原值和我们写过的值），不保存运行态校验结果。
+//! 所有写操作均在写连接池上使用 `BEGIN IMMEDIATE` 事务。
 
 use omni_core::SpeedLimit;
 use serde::{Deserialize, Serialize};
@@ -139,6 +139,7 @@ impl PlaybackThrottleState {
 const CONFIG_COLUMNS: &str = "id, enabled, total_upload_kib, wan_safety_factor, \
     min_upload_floor_kib, lan_download_limit_kib, cooldown_secs, downloader_ids_json, updated_at";
 const STATE_COLUMNS: &str = "downloader_id, ledger_json";
+
 /// 校验并归一化下载器编号白名单（正整数、去重、最多 64 项）。
 pub fn validate_downloader_ids(ids: &[i64]) -> Result<Vec<i64>, StorageError> {
     if ids.len() > MAX_THROTTLE_DOWNLOADER_IDS {

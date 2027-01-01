@@ -931,7 +931,8 @@ impl SubscriptionRepo {
         .await
     }
 
-    /// 恢复订阅（清除暂停并立即进入调度窗口）。
+    /// 恢复已暂停的订阅并立即进入调度窗口；已完成订阅为不可逆终态，返回 `Conflict`。
+    /// 剧集没有季号时拒绝恢复。
     pub async fn resume(
         &self,
         id: i64,

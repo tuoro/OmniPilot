@@ -204,7 +204,7 @@ pub struct AppState {
     pub subscription_service: SubscriptionService,
     /// 有界订阅定时调度器。
     pub subscription_scheduler: SubscriptionScheduler,
-    /// 可选四闭环播放智能限速服务（默认关闭，后台 ticker 随状态启动）。
+    /// 播放智能限速服务（默认关闭，后台 ticker 随状态启动）。
     pub playback_throttle: PlaybackThrottleService,
     /// MCP API Key 仓储。
     pub mcp_keys: McpApiKeyRepo,

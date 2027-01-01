@@ -632,14 +632,12 @@ async fn scrobble(
             .parse::<u64>()
             .map_err(|_| ApiError::invalid("Invalid parameter: time"))?;
     }
-    let submission_false = params.get("submission") == Some("false");
-    if submission_false {
+    if params.get("submission") == Some("false") {
         if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
             let session_key = subsonic_playback_session_key(user_id, params, ip);
             tracker.renew(&session_key);
         }
-    }
-    if !submission_false {
+    } else {
         state
             .play_states
             .set_played(user_id, track.id, true)
@@ -789,9 +787,9 @@ async fn stream_response(
     }
     // 仅真实播放流（非 download、非 HEAD、文件打开成功）才交给公共包装器登记/续期会话。
     if !download && !head_only && response.status().is_success() {
-        let session_key = client_ip.map_or_else(String::new, |ip| {
-            subsonic_playback_session_key(user_id, params, ip)
-        });
+        let session_key = client_ip
+            .map(|ip| subsonic_playback_session_key(user_id, params, ip))
+            .unwrap_or_default();
         let bitrate = estimate_bitrate_bps(&track);
         response = wrap_playback_response(
             response,
@@ -977,6 +975,7 @@ mod tests {
         assert_eq!(page_slice(&items, 1, u64::MAX), &[2, 3, 4, 5]);
         assert_eq!(page_slice(&items, 0, 0), &[] as &[u8]);
     }
+
     #[test]
     fn playback_session_key_uses_device_fields() {
         let ip: std::net::IpAddr = "203.0.113.7".parse().expect("ip");

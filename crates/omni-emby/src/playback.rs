@@ -18,7 +18,7 @@ use omni_storage::LibraryItem;
 use crate::playback_stream::{PlaybackStreamGuard, wrap_playback_stream_body};
 
 /// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不信任 XFF）。
-pub const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+pub(crate) const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 /// 认证/限流用的客户端 IP 解析（缺少 `ConnectInfo` 时返回匿名哨兵）。
 ///

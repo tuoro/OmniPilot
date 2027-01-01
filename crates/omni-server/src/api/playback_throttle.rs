@@ -85,34 +85,22 @@ fn validate_cooldown(value: i64) -> Result<i64, ApiError> {
 
 fn parse_optional_body<T: Default + for<'de> Deserialize<'de>>(
     body: &Bytes,
-    field: &'static str,
 ) -> Result<T, ApiError> {
     if body.is_empty() {
         return Ok(T::default());
     }
     serde_json::from_slice::<T>(body)
-        .map_err(|_| field_error("body", field, "请求体不是合法 JSON 或包含未知字段"))
+        .map_err(|_| field_error("body", "request", "请求体不是合法 JSON 或包含未知字段"))
 }
 
 fn map_error(error: PlaybackThrottleError) -> ApiError {
     match error {
         PlaybackThrottleError::NotFound(message) => ApiError::not_found(message),
         PlaybackThrottleError::Storage(StorageError::InvalidData(message)) => {
-            let field = if message.starts_with("downloader_ids") {
-                "downloader_ids"
-            } else if message.starts_with("total_upload_kib") {
-                "total_upload_kib"
-            } else if message.starts_with("wan_safety_factor") {
-                "wan_safety_factor"
-            } else if message.starts_with("min_upload_floor_kib") {
-                "min_upload_floor_kib"
-            } else if message.starts_with("lan_download_limit_kib") {
-                "lan_download_limit_kib"
-            } else if message.starts_with("cooldown_secs") {
-                "cooldown_secs"
-            } else {
-                "request"
-            };
+            let field = ["downloader_ids", "min_upload_floor_kib"]
+                .into_iter()
+                .find(|field| message.starts_with(field))
+                .unwrap_or("request");
             field_error("body", field, message)
         }
         PlaybackThrottleError::Storage(other) => ApiError::internal(other),
@@ -180,7 +168,7 @@ pub(crate) async fn preflight_playback_throttle(
     _admin: Superuser,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let request: PlaybackThrottlePreflightRequest = parse_optional_body(&body, "request")?;
+    let request: PlaybackThrottlePreflightRequest = parse_optional_body(&body)?;
     let downloader_ids = request
         .downloader_ids
         .as_deref()
@@ -202,7 +190,7 @@ pub(crate) async fn restore_playback_throttle(
     _admin: Superuser,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let _request: PlaybackThrottleRestoreRequest = parse_optional_body(&body, "request")?;
+    let _request: PlaybackThrottleRestoreRequest = parse_optional_body(&body)?;
     service(&state).restore_all().await.map_err(map_error)?;
     let status: PlaybackThrottleStatus = service(&state).status().await.map_err(map_error)?;
     Ok(Json(status).into_response())

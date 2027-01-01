@@ -1,4 +1,4 @@
-//! PR C HTTP API 集成测试：播放智能限速四端点鉴权/契约与订阅 episode_offset 校验。
+//! HTTP API 集成测试：播放智能限速四端点鉴权/契约与订阅 episode_offset 校验。
 
 mod common;
 

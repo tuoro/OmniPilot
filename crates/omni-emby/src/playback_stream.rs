@@ -20,11 +20,11 @@ use futures_util::StreamExt as _;
 use omni_core::PlaybackSessionTracker;
 
 /// 生产环境流式响应续期节流间隔（30 秒）。
-pub const PLAYBACK_STREAM_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const PLAYBACK_STREAM_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 单个流式响应的播放会话保活守卫：构造时登记一次会话，之后只在有数据流出时
 /// 续期，不负责结束会话。
-pub struct PlaybackStreamGuard {
+pub(crate) struct PlaybackStreamGuard {
     tracker: Arc<PlaybackSessionTracker>,
     session_key: String,
     client_ip: IpAddr,
@@ -37,7 +37,7 @@ impl PlaybackStreamGuard {
     /// 创建守卫并登记一次会话；续期间隔默认取 30 秒与 TTL/3 的较小值
     /// （短 TTL 测试自动适配）。
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         tracker: Arc<PlaybackSessionTracker>,
         session_key: impl Into<String>,
         client_ip: IpAddr,
@@ -58,9 +58,8 @@ impl PlaybackStreamGuard {
         }
     }
 
-    /// 覆盖续期间隔（仅测试/调优使用）。
-    #[must_use]
-    pub fn with_refresh_interval(mut self, interval: Duration) -> Self {
+    #[cfg(test)]
+    fn with_refresh_interval(mut self, interval: Duration) -> Self {
         self.refresh_interval = interval.max(Duration::from_millis(1));
         self
     }
@@ -75,7 +74,7 @@ impl PlaybackStreamGuard {
 }
 
 /// 用 [`PlaybackStreamGuard`] 包装流式响应体。
-pub fn wrap_playback_stream_body(body: Body, guard: PlaybackStreamGuard) -> Body {
+pub(crate) fn wrap_playback_stream_body(body: Body, guard: PlaybackStreamGuard) -> Body {
     let stream = Box::pin(body.into_data_stream());
     let wrapped =
         futures_util::stream::unfold((stream, guard), |(mut stream, mut guard)| async move {

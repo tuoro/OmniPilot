@@ -812,14 +812,11 @@ impl SubscriptionService {
         outcome: CheckOutcome,
     ) -> Result<SubscriptionCheckResult, SubscribeError> {
         let now = unix_now();
-        let failed =
-            outcome.last_error.is_some() && outcome.status != SubscriptionStatus::Completed;
-        let status = outcome.status;
-        let last_error = outcome.last_error.clone();
-        let next_check_at = if failed {
-            now.saturating_add(record.check_interval_secs.min(FAILURE_RETRY_MAX_SECS))
+        let completed = outcome.status == SubscriptionStatus::Completed;
+        let interval = if outcome.last_error.is_some() && !completed {
+            record.check_interval_secs.min(FAILURE_RETRY_MAX_SECS)
         } else {
-            now.saturating_add(record.check_interval_secs)
+            record.check_interval_secs
         };
         let updated = self
             .subscriptions
@@ -829,10 +826,10 @@ impl SubscriptionService {
                 record.updated_at,
                 &CheckStateUpdate {
                     downloaded_episodes: &episodes,
-                    status,
+                    status: outcome.status,
                     last_checked_at: now,
-                    next_check_at,
-                    last_error: last_error.as_deref(),
+                    next_check_at: now.saturating_add(interval),
+                    last_error: outcome.last_error.as_deref(),
                 },
             )
             .await?;
@@ -844,11 +841,10 @@ impl SubscriptionService {
                 SubscribeError::NotFound("subscription not found".to_owned())
             });
         };
-        let completed = outcome.status == SubscriptionStatus::Completed;
         self.events.publish(Event::subscription_checked(
             record.id,
             record.user_id,
-            status.as_str(),
+            outcome.status.as_str(),
             outcome.submitted,
             completed,
         ));
@@ -915,27 +911,17 @@ struct CandidatePlan {
     size: u64,
 }
 
+/// 没有任何站点给出结果：至少一个报错或在冷却中，且没有一个成功（查到零条也算成功）。
 fn search_all_sites_failed(outcome: &crate::search::SearchOutcome) -> bool {
-    if !outcome.results.is_empty() {
-        return false;
-    }
-    let mut success_sites = 0usize;
-    let mut failed_sites = 0usize;
-    let mut cooldown_sites = 0usize;
-    for site in &outcome.diagnostics.searched_sites {
-        if !site.attempted {
-            if site.outcome == "cooldown" {
-                cooldown_sites += 1;
-            }
-            continue;
-        }
-        match site.outcome.as_str() {
-            "success" | "empty" => success_sites += 1,
-            "error" => failed_sites += 1,
-            _ => {}
-        }
-    }
-    success_sites == 0 && (failed_sites > 0 || cooldown_sites > 0)
+    let sites = &outcome.diagnostics.searched_sites;
+    let any = |attempted: bool, names: &[&str]| {
+        sites
+            .iter()
+            .any(|site| site.attempted == attempted && names.contains(&site.outcome.as_str()))
+    };
+    outcome.results.is_empty()
+        && !any(true, &["success", "empty"])
+        && (any(true, &["error"]) || any(false, &["cooldown"]))
 }
 
 fn truncate_message(raw: &str) -> String {

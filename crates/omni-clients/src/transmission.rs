@@ -777,7 +777,7 @@ impl TransmissionClient {
     /// 将期望限速量化为 Transmission 实际可设置的有效字节/秒。
     #[must_use]
     pub fn quantize_limit(bytes: u64) -> u64 {
-        tr_quantize_upload_limit(bytes)
+        bytes_to_kilobytes(bytes).saturating_mul(1000)
     }
 
     /// 一次读取传输快照：先读 `session-stats`（速度），最后读 `session-get`（常规/备用
@@ -895,12 +895,6 @@ fn bytes_to_kilobytes(bytes: u64) -> u64 {
     if bytes == 0 { 0 } else { (bytes / 1000).max(1) }
 }
 
-/// 将期望上传限速量化为 Transmission 实际可设置的有效字节/秒。
-#[must_use]
-pub(crate) fn tr_quantize_upload_limit(bytes: u64) -> u64 {
-    bytes_to_kilobytes(bytes).saturating_mul(1000)
-}
-
 /// 由 `session-get` 的常规限速字段换算全局限速。
 ///
 /// 数值与启用标志原样保留：即使 `enabled == false`，`speed-limit-up/down`
@@ -908,18 +902,18 @@ pub(crate) fn tr_quantize_upload_limit(bytes: u64) -> u64 {
 fn tr_session_limits(raw: &TrSessionRaw) -> (SpeedLimit, SpeedLimit) {
     (
         SpeedLimit {
-            bytes: tr_limit_bytes_raw(raw.speed_limit_up),
+            bytes: tr_limit_bytes(raw.speed_limit_up),
             enabled: raw.speed_limit_up_enabled == Some(true),
         },
         SpeedLimit {
-            bytes: tr_limit_bytes_raw(raw.speed_limit_down),
+            bytes: tr_limit_bytes(raw.speed_limit_down),
             enabled: raw.speed_limit_down_enabled == Some(true),
         },
     )
 }
 
-fn tr_limit_bytes_raw(value_kib: Option<i64>) -> u64 {
-    value_kib
+fn tr_limit_bytes(kilobytes: Option<i64>) -> u64 {
+    kilobytes
         .unwrap_or(0)
         .max(0)
         .unsigned_abs()
@@ -928,14 +922,14 @@ fn tr_limit_bytes_raw(value_kib: Option<i64>) -> u64 {
 
 /// Transmission 备用限速没有启用开关：0 是“完全停止”，按硬上限 0 表示。带宽层看似不限速，
 /// 但种子层的 `is_piece_transfer_allowed` 会禁止传输（3.00 与 4.1.5 相同，真机验证过）。
-fn tr_alt_limit(value_kib: Option<i64>) -> SpeedLimit {
+fn tr_alt_limit(kilobytes: Option<i64>) -> SpeedLimit {
     SpeedLimit {
-        bytes: tr_limit_bytes_raw(value_kib),
+        bytes: tr_limit_bytes(kilobytes),
         enabled: true,
     }
 }
 
-/// 写入方向限速：0 关闭并保留预设值，非零按 KiB/s 取整。
+/// 写入方向限速：0 关闭并保留预设值，非零按 kB/s 取整。
 fn apply_limit_args(
     arguments: &mut Map<String, Value>,
     download_limit: Option<u64>,

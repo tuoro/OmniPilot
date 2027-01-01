@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// 播放会话默认 TTL（90 秒无心跳/流结束后过期）。
-pub const DEFAULT_PLAYBACK_SESSION_TTL: Duration = Duration::from_secs(90);
+const DEFAULT_PLAYBACK_SESSION_TTL: Duration = Duration::from_secs(90);
 /// 活跃播放会话注册表容量上限。
-pub const MAX_PLAYBACK_SESSIONS: usize = 4_096;
+const MAX_PLAYBACK_SESSIONS: usize = 4_096;
 /// 会话键最大字节数。
 const MAX_SESSION_KEY_BYTES: usize = 128;
 

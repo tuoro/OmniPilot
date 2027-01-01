@@ -1,5 +1,4 @@
--- PR C：订阅番剧集数偏移与可选四闭环播放智能限速。
--- 所有新增列均带兼容存量数据的默认值；播放限速默认关闭（enabled = 0）。
+-- 订阅集数偏移与播放时自动限速（默认关闭）。
 
 ALTER TABLE subscriptions ADD COLUMN episode_offset INTEGER NOT NULL DEFAULT 0;
 

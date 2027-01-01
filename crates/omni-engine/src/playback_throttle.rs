@@ -25,26 +25,26 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 /// 单路未知码率 WAN 会话的兜底码率（12 Mbps）。
-pub const DEFAULT_WAN_BITRATE_BPS: u64 = 12_000_000;
+const DEFAULT_WAN_BITRATE_BPS: u64 = 12_000_000;
 /// 实效校验容差（64 KiB/s）。
-pub const VERIFICATION_TOLERANCE_BYTES: u64 = 65_536;
+const VERIFICATION_TOLERANCE_BYTES: u64 = 65_536;
 /// 实效校验倍率容差（1.25x）。
-pub const VERIFICATION_TOLERANCE_FACTOR: f64 = 1.25;
+const VERIFICATION_TOLERANCE_FACTOR: f64 = 1.25;
 /// 默认后台 tick 间隔。
-pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// 默认成功对账后的复查间隔（5 秒）。
-pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// 写入限速后隔几个复查周期才判断是否生效（默认 20 秒）：qBittorrent 报告的是
 /// 平均速度，实际降速后还要十几秒才跟上。
 const SETTLE_CHECKS: u32 = 4;
 /// 诊断码：疑似 uTP/TCP 开销绕过。
-pub const DIAG_UTP_OR_OVERHEAD_BYPASS: &str = "utp_or_overhead_bypass_suspected";
+const DIAG_UTP_OR_OVERHEAD_BYPASS: &str = "utp_or_overhead_bypass_suspected";
 /// 诊断码：实际速度超过阈值。
-pub const DIAG_THROUGHPUT_EXCEEDS_LIMIT: &str = "throughput_exceeds_limit";
+const DIAG_THROUGHPUT_EXCEEDS_LIMIT: &str = "throughput_exceeds_limit";
 /// 诊断码：下载器读取/写入失败。
-pub const DIAG_CHECK_FAILED: &str = "check_failed";
+const DIAG_CHECK_FAILED: &str = "check_failed";
 /// 诊断码：用户在下载器里关掉了限速，等他重新打开。
-pub const DIAG_LIMIT_DISABLED: &str = "limit_disabled";
+const DIAG_LIMIT_DISABLED: &str = "limit_disabled";
 
 /// 播放智能限速错误。
 #[derive(Debug, Error)]

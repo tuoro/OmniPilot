@@ -127,6 +127,7 @@ impl SubsonicState {
         self.cover_cache = cover_cache;
         self
     }
+
     /// 注入活跃播放会话注册表（供播放智能限速引擎追踪）。
     #[must_use]
     pub fn with_playback_sessions(mut self, playback_sessions: PlaybackSessionTracker) -> Self {

@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { errorMessage, extractFieldErrors, systemApi } from '../../api/client'
-import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
-import Fold from '../Fold.vue'
 import TextField from '../TextField.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
+import SettingLine from './SettingLine.vue'
 
 export interface SettingDef {
   key: string
@@ -148,62 +147,46 @@ onMounted(() => void load())
       @retry="load"
     >
       <div class="admin-list">
-        <div v-for="def in items" :key="def.key" class="setting-row">
+        <template v-for="def in items" :key="def.key">
           <template v-if="rows[def.key]">
-            <div class="setting-line">
-              <span class="setting-label">{{ def.label }}</span>
-              <span v-if="!def.toggle" class="setting-value el">{{ valueText(def) }}</span>
-              <ToggleSwitch
-                v-if="def.toggle"
-                :model-value="rows[def.key]!.on"
-                :ariaLabel="def.label"
-                :disabled="rows[def.key]!.busy !== null"
-                @update:model-value="(next: boolean) => setToggle(def, next)"
-              />
-              <AppButton
-                v-else
-                :label="openKey === def.key ? '取消' : rows[def.key]!.configured ? '修改' : '填写'"
-                variant="sec"
-                size="xs"
-                :disabled="rows[def.key]!.busy !== null"
-                @click="toggleOpen(def)"
-              />
+            <div v-if="def.toggle" class="setting-row">
+              <div class="setting-line">
+                <span class="setting-label">{{ def.label }}</span>
+                <ToggleSwitch
+                  :model-value="rows[def.key]!.on"
+                  :ariaLabel="def.label"
+                  :disabled="rows[def.key]!.busy !== null"
+                  @update:model-value="(next: boolean) => setToggle(def, next)"
+                />
+              </div>
+              <p v-if="rows[def.key]!.error" class="admin-hint warn" role="alert">
+                {{ rows[def.key]!.error }}
+              </p>
             </div>
-            <Fold v-if="!def.toggle" :open="openKey === def.key">
-              <form class="setting-edit" @submit.prevent="save(def)">
-                <TextField
-                  v-model="rows[def.key]!.draft"
-                  :type="def.secret ? 'password' : 'text'"
-                  :aria-label="def.label"
-                  :placeholder="def.placeholder ?? ''"
-                  :error="rows[def.key]!.error || undefined"
-                  @update:model-value="rows[def.key]!.error = ''"
-                />
-                <AppButton
-                  label="保存"
-                  type="submit"
-                  variant="pri"
-                  size="sm"
-                  :state="rows[def.key]!.busy === 'save' ? 'loading' : 'idle'"
-                  loading-text="保存中…"
-                />
-                <AppButton
-                  v-if="rows[def.key]!.configured"
-                  label="清除"
-                  variant="sec"
-                  size="sm"
-                  :state="rows[def.key]!.busy === 'clear' ? 'loading' : 'idle'"
-                  loading-text="清除中…"
-                  @click="clear(def)"
-                />
-                <p v-if="def.hint" class="admin-hint">{{ def.hint }}</p>
-              </form>
-            </Fold>
-            <p v-else-if="rows[def.key]!.error" class="admin-hint warn" role="alert">
-              {{ rows[def.key]!.error }}
-            </p>
+            <SettingLine
+              v-else
+              :label="def.label"
+              :value="valueText(def)"
+              :action="rows[def.key]!.configured ? '修改' : '填写'"
+              :open="openKey === def.key"
+              :busy="rows[def.key]!.busy"
+              :hint="def.hint"
+              :clear-label="rows[def.key]!.configured ? '清除' : undefined"
+              @toggle="toggleOpen(def)"
+              @save="save(def)"
+              @clear="clear(def)"
+            >
+              <TextField
+                v-model="rows[def.key]!.draft"
+                :type="def.secret ? 'password' : 'text'"
+                :aria-label="def.label"
+                :placeholder="def.placeholder ?? ''"
+                :error="rows[def.key]!.error || undefined"
+                @update:model-value="rows[def.key]!.error = ''"
+              />
+            </SettingLine>
           </template>
-        </div>
+        </template>
       </div>
     </AsyncState>
   </section>

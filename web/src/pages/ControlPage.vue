@@ -6,6 +6,7 @@ import AutomationSection from '../components/control/AutomationSection.vue'
 import DownloadersSection from '../components/control/DownloadersSection.vue'
 import McpAccessSection from '../components/control/McpAccessSection.vue'
 import MediaServersSection from '../components/control/MediaServersSection.vue'
+import PlaybackThrottleSection from '../components/control/PlaybackThrottleSection.vue'
 import PriorityProfilesSection from '../components/control/PriorityProfilesSection.vue'
 import SettingsBlock from '../components/control/SettingsBlock.vue'
 import SitesSection from '../components/control/SitesSection.vue'
@@ -91,7 +92,10 @@ watch(
                 :items="COOKIECLOUD_SETTINGS"
               />
             </template>
-            <DownloadersSection v-else-if="active.id === 'downloads'" />
+            <template v-else-if="active.id === 'downloads'">
+              <DownloadersSection />
+              <PlaybackThrottleSection />
+            </template>
             <template v-else-if="active.id === 'library'">
               <WatchersSection />
               <MediaServersSection />

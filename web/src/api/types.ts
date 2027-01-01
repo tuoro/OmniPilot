@@ -853,6 +853,61 @@ export interface SystemSettingList {
   items: SystemSetting[]
 }
 
+// ---- 播放时自动限速 ----
+
+/** KiB 字段都是所有下载器合计；0 表示不限。 */
+export interface PlaybackThrottleConfig {
+  enabled: boolean
+  total_upload_kib: number
+  wan_safety_factor: number
+  min_upload_floor_kib: number
+  lan_download_limit_kib: number
+  cooldown_secs: number
+  /** 空数组表示全部启用的下载器。 */
+  downloader_ids: number[]
+  updated_at: number
+}
+
+export type PlaybackThrottlePatch = Partial<Omit<PlaybackThrottleConfig, 'updated_at'>>
+
+export interface PlaybackThrottleDirection {
+  baseline_limit_bytes: number | null
+  baseline_limit_enabled: boolean | null
+  applied_limit_bytes: number | null
+  observed_bps: number | null
+  verification_ok: boolean | null
+  diagnostic: string | null
+}
+
+export interface PlaybackThrottleDownloader {
+  downloader_id: number
+  name: string
+  kind: DownloaderKind
+  active: boolean
+  upload: PlaybackThrottleDirection
+  download: PlaybackThrottleDirection
+}
+
+/** GET /system/playback-throttle */
+export interface PlaybackThrottleStatus {
+  config: PlaybackThrottleConfig
+  wan_sessions: number
+  lan_sessions: number
+  wan_total_bitrate_bps: number
+  restore_pending_secs: number | null
+  downloaders: PlaybackThrottleDownloader[]
+}
+
+/** POST /system/playback-throttle/preflight */
+export interface PlaybackThrottleCheck {
+  downloader_id: number
+  name: string
+  kind: DownloaderKind
+  ok: boolean
+  utp_rate_limited: boolean | null
+  tcp_overhead_limited: boolean | null
+}
+
 // ---- 请求体（可省略的字段带 ?；PATCH 里传 null 是清空，不传是不改） ----
 
 export interface InitializationRequest {

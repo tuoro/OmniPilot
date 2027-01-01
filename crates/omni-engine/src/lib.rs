@@ -33,9 +33,10 @@ pub use nfo::{
 };
 pub use playback_throttle::{
     DEFAULT_CHECK_INTERVAL, DEFAULT_TICK_INTERVAL, DEFAULT_WAN_BITRATE_BPS, DIAG_CHECK_FAILED,
-    DIAG_THROUGHPUT_EXCEEDS_LIMIT, DIAG_UTP_OR_OVERHEAD_BYPASS, PlaybackThrottleDownloaderStatus,
-    PlaybackThrottleError, PlaybackThrottlePreflightEntry, PlaybackThrottleService,
-    PlaybackThrottleStatus, VERIFICATION_TOLERANCE_BYTES, VERIFICATION_TOLERANCE_FACTOR,
+    DIAG_LIMIT_DISABLED, DIAG_THROUGHPUT_EXCEEDS_LIMIT, DIAG_UTP_OR_OVERHEAD_BYPASS,
+    PlaybackThrottleDownloaderStatus, PlaybackThrottleError, PlaybackThrottlePreflightEntry,
+    PlaybackThrottleService, PlaybackThrottleStatus, VERIFICATION_TOLERANCE_BYTES,
+    VERIFICATION_TOLERANCE_FACTOR,
 };
 pub use scrape::{
     DEFAULT_SCRAPE_LIMIT, IdentifyRequest, MAX_ARTWORK_BYTES, MAX_SCRAPE_CONCURRENCY,

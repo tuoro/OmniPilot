@@ -43,6 +43,8 @@ pub const DIAG_UTP_OR_OVERHEAD_BYPASS: &str = "utp_or_overhead_bypass_suspected"
 pub const DIAG_THROUGHPUT_EXCEEDS_LIMIT: &str = "throughput_exceeds_limit";
 /// 诊断码：下载器读取/写入失败。
 pub const DIAG_CHECK_FAILED: &str = "check_failed";
+/// 诊断码：用户在下载器里关掉了限速，等他重新打开。
+pub const DIAG_LIMIT_DISABLED: &str = "limit_disabled";
 
 /// 播放智能限速错误。
 #[derive(Debug, Error)]
@@ -209,13 +211,29 @@ fn plan_direction(
     current: SpeedLimit,
     desired: Option<u64>,
 ) -> DirectionPlan {
-    // 归属只看数值：用户在 Transmission 里取消勾选后数值仍是我们写的，预设值要还原，
-    // 开关以用户现在的为准。
+    // 归属只看数值：用户在 Transmission 里取消勾选后，数值仍是我们写的。
     let ours = ledger.target == Some(current.bytes) || ledger.applied == Some(current.bytes);
-    let baseline = ledger.baseline.filter(|_| ours).map(|baseline| SpeedLimit {
-        bytes: baseline.bytes,
-        enabled: baseline.enabled && current.enabled,
-    });
+    // 我们写入时开关一定是开的，现在关着就是用户关的：放手，等他重新打开。和基线完全
+    // 一样则是还没写成或下载器重启后回到原值，要重写；qBittorrent 没有开关，关着时数值是 0。
+    let switched_off = ledger.target.is_some()
+        && !current.enabled
+        && current.bytes > 0
+        && ledger.baseline != Some(current);
+    if desired.is_some() && switched_off {
+        return DirectionPlan {
+            ledger: ThrottleLedger {
+                // 目标刚变、还没写成时，以实际生效的那个值为准，之后才认得出来。
+                target: if ours {
+                    Some(current.bytes)
+                } else {
+                    ledger.target
+                },
+                ..ledger
+            },
+            write: None,
+        };
+    }
+    let baseline = ledger.baseline.filter(|_| ours);
     let target = desired.map(|value| {
         baseline
             .unwrap_or(current)
@@ -227,7 +245,10 @@ fn plan_direction(
             bytes,
             enabled: true,
         })
-        .or(baseline);
+        .or(baseline.map(|baseline| SpeedLimit {
+            enabled: baseline.enabled && current.enabled,
+            ..baseline
+        }));
     DirectionPlan {
         ledger: ThrottleLedger {
             baseline: baseline.or_else(|| target.map(|_| current)),
@@ -980,6 +1001,13 @@ fn update_direction_runtime(
         };
         return;
     }
+    if !direction.regular.enabled {
+        *runtime = DirectionRuntime {
+            diagnostic: Some(DIAG_LIMIT_DISABLED.to_owned()),
+            ..DirectionRuntime::default()
+        };
+        return;
+    }
     let Some(applied) = applied else {
         return;
     };
@@ -1044,6 +1072,7 @@ mod tests {
 
     #[test]
     fn plan_direction_table() {
+        const T: u64 = 8_739_840;
         let cases = [
             (
                 "fresh lease",
@@ -1192,6 +1221,230 @@ mod tests {
                 None,
                 None,
                 None,
+            ),
+            (
+                "pending write with original off value equal to target retries",
+                ThrottleLedger {
+                    baseline: Some(limit(T, false)),
+                    target: Some(T),
+                    applied: None,
+                },
+                limit(T, false),
+                Some(T),
+                Some(limit(T, false)),
+                Some(T),
+                Some(limit(T, true)),
+                Some(T),
+            ),
+            (
+                "pending write with original off value different retries",
+                ThrottleLedger {
+                    baseline: Some(limit(100_000, false)),
+                    target: Some(T),
+                    applied: None,
+                },
+                limit(100_000, false),
+                Some(T),
+                Some(limit(100_000, false)),
+                Some(T),
+                Some(limit(T, true)),
+                None,
+            ),
+            (
+                "pending write with original switch on retries",
+                ThrottleLedger {
+                    baseline: Some(limit(20_000_000, true)),
+                    target: Some(T),
+                    applied: None,
+                },
+                limit(20_000_000, true),
+                Some(T),
+                Some(limit(20_000_000, true)),
+                Some(T),
+                Some(limit(T, true)),
+                None,
+            ),
+            (
+                "response lost with switch on confirms applied without write",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T),
+                    applied: None,
+                },
+                limit(T, true),
+                Some(T),
+                Some(limit(0, false)),
+                Some(T),
+                None,
+                Some(T),
+            ),
+            (
+                "response lost then user turns switch off holds ledger",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T),
+                    applied: None,
+                },
+                limit(T, false),
+                Some(T),
+                Some(limit(0, false)),
+                Some(T),
+                None,
+                None,
+            ),
+            (
+                "qbittorrent set to unlimited becomes new baseline",
+                ThrottleLedger {
+                    baseline: Some(limit(100_000_000, true)),
+                    target: Some(T),
+                    applied: Some(T),
+                },
+                limit(0, false),
+                Some(T),
+                Some(limit(0, false)),
+                Some(T),
+                Some(limit(T, true)),
+                None,
+            ),
+            (
+                "client restarted with original values is limited again",
+                ThrottleLedger {
+                    baseline: Some(limit(100_000, false)),
+                    target: Some(T),
+                    applied: Some(T),
+                },
+                limit(100_000, false),
+                Some(T),
+                Some(limit(100_000, false)),
+                Some(T),
+                Some(limit(T, true)),
+                None,
+            ),
+            (
+                "applied value match keeps ownership after target change",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T + 1024),
+                    applied: Some(T),
+                },
+                limit(T, true),
+                Some(T + 1024),
+                Some(limit(0, false)),
+                Some(T + 1024),
+                Some(limit(T + 1024, true)),
+                Some(T),
+            ),
+            (
+                "applied value match with switch off holds after target change",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T + 1024),
+                    applied: Some(T),
+                },
+                limit(T, false),
+                Some(T + 1024),
+                Some(limit(0, false)),
+                Some(T),
+                None,
+                Some(T),
+            ),
+            (
+                "user turns switch off holds ledger",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T),
+                    applied: Some(T),
+                },
+                limit(T, false),
+                Some(T),
+                Some(limit(0, false)),
+                Some(T),
+                None,
+                Some(T),
+            ),
+            (
+                "user turns switch off and changes value still holds",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T),
+                    applied: Some(T),
+                },
+                limit(2_000_000, false),
+                Some(T),
+                Some(limit(0, false)),
+                Some(T),
+                None,
+                Some(T),
+            ),
+            (
+                "user re-enables resumes original baseline",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T),
+                    applied: Some(T),
+                },
+                limit(T, true),
+                Some(T),
+                Some(limit(0, false)),
+                Some(T),
+                None,
+                Some(T),
+            ),
+            (
+                "user re-enables with changed value adopts new baseline",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T),
+                    applied: Some(T),
+                },
+                limit(20_000_000, true),
+                Some(T),
+                Some(limit(20_000_000, true)),
+                Some(T),
+                Some(limit(T, true)),
+                None,
+            ),
+            (
+                "release while switch off restores baseline bytes and keeps switch off",
+                ThrottleLedger {
+                    baseline: Some(limit(100_000, true)),
+                    target: Some(T),
+                    applied: Some(T),
+                },
+                limit(T, false),
+                None,
+                Some(limit(100_000, true)),
+                None,
+                Some(limit(100_000, false)),
+                Some(T),
+            ),
+            (
+                "release leaves value changed while switched off untouched",
+                ThrottleLedger {
+                    baseline: Some(limit(0, false)),
+                    target: Some(T),
+                    applied: Some(T),
+                },
+                limit(2_000_000, false),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "release after pending write with switch off writes nothing",
+                ThrottleLedger {
+                    baseline: Some(limit(T, false)),
+                    target: Some(T),
+                    applied: None,
+                },
+                limit(T, false),
+                None,
+                Some(limit(T, false)),
+                None,
+                None,
+                Some(T),
             ),
         ];
         for (name, ledger, current, desired, baseline, target, write, applied) in cases {

@@ -1598,13 +1598,13 @@ async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
 
 #[tokio::test]
 async fn transmission_unchecking_limit_preserves_preset_and_switch() {
-    for (label, preset_enabled, run_check) in [
-        ("preset-off-mid-check", false, true),
-        ("preset-on-mid-check", true, true),
-        ("preset-off-immediate-end", false, false),
-        ("preset-on-immediate-end", true, false),
+    for (label, preset_enabled, reenable) in [
+        ("preset-off-reenable", false, true),
+        ("preset-on-reenable", true, true),
+        ("preset-off-end-off", false, false),
+        ("preset-on-end-off", true, false),
     ] {
-        let (_harness, mock, _downloader_id, tracker, service) = setup_transmission(
+        let (harness, mock, _downloader_id, tracker, service) = setup_transmission(
             &format!("tr-uncheck-{label}"),
             json!({
                 "version": "4.0.6",
@@ -1625,9 +1625,9 @@ async fn transmission_unchecking_limit_preserves_preset_and_switch() {
             .expect("enable");
         tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
         service.tick().await.expect("apply WAN");
+        let expected_initial = if preset_enabled { 100 } else { 8739 };
         {
             let state = mock.state();
-            let expected_initial = if preset_enabled { 100 } else { 8739 };
             assert_eq!(
                 state.session["speed-limit-up"],
                 json!(expected_initial),
@@ -1639,23 +1639,84 @@ async fn transmission_unchecking_limit_preserves_preset_and_switch() {
                 "{label}: initial enabled flag"
             );
         }
+        let writes_before_uncheck = mock.state().set_arguments.len();
+        sqlx::query(
+            "CREATE TRIGGER throttle_state_no_update BEFORE UPDATE ON playback_throttle_state \
+             BEGIN SELECT RAISE(ABORT, 'held direction must not rewrite state'); END",
+        )
+        .execute(harness.db.pool())
+        .await
+        .expect("trigger");
         // 用户在 Transmission 里取消勾选：只把开关关掉，数值保持当前值。
         mock.state().session["speed-limit-up-enabled"] = json!(false);
-        if run_check {
-            wait_check().await;
-            service.tick().await.expect("mid-playback check");
+        wait_check().await;
+        service.tick().await.expect("mid-playback check");
+        {
             let state = mock.state();
             assert_eq!(
                 state.session["speed-limit-up"],
-                json!(8739),
-                "{label}: playback target stays applied"
+                json!(expected_initial),
+                "{label}: unchecked value must stay unchanged"
             );
             assert_eq!(
                 state.session["speed-limit-up-enabled"],
-                json!(true),
-                "{label}: playback target is re-enabled"
+                json!(false),
+                "{label}: unchecked switch must not be turned back on"
+            );
+            assert_eq!(
+                state.set_arguments.len(),
+                writes_before_uncheck,
+                "{label}: unchecked direction must not write"
             );
         }
+        let status = service.status().await.expect("status while held");
+        let upload = &status.downloaders[0].upload;
+        assert_eq!(
+            upload.baseline_limit_enabled,
+            Some(preset_enabled),
+            "{label}: baseline switch must stay unchanged"
+        );
+        assert_eq!(
+            upload.applied_limit_bytes,
+            Some(if preset_enabled { 100_000 } else { 8_739_000 }),
+            "{label}: applied value stays recorded while held"
+        );
+        assert_eq!(
+            upload.verification_ok, None,
+            "{label}: held direction must not report verified"
+        );
+        assert_eq!(
+            upload.diagnostic.as_deref(),
+            Some("limit_disabled"),
+            "{label}: held direction must report user-disabled diagnostic"
+        );
+        if reenable {
+            mock.state().session["speed-limit-up-enabled"] = json!(true);
+            wait_check().await;
+            service.tick().await.expect("re-enabled check");
+            {
+                let state = mock.state();
+                assert_eq!(
+                    state.session["speed-limit-up"],
+                    json!(expected_initial),
+                    "{label}: re-enabled value continues at original target"
+                );
+                assert_eq!(
+                    state.session["speed-limit-up-enabled"],
+                    json!(true),
+                    "{label}: re-enabled switch stays on"
+                );
+                assert_eq!(
+                    state.set_arguments.len(),
+                    writes_before_uncheck,
+                    "{label}: re-enable needs no write"
+                );
+            }
+        }
+        sqlx::query("DROP TRIGGER throttle_state_no_update")
+            .execute(harness.db.pool())
+            .await
+            .expect("drop trigger");
         tracker.clear();
         service.restore_all().await.expect("restore");
         {
@@ -1667,8 +1728,8 @@ async fn transmission_unchecking_limit_preserves_preset_and_switch() {
             );
             assert_eq!(
                 state.session["speed-limit-up-enabled"],
-                json!(false),
-                "{label}: unchecked switch must stay disabled"
+                json!(reenable && preset_enabled),
+                "{label}: final switch follows baseline unless kept off"
             );
             assert_eq!(
                 state.session["speed-limit-down"],
@@ -1682,6 +1743,63 @@ async fn transmission_unchecking_limit_preserves_preset_and_switch() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn transmission_pending_write_with_disabled_preset_equal_to_target_retries() {
+    let (harness, mock, downloader_id, tracker, service) = setup_transmission(
+        "tr-pending-equal",
+        json!({
+            "version": "4.0.6",
+            "speed-limit-up": 8739,
+            "speed-limit-up-enabled": false,
+            "speed-limit-down": 0,
+            "speed-limit-down-enabled": false,
+            "alt-speed-up": 0,
+            "alt-speed-down": 0,
+            "utp-enabled": true,
+            "alt-speed-enabled": false
+        }),
+    )
+    .await;
+    let repo = PlaybackThrottleRepo::new(harness.db.pool().clone());
+    let mut state = PlaybackThrottleState::new(downloader_id);
+    state.ledgers[0] = ThrottleLedger {
+        baseline: Some(SpeedLimit {
+            bytes: 8_739_000,
+            enabled: false,
+        }),
+        target: Some(8_739_000),
+        applied: None,
+    };
+    repo.save_state(&state).await.expect("seed pending ledger");
+    tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
+    service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    {
+        let state = mock.state();
+        assert_eq!(state.session["speed-limit-up"], json!(8739));
+        assert_eq!(
+            state.session["speed-limit-up-enabled"],
+            json!(true),
+            "pending write must retry even when the original off value equals the target"
+        );
+    }
+    let stored = repo
+        .get_state(downloader_id)
+        .await
+        .expect("state")
+        .expect("state row");
+    assert_eq!(
+        stored.ledgers[0].baseline,
+        Some(SpeedLimit {
+            bytes: 8_739_000,
+            enabled: false
+        })
+    );
+    assert_eq!(stored.ledgers[0].applied, Some(8_739_000));
 }
 
 #[test]

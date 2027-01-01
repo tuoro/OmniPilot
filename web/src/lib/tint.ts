@@ -1,5 +1,5 @@
 /**
- * 浅色主题的背景光：只从影片里取色相，明度和浓度固定。
+ * 浅色主题的颜色：只从影片里取色相，明度和浓度固定。
  * 直接把画面盖白会发灰发脏，这样每部影片都一样干净、一样淡。
  */
 
@@ -8,8 +8,6 @@ const CHROMA = 0.026
 /** 画面几乎没有颜色时用的中性冷光。 */
 const NEUTRAL_HUE = 265
 const SIZE = 24
-
-const cache = new Map<string, Promise<string>>()
 
 /** sRGB → OKLab 的 a、b 分量（只需要色相和浓度）。 */
 function chroma(r: number, g: number, b: number): [number, number] {
@@ -24,13 +22,19 @@ function chroma(r: number, g: number, b: number): [number, number] {
   return [1.978 * l - 2.4286 * m + 0.4506 * s, 0.0259 * l + 0.7828 * m - 0.8087 * s]
 }
 
-/** 一块区域的平均色；越鲜艳的像素权重越大。 */
-function tone(data: Uint8ClampedArray, from: number, to: number): string {
+interface Tone {
+  hue: number
+  /** 画面有多鲜艳，0 到 1。 */
+  vivid: number
+}
+
+/** 一块区域的主色相；越鲜艳的像素权重越大。 */
+function tone(data: Uint8ClampedArray, left: number, right: number, top = 0): Tone {
   let a = 0
   let b = 0
   let weight = 0
-  for (let y = 0; y < SIZE; y += 1) {
-    for (let x = from; x < to; x += 1) {
+  for (let y = top; y < SIZE; y += 1) {
+    for (let x = left; x < right; x += 1) {
       const i = (y * SIZE + x) * 4
       const [pa, pb] = chroma(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0)
       const w = Math.hypot(pa, pb)
@@ -40,12 +44,17 @@ function tone(data: Uint8ClampedArray, from: number, to: number): string {
     }
   }
   const strength = weight > 0 ? Math.hypot(a, b) / weight : 0
-  const hue = strength > 0.012 ? (Math.atan2(b, a) * 180) / Math.PI : NEUTRAL_HUE
-  const amount = CHROMA * Math.min(1, 0.4 + strength / 0.09)
-  return `oklch(${LIGHTNESS} ${amount.toFixed(4)} ${hue.toFixed(1)})`
+  return {
+    hue: strength > 0.012 ? (Math.atan2(b, a) * 180) / Math.PI : NEUTRAL_HUE,
+    vivid: Math.min(1, 0.4 + strength / 0.09),
+  }
 }
 
-async function read(url: string): Promise<string> {
+function color({ hue, vivid }: Tone, lightness: number, amount: number): string {
+  return `oklch(${lightness} ${(amount * vivid).toFixed(4)} ${hue.toFixed(1)})`
+}
+
+async function pixels(url: string): Promise<Uint8ClampedArray> {
   const image = new Image()
   image.crossOrigin = 'anonymous'
   image.src = url
@@ -53,23 +62,37 @@ async function read(url: string): Promise<string> {
   const canvas = document.createElement('canvas')
   canvas.width = canvas.height = SIZE
   const context = canvas.getContext('2d', { willReadFrequently: true })
-  if (!context) return ''
+  if (!context) throw new Error('canvas unavailable')
   context.drawImage(image, 0, 0, SIZE, SIZE)
-  const { data } = context.getImageData(0, 0, SIZE, SIZE)
-  const left = tone(data, 0, SIZE / 2)
-  const right = tone(data, SIZE / 2, SIZE)
-  return [
-    `radial-gradient(75% 85% at 4% 0%, ${left}, transparent)`,
-    `radial-gradient(70% 75% at 100% 4%, ${right}, transparent)`,
-  ].join(', ')
+  return context.getImageData(0, 0, SIZE, SIZE).data
 }
 
-/** 读不到画面时返回空字符串，页面就保持素底。 */
-export function lightTint(url: string): Promise<string> {
-  let pending = cache.get(url)
-  if (!pending) {
-    pending = read(url).catch(() => '')
-    cache.set(url, pending)
+/** 每张图只算一次；读不到画面时返回空字符串，由样式里的默认颜色兜底。 */
+function cached(build: (data: Uint8ClampedArray) => string): (url: string) => Promise<string> {
+  const results = new Map<string, Promise<string>>()
+  return (url) => {
+    let pending = results.get(url)
+    if (!pending) {
+      pending = pixels(url).then(build, () => '')
+      results.set(url, pending)
+    }
+    return pending
   }
-  return pending
 }
+
+/** 整页的背景光。 */
+export const lightTint = cached((data) =>
+  [
+    `radial-gradient(75% 85% at 4% 0%, ${color(tone(data, 0, SIZE / 2), LIGHTNESS, CHROMA)}, transparent)`,
+    `radial-gradient(70% 75% at 100% 4%, ${color(tone(data, SIZE / 2, SIZE), LIGHTNESS, CHROMA)}, transparent)`,
+  ].join(', '),
+)
+
+/**
+ * 首页大图下缘：先融进影片自己的颜色，再变淡到页面底色。
+ * 深色直接淡到白色，中间一定会经过灰。
+ */
+export const heroFade = cached((data) => {
+  const base = tone(data, 0, SIZE, SIZE / 2)
+  return `linear-gradient(transparent, ${color(base, 0.3, 0.055)} 24%, ${color(base, 0.52, 0.085)} 44%, ${color(base, 0.78, 0.065)} 62%, ${color(base, 0.92, 0.03)} 80%, transparent)`
+})

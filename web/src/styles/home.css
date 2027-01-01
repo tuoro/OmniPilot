@@ -800,23 +800,52 @@ button.epr:hover {
   padding: 28px 26px;
 }
 
-/* 浅色：大图淡出到白色只会发灰，改成圆角收边，下面的内容不再压在图上。 */
+/* 浅色：大图先融进影片自己的颜色（lib/tint.ts 的 heroFade），再变淡到页面。 */
+.hf {
+  position: absolute;
+  inset: 70% 0 -96px;
+  pointer-events: none;
+  background: linear-gradient(
+    transparent,
+    oklch(0.3 0.022 265) 24%,
+    oklch(0.52 0.034 265) 44%,
+    oklch(0.78 0.026 265) 62%,
+    oklch(0.92 0.012 265) 80%,
+    transparent
+  );
+}
+
+.hf-enter-active,
+.hf-leave-active {
+  transition: opacity 700ms ease;
+}
+
+.hf-enter-from,
+.hf-leave-to {
+  opacity: 0;
+}
+
 [data-skin="light"] .hm {
-  --hm: none;
-  border-radius: 0 0 40px 40px;
+  --hm: linear-gradient(
+    #000 76%,
+    rgba(0, 0, 0, 0.86) 82%,
+    rgba(0, 0, 0, 0.5) 90%,
+    rgba(0, 0, 0, 0.16) 96%,
+    transparent
+  );
 }
 
 @container app (min-width: 701px) {
   [data-skin="light"] section.hero {
-    height: max(560px, min(78cqh, 860px, 62cqw));
+    height: max(580px, min(80cqh, 880px, 64cqw));
   }
 
   [data-skin="light"] .hc {
-    bottom: 44px;
+    bottom: 76px;
   }
 
   [data-skin="light"] .hr {
-    bottom: 52px;
+    bottom: 84px;
   }
 
   [data-skin="light"] .home-page .over {
@@ -962,8 +991,12 @@ button.epr:hover {
     text-shadow: none;
   }
 
+  .hf {
+    inset: 82% 0 -84px;
+  }
+
   [data-skin="light"] .hm {
-    border-radius: 0 0 32px 32px;
+    --hm: linear-gradient(#000 88%, rgba(0, 0, 0, 0.8) 92%, rgba(0, 0, 0, 0.34) 97%, transparent);
   }
 
   .hs {

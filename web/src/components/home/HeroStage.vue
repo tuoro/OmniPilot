@@ -4,7 +4,9 @@ import AppButton from '../AppButton.vue'
 import BadgeList from '../BadgeList.vue'
 import { Glass } from '../../lib/glass'
 import { HeroRenderer } from '../../lib/hero'
+import { heroFade } from '../../lib/tint'
 import { heroVisible } from '../../stores/shell'
+import { useTheme } from '../../stores/theme'
 import type { HeroSlide } from './types'
 
 const props = withDefaults(
@@ -47,6 +49,19 @@ const displayImage = computed(() => {
   if (!slide) return null
   return isPhone.value ? (slide.poster ?? slide.backdrop) : (slide.backdrop ?? slide.poster)
 })
+
+const { theme } = useTheme()
+/** 浅色下大图下缘的颜色，跟着当前影片走。 */
+const fade = ref('')
+watch(
+  [displayImage, theme],
+  async ([image, skin]) => {
+    if (!image || skin !== 'light') return
+    const value = await heroFade(image)
+    if (displayImage.value === image) fade.value = value
+  },
+  { immediate: true },
+)
 
 function computeActive(): boolean {
   if (typeof document !== 'undefined' && document.hidden) return false
@@ -191,6 +206,15 @@ onBeforeUnmount(() => {
     class="hero dk"
     @pointermove="onPointerMove"
   >
+    <Transition name="hf">
+      <div
+        v-if="theme === 'light'"
+        :key="fade"
+        class="hf"
+        :style="{ background: fade }"
+        aria-hidden="true"
+      ></div>
+    </Transition>
     <div class="hm" :class="{ failed: imageFailed, soft: !isPhone && !current?.backdrop }">
       <img
         v-if="displayImage && !imageFailed"

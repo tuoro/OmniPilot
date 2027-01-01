@@ -24,6 +24,7 @@
 :root,
 .dk,
 [data-skin="light"] .dk {
+  color-scheme: dark; /* 下拉框等系统控件跟着主题，也不让手机浏览器再强行变暗 */
   --t1: rgba(255, 255, 255, 0.96);
   --t2: rgba(235, 235, 245, 0.66);
   --t3: rgba(235, 235, 245, 0.46);
@@ -109,6 +110,7 @@
 }
 
 [data-skin="light"] {
+  color-scheme: light;
   --bg: #fafafc;
   --t1: #1c1c1f;
   --t2: rgba(40, 40, 48, 0.7);

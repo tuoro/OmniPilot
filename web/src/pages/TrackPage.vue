@@ -27,6 +27,7 @@ import {
 import { formatClock, formatDate, formatInterval } from '../lib/format'
 import { ambientImageUrl, backdropUrl, posterUrl } from '../lib/images'
 import { getMediaInfo, mediaCacheKey, peekMediaInfo } from '../lib/mediaCache'
+import { PALETTE_KEY } from '../lib/platform'
 import {
   formatRequirement,
   resolutionConflict,
@@ -716,7 +717,7 @@ onBeforeUnmount(() => {
             <Icon name="track" />
           </span>
           <p class="async-title">
-            <span class="track-empty-wide">还没有追更。搜一部片子，或按 ⌘K 粘贴片名。</span>
+            <span class="track-empty-wide">还没有追更。搜一部片子，或按 {{ PALETTE_KEY }} 粘贴片名。</span>
             <span class="track-empty-phone">还没有追更。搜一部片子。</span>
           </p>
         </template>

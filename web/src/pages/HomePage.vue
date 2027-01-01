@@ -35,6 +35,7 @@ import {
 import { ambientImageUrl, backdropUrl, heroImageUrl, imageUrl, posterUrl } from '../lib/images'
 import { getMediaInfo } from '../lib/mediaCache'
 import { prefersReducedMotion } from '../lib/motion'
+import { PALETTE_KEY } from '../lib/platform'
 import { bestSource, buildDownloadRequest, releaseBadges, searchMediaSources } from '../lib/sources'
 import { formatRequirement } from '../lib/status'
 import { useAuth } from '../stores/auth'
@@ -1217,7 +1218,7 @@ onBeforeUnmount(() => {
             icon="ctrl"
             @click="goControl"
           />
-          <span class="t3">也可以按 ⌘K 打开命令面板</span>
+          <span class="t3 phone:hidden">也可以按 {{ PALETTE_KEY }} 打开命令面板</span>
         </div>
       </section>
     </template>

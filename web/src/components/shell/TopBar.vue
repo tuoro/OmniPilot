@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../Icon.vue'
 import EnginePopover from './EnginePopover.vue'
 import { Glass } from '../../lib/glass'
+import { PALETTE_KEY } from '../../lib/platform'
 import { SHELL_PAGES, SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/shellPages'
 import { useShell } from '../../stores/shell'
 import { useAuth } from '../../stores/auth'
@@ -12,7 +13,6 @@ const route = useRoute()
 const router = useRouter()
 const { paletteOpen, engineOpen } = useShell()
 const { engineOnline, userInitial } = useAuth()
-const modKey = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 
 const navRef = ref<HTMLElement | null>(null)
 const searchRef = ref<HTMLElement | null>(null)
@@ -123,7 +123,7 @@ onBeforeUnmount(() => {
       >
         <Icon name="search" />
         <span>搜索或粘贴</span>
-        <kbd>{{ modKey }}</kbd>
+        <kbd>{{ PALETTE_KEY }}</kbd>
       </button>
       <button
         ref="avatarRef"

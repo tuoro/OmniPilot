@@ -13,6 +13,8 @@ body {
   background: #000;
   color: var(--t1);
   font: var(--w1) var(--fs17) / 1.5 var(--sans);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }

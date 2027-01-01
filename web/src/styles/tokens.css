@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
-@custom-variant phone { @container app (width <= 700px) { @slot; } }
-@custom-variant tablet { @container app (width <= 1080px) { @slot; } }
-@custom-variant tiny { @container app (width <= 370px) { @slot; } }
+@custom-variant phone { @media (width <= 700px) { @slot; } }
+@custom-variant tablet { @media (width <= 1080px) { @slot; } }
+@custom-variant tiny { @media (width <= 370px) { @slot; } }
 
 @theme inline {
   --color-t1: var(--t1);

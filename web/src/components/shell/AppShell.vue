@@ -10,6 +10,7 @@ import MediaDetailDrawer from '../MediaDetailDrawer.vue'
 import { Glass } from '../../lib/glass'
 import { inkSoon, startInk } from '../../lib/ink'
 import { SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/shellPages'
+import { pageTop, scrollPageToTop, watchPageScroll } from '../../lib/pageScroll'
 import { usePoller } from '../../lib/poller'
 import { useTheme } from '../../stores/theme'
 import { heroVisible, useShell } from '../../stores/shell'
@@ -35,11 +36,11 @@ usePoller({
 })
 
 const appRef = ref<HTMLElement | null>(null)
-const scrollRef = ref<HTMLElement | null>(null)
 const scrolled = ref(false)
 const onpic = ref(false)
 
 let stopInk: (() => void) | null = null
+let stopScroll: (() => void) | null = null
 let livePollers: LivePollers | null = null
 let lastScrollTop = 0
 let pageGlassButtons: HTMLElement[] = []
@@ -59,10 +60,9 @@ const pageId = computed<ShellPageId>(() => {
 })
 
 function updateScrollState(): void {
-  const scroll = scrollRef.value
   const app = appRef.value
-  if (!scroll || !app) return
-  const y = scroll.scrollTop
+  if (!app) return
+  const y = pageTop()
   scrolled.value = y > 40
 
   const hero = document.querySelector<HTMLElement>('#page .hm')
@@ -89,7 +89,7 @@ function onScroll(): void {
   inkSoon(30)
 }
 
-function onPageScroll(): void {
+function onShelfScroll(): void {
   Glass.poke(120)
 }
 
@@ -148,8 +148,7 @@ function resetForRoute(): void {
   lastScrollTop = 0
   scrolled.value = false
   onpic.value = false
-  const scroll = scrollRef.value
-  if (scroll) scroll.scrollTop = 0
+  scrollPageToTop()
 }
 
 watch(
@@ -212,6 +211,7 @@ onMounted(() => {
   updateScrollState()
   syncAppClasses()
   stopInk = startInk()
+  stopScroll = watchPageScroll(onScroll)
   livePollers = startLivePolling(() => pageId.value)
   void refreshAllLive()
   Glass.poke(1300)
@@ -241,6 +241,8 @@ onBeforeUnmount(() => {
   resetSessionState()
   stopInk?.()
   stopInk = null
+  stopScroll?.()
+  stopScroll = null
   for (const element of pageGlassButtons) Glass.remove(element)
   pageGlassButtons = []
   if (lit) {
@@ -254,8 +256,8 @@ onBeforeUnmount(() => {
   <div class="shell-root">
     <AmbientLight />
 
-    <main id="app-content" ref="scrollRef" class="scroll" @scroll.passive="onScroll">
-      <div id="page" class="page" @scroll.capture.passive="onPageScroll">
+    <main id="app-content" class="scroll">
+      <div id="page" class="page" @scroll.capture.passive="onShelfScroll">
         <RouterView v-slot="{ Component }">
           <Transition name="page">
             <component :is="Component" :key="String(route.name)" />

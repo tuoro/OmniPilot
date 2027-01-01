@@ -556,7 +556,7 @@
 }
 
 /* ---------- tablet ---------- */
-@container app (max-width: 1080px) {
+@media (max-width: 1080px) {
   .transfer-page .dl-row {
     grid-template-columns: 128px minmax(0, 1fr) 104px auto;
   }
@@ -568,7 +568,7 @@
 }
 
 /* ---------- phone ---------- */
-@container app (max-width: 700px) {
+@media (max-width: 700px) {
   .transfer-page .ph {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;

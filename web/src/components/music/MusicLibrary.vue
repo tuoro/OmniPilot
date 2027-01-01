@@ -6,6 +6,7 @@ import AppButton from '../AppButton.vue'
 import Icon from '../Icon.vue'
 import TextField from '../TextField.vue'
 import { formatMoment, formatNumber } from '../../lib/format'
+import { scrollPageToTop } from '../../lib/pageScroll'
 import {
   buildAlbumGroup,
   formatAudioQuality,
@@ -74,12 +75,6 @@ const savedAtText = computed(() =>
 watch(pathInput, (value) => {
   if (value.trim() !== '') pathError.value = null
 })
-
-function scrollToTop(): void {
-  const scroller = document.getElementById('app-content')
-  if (scroller) scroller.scrollTop = 0
-  else window.scrollTo(0, 0)
-}
 
 function loadForUser(id: number | null): void {
   openPaths.value = null
@@ -159,12 +154,12 @@ function openAlbum(group: AlbumGroup): void {
   if (scanning.value) return
   openPaths.value = group.files.map((file) => file.path)
   detailKey.value += 1
-  scrollToTop()
+  scrollPageToTop()
 }
 
 function closeAlbum(): void {
   openPaths.value = null
-  scrollToTop()
+  scrollPageToTop()
 }
 
 function resetCovers(): void {

@@ -10,7 +10,7 @@ html,
 body {
   height: 100dvh;
   overflow: hidden;
-  background: #000;
+  background: var(--bg);
   color: var(--t1);
   font: var(--w1) var(--fs17) / 1.5 var(--sans);
   -webkit-text-size-adjust: 100%;
@@ -127,15 +127,22 @@ h3 {
   container: app / size;
   --px: clamp(22px, 4.2cqw, 68px);
   --sat: env(safe-area-inset-top, 0px);
-  --tb: max(26px, calc(env(safe-area-inset-bottom, 0px) + 2px));
+  --tb: max(10px, env(safe-area-inset-bottom, 0px));
   transition: background var(--s);
 }
 
+/*
+ * iPhone 上 Safari 的工具栏自带约 16px 空白，导航紧贴它的上沿；不能再往下伸，
+ * 滑到页面末尾时超出的部分会被裁掉。全屏打开时，底部横条只占最下面 13px，不必让开整个安全区。
+ */
+@supports (-webkit-touch-callout: none) {
+  .app {
+    --tb: max(0px, calc(env(safe-area-inset-bottom, 0px) - 12px));
+  }
+}
+
 .app-overlays {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
-  pointer-events: none;
+  display: contents;
 }
 
 .scroll {
@@ -148,6 +155,37 @@ h3 {
 
 .scroll::-webkit-scrollbar {
   display: none;
+}
+
+/*
+ * 手机：整页滚动，内容才能铺到浏览器工具栏后面。
+ * Safari 会看离底边 4px 的那一点：只要那里有宽度或高度接近窗口的固定元素，工具栏后面
+ * 就填成实色。普通内容盖在上面也没用，裁剪和 pointer-events 也不算数。所以平时固定的
+ * 元素都要比窗口小，弹层打开时才有铺满的固定层。
+ */
+@media (max-width: 700px) {
+  html,
+  body,
+  #app {
+    height: auto;
+    overflow: visible;
+  }
+
+  .app {
+    min-height: 100svh;
+    container: none;
+  }
+
+  .scroll {
+    position: relative;
+    overflow: clip visible;
+    container: app / inline-size;
+  }
+
+  .locked .scroll {
+    position: fixed;
+    inset: auto 0;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -4,6 +4,7 @@ import AppButton from '../AppButton.vue'
 import BadgeList from '../BadgeList.vue'
 import { Glass } from '../../lib/glass'
 import { HeroRenderer } from '../../lib/hero'
+import { pageTop, watchPageScroll } from '../../lib/pageScroll'
 import { heroFade } from '../../lib/tint'
 import { heroVisible } from '../../stores/shell'
 import { useTheme } from '../../stores/theme'
@@ -35,7 +36,7 @@ const imageFailed = ref(false)
 
 const renderer = new HeroRenderer()
 let mediaQuery: MediaQueryList | null = null
-let scrollEl: HTMLElement | null = null
+let stopScroll: (() => void) | null = null
 let preloadTimer: number | undefined
 
 const current = computed<HeroSlide | null>(() => {
@@ -67,8 +68,7 @@ function computeActive(): boolean {
   if (typeof document !== 'undefined' && document.hidden) return false
   const section = sectionRef.value
   if (!section) return false
-  const top = scrollEl ? scrollEl.scrollTop : 0
-  return top < section.offsetHeight
+  return pageTop() < section.offsetHeight
 }
 
 function syncActive(): void {
@@ -179,8 +179,7 @@ onMounted(async () => {
   mediaQuery = window.matchMedia('(max-width: 700px)')
   isPhone.value = mediaQuery.matches
   mediaQuery.addEventListener('change', onPhoneChange)
-  scrollEl = sectionRef.value?.closest('.scroll') as HTMLElement | null
-  scrollEl?.addEventListener('scroll', syncActive, { passive: true })
+  stopScroll = watchPageScroll(syncActive)
   document.addEventListener('visibilitychange', onVisibilityChange)
   await nextTick()
   syncCanvas()
@@ -194,7 +193,7 @@ onBeforeUnmount(() => {
     preloadTimer = undefined
   }
   mediaQuery?.removeEventListener('change', onPhoneChange)
-  scrollEl?.removeEventListener('scroll', syncActive)
+  stopScroll?.()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   renderer.destroy()
 })

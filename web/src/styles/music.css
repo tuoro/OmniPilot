@@ -970,14 +970,14 @@
 
 /* ---------- 响应式 ---------- */
 
-@container app (max-width: 1080px) {
+@media (max-width: 1080px) {
   .music-page .music-detail-grid {
     grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
     gap: 36px;
   }
 }
 
-@container app (max-width: 700px) {
+@media (max-width: 700px) {
   .music-page .ph {
     padding-top: calc(var(--sat) + 70px);
     margin-bottom: 20px;

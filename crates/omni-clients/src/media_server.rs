@@ -282,12 +282,12 @@ impl MediaServerClient {
         }
     }
 
-    /// 返回剧集在库中真实存在（有文件）的集号，按季过滤、升序去重、最多
+    /// 返回剧集某一季在库中真实存在（有文件）的集号，升序去重、最多
     /// [`MAX_DOWNLOADED_EPISODES`] 个；电影仍用 [`Self::has_item`]。
     pub async fn library_episodes(
         &self,
         query: &MediaLibraryQuery,
-        season: Option<i64>,
+        season: i64,
     ) -> Result<Vec<u32>, ClientError> {
         if !matches!(query.media_type, MediaType::Tv)
             || (query.title.trim().is_empty() && query.tmdb_id().is_none())
@@ -500,7 +500,7 @@ impl MediaServerClient {
     async fn library_episodes_emby_like(
         &self,
         query: &MediaLibraryQuery,
-        season: Option<i64>,
+        season: i64,
     ) -> Result<Vec<u32>, ClientError> {
         let Some(item) = self.find_item_emby_like(query).await? else {
             return Ok(Vec::new());
@@ -511,9 +511,7 @@ impl MediaServerClient {
         let mut url = self.endpoint(&format!("/Shows/{series_id}/Episodes"))?;
         {
             let mut pairs = url.query_pairs_mut();
-            if let Some(season) = season {
-                pairs.append_pair("Season", &season.to_string());
-            }
+            pairs.append_pair("Season", &season.to_string());
             pairs.append_pair("IsMissing", "false");
             pairs.append_pair("Limit", &MAX_DOWNLOADED_EPISODES.to_string());
         }
@@ -577,7 +575,7 @@ impl MediaServerClient {
     async fn library_episodes_plex(
         &self,
         query: &MediaLibraryQuery,
-        season: Option<i64>,
+        season: i64,
     ) -> Result<Vec<u32>, ClientError> {
         let Some(show) = self.find_item_plex(query).await? else {
             return Ok(Vec::new());
@@ -760,11 +758,11 @@ fn plex_find_item<'a>(value: &'a Value, query: &MediaLibraryQuery) -> Option<&'a
     None
 }
 
-/// 分集条目里的集号：只留指定季、有文件的，一个文件含多集时展开，升序去重并截到
-/// [`MAX_DOWNLOADED_EPISODES`]。`IndexNumberEnd` 只有 Emby / Jellyfin 有。
+/// 分集条目里的集号：只留指定季、有文件的（缺季号的分不清归属，不算），一个文件含多集时
+/// 展开，升序去重并截到 [`MAX_DOWNLOADED_EPISODES`]。`IndexNumberEnd` 只有 Emby / Jellyfin 有。
 fn episode_numbers(
     items: &[Value],
-    season: Option<i64>,
+    season: i64,
     season_field: &str,
     index_field: &str,
     has_no_file: impl Fn(&Value) -> bool,
@@ -772,10 +770,7 @@ fn episode_numbers(
     let number = |item: &Value, field: &str| item.get(field).and_then(Value::as_i64);
     let mut episodes = BTreeSet::new();
     for item in items {
-        let other_season = season
-            .zip(number(item, season_field))
-            .is_some_and(|(wanted, actual)| wanted != actual);
-        if other_season || has_no_file(item) {
+        if number(item, season_field) != Some(season) || has_no_file(item) {
             continue;
         }
         let Some(start) = number(item, index_field).filter(|start| *start >= 1) else {

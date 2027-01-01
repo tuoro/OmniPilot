@@ -468,7 +468,8 @@ async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
                 {"Type": "Episode", "IndexNumber": 9, "ParentIndexNumber": 1, "LocationType": "FileSystem"},
                 {"Type": "Episode", "IndexNumber": 20000, "ParentIndexNumber": 2, "LocationType": "FileSystem"},
                 {"Type": "Episode", "IndexNumber": 0, "ParentIndexNumber": 2, "LocationType": "FileSystem"},
-                {"Type": "Episode", "IndexNumber": 5, "IndexNumberEnd": 2, "ParentIndexNumber": 2, "LocationType": "FileSystem"}
+                {"Type": "Episode", "IndexNumber": 5, "IndexNumberEnd": 2, "ParentIndexNumber": 2, "LocationType": "FileSystem"},
+                {"Type": "Episode", "IndexNumber": 7, "LocationType": "FileSystem"}
             ] }),
         ),
         _ => MockResponse::new(404),
@@ -479,10 +480,7 @@ async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
         let media = client(kind, &base);
         let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
         assert_eq!(
-            media
-                .library_episodes(&season, Some(2))
-                .await
-                .expect("episodes"),
+            media.library_episodes(&season, 2).await.expect("episodes"),
             vec![1, 3, 4],
             "{kind:?}"
         );
@@ -496,13 +494,12 @@ async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
         assert_eq!(query_param(&request, "IsMissing").as_deref(), Some("false"));
         assert_eq!(query_param(&request, "Limit").as_deref(), Some("1000"));
 
-        let all = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
         assert_eq!(
             media
-                .library_episodes(&all, None)
+                .library_episodes(&season, 1)
                 .await
-                .expect("all seasons"),
-            vec![1, 3, 4, 9],
+                .expect("season one"),
+            vec![9],
             "{kind:?}"
         );
     }
@@ -528,7 +525,8 @@ async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
                 {"type": "episode", "parentIndex": 1, "index": 9, "Media": [{"id": 2}]},
                 {"type": "episode", "parentIndex": 2, "index": 2, "Media": []},
                 {"type": "episode", "parentIndex": 2, "index": 3},
-                {"type": "episode", "parentIndex": 2, "index": 0}
+                {"type": "episode", "parentIndex": 2, "index": 0},
+                {"type": "episode", "index": 7, "Media": [{"id": 3}]}
             ] } }),
         ),
         _ => MockResponse::new(404),
@@ -537,10 +535,7 @@ async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
     let media = client(MediaServerKind::Plex, &server.base_url());
     let season = MediaLibraryQuery::new("Plex Show", Some(2020), MediaType::Tv, "douban", "1");
     assert_eq!(
-        media
-            .library_episodes(&season, Some(2))
-            .await
-            .expect("episodes"),
+        media.library_episodes(&season, 2).await.expect("episodes"),
         vec![1, 3]
     );
     let request = server
@@ -550,13 +545,12 @@ async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
         .find(|request| request.path == "/library/metadata/42/allLeaves")
         .expect("allLeaves request");
     assert_eq!(query_param(&request, "limit").as_deref(), Some("1000"));
-    let all = MediaLibraryQuery::new("Plex Show", Some(2020), MediaType::Tv, "douban", "1");
     assert_eq!(
         media
-            .library_episodes(&all, None)
+            .library_episodes(&season, 1)
             .await
-            .expect("all seasons"),
-        vec![1, 3, 9]
+            .expect("season one"),
+        vec![9]
     );
 
     // /library/all 不可用时仍走现有 /hubs/search 回退。
@@ -584,7 +578,7 @@ async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
     let fallback_media = client(MediaServerKind::Plex, &fallback.base_url());
     assert_eq!(
         fallback_media
-            .library_episodes(&season, Some(2))
+            .library_episodes(&season, 2)
             .await
             .expect("fallback episodes"),
         vec![4]

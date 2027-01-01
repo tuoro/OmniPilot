@@ -762,8 +762,12 @@ impl SubscriptionService {
     }
 
     /// 媒体库是否已经齐全。剧集先把库里这一季实际存在的集号并进 `downloaded_episodes`，
-    /// 后续选种与保存沿用同一份记录。
+    /// 后续选种与保存沿用同一份记录；没有季号就分不清库里的集属于哪一季，不查媒体库。
     async fn library_complete(&self, record: &mut SubscriptionRecord) -> bool {
+        let is_movie = record.media_type == MediaType::Movie;
+        if !is_movie && record.season.is_none() {
+            return false;
+        }
         let servers = match self.media_servers.list_active_limited(64).await {
             Ok(servers) => servers,
             Err(error) => {
@@ -781,7 +785,6 @@ impl SubscriptionService {
             record.media_source.clone(),
             record.media_id.clone(),
         );
-        let is_movie = record.media_type == MediaType::Movie;
         for server in servers {
             let client = match MediaServerClient::from_record(self.http.clone(), &server) {
                 Ok(client) => client,
@@ -793,16 +796,15 @@ impl SubscriptionService {
                     continue;
                 }
             };
-            let lookup = if is_movie {
-                match client.has_item(&query).await {
+            let lookup = match record.season {
+                Some(season) => client
+                    .library_episodes(&query, season)
+                    .await
+                    .map(|found| record.downloaded_episodes.extend(found)),
+                None => match client.has_item(&query).await {
                     Ok(true) => return true,
                     other => other.map(|_| ()),
-                }
-            } else {
-                client
-                    .library_episodes(&query, record.season)
-                    .await
-                    .map(|found| record.downloaded_episodes.extend(found))
+                },
             };
             if let Err(error) = lookup {
                 tracing::debug!(server_id = server.id, "media server lookup failed: {error}");

@@ -1510,6 +1510,67 @@ async fn emby_tv_library_episodes_drive_completion_and_search() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tv_without_season_skips_library_and_submits_from_history() {
+    let feed_addr = spawn_feed(tv_feed(&[1])).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let mut episodes = HashMap::new();
+    episodes.insert(
+        "series-1".to_owned(),
+        vec![emby_episode(1, 1), emby_episode(1, 2)],
+    );
+    let (emby_addr, emby) = spawn_emby_mock_with_episodes(
+        vec![json!({
+            "Id": "series-1",
+            "Name": "Show Name",
+            "Type": "Series",
+            "ProductionYear": 2024,
+            "ProviderIds": {"Tmdb": "999"}
+        })],
+        episodes,
+    )
+    .await;
+    let harness = Harness::new("tv-no-season", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "LibSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    harness
+        .servers
+        .create(&NewMediaServer {
+            name: "Mock Emby".to_owned(),
+            kind: MediaServerKind::Emby,
+            base_url: format!("http://{emby_addr}"),
+            api_key: Some("emby-key".to_owned()),
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("emby server creates");
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.season = None;
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("check");
+    assert!(result.checked && result.submitted, "{result:?}");
+    assert!(!result.library_hit, "{result:?}");
+    assert_eq!(
+        result.subscription.downloaded_episodes,
+        vec![1],
+        "{result:?}"
+    );
+    assert_eq!(result.subscription.status, SubscriptionStatus::Active);
+    assert_eq!(qb.add_requests(), 1);
+    assert_eq!(emby.item_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(emby.episode_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn emby_tv_library_episodes_survive_offline_server() {
     let feed_addr = spawn_feed(tv_feed(&[1, 2, 3])).await;
     let (qb_addr, qb) = spawn_qb_mock().await;

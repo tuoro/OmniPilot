@@ -22,6 +22,7 @@ use crate::downloader::{
     DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES,
     SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url,
     is_success, normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error,
+    status_message,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -163,9 +164,11 @@ impl TransmissionClient {
                 .map_err(|error| error.redact_secrets(&secrets))?;
             if response.status == 401 || response.status == 403 {
                 self.state.mark_credentials_rejected();
-                return Err(ClientError::AuthRejected(format!(
-                    "Transmission authentication rejected (HTTP {})",
-                    response.status
+                return Err(ClientError::AuthRejected(status_message(
+                    response.status,
+                    &response.body,
+                    &secrets,
+                    "Transmission authentication",
                 )));
             }
             self.state.clear_credentials_rejected();

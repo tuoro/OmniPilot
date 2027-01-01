@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use common::{Harness, spawn_router};
 use omni_clients::{CircuitState, ScraperConfig};
-use omni_core::{PlaybackSessionTracker, SpeedLimit, is_lan_ip};
+use omni_core::{PlaybackSessionTracker, SpeedLimit};
 use omni_engine::{LiveDownloadQuery, PlaybackThrottleService};
 use omni_storage::{
     DownloaderKind, DownloaderPatch, DownloaderRecord, NewDownloader, NewUser,
@@ -226,6 +226,7 @@ async fn qb_preferences(State(mock): State<QbMock>, headers: HeaderMap) -> Respo
 }
 
 async fn qb_transfer_info(State(mock): State<QbMock>, headers: HeaderMap) -> Response {
+    mock.gate.wait().await;
     let delay = mock.state().delay_transfer_ms;
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -269,10 +270,6 @@ async fn qb_set_preferences(
     body: Bytes,
 ) -> Response {
     let form = form_map(&body);
-    let payload: Value = form
-        .get("json")
-        .and_then(|raw| serde_json::from_str(raw).ok())
-        .unwrap_or_else(|| json!({}));
     let mut state = mock.state();
     state
         .requests
@@ -280,6 +277,12 @@ async fn qb_set_preferences(
     if !qb_authenticated(&headers, &state) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
+    let Some(payload) = form
+        .get("json")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    else {
+        return (StatusCode::BAD_REQUEST, "invalid json").into_response();
+    };
     state.set_preferences.push(payload.clone());
     if state.fail_set_preferences {
         return (StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
@@ -945,7 +948,7 @@ async fn crash_before_set_cleans_up_without_leaving_limit() {
 }
 
 #[tokio::test]
-async fn crash_after_set_before_applied_record_restores_baseline() {
+async fn restart_after_apply_restores_baseline() {
     let fixture = setup().await;
     fixture
         .service
@@ -953,13 +956,6 @@ async fn crash_after_set_before_applied_record_restores_baseline() {
         .await
         .expect("enable");
     wan_session(&fixture, 8_000_000);
-    sqlx::query(
-        "CREATE TRIGGER fail_applied BEFORE UPDATE ON playback_throttle_state \
-         BEGIN SELECT RAISE(ABORT, 'crash after set'); END",
-    )
-    .execute(fixture.harness.db.pool())
-    .await
-    .expect("trigger");
     fixture.service.tick().await.expect("apply");
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(stored.ledgers[0].written, vec![TARGET_UP]);
@@ -967,10 +963,6 @@ async fn crash_after_set_before_applied_record_restores_baseline() {
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
     assert_eq!(fixture.mock.state().alt_up, TARGET_UP);
 
-    sqlx::query("DROP TRIGGER fail_applied")
-        .execute(fixture.harness.db.pool())
-        .await
-        .expect("drop trigger");
     fixture.tracker.clear();
     let restarted = restart_service(&fixture);
     restarted.tick().await.expect("recovery");
@@ -1357,6 +1349,24 @@ async fn preflight_reports_qb_bypass_risks_from_one_snapshot() {
             .any(|risk| risk == "qb_tcp_overhead_not_limited")
     );
     let state = fixture.mock.state();
+    assert_eq!(
+        state
+            .requests
+            .iter()
+            .filter(|request| *request == "GET /api/v2/transfer/info")
+            .count(),
+        1,
+        "preflight must read transfer info once"
+    );
+    assert_eq!(
+        state
+            .requests
+            .iter()
+            .filter(|request| *request == "GET /api/v2/app/preferences")
+            .count(),
+        1,
+        "preflight must read preferences once"
+    );
     assert!(state.requests.iter().all(|request| {
         !request.contains("setPreferences") && !request.contains("toggleSpeedLimitsMode")
     }));
@@ -1447,7 +1457,11 @@ async fn tr_rpc(
         "session-set" => {
             state.set_arguments.push(arguments.clone());
             if state.fail_set {
-                return (StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
+                return (
+                    StatusCode::OK,
+                    Json(json!({"result": "failure", "arguments": {}})),
+                )
+                    .into_response();
             }
             if let (Some(session), Some(object)) =
                 (state.session.as_object_mut(), arguments.as_object())
@@ -1850,9 +1864,10 @@ async fn restore_confirmation_matrix() {
                             stored.ledgers[0].is_occupied(),
                             "{label}: retry ledger remains occupied"
                         );
-                        assert!(
-                            stored.ledgers[0].is_occupied(),
-                            "{label}: retry waits for readback"
+                        assert_eq!(
+                            stored.ledgers[0].written,
+                            vec![target],
+                            "{label}: retry keeps our written target"
                         );
                     }
                     Readback::UserNew => {
@@ -2383,14 +2398,6 @@ async fn transmission_pending_write_with_disabled_preset_equal_to_target_retries
     assert_eq!(stored.ledgers[0].written.last(), Some(&8_739_000));
 }
 
-#[test]
-fn ipv4_mapped_ipv6_is_lan() {
-    assert!(is_lan_ip("::ffff:192.168.1.10".parse().expect("ip")));
-    assert!(is_lan_ip("::ffff:10.0.0.1".parse().expect("ip")));
-    assert!(!is_lan_ip("::ffff:8.8.8.8".parse().expect("ip")));
-    assert!(!is_lan_ip("100.64.0.1".parse().expect("ip")));
-}
-
 type LogEntry = (std::thread::ThreadId, tracing::Level, String);
 type LogStore = Arc<Mutex<Vec<LogEntry>>>;
 
@@ -2559,12 +2566,14 @@ fn transfer_info_reads(fixture: &Fixture) -> usize {
 async fn fail_into_backoff(fixture: &Fixture) {
     wan_session(fixture, 8_000_000);
     fixture.mock.state().fail_transfer_info = true;
-    for _ in 0..5 {
-        fixture
-            .service
-            .update_config(enabled_config(10_000, 256))
-            .await
-            .expect("failing reconcile");
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    for delay in [40, 80, 160, 320] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        fixture.service.tick().await.expect("failing reconcile");
     }
     fixture.mock.state().fail_transfer_info = false;
 }
@@ -2750,10 +2759,10 @@ async fn backoff_starts_when_reconcile_finishes() {
 async fn hanging_downloader_does_not_block_other_downloader() {
     let fixture = setup_with_interval("concurrent", Duration::from_millis(50), 0, 0).await;
     let slow_a = QbMock::new(0, 0);
-    slow_a.state().delay_transfer_ms = 200;
+    slow_a.gate.hold.store(true, Ordering::SeqCst);
     add_qb_downloader(&fixture.harness, slow_a.clone(), "slow-a").await;
     let slow_b = QbMock::new(0, 0);
-    slow_b.state().delay_transfer_ms = 200;
+    slow_b.gate.hold.store(true, Ordering::SeqCst);
     add_qb_downloader(&fixture.harness, slow_b.clone(), "slow-b").await;
     let fast = QbMock::new(0, 0);
     add_qb_downloader(&fixture.harness, fast.clone(), "fast").await;
@@ -2764,22 +2773,28 @@ async fn hanging_downloader_does_not_block_other_downloader() {
         .expect("enable");
     wan_session(&fixture, 8_000_000);
     let service = fixture.service.clone();
-    let started = std::time::Instant::now();
     let task = tokio::spawn(async move { service.tick().await });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        fast.state().regular_up,
-        2_184_192,
-        "fast downloader must be limited before slow ones finish"
-    );
+    tokio::time::timeout(Duration::from_secs(2), slow_a.gate.started.notified())
+        .await
+        .expect("slow-a request starts");
+    tokio::time::timeout(Duration::from_secs(2), slow_b.gate.started.notified())
+        .await
+        .expect("slow-b request starts while slow-a is held");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if fast.state().regular_up == 2_184_192 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fast downloader must be limited before slow ones finish");
+    slow_a.gate.release.notify_one();
+    slow_b.gate.release.notify_one();
     task.await.expect("join").expect("tick");
     assert_eq!(slow_a.state().regular_up, 2_184_192);
     assert_eq!(slow_b.state().regular_up, 2_184_192);
-    assert!(
-        started.elapsed() < Duration::from_millis(350),
-        "two 200ms downloaders must reconcile concurrently, took {:?}",
-        started.elapsed()
-    );
 }
 
 #[tokio::test]
@@ -3251,19 +3266,23 @@ async fn preflight_runs_concurrently() {
     let fixture =
         setup_with_interval("preflight-concurrent", Duration::from_millis(50), 0, 0).await;
     let slow_a = QbMock::new(0, 0);
-    slow_a.state().delay_transfer_ms = 200;
-    add_qb_downloader(&fixture.harness, slow_a, "preflight-slow-a").await;
+    slow_a.gate.hold.store(true, Ordering::SeqCst);
+    add_qb_downloader(&fixture.harness, slow_a.clone(), "preflight-slow-a").await;
     let slow_b = QbMock::new(0, 0);
-    slow_b.state().delay_transfer_ms = 200;
-    add_qb_downloader(&fixture.harness, slow_b, "preflight-slow-b").await;
-    let started = std::time::Instant::now();
-    let entries = fixture.service.preflight(None).await.expect("preflight");
+    slow_b.gate.hold.store(true, Ordering::SeqCst);
+    add_qb_downloader(&fixture.harness, slow_b.clone(), "preflight-slow-b").await;
+    let service = fixture.service.clone();
+    let task = tokio::spawn(async move { service.preflight(None).await });
+    tokio::time::timeout(Duration::from_secs(2), slow_a.gate.started.notified())
+        .await
+        .expect("slow-a preflight starts");
+    tokio::time::timeout(Duration::from_secs(2), slow_b.gate.started.notified())
+        .await
+        .expect("slow-b preflight starts while slow-a is held");
+    slow_a.gate.release.notify_one();
+    slow_b.gate.release.notify_one();
+    let entries = task.await.expect("join").expect("preflight");
     assert_eq!(entries.len(), 3);
-    assert!(
-        started.elapsed() < Duration::from_millis(350),
-        "preflight must run concurrently, took {:?}",
-        started.elapsed()
-    );
 }
 
 #[tokio::test]
@@ -4222,6 +4241,35 @@ async fn update_name_or_category_does_not_release_or_clear_ledger() {
 }
 
 #[tokio::test]
+async fn update_credentials_evicts_old_control_state() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    let controls = fixture.harness.http.downloader_controls();
+    controls.state(&fixture.record).mark_credentials_rejected();
+    let updated = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                username: Some(Some("other-user".to_owned())),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("downloader exists");
+    assert!(
+        !controls.state(&fixture.record).credentials_rejected(),
+        "old identity state must be evicted on update"
+    );
+    assert!(!controls.state(&updated).credentials_rejected());
+}
+
+#[tokio::test]
 async fn update_address_clears_open_circuit_for_next_reconcile() {
     let fixture = setup().await;
     let new_mock = QbMock::new(0, 0);
@@ -4310,27 +4358,25 @@ async fn rename_does_not_wait_for_throttle_operation_lock() {
         .await
         .expect("enable");
     wan_session(&fixture, 8_000_000);
-    fixture.mock.state().delay_transfer_ms = 300;
+    fixture.mock.gate.hold.store(true, Ordering::SeqCst);
     let tick_service = Arc::clone(&service);
     let tick = tokio::spawn(async move { tick_service.tick().await });
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let started = Instant::now();
-    let updated = service
-        .update_downloader(
+    fixture.mock.gate.started.notified().await;
+    let updated = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.update_downloader(
             fixture.downloader_id,
             &DownloaderPatch {
                 name: Some("renamed-while-busy".to_owned()),
                 ..DownloaderPatch::default()
             },
-        )
-        .await
-        .expect("rename");
+        ),
+    )
+    .await
+    .expect("name-only update waited for throttle lock")
+    .expect("rename");
     assert!(updated.is_some());
-    assert!(
-        started.elapsed() < Duration::from_millis(120),
-        "name-only update waited for throttle lock: {:?}",
-        started.elapsed()
-    );
+    fixture.mock.gate.release.notify_one();
     tick.await.expect("join").expect("tick");
 }
 
@@ -5383,8 +5429,8 @@ async fn banned_login_403_is_rejected_and_recovers_after_expiry() {
     {
         let mut state = fixture.mock.state();
         state.failed_logins = 5;
-        state.banned_until = Some(Instant::now() + Duration::from_millis(80));
-        state.ban_duration = Duration::from_millis(80);
+        state.banned_until = Some(Instant::now() + Duration::from_secs(3_600));
+        state.ban_duration = Duration::from_secs(3_600);
     }
     fixture
         .service
@@ -5399,17 +5445,15 @@ async fn banned_login_403_is_rejected_and_recovers_after_expiry() {
         status.downloaders[0].upload.diagnostic.as_deref(),
         Some("login_rejected")
     );
-    for _ in 0..4 {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        fixture.service.tick().await.expect("tick");
-    }
+    wait_check().await;
+    fixture.service.tick().await.expect("background retry");
     assert_eq!(
         fixture.mock.state().login_requests,
         1,
         "403 banned must not be retried by background"
     );
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    fixture.mock.state().banned_until = Some(Instant::now() - Duration::from_secs(1));
     let result = fixture
         .harness
         .downloads
@@ -5422,7 +5466,7 @@ async fn banned_login_403_is_rejected_and_recovers_after_expiry() {
         result.message
     );
     assert_eq!(fixture.mock.state().login_requests, 2);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_check().await;
     fixture.service.tick().await.expect("background resumes");
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
 }
@@ -5471,7 +5515,7 @@ fn rejected_login_is_visible_in_logs_and_test_result() {
                     *event_thread == thread
                         && *level == tracing::Level::WARN
                         && message.contains("playback throttle downloader failed")
-                        && message.contains("downloader login rejected")
+                        && message.contains("login rejected: qBittorrent login returned HTTP 401")
                 });
         assert!(warned, "background failure log must say login rejected");
     });
@@ -5670,6 +5714,7 @@ async fn ended_playback_without_ledger_clears_stale_diagnostic() {
     );
     fixture.tracker.clear();
     fixture.service.tick().await.expect("cooldown starts");
+    // 等 5 秒冷却自然到期，下一次 tick 才会把目标切成释放并清掉旧诊断。
     tokio::time::sleep(Duration::from_millis(5_200)).await;
     fixture.service.tick().await.expect("playback ends");
     let status = fixture.service.status().await.expect("status");

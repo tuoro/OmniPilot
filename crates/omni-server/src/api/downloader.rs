@@ -324,6 +324,8 @@ pub(crate) async fn create_downloader(
         .create(&new_downloader)
         .await
         .map_err(map_downloader_storage_error)?;
+    // 同一台之前登录被拒绝过也要重新登录：添加是用户的操作。
+    state.http.downloader_controls().evict(&record);
     Ok((StatusCode::CREATED, Json(record)).into_response())
 }
 

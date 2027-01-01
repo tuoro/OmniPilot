@@ -325,8 +325,69 @@ fn assert_eq_status_disabled(status: &Value) {
 }
 
 #[tokio::test]
+async fn creating_downloader_clears_shared_rejected_marker() {
+    let app = TestApp::new("prc-create-clears-rejected").await;
+    let (admin, _api_key) = app.bootstrap_admin("prc-create").await;
+    let first = app
+        .state
+        .downloaders
+        .create(&NewDownloader {
+            name: "first".to_owned(),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: "http://127.0.0.1:9".to_owned(),
+            username: Some("admin".to_owned()),
+            password: Some("create-secret".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: false,
+            is_active: true,
+            timeout_secs: 15,
+        })
+        .await
+        .expect("first downloader");
+    app.state
+        .http
+        .downloader_controls()
+        .state(&first)
+        .mark_credentials_rejected();
+    let response = app
+        .request(
+            Method::POST,
+            "/api/v1/downloaders",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "second",
+                "kind": "qbittorrent",
+                "base_url": "http://127.0.0.1:9",
+                "username": "admin",
+                "password": "create-secret"
+            })),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    let second_id = response.json()["id"].as_i64().expect("second id");
+    let second = app
+        .state
+        .downloaders
+        .get_by_id(second_id)
+        .await
+        .expect("read")
+        .expect("second exists");
+    assert!(
+        !app.state
+            .http
+            .downloader_controls()
+            .state(&second)
+            .credentials_rejected(),
+        "creating a downloader must clear the shared rejected marker"
+    );
+}
+
+#[tokio::test]
 async fn corrupt_throttle_config_returns_internal_error() {
-    let app = TestApp::new("prc-corrupt-config").await;
+    let mut app = TestApp::new("prc-corrupt-config").await;
     let (admin, _api_key) = app.bootstrap_admin("prc-corrupt").await;
     sqlx::query(
         "UPDATE playback_throttle_config SET downloader_ids_json = 'not-json' WHERE id = 1",
@@ -334,23 +395,31 @@ async fn corrupt_throttle_config_returns_internal_error() {
     .execute(app.state.db.pool())
     .await
     .expect("corrupt config");
-    let _ = admin;
-    let service = omni_engine::PlaybackThrottleService::new(
+    app.state.playback_throttle = omni_engine::PlaybackThrottleService::new(
         omni_storage::PlaybackThrottleRepo::new(app.state.db.pool().clone()),
         app.state.downloaders.clone(),
         app.state.http.clone(),
         omni_core::PlaybackSessionTracker::new(),
     );
-    let error = service
-        .status()
-        .await
-        .expect_err("corrupt config must error");
+    app.app = omni_server::build_app(app.state.clone());
+    let response = app
+        .request(
+            Method::GET,
+            "/api/v1/system/playback-throttle",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        response.text()
+    );
+    let text = response.text();
     assert!(
-        matches!(
-            error,
-            omni_engine::PlaybackThrottleError::Storage(omni_storage::StorageError::CorruptData(_))
-        ),
-        "unexpected error: {error:?}"
+        !text.contains("not-json"),
+        "corrupt config must not leak into the response: {text}"
     );
 }
 
@@ -688,6 +757,7 @@ mod startup_recovery {
     use omni_storage::{
         DownloaderKind, NewDownloader, PlaybackThrottleRepo, PlaybackThrottleState, ThrottleLedger,
     };
+    use serde_json::Value;
 
     use super::common::{TempDir, spawn_router};
 
@@ -766,12 +836,26 @@ mod startup_recovery {
             .into_response()
     }
 
+    fn set_preferences_json(request: &str) -> Option<Value> {
+        let body = request.strip_prefix("POST /api/v2/app/setPreferences ")?;
+        let raw = url::form_urlencoded::parse(body.as_bytes())
+            .find_map(|(key, value)| (key == "json").then_some(value))?;
+        serde_json::from_str(&raw).ok()
+    }
+
     async fn set_preferences(State(mock): State<Mock>, body: Bytes) -> Response {
-        mock.requests.lock().expect("mock lock").push(format!(
+        let request = format!(
             "POST /api/v2/app/setPreferences {}",
             String::from_utf8_lossy(&body)
-        ));
-        if String::from_utf8_lossy(&body).contains("512000") {
+        );
+        mock.requests
+            .lock()
+            .expect("mock lock")
+            .push(request.clone());
+        if set_preferences_json(&request)
+            .and_then(|payload| payload.get("up_limit").and_then(Value::as_u64))
+            == Some(512_000)
+        {
             *mock.up_limit.lock().expect("mock lock") = 512_000;
         }
         (StatusCode::OK, "").into_response()
@@ -842,9 +926,10 @@ mod startup_recovery {
         let requests = mock.requests.lock().expect("mock lock").clone();
         assert!(
             requests.iter().any(|request| {
-                request.starts_with("POST /api/v2/app/setPreferences ")
-                    && request.contains("512000")
-                    && !request.contains("dl_limit")
+                set_preferences_json(request).is_some_and(|payload| {
+                    payload.get("up_limit").and_then(Value::as_u64) == Some(512_000)
+                        && payload.get("dl_limit").is_none()
+                })
             }),
             "startup must restore regular upload limit only: {requests:?}"
         );

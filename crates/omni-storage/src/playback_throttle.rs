@@ -97,7 +97,7 @@ pub struct PlaybackThrottleConfigPatch {
 pub struct ThrottleLedger {
     /// 用户基线（原始值，可为禁用但非零）。
     pub baseline: Option<SpeedLimit>,
-    /// 本次租约写过的数值（最多 [`MAX_THROTTLE_WRITTEN`] 个，超出丢最旧的）。
+    /// 本次租约写入过的数值：写前先记入，最多 [`MAX_THROTTLE_WRITTEN`] 个，超出丢最旧的。
     pub written: Vec<u64>,
 }
 

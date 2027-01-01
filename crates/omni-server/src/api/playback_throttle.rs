@@ -104,9 +104,6 @@ fn map_error(error: PlaybackThrottleError) -> ApiError {
             field_error("body", field, message)
         }
         PlaybackThrottleError::Storage(other) => ApiError::internal(other),
-        PlaybackThrottleError::AuthRejected(_) | PlaybackThrottleError::Internal(_) => {
-            ApiError::internal("playback throttle error")
-        }
     }
 }
 

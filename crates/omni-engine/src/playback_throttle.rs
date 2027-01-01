@@ -56,12 +56,15 @@ pub enum PlaybackThrottleError {
     /// 下载器不存在。
     #[error("not found: {0}")]
     NotFound(String),
-    /// 下载器登录被拒绝。
-    #[error("downloader login rejected: {0}")]
-    AuthRejected(String),
-    /// 内部错误。
-    #[error("internal error: {0}")]
-    Internal(String),
+}
+
+/// 一台下载器对账失败：只影响它自己的诊断和退避，不往外传。
+#[derive(Debug, Error)]
+enum ReconcileError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Downloader(#[from] ClientError),
 }
 
 /// 单个方向的运行状态视图。
@@ -595,13 +598,6 @@ impl PlaybackThrottleService {
     }
 }
 
-fn map_downloader_error(error: ClientError) -> PlaybackThrottleError {
-    match error {
-        ClientError::AuthRejected(message) => PlaybackThrottleError::AuthRejected(message),
-        other => PlaybackThrottleError::Internal(other.to_string()),
-    }
-}
-
 impl Inner {
     fn runtime_lock(&self) -> MutexGuard<'_, Runtime> {
         self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
@@ -670,7 +666,7 @@ impl Inner {
         &self,
         downloader_id: i64,
         finished: Instant,
-        result: &Result<(), PlaybackThrottleError>,
+        result: &Result<(), ReconcileError>,
     ) {
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(downloader_id).or_default();
@@ -683,7 +679,10 @@ impl Inner {
                 downloader.failure_streak = downloader.failure_streak.saturating_add(1);
                 downloader.next_check_at =
                     Some(finished + self.backoff_delay(downloader.failure_streak));
-                let diagnostic = if matches!(error, PlaybackThrottleError::AuthRejected(_)) {
+                let diagnostic = if matches!(
+                    error,
+                    ReconcileError::Downloader(ClientError::AuthRejected(_))
+                ) {
                     DIAG_LOGIN_REJECTED
                 } else {
                     DIAG_CHECK_FAILED
@@ -708,7 +707,7 @@ impl Inner {
 
     async fn release_downloader_best_effort(&self, downloader_id: i64, action: &str) -> bool {
         let mut baselines = None;
-        let result: Result<(), PlaybackThrottleError> = async {
+        let result: Result<(), ReconcileError> = async {
             let record = self.downloaders.get_by_id(downloader_id).await?;
             if let Some(record) = &record {
                 self.http
@@ -740,7 +739,7 @@ impl Inner {
         &self,
         stored: Option<&PlaybackThrottleState>,
         next: &PlaybackThrottleState,
-    ) -> Result<(), PlaybackThrottleError> {
+    ) -> Result<(), StorageError> {
         if stored == Some(next) {
             return Ok(());
         }
@@ -851,13 +850,9 @@ impl Inner {
         record: &DownloaderRecord,
         state: Option<&PlaybackThrottleState>,
         target: Target,
-    ) -> Result<(), PlaybackThrottleError> {
-        let driver = DownloaderDriver::from_record_without_breaker(self.http.clone(), record)
-            .map_err(map_downloader_error)?;
-        let snapshot = driver
-            .transfer_snapshot()
-            .await
-            .map_err(map_downloader_error)?;
+    ) -> Result<(), ReconcileError> {
+        let driver = DownloaderDriver::from_record_without_breaker(self.http.clone(), record)?;
+        let snapshot = driver.transfer_snapshot().await?;
         let up_desired = target.upload.map(|value| driver.quantize_limit(value));
         let dl_desired = target.download.map(|value| driver.quantize_limit(value));
         let current = [
@@ -891,10 +886,7 @@ impl Inner {
         let wrote_download = writes[1].is_some() || writes[3].is_some();
         // 先记账再写：没写成、响应丢失或断电，下一次检查都认得出来。
         self.persist_state(state, &next).await?;
-        driver
-            .set_global_transfer_limits(writes)
-            .await
-            .map_err(map_downloader_error)?;
+        driver.set_global_transfer_limits(writes).await?;
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(record.id).or_default();
         downloader.alt_speed_enabled = snapshot.alt_speed_enabled;

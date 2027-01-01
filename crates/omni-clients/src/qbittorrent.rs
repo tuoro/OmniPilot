@@ -25,6 +25,7 @@ use crate::downloader::{
     MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
     TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success,
     normalize_hash, sanitize_filename, sanitize_torrent_relative_path, status_error,
+    status_message,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, HttpMethod};
@@ -140,9 +141,11 @@ impl QBittorrentClient {
             .map_err(|error| error.redact_secrets(&secrets))?;
         if matches!(response.status, 401 | 403) {
             self.state.mark_credentials_rejected();
-            return Err(ClientError::AuthRejected(format!(
-                "qBittorrent login rejected (HTTP {})",
-                response.status
+            return Err(ClientError::AuthRejected(status_message(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent login",
             )));
         }
         if !is_success(&response) {

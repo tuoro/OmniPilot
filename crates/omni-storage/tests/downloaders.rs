@@ -1183,6 +1183,46 @@ async fn download_task_upsert_is_idempotent_and_keeps_first_owner_and_created_at
 }
 
 #[tokio::test]
+async fn upsert_keeps_season_only_for_same_tv_show() {
+    let (database, _dir, _db_path) = test_database("task-keep-season").await;
+    let alice = insert_user(&database, "alice").await;
+    let downloaders = DownloaderRepo::new(database.pool().clone(), test_vault(0x64));
+    let downloader = downloaders
+        .create(&new_downloader("KeepSeason"))
+        .await
+        .expect("downloader");
+    let tasks = DownloadTaskRepo::new(database.pool().clone());
+    let mut task = new_task(downloader.id, alice, &info_hash('7'));
+    task.media_type = MediaType::Tv;
+    task.media_source = Some("tmdb".to_owned());
+    task.media_id = Some("show-1".to_owned());
+    task.season = Some(2);
+    tasks.upsert(&task).await.expect("insert");
+    let mut repush = task.clone();
+    repush.season = None;
+    assert_eq!(tasks.upsert(&repush).await.expect("repush").season, Some(2));
+    assert!(
+        tasks
+            .has_tv_submission(alice, "tmdb", "show-1", 2)
+            .await
+            .expect("lookup")
+    );
+    let mut other_show = repush.clone();
+    other_show.media_id = Some("show-2".to_owned());
+    assert_eq!(tasks.upsert(&other_show).await.expect("other").season, None);
+    let mut movie = repush.clone();
+    movie.media_type = MediaType::Movie;
+    assert_eq!(tasks.upsert(&movie).await.expect("movie").season, None);
+    let mut changed = task.clone();
+    changed.season = Some(3);
+    assert_eq!(
+        tasks.upsert(&changed).await.expect("explicit").season,
+        Some(3)
+    );
+    database.close().await;
+}
+
+#[tokio::test]
 async fn has_tv_submission_matches_lowercase_normalized_media_id() {
     let (database, _dir, _db_path) = test_database("task-tv-submission").await;
     let alice = insert_user(&database, "alice").await;

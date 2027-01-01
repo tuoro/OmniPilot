@@ -796,13 +796,20 @@ pub(crate) fn sanitize_excerpt(body: &[u8], secrets: &[&str]) -> String {
 
 /// 由非预期 HTTP 状态码构造脱敏错误。
 pub(crate) fn status_error(status: u16, body: &[u8], secrets: &[&str], label: &str) -> ClientError {
+    ClientError::Status {
+        status,
+        message: status_message(status, body, secrets, label),
+    }
+}
+
+/// 状态码加上下载器给的原因（脱敏、截断）。
+pub(crate) fn status_message(status: u16, body: &[u8], secrets: &[&str], label: &str) -> String {
     let excerpt = sanitize_excerpt(body, secrets);
-    let message = if excerpt.is_empty() {
+    if excerpt.is_empty() {
         format!("{label} returned HTTP {status}")
     } else {
         format!("{label} returned HTTP {status}: {excerpt}")
-    };
-    ClientError::Status { status, message }
+    }
 }
 
 /// 脱敏 URL 查询/片段（Debug 使用）。

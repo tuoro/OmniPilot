@@ -41,6 +41,26 @@ fn query_param(request: &MockRequest, name: &str) -> Option<String> {
     request.query_param(name)
 }
 
+/// 像真的 Emby 一样按逗号拆开 `IncludeItemTypes`，只返回列出的类型。
+fn emby_items(request: &MockRequest, mut items: Vec<Value>) -> MockResponse {
+    let types = query_param(request, "IncludeItemTypes").unwrap_or_default();
+    items.retain(|item| types.split(',').any(|kind| item["Type"] == kind));
+    MockResponse::json(200, json!({ "Items": items }))
+}
+
+fn emby_series(request: &MockRequest) -> MockResponse {
+    emby_items(
+        request,
+        vec![json!({
+            "Id": "series-1",
+            "Name": "Show",
+            "Type": "Series",
+            "ProductionYear": 2020,
+            "ProviderIds": {}
+        })],
+    )
+}
+
 #[tokio::test]
 async fn emby_auth_header_test_refresh_and_has_item() {
     let server = MockServer::start(|request| match request.path.as_str() {
@@ -50,41 +70,38 @@ async fn emby_auth_header_test_refresh_and_has_item() {
         ),
         "/Library/Refresh" if request.method == "POST" => MockResponse::new(204),
         "/Items" => {
-            if query_param(request, "AnyProviderIdEquals").as_deref() == Some("tmdb.42") {
-                MockResponse::json(
-                    200,
-                    json!({ "Items": [{
-                        "Name": "Different Name",
-                        "Type": "Movie",
-                        "ProductionYear": 2020,
-                        "ProviderIds": { "Tmdb": "42" }
-                    }] }),
-                )
+            let items = if query_param(request, "AnyProviderIdEquals").as_deref() == Some("tmdb.42")
+            {
+                vec![json!({
+                    "Name": "Different Name",
+                    "Type": "Movie",
+                    "ProductionYear": 2020,
+                    "ProviderIds": { "Tmdb": "42" }
+                })]
             } else {
-                let term = query_param(request, "SearchTerm").unwrap_or_default();
-                let items = match term.as_str() {
-                    "Exact Movie" => json!([{
+                match query_param(request, "SearchTerm").as_deref() {
+                    Some("Exact Movie") => vec![json!({
                         "Name": "exact   movie",
                         "Type": "Movie",
                         "ProductionYear": 2020,
                         "ProviderIds": {}
-                    }]),
-                    "Exact Show" => json!([{
+                    })],
+                    Some("Exact Show") => vec![json!({
                         "Name": "Exact Show",
                         "Type": "Series",
                         "ProductionYear": 2019,
                         "ProviderIds": {}
-                    }]),
-                    "Wrong Year" => json!([{
+                    })],
+                    Some("Wrong Year") => vec![json!({
                         "Name": "Wrong Year",
                         "Type": "Movie",
                         "ProductionYear": 1999,
                         "ProviderIds": {}
-                    }]),
-                    _ => json!([]),
-                };
-                MockResponse::json(200, json!({ "Items": items }))
-            }
+                    })],
+                    _ => Vec::new(),
+                }
+            };
+            emby_items(request, items)
         }
         _ => MockResponse::new(404),
     })
@@ -136,7 +153,7 @@ async fn emby_auth_header_test_refresh_and_has_item() {
     );
     assert_eq!(
         query_param(&id_request, "IncludeItemTypes").as_deref(),
-        Some("Movie|Series")
+        Some("Movie,Series")
     );
 
     // 标题 + 年份回退。
@@ -169,14 +186,14 @@ async fn jellyfin_uses_emby_token_header_and_same_endpoints() {
             json!({ "ServerName": "Jellyfin Home", "Version": "10.9.0" }),
         ),
         "/Library/Refresh" if request.method == "POST" => MockResponse::new(204),
-        "/Items" => MockResponse::json(
-            200,
-            json!({ "Items": [{
+        "/Items" => emby_items(
+            request,
+            vec![json!({
                 "Name": "Jelly Movie",
                 "Type": "Movie",
                 "ProductionYear": 2018,
                 "ProviderIds": { "tmdb": "55" }
-            }] }),
+            })],
         ),
         _ => MockResponse::new(404),
     })
@@ -449,16 +466,7 @@ async fn server_error_with_leading_spaces_never_leaks_key_prefix() {
 #[tokio::test]
 async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
     let server = MockServer::start(|request| match request.path.as_str() {
-        "/Items" => MockResponse::json(
-            200,
-            json!({ "Items": [{
-                "Id": "series-1",
-                "Name": "Show",
-                "Type": "Series",
-                "ProductionYear": 2020,
-                "ProviderIds": {}
-            }] }),
-        ),
+        "/Items" => emby_series(request),
         "/Shows/series-1/Episodes" => MockResponse::json(
             200,
             json!({ "Items": [
@@ -509,16 +517,7 @@ async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
 #[tokio::test]
 async fn emby_episode_lookup_unions_overlapping_ranges_without_losing_episodes() {
     let server = MockServer::start(|request| match request.path.as_str() {
-        "/Items" => MockResponse::json(
-            200,
-            json!({ "Items": [{
-                "Id": "series-1",
-                "Name": "Show",
-                "Type": "Series",
-                "ProductionYear": 2020,
-                "ProviderIds": {}
-            }] }),
-        ),
+        "/Items" => emby_series(request),
         "/Shows/series-1/Episodes" => MockResponse::json(
             200,
             json!({ "Items": [
@@ -540,16 +539,7 @@ async fn emby_episode_lookup_unions_overlapping_ranges_without_losing_episodes()
 #[tokio::test]
 async fn emby_episode_lookup_paginates_past_one_thousand() {
     let server = MockServer::start(|request| match request.path.as_str() {
-        "/Items" => MockResponse::json(
-            200,
-            json!({ "Items": [{
-                "Id": "series-1",
-                "Name": "Show",
-                "Type": "Series",
-                "ProductionYear": 2020,
-                "ProviderIds": {}
-            }] }),
-        ),
+        "/Items" => emby_series(request),
         "/Shows/series-1/Episodes" => {
             let start: u32 = query_param(request, "StartIndex")
                 .and_then(|value| value.parse().ok())
@@ -589,16 +579,7 @@ async fn emby_episode_lookup_paginates_past_one_thousand() {
 #[tokio::test]
 async fn emby_episode_lookup_rejects_missing_items() {
     let server = MockServer::start(|request| match request.path.as_str() {
-        "/Items" => MockResponse::json(
-            200,
-            json!({ "Items": [{
-                "Id": "series-1",
-                "Name": "Show",
-                "Type": "Series",
-                "ProductionYear": 2020,
-                "ProviderIds": {}
-            }] }),
-        ),
+        "/Items" => emby_series(request),
         "/Shows/series-1/Episodes" => MockResponse::json(200, json!({})),
         _ => MockResponse::new(404),
     })
@@ -840,16 +821,7 @@ async fn emby_series_server(
     handler: impl Fn(&MockRequest) -> MockResponse + Send + Sync + 'static,
 ) -> MockServer {
     MockServer::start(move |request| match request.path.as_str() {
-        "/Items" => MockResponse::json(
-            200,
-            json!({ "Items": [{
-                "Id": "series-1",
-                "Name": "Show",
-                "Type": "Series",
-                "ProductionYear": 2020,
-                "ProviderIds": {}
-            }] }),
-        ),
+        "/Items" => emby_series(request),
         "/Shows/series-1/Episodes" => handler(request),
         _ => MockResponse::new(404),
     })
@@ -877,6 +849,22 @@ async fn emby_episode_lookup_keeps_paging_when_server_caps_page_size() {
         (1..=600).collect::<Vec<u32>>()
     );
     assert_eq!(episode_requests(&server), 2, "500 + 100 reaches the total");
+}
+
+#[tokio::test]
+async fn emby_episode_lookup_treats_zero_total_as_unknown() {
+    let server = emby_series_server(|request| {
+        emby_episode_page(request, 2, 4, Some(0), |index| (2, index as i64 + 1))
+    })
+    .await;
+    let media = client(MediaServerKind::Emby, &server.base_url());
+    let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    assert_eq!(
+        media.library_episodes(&season, 2).await.expect("episodes"),
+        vec![1, 2, 3, 4],
+        "TotalRecordCount=0 must not be read as an empty result"
+    );
+    assert_eq!(episode_requests(&server), 3, "2 + 2 + empty page");
 }
 
 #[tokio::test]
@@ -1045,23 +1033,29 @@ async fn plex_episode_lookup_keeps_paging_when_server_caps_page_size() {
                 "guid": "plex://show/xyz"
             }] } }),
         ),
-        "/library/metadata/42/children" => MockResponse::json(
-            200,
-            json!({ "MediaContainer": { "totalSize": 1, "Metadata": [
-                {"type": "season", "index": 2, "ratingKey": "422"}
-            ] } }),
-        ),
+        // 每页一季，要找的那一季不在最后一页。
+        "/library/metadata/42/children" => {
+            let first = query_param(request, "X-Plex-Container-Start").as_deref() == Some("0");
+            let (index, key) = if first { (2, "422") } else { (3, "423") };
+            MockResponse::json(
+                200,
+                json!({ "MediaContainer": { "totalSize": 2, "Metadata": [
+                    {"type": "season", "index": index, "ratingKey": key}
+                ] } }),
+            )
+        }
         "/library/metadata/422/children" => {
             let start: u32 = query_param(request, "X-Plex-Container-Start")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0);
             let items: Vec<Value> = (start + 1..=start + 500)
-                .take_while(|episode| *episode <= 600)
-                .map(|episode| {
+                .take_while(|position| *position <= 600)
+                .map(|position| {
                     json!({
                         "type": "episode",
                         "parentIndex": 2,
-                        "index": episode,
+                        // 第 500 集有两条，分在两页。
+                        "index": position - u32::from(position > 500),
                         "Media": [{"id": 1}]
                     })
                 })
@@ -1078,7 +1072,7 @@ async fn plex_episode_lookup_keeps_paging_when_server_caps_page_size() {
     let season = MediaLibraryQuery::new("Plex Show", Some(2020), MediaType::Tv, "douban", "1");
     assert_eq!(
         media.library_episodes(&season, 2).await.expect("episodes"),
-        (1..=600).collect::<Vec<u32>>()
+        (1..=599).collect::<Vec<u32>>()
     );
     let requests: Vec<_> = server
         .requests()

@@ -558,7 +558,10 @@ fn qb_auth_handler(
         let now = std::time::Instant::now();
         if let Some(until) = guard.banned_until {
             if now < until {
-                return MockResponse::text(403, "banned");
+                return MockResponse::text(
+                    403,
+                    "Your IP address has been banned after too many failed authentication attempts.",
+                );
             }
             guard.banned_until = None;
             guard.failed_logins = 0;
@@ -703,13 +706,22 @@ async fn qb_banned_login_403_maps_to_auth_rejected_until_expiry() {
 
     let error = user.test_connection().await.expect_err("fifth failure");
     assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("Unauthorized"),
+        "401 reason must be kept: {error}"
+    );
     assert!(state.lock().expect("lock").banned_until.is_some());
 
     let error = user.test_connection().await.expect_err("banned");
     assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    let message = error.to_string();
     assert!(
-        error.to_string().contains("HTTP 403"),
+        message.contains("HTTP 403"),
         "banned login must be visible: {error}"
+    );
+    assert!(
+        message.contains("banned after too many failed authentication attempts"),
+        "403 reason must be kept: {error}"
     );
 
     {
@@ -742,7 +754,11 @@ fn tr_auth_handler(
         let banned = guard.banned;
         drop(guard);
         state.lock().expect("tr auth lock").failed_auth += 1;
-        return MockResponse::text(if banned { 403 } else { 401 }, "Unauthorized");
+        return if banned {
+            MockResponse::text(403, "Your IP address has been banned")
+        } else {
+            MockResponse::text(401, "Invalid username or password")
+        };
     }
     if request
         .headers
@@ -767,6 +783,48 @@ fn tr_auth_handler(
         "session-set" => MockResponse::json(200, json!({"result": "success", "arguments": {}})),
         _ => MockResponse::json(200, json!({"result": "success", "arguments": {}})),
     }
+}
+
+#[tokio::test]
+async fn transmission_session_set_result_failure_is_an_error() {
+    let server = MockServer::start(|request| {
+        if request.path != "/transmission/rpc" {
+            return MockResponse::text(404, "Not Found");
+        }
+        if request
+            .headers
+            .get("x-transmission-session-id")
+            .map(String::as_str)
+            != Some("tr-session")
+        {
+            return MockResponse::text(409, "Conflict")
+                .header("X-Transmission-Session-Id", "tr-session");
+        }
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        if payload["method"] == "session-set" {
+            MockResponse::json(200, json!({"result": "failure", "arguments": {}}))
+        } else {
+            MockResponse::json(200, json!({"result": "success", "arguments": {}}))
+        }
+    })
+    .await;
+    let client = driver(DownloaderKind::Transmission, &server.base_url());
+    let error = client
+        .set_global_transfer_limits([
+            Some(SpeedLimit {
+                bytes: 1_000,
+                enabled: true,
+            }),
+            None,
+            None,
+            None,
+        ])
+        .await
+        .expect_err("HTTP 200 with result=failure must fail the write");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -802,7 +860,25 @@ async fn transmission_background_stops_rejected_auth_and_user_path_recovers() {
         .await
         .expect_err("user path must still attempt auth");
     assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("Invalid username or password"),
+        "401 reason must be kept: {error}"
+    );
     assert_eq!(state.lock().expect("lock").failed_auth, 2);
+
+    state.lock().expect("lock").banned = true;
+    let error = user
+        .test_connection()
+        .await
+        .expect_err("banned user path must fail");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("HTTP 403") && message.contains("banned"),
+        "403 reason must be kept: {error}"
+    );
+    assert_eq!(state.lock().expect("lock").failed_auth, 3);
+    state.lock().expect("lock").banned = false;
 
     state.lock().expect("lock").password = "throttle-secret".to_owned();
     let version = user.test_connection().await.expect("user path recovers");
@@ -812,7 +888,7 @@ async fn transmission_background_stops_rejected_auth_and_user_path_recovers() {
         .await
         .expect("background resumes");
     assert_eq!(snapshot.upload.speed_bps, 111);
-    assert_eq!(state.lock().expect("lock").failed_auth, 2);
+    assert_eq!(state.lock().expect("lock").failed_auth, 3);
 }
 
 /// 更新密码和后台创建客户端可能交错：旧密码的客户端在新状态上被拒绝，新密码仍要能登录。

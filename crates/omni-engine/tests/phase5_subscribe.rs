@@ -742,6 +742,30 @@ async fn complete_history_completes_tv_without_search_but_not_movie() {
     assert_eq!(result.subscription.downloaded_episodes, vec![1, 2]);
     assert_eq!(qb.add_requests(), 0);
 
+    let mut shifted = tv_subscription(admin.id, downloader_id, site_id);
+    shifted.media_id = "998".to_owned();
+    shifted.episode_offset = 12;
+    shifted.total_episodes = Some(24);
+    shifted.downloaded_episodes = (13..=24).collect();
+    let shifted = harness
+        .subscription_service
+        .create(&admin, shifted)
+        .await
+        .expect("shifted tv creates");
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, shifted.id)
+        .await
+        .expect("shifted tv check");
+    assert!(result.checked, "{result:?}");
+    assert!(result.completed, "{result:?}");
+    assert_eq!(result.message, "episodes_complete");
+    assert_eq!(
+        result.subscription.downloaded_episodes,
+        (13..=24).collect::<Vec<_>>()
+    );
+    assert_eq!(qb.add_requests(), 0);
+
     let mut movie = tv_subscription(admin.id, downloader_id, site_id);
     movie.title = "No Such Movie".to_owned();
     movie.media_type = MediaType::Movie;
@@ -1257,6 +1281,62 @@ async fn offset_change_after_download_records_shifted_episode_without_second_tor
         1,
         "same release must not be added twice to the downloader: {second:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn positive_offset_skips_library() {
+    let feed_addr = spawn_feed(Vec::new()).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let mut episodes = HashMap::new();
+    episodes.insert(
+        "series-offset".to_owned(),
+        // 我们按原始集号入库：偏移 +2 时库里的 E03 是第 5 集，不能当成第 3 集。
+        vec![emby_episode(2, 3)],
+    );
+    let (emby_addr, emby) = spawn_emby_mock_with_episodes(
+        vec![json!({
+            "Id": "series-offset",
+            "Name": "Show Name",
+            "Type": "Series",
+            "ProductionYear": 2024,
+            "ProviderIds": {"Tmdb": "999"}
+        })],
+        episodes,
+    )
+    .await;
+    let harness = Harness::new("positive-offset-library", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "LibSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    harness
+        .servers
+        .create(&NewMediaServer {
+            name: "Mock Emby".to_owned(),
+            kind: MediaServerKind::Emby,
+            base_url: format!("http://{emby_addr}"),
+            api_key: Some("emby-key".to_owned()),
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("emby server creates");
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.episode_offset = 2;
+    input.total_episodes = Some(5);
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("check");
+    assert!(result.checked && !result.library_hit, "{result:?}");
+    assert!(result.subscription.downloaded_episodes.is_empty());
+    assert_eq!(emby.episode_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(qb.add_requests(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

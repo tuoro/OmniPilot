@@ -162,6 +162,81 @@ async fn episode_offset_round_trip_and_range_validation() {
     assert_eq!(fetched.episode_offset, -2_000);
 }
 
+async fn assert_invalid_field(
+    repo: &SubscriptionRepo,
+    input: &NewSubscription,
+    field: &str,
+    phrase: &str,
+) {
+    let error = repo
+        .create(input)
+        .await
+        .expect_err("invalid subscription rejected");
+    let StorageError::InvalidData(message) = error else {
+        panic!("{field}: expected invalid data: {error:?}");
+    };
+    assert!(message.starts_with(&format!("{field}: ")), "{message}");
+    assert!(message.contains(phrase), "{message}");
+}
+
+#[tokio::test]
+async fn episode_range_starts_after_positive_offset_and_validation_names_fields() {
+    let (db, vault, _dir) = test_db("offset-range").await;
+    let user = create_user(&db, &vault, "alice").await;
+    let repo = SubscriptionRepo::new(db.pool().clone());
+
+    let mut bad = new_subscription(user.id, "200", 12);
+    bad.total_episodes = Some(12);
+    assert_invalid_field(&repo, &bad, "total_episodes", "偏移").await;
+    bad.total_episodes = Some(13);
+    let valid = repo
+        .create(&bad)
+        .await
+        .expect("total above offset is valid");
+    bad.media_id = "202".to_owned();
+    bad.episode_offset = -12;
+    bad.total_episodes = Some(1);
+    repo.create(&bad)
+        .await
+        .expect("negative offset still starts at one");
+
+    let mut existing = new_subscription(user.id, "203", 0);
+    existing.total_episodes = Some(12);
+    let existing = repo.create(&existing).await.expect("create");
+    let error = repo
+        .update(existing.id, Some(user.id), &patch_offset(12))
+        .await
+        .expect_err("raising the offset cannot keep a shorter total");
+    assert!(
+        matches!(&error, StorageError::InvalidData(message) if message.starts_with("total_episodes: ")),
+        "{error:?}"
+    );
+    let error = repo
+        .update(
+            valid.id,
+            Some(user.id),
+            &SubscriptionPatch {
+                total_episodes: Some(Some(12)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("lowering the total below the offset is rejected");
+    assert!(
+        matches!(&error, StorageError::InvalidData(message) if message.starts_with("total_episodes: ")),
+        "{error:?}"
+    );
+
+    let bad = new_subscription(user.id, "204", 2_001);
+    assert_invalid_field(&repo, &bad, "episode_offset", "集数偏移").await;
+    let mut bad = new_subscription(user.id, "205", 0);
+    bad.total_episodes = Some(1_001);
+    assert_invalid_field(&repo, &bad, "total_episodes", "总集数").await;
+    let mut bad = new_subscription(user.id, "206", 0);
+    bad.downloaded_episodes = vec![0];
+    assert_invalid_field(&repo, &bad, "downloaded_episodes", "集号").await;
+}
+
 #[tokio::test]
 async fn identity_change_with_history_requires_downloaded_episodes() {
     let (db, vault, _dir) = test_db("identity-history").await;

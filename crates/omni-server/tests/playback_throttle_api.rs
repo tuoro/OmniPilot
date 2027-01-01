@@ -401,6 +401,41 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
     assert_eq!(record["episode_offset"], -12);
     let sub_id = record["id"].as_i64().expect("sub id");
 
+    let short_total = app
+        .request(
+            Method::POST,
+            "/api/v1/subscriptions",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "title": "Show",
+                "media_type": "tv",
+                "media_source": "tmdb",
+                "media_id": "998",
+                "season": 2,
+                "episode_offset": 12,
+                "total_episodes": 12
+            })),
+        )
+        .await;
+    assert_eq!(
+        short_total.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        short_total.text()
+    );
+    let body = short_total.json();
+    assert_eq!(
+        body["details"][0]["location"],
+        json!(["body", "total_episodes"]),
+        "{body}"
+    );
+    assert!(
+        body["details"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("偏移")),
+        "{body}"
+    );
+
     let listed = app
         .request(
             Method::GET,
@@ -438,6 +473,26 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
         .await;
     assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
     assert_eq!(patched.json()["episode_offset"], 12);
+    let short_total = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"total_episodes": 12})),
+        )
+        .await;
+    assert_eq!(
+        short_total.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        short_total.text()
+    );
+    let body = short_total.json();
+    assert_eq!(
+        body["details"][0]["location"],
+        json!(["body", "total_episodes"]),
+        "{body}"
+    );
     let fetched = app
         .request(
             Method::GET,
@@ -553,6 +608,29 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
         assert_eq!(response.status, StatusCode::OK, "{}", response.text());
         let body = response.json();
         assert_eq!(body["error"]["code"], -32602, "offset {offset}: {body}");
+    }
+
+    for arguments in [
+        json!({
+            "title": "MCP Missing Season",
+            "media_type": "tv",
+            "media_source": "tmdb",
+            "media_id": "1002"
+        }),
+        json!({
+            "title": "MCP Short Total",
+            "media_type": "tv",
+            "media_source": "tmdb",
+            "media_id": "1003",
+            "season": 1,
+            "episode_offset": 12,
+            "total_episodes": 12
+        }),
+    ] {
+        let response = mcp_create_subscription(&app, &raw_key, arguments).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        let body = response.json();
+        assert_eq!(body["error"]["code"], -32602, "{body}");
     }
 }
 

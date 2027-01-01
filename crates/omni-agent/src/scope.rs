@@ -335,9 +335,13 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "type": "integer",
                     "minimum": -MAX_EPISODE_OFFSET,
                     "maximum": MAX_EPISODE_OFFSET,
-                    "default": 0
+                    "default": 0,
+                    "description": "换算后的集号 = 标题里的集号 + 偏移"
                 },
-                "total_episodes": {"type": "integer"},
+                "total_episodes": {
+                    "type": "integer",
+                    "description": "最后一集换算后的集号，必须大于集数偏移；不知道就不填"
+                },
                 "quality_filter": {"type": "string"},
                 "resolution_filter": {"type": "string"},
                 "site_ids": {"type": "array", "items": {"type": "integer"}},

@@ -5,6 +5,7 @@
 //! 查重，并由部分唯一索引作为最后防线，冲突统一返回 [`StorageError::Conflict`]。
 
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use omni_core::MediaType;
@@ -35,6 +36,17 @@ pub const MAX_TOTAL_EPISODES: i64 = 1_000;
 pub const MAX_EPISODE_NUMBER: i64 = 10_000;
 /// 订阅集数偏移的绝对值上限。
 pub const MAX_EPISODE_OFFSET: i64 = 2_000;
+
+/// 订阅能拿到的集号范围（换算后，含两端）；`last` 不大于正偏移时为空，返回 `None`。
+///
+/// 发布标题里的原始集号从 1 开始，所以正偏移时最小的集号是 `episode_offset + 1`。
+#[must_use]
+pub fn episode_range(episode_offset: i64, last: i64) -> Option<RangeInclusive<u32>> {
+    let first = u32::try_from(episode_offset.saturating_add(1).max(1)).ok()?;
+    let last = u32::try_from(last).ok()?;
+    (first <= last).then_some(first..=last)
+}
+
 /// 标题最大字符数。
 const MAX_TITLE_CHARS: usize = 256;
 /// 媒体 ID 最大字节数。
@@ -112,7 +124,7 @@ pub struct SubscriptionRecord {
     pub season: Option<i64>,
     /// 集数偏移（`-2000..=2000`）；用于把发布标题里的绝对集数换算为逻辑集数。
     pub episode_offset: i64,
-    /// 可选总集数（用于判断剧集自动完结）。
+    /// 可选总集数（按换算后的逻辑集号计数，必须大于正偏移；用于判断剧集自动完结）。
     pub total_episodes: Option<i64>,
     /// 已下载集数（去重、升序）。
     pub downloaded_episodes: Vec<u32>,
@@ -163,7 +175,7 @@ pub struct NewSubscription {
     pub season: Option<i64>,
     /// 集数偏移（默认 0，范围 `-2000..=2000`）。
     pub episode_offset: i64,
-    /// 可选总集数。
+    /// 可选总集数（按换算后的逻辑集号计数，必须大于正偏移）。
     pub total_episodes: Option<i64>,
     /// 已下载集数。
     pub downloaded_episodes: Vec<u32>,
@@ -325,30 +337,39 @@ fn validate_season(
     }
 }
 
-/// 校验并返回订阅集数偏移（HTTP / MCP / 引擎共用）。
-pub fn validate_episode_offset(value: i64) -> Result<i64, StorageError> {
+fn validate_episode_offset(value: i64) -> Result<i64, StorageError> {
     if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&value) {
         return Err(StorageError::InvalidData(format!(
-            "subscription episode_offset must be between -{MAX_EPISODE_OFFSET} and {MAX_EPISODE_OFFSET}"
+            "episode_offset: 集数偏移必须在 -{MAX_EPISODE_OFFSET} 到 {MAX_EPISODE_OFFSET} 之间"
         )));
     }
     Ok(value)
 }
 
-fn validate_total_episodes(total: Option<i64>) -> Result<Option<i64>, StorageError> {
+fn validate_total_episodes(
+    total: Option<i64>,
+    episode_offset: i64,
+) -> Result<Option<i64>, StorageError> {
     match total {
         None => Ok(None),
-        Some(value) if (1..=MAX_TOTAL_EPISODES).contains(&value) => Ok(Some(value)),
-        Some(_) => Err(StorageError::InvalidData(format!(
-            "subscription total_episodes must be between 1 and {MAX_TOTAL_EPISODES}"
-        ))),
+        Some(value) if !(1..=MAX_TOTAL_EPISODES).contains(&value) => {
+            Err(StorageError::InvalidData(format!(
+                "total_episodes: 总集数必须在 1 到 {MAX_TOTAL_EPISODES} 之间"
+            )))
+        }
+        Some(value) if episode_range(episode_offset, value).is_none() => {
+            Err(StorageError::InvalidData(format!(
+                "total_episodes: 总集数必须大于集数偏移（当前偏移 {episode_offset}）"
+            )))
+        }
+        Some(value) => Ok(Some(value)),
     }
 }
 
 fn validate_episodes(episodes: &[u32]) -> Result<Vec<u32>, StorageError> {
     if episodes.len() > MAX_DOWNLOADED_EPISODES {
         return Err(StorageError::InvalidData(format!(
-            "downloaded_episodes exceeds {MAX_DOWNLOADED_EPISODES} entries"
+            "downloaded_episodes: 已下载集数不能超过 {MAX_DOWNLOADED_EPISODES} 条"
         )));
     }
     let mut normalized = Vec::with_capacity(episodes.len());
@@ -356,7 +377,7 @@ fn validate_episodes(episodes: &[u32]) -> Result<Vec<u32>, StorageError> {
         let value = i64::from(*episode);
         if !(1..=MAX_EPISODE_NUMBER).contains(&value) {
             return Err(StorageError::InvalidData(format!(
-                "episode number must be between 1 and {MAX_EPISODE_NUMBER}"
+                "downloaded_episodes: 集号必须在 1 到 {MAX_EPISODE_NUMBER} 之间"
             )));
         }
         normalized.push(*episode);
@@ -533,7 +554,7 @@ impl SubscriptionRepo {
         let year = validate_year(subscription.year)?;
         let season = validate_season(media_type, subscription.season)?;
         let episode_offset = validate_episode_offset(subscription.episode_offset)?;
-        let total_episodes = validate_total_episodes(subscription.total_episodes)?;
+        let total_episodes = validate_total_episodes(subscription.total_episodes, episode_offset)?;
         let downloaded_episodes = validate_episodes(&subscription.downloaded_episodes)?;
         let quality_filter =
             validate_filter(subscription.quality_filter.as_deref(), "quality_filter")?;
@@ -1056,10 +1077,10 @@ fn merge_patch(
     if !missing.is_empty() {
         return Err(StorageError::InvalidData(missing.join("；")));
     }
-    let total_episodes = match patch.total_episodes {
-        Some(value) => validate_total_episodes(value)?,
-        None => existing.total_episodes,
-    };
+    let total_episodes = validate_total_episodes(
+        patch.total_episodes.unwrap_or(existing.total_episodes),
+        episode_offset,
+    )?;
     let downloaded_episodes = match &patch.downloaded_episodes {
         Some(value) => validate_episodes(value)?,
         None => existing.downloaded_episodes,

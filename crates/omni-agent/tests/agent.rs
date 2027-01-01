@@ -108,7 +108,13 @@ fn scopes_parse_render_and_tool_specs_are_complete() {
     let create_schema = tool_input_schema("create_subscription");
     assert_eq!(
         create_schema["properties"]["episode_offset"],
-        json!({"type": "integer", "minimum": -2000, "maximum": 2000, "default": 0})
+        json!({
+            "type": "integer",
+            "minimum": -2000,
+            "maximum": 2000,
+            "default": 0,
+            "description": "换算后的集号 = 标题里的集号 + 偏移"
+        })
     );
 }
 

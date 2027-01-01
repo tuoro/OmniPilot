@@ -24,7 +24,7 @@
 - `MediaServerRecord` 自定义 `Debug`/`Serialize`：非空 `api_key` 输出统一脱敏占位符（旧说明为 `"[REDACTED"`，已在后续 PR #12 统一为 `omni_core::REDACTED` / `[REDACTED]`），空值输出 `null`。读取时非 `enc:v1:` 前缀 fail-closed；`PATCH` 缺省或统一脱敏占位符 `[REDACTED]` 保留旧密文，`null` 清空，新值重新加密。`list_active_options_page` 只返回 `id/name/kind`，**不解密密钥**。
 - `WatchDirectoryRepo`：`validate_watch_path` 要求绝对路径、无 `..`、无控制字符；`validate_rename_template` 仅允许 `{title}{year}{season}{episode}{ext}`，季/集支持 `:0N` 宽度 1..=6，禁止 `\`、空段、点段与控制字符。
 - `TransferRecordRepo`：分页列表支持 `user_filter` 与状态过滤；状态机只允许 `pending → completed/skipped/failed`、`completed → rolled_back`。
-- `SubscriptionRepo`：`update(id, owner, ..)` / `delete(id, owner)` 在 SQL 中同时绑定 `id + user_id` 实现原子隔离；`list_due(now, batch)` 仅返回 `active` 且 `next_check_at <= now` 的订阅；`downloaded_episodes` 排序去重且有界（1000 集、集号 1..=10000）；`site_ids` 有界 200 且必须为正整数；检查间隔 300..=604800 秒；总集数 1..=1000。
+- `SubscriptionRepo`：`update(id, owner, ..)` / `delete(id, owner)` 在 SQL 中同时绑定 `id + user_id` 实现原子隔离；`list_due(now, batch)` 仅返回 `active` 且 `next_check_at <= now` 的订阅；`downloaded_episodes` 排序去重且有界（1000 集、集号 1..=10000）；`site_ids` 有界 200 且必须为正整数；检查间隔 300..=604800 秒；总集数 1..=1000，且必须大于集数偏移。
 - `credential_migration::validate_all_credentials` 增加 `media_servers.api_key` 的 fail-closed 校验；无历史明文列，不做回填。
 
 ## 2. 客户端（`omni-clients`）
@@ -73,7 +73,7 @@
   1. 活跃媒体服务器判存（离线/失败降级继续）；命中则置 `completed`、`message="library_present"`、不推种。
   2. 搜索：优先按 `media_source/media_id` 的媒体搜索，失败或为空回退标题搜索；支持限定站点。
   3. 候选过滤与评分：画质/分辨率过滤（`4k/uhd/2160` 等别名）、TV 季号匹配、集数解析（单集或整季包）、跳过已下载集；按 `(score, seeders, size)` 选优。
-  4. 以订阅所有者身份调用 `DownloadService::submit_download`；成功后合并 `downloaded_episodes`、更新检查时间与下次检查时间；电影推种即 `completed`，TV 覆盖 `1..=total_episodes` 即 `completed`；失败写 `last_error` 保持 `active`。
+  4. 以订阅所有者身份调用 `DownloadService::submit_download`；成功后合并 `downloaded_episodes`、更新检查时间与下次检查时间；电影推种即 `completed`，TV 覆盖 `1..=total_episodes`（正偏移时从偏移+1 起）即 `completed`；失败写 `last_error` 保持 `active`。
   5. 发布 `subscription_checked` 事件。
 - 已完成订阅再次检查返回 `checked=false, message="already_completed"`，不搜索、不推种；暂停订阅检查返回 `Conflict`；`pause` 幂等，`resume` 置 `active` 并立即可调度。
 - `SubscriptionScheduler`：单循环 `interval` + `list_due(now, batch)` + `FuturesUnordered` + `Semaphore(concurrency)`；默认 60 秒 tick、批量 16、并发 2；`shutdown().await` 在 5 秒有界超时内等待循环退出（超时显式 `abort()` 并 `warn`），`is_shutdown` 可观测；`Clone` 仅增 `Arc<SchedulerInner>` 引用计数，`Drop` 只在 `SchedulerInner` 上取消共享 token。

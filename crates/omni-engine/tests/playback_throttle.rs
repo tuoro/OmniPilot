@@ -2490,8 +2490,15 @@ async fn verification_waits_for_average_speed_then_reports_and_recovers() {
         .await
         .expect("enable");
     wan_session(&fixture, 8_000_000);
-    fixture.service.tick().await.expect("apply");
     fixture.mock.state().up_speed = TARGET_UP * 2;
+    fixture.service.tick().await.expect("apply");
+    let status = fixture.service.status().await.expect("status");
+    let upload = &status.downloaders[0].upload;
+    assert_eq!(upload.observed_bps, Some((TARGET_UP * 2) as i64));
+    assert_eq!(
+        (upload.verification_ok, upload.diagnostic.as_deref()),
+        (None, None)
+    );
     // 刚写入：只显示速度，不下结论；目标不变的复查也不会重新计时。
     for expected in [
         (None, None),

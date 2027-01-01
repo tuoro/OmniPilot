@@ -9,14 +9,14 @@ use omni_engine::{
     LibrarySafetyError, LibrarySafetyService, LiveDownloadQuery, MAX_SCRAPE_TASKS,
     MediaSearchQuery, PriorityProfileRules, ResourceFilter, ScrapeError, ScrapeOptions,
     ScrapeService, ScrapeStorageMode, SearchEngine, SearchQuery, SearchSort, SearchSortBy,
-    SortOrder, SubmitDownloadInput, SubscriptionService, filter_and_sort, parse_hdr_format_list,
-    parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
+    SortOrder, SubmitDownloadInput, SubscribeError, SubscriptionService, filter_and_sort,
+    parse_hdr_format_list, parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
     parse_video_source_list,
 };
 use omni_music::{MusicSearchKind, MusicService};
 use omni_storage::{
-    DownloadStatus, NewSubscription, PriorityProfileRepo, SubscriptionStatus, TransferRecordRepo,
-    TransferStatus, User, validate_episode_offset,
+    DownloadStatus, NewSubscription, PriorityProfileRepo, StorageError, SubscriptionStatus,
+    TransferRecordRepo, TransferStatus, User,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1402,8 +1402,6 @@ async fn create_subscription(
             "site_ids cannot exceed 64".to_owned(),
         ));
     }
-    let episode_offset = validate_episode_offset(args.episode_offset.unwrap_or(0))
-        .map_err(|error| ToolError::InvalidParams(truncate_text(&error.to_string(), 256)))?;
     let input = NewSubscription {
         user_id: user.id,
         title,
@@ -1412,7 +1410,7 @@ async fn create_subscription(
         media_id,
         year: args.year,
         season: args.season,
-        episode_offset,
+        episode_offset: args.episode_offset.unwrap_or(0),
         total_episodes: args.total_episodes,
         downloaded_episodes: Vec::new(),
         quality_filter: args.quality_filter,
@@ -1432,7 +1430,16 @@ async fn create_subscription(
         .subscriptions
         .create(user, input)
         .await
-        .map_err(|error| ToolError::Execution(truncate_text(&error.to_string(), 512)))?;
+        .map_err(|error| {
+            let message = truncate_text(&error.to_string(), 512);
+            match error {
+                SubscribeError::InvalidInput { .. }
+                | SubscribeError::Storage(StorageError::InvalidData(_)) => {
+                    ToolError::InvalidParams(message)
+                }
+                _ => ToolError::Execution(message),
+            }
+        })?;
     serialize_sanitized(&record)
 }
 

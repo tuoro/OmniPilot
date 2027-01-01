@@ -8,8 +8,8 @@ use axum::response::{IntoResponse, Response};
 use omni_core::{MediaType, Page};
 use omni_engine::SubscribeError;
 use omni_storage::{
-    MAX_EPISODE_OFFSET, NewSubscription, StorageError, SubscriptionPatch, SubscriptionStatus,
-    unix_now, validate_episode_offset as validate_episode_offset_value,
+    MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER, MAX_TOTAL_EPISODES, NewSubscription, StorageError,
+    SubscriptionPatch, SubscriptionStatus, unix_now,
 };
 use serde::Deserialize;
 
@@ -26,7 +26,6 @@ const MAX_MEDIA_ID_BYTES: usize = 128;
 const MAX_FILTER_CHARS: usize = 128;
 const MAX_SITE_IDS: usize = 200;
 const MAX_SAVE_PATH_BYTES: usize = 1_024;
-const MAX_TOTAL_EPISODES: i64 = 1_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -260,16 +259,6 @@ fn validate_save_path(raw: Option<&str>) -> Result<Option<String>, ApiError> {
     Ok(Some(trimmed.to_owned()))
 }
 
-fn validate_episode_offset(value: i64) -> Result<i64, ApiError> {
-    validate_episode_offset_value(value).map_err(|_| {
-        field_error(
-            "body",
-            "episode_offset",
-            format!("episode_offset 必须在 -{MAX_EPISODE_OFFSET} 到 {MAX_EPISODE_OFFSET} 之间"),
-        )
-    })
-}
-
 fn validate_interval(value: i64) -> Result<i64, ApiError> {
     if !(300..=604_800).contains(&value) {
         return Err(field_error(
@@ -282,21 +271,21 @@ fn validate_interval(value: i64) -> Result<i64, ApiError> {
 }
 
 fn validate_episodes(episodes: &[u32]) -> Result<Vec<u32>, ApiError> {
-    if episodes.len() > 1_000 {
+    if episodes.len() > MAX_DOWNLOADED_EPISODES {
         return Err(field_error(
             "body",
             "downloaded_episodes",
-            "downloaded_episodes 不能超过 1000 条",
+            format!("downloaded_episodes 不能超过 {MAX_DOWNLOADED_EPISODES} 条"),
         ));
     }
     if episodes
         .iter()
-        .any(|episode| *episode == 0 || *episode > 10_000)
+        .any(|episode| *episode == 0 || i64::from(*episode) > MAX_EPISODE_NUMBER)
     {
         return Err(field_error(
             "body",
             "downloaded_episodes",
-            "集号必须在 1 到 10000 之间",
+            format!("downloaded_episodes 集号必须在 1 到 {MAX_EPISODE_NUMBER} 之间"),
         ));
     }
     let mut normalized = episodes.to_vec();
@@ -317,14 +306,17 @@ fn map_subscribe_error(error: SubscribeError) -> ApiError {
                     "priority_profile_id",
                     "priority_profile_id 不存在或无效",
                 )
-            } else if let Some(message) = message.strip_prefix("season: ") {
-                field_error("body", "season", message)
-            } else if let Some(message) = message.strip_prefix("downloaded_episodes: ") {
-                field_error("body", "downloaded_episodes", message)
-            } else if let Some(message) = message.strip_prefix("total_episodes: ") {
-                field_error("body", "total_episodes", message)
             } else {
-                field_error("body", "request", message)
+                match message.split_once(": ") {
+                    Some((
+                        field @ ("season"
+                        | "episode_offset"
+                        | "downloaded_episodes"
+                        | "total_episodes"),
+                        reason,
+                    )) => field_error("body", field, reason),
+                    _ => field_error("body", "request", message),
+                }
             }
         }
         SubscribeError::Storage(StorageError::Conflict(message)) => {
@@ -382,6 +374,8 @@ pub(crate) async fn list_subscriptions(
 }
 
 /// `POST /api/v1/subscriptions`（201）。
+///
+/// 剧集必须指定季号；总集数按换算后的逻辑集号计数，必须大于正偏移。
 pub(crate) async fn create_subscription(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -394,7 +388,6 @@ pub(crate) async fn create_subscription(
     let media_id = validate_media_id(&request.media_id)?;
     let year = validate_year(request.year)?;
     let season = validate_season(media_type, request.season)?;
-    let episode_offset = validate_episode_offset(request.episode_offset.unwrap_or(0))?;
     let total_episodes = validate_total(request.total_episodes)?;
     let quality_filter = validate_filter(request.quality_filter.as_deref(), "quality_filter")?;
     let resolution_filter =
@@ -438,7 +431,7 @@ pub(crate) async fn create_subscription(
                 media_id,
                 year,
                 season,
-                episode_offset,
+                episode_offset: request.episode_offset.unwrap_or(0),
                 total_episodes,
                 downloaded_episodes: Vec::new(),
                 quality_filter,
@@ -482,7 +475,8 @@ pub(crate) async fn get_subscription(
 /// 清空），否则返回 422（字段 `total_episodes`）；两个字段都缺时 `message` 一次说明两者，
 /// `details` 只定位 `downloaded_episodes`。
 /// 已完结订阅修改季、偏移或媒体身份返回 409（请新建订阅）；修改季、偏移或媒体身份
-/// 且未指定 `next_check_at` 时立即进入检查。
+/// 且未指定 `next_check_at` 时立即进入检查。修改 `episode_offset` 后已有
+/// `total_episodes` 不大于偏移时返回 422（字段 `total_episodes`）。
 pub(crate) async fn patch_subscription(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -516,10 +510,7 @@ pub(crate) async fn patch_subscription(
                 Some(validate_season(media_type, value)?)
             }
         },
-        episode_offset: request
-            .episode_offset
-            .map(validate_episode_offset)
-            .transpose()?,
+        episode_offset: request.episode_offset,
         total_episodes: match request.total_episodes {
             None => None,
             Some(value) => Some(validate_total(value)?),
@@ -652,8 +643,10 @@ pub(crate) async fn check_subscription(
 #[cfg(test)]
 mod tests {
     use omni_core::MediaType;
+    use omni_engine::SubscribeError;
+    use omni_storage::StorageError;
 
-    use super::validate_season;
+    use super::{map_subscribe_error, validate_season};
 
     #[test]
     fn tv_subscription_requires_season() {
@@ -662,5 +655,24 @@ mod tests {
         assert!(debug.contains("剧集订阅必须指定季号"), "{debug}");
         assert!(validate_season(MediaType::Tv, Some(0)).is_ok());
         assert!(validate_season(MediaType::Movie, Some(1)).is_err());
+    }
+
+    #[test]
+    fn storage_field_errors_keep_their_field() {
+        for field in [
+            "season",
+            "episode_offset",
+            "downloaded_episodes",
+            "total_episodes",
+        ] {
+            let error = map_subscribe_error(SubscribeError::Storage(StorageError::InvalidData(
+                format!("{field}: 原因"),
+            )));
+            let debug = format!("{error:?}");
+            assert!(
+                debug.contains(&format!("location: [\"body\", \"{field}\"]")),
+                "{debug}"
+            );
+        }
     }
 }

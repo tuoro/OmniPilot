@@ -1937,9 +1937,7 @@ async fn subscription_tv_requires_season_in_api_and_mcp() {
         .await;
     assert_eq!(mcp.status, StatusCode::OK, "{}", mcp.text());
     let body = mcp.json();
-    assert_eq!(body["result"]["isError"], true, "{body}");
-    let text = body["result"]["content"][0]["text"]
-        .as_str()
-        .expect("tool text");
+    assert_eq!(body["error"]["code"], -32602, "{body}");
+    let text = body["error"]["message"].as_str().expect("error text");
     assert!(text.contains("剧集订阅必须指定季号"), "{text}");
 }

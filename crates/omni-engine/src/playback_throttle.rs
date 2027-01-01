@@ -1038,8 +1038,10 @@ fn update_direction_runtime(
     settle: Duration,
 ) {
     let now = Instant::now();
+    let observed_bps = i64::try_from(direction.speed_bps).unwrap_or(i64::MAX);
     if desired.is_none() || wrote {
         *runtime = DirectionRuntime {
+            observed_bps: desired.map(|_| observed_bps),
             settles_at: wrote.then(|| now + settle),
             applied_limit: applied,
             ..DirectionRuntime::default()
@@ -1053,7 +1055,7 @@ fn update_direction_runtime(
         runtime.diagnostic = Some(DIAG_LIMIT_DISABLED.to_owned());
         return;
     };
-    runtime.observed_bps = Some(i64::try_from(direction.speed_bps).unwrap_or(i64::MAX));
+    runtime.observed_bps = Some(observed_bps);
     runtime.verification_ok = None;
     runtime.diagnostic = None;
     if runtime.settles_at.is_some_and(|at| now < at) {

@@ -339,31 +339,94 @@ async fn qb_add_sends_paused_and_stopped_for_magnet_and_file() {
 }
 
 #[tokio::test]
-async fn qb_share_limits_send_required_webapi_fields() {
+async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy() {
     for modern in [false, true] {
         let (_server, state, client) = setup(modern).await;
+        let mut torrent = existing_torrent(HASH);
+        if modern {
+            torrent["ratio_limit"] = json!(1.5);
+            torrent["seeding_time_limit"] = json!(120);
+            torrent["inactive_seeding_time_limit"] = json!(240);
+            torrent["share_limit_action"] = json!("Stop");
+            torrent["share_limits_mode"] = json!("Custom");
+        }
+        {
+            let mut guard = state.lock().expect("lock");
+            guard.torrents.push(torrent);
+            guard.add_attempted = true;
+        }
         let update = DownloaderTaskUpdate {
             ratio_limit: Some(2.0),
-            seeding_time_limit: Some(120),
             ..DownloaderTaskUpdate::default()
         };
         client
             .update(HASH, &update)
             .await
             .unwrap_or_else(|error| panic!("modern={modern}: setShareLimits: {error:?}"));
-        let forms = &state.lock().expect("lock").share_forms;
+        let forms = state.lock().expect("lock").share_forms.clone();
         assert_eq!(forms.len(), 1);
         assert_eq!(
-            forms[0].get("inactiveSeedingTimeLimit").map(String::as_str),
-            Some("-2")
+            forms[0].get("ratioLimit").map(String::as_str),
+            Some("2"),
+            "modern={modern}"
+        );
+        if modern {
+            assert_eq!(
+                forms[0].get("seedingTimeLimit").map(String::as_str),
+                Some("120"),
+                "unset seeding time must keep current value"
+            );
+            assert_eq!(
+                forms[0].get("inactiveSeedingTimeLimit").map(String::as_str),
+                Some("240")
+            );
+            assert_eq!(
+                forms[0].get("shareLimitAction").map(String::as_str),
+                Some("Stop")
+            );
+            assert_eq!(
+                forms[0].get("shareLimitsMode").map(String::as_str),
+                Some("Custom")
+            );
+        } else {
+            assert_eq!(
+                forms[0].get("seedingTimeLimit").map(String::as_str),
+                Some("-2"),
+                "legacy responses without the field fall back to defaults"
+            );
+            assert_eq!(
+                forms[0].get("inactiveSeedingTimeLimit").map(String::as_str),
+                Some("-2")
+            );
+            assert_eq!(
+                forms[0].get("shareLimitAction").map(String::as_str),
+                Some("Default")
+            );
+            assert_eq!(
+                forms[0].get("shareLimitsMode").map(String::as_str),
+                Some("Default")
+            );
+        }
+
+        state.lock().expect("lock").share_forms.clear();
+        let update = DownloaderTaskUpdate {
+            seeding_time_limit: Some(300),
+            ..DownloaderTaskUpdate::default()
+        };
+        client
+            .update(HASH, &update)
+            .await
+            .unwrap_or_else(|error| panic!("modern={modern}: setShareLimits: {error:?}"));
+        let forms = state.lock().expect("lock").share_forms.clone();
+        assert_eq!(forms.len(), 1);
+        assert_eq!(
+            forms[0].get("seedingTimeLimit").map(String::as_str),
+            Some("300")
         );
         assert_eq!(
-            forms[0].get("shareLimitAction").map(String::as_str),
-            Some("Default")
-        );
-        assert_eq!(
-            forms[0].get("shareLimitsMode").map(String::as_str),
-            Some("Default")
+            forms[0].get("ratioLimit").map(String::as_str),
+            Some(if modern { "1.5" } else { "-2" }),
+            "unset ratio must keep current value (or legacy default)"
         );
     }
 }

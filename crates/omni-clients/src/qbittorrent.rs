@@ -784,18 +784,18 @@ impl QBittorrentClient {
         }
     }
 
-    /// 查询单个种子实时详情；先按 hashes 过滤，空结果时回退全量列表按 v1/v2 别名匹配。
-    pub async fn get_torrent_detail(
+    /// 先按 hashes 过滤读取原始种子；空结果时回退全量列表按 v1/v2 别名匹配。
+    async fn fetch_torrent_raw_by_hash(
         &self,
         info_hash: &str,
-    ) -> Result<Option<TorrentDetail>, ClientError> {
+    ) -> Result<Option<QbTorrentRaw>, ClientError> {
         let Some(normalized) = normalize_hash(info_hash) else {
             return Ok(None);
         };
         let encoded = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("hashes", &normalized)
             .finish();
-        let mut raw = self
+        let raw = self
             .fetch_torrent_info_raw(&format!("/api/v2/torrents/info?{encoded}"))
             .await?;
         if raw.len() > MAX_DOWNLOADER_TORRENTS {
@@ -803,21 +803,29 @@ impl QBittorrentClient {
                 "qBittorrent torrent list exceeds safety limit".to_owned(),
             ));
         }
-        let mut found = raw
-            .drain(..)
-            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)));
-        if found.is_none() {
-            let all = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
-            if all.len() > MAX_DOWNLOADER_TORRENTS {
-                return Err(ClientError::InvalidResponse(
-                    "qBittorrent torrent list exceeds safety limit".to_owned(),
-                ));
-            }
-            found = all
-                .into_iter()
-                .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)));
+        if let Some(found) = raw
+            .into_iter()
+            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)))
+        {
+            return Ok(Some(found));
         }
-        let Some(item) = found else {
+        let all = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
+        if all.len() > MAX_DOWNLOADER_TORRENTS {
+            return Err(ClientError::InvalidResponse(
+                "qBittorrent torrent list exceeds safety limit".to_owned(),
+            ));
+        }
+        Ok(all
+            .into_iter()
+            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized))))
+    }
+
+    /// 查询单个种子实时详情；先按 hashes 过滤，空结果时回退全量列表按 v1/v2 别名匹配。
+    pub async fn get_torrent_detail(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<TorrentDetail>, ClientError> {
+        let Some(item) = self.fetch_torrent_raw_by_hash(info_hash).await? else {
             return Ok(None);
         };
         let Some(hash) = normalize_hash(&item.hash) else {
@@ -1181,19 +1189,40 @@ impl QBittorrentClient {
             }
         }
         if update.ratio_limit.is_some() || update.seeding_time_limit.is_some() {
+            let current = self
+                .fetch_torrent_raw_by_hash(info_hash)
+                .await?
+                .ok_or_else(|| ClientError::NotFound("qBittorrent torrent not found".to_owned()))?;
             let ratio = update
                 .ratio_limit
-                .map_or_else(|| "-2".to_owned(), |value| format!("{value}"));
+                .or(current.ratio_limit)
+                .unwrap_or(-2.0)
+                .to_string();
             let seeding = update
                 .seeding_time_limit
-                .map_or_else(|| "-2".to_owned(), |value| value.to_string());
+                .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+                .or(current.seeding_time_limit)
+                .unwrap_or(-2)
+                .to_string();
+            let inactive = current
+                .inactive_seeding_time_limit
+                .unwrap_or(-2)
+                .to_string();
+            let action = current
+                .share_limit_action
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "Default".to_owned());
+            let mode = current
+                .share_limits_mode
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "Default".to_owned());
             let form = [
                 ("hashes", info_hash),
                 ("ratioLimit", ratio.as_str()),
                 ("seedingTimeLimit", seeding.as_str()),
-                ("inactiveSeedingTimeLimit", "-2"),
-                ("shareLimitAction", "Default"),
-                ("shareLimitsMode", "Default"),
+                ("inactiveSeedingTimeLimit", inactive.as_str()),
+                ("shareLimitAction", action.as_str()),
+                ("shareLimitsMode", mode.as_str()),
             ];
             self.post_form("/api/v2/torrents/setShareLimits", &form)
                 .await?;
@@ -1237,12 +1266,14 @@ fn qb_non_negative(value: i64) -> u64 {
 fn map_state(state: &str, progress: f64) -> DownloadStatus {
     match state {
         "error" | "missingFiles" => DownloadStatus::Failed,
-        "pausedDL" | "pausedUP" => DownloadStatus::Paused,
+        "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP" => DownloadStatus::Paused,
         "uploading" | "stalledUP" | "queuedUP" | "checkingUP" | "forcedUP" => {
             DownloadStatus::Seeding
         }
-        "downloading" | "metaDL" | "queuedDL" | "stalledDL" | "checkingDL" | "forcedDL"
-        | "allocating" | "checkingResumeData" | "moving" => DownloadStatus::Downloading,
+        "downloading" | "metaDL" | "forcedMetaDL" | "queuedDL" | "stalledDL" | "checkingDL"
+        | "forcedDL" | "allocating" | "checkingResumeData" | "moving" => {
+            DownloadStatus::Downloading
+        }
         _ => {
             if progress >= 1.0 {
                 DownloadStatus::Completed
@@ -1407,6 +1438,11 @@ struct QbTorrentRaw {
     completion_on: Option<i64>,
     dl_limit: Option<i64>,
     up_limit: Option<i64>,
+    ratio_limit: Option<f64>,
+    seeding_time_limit: Option<i64>,
+    inactive_seeding_time_limit: Option<i64>,
+    share_limit_action: Option<String>,
+    share_limits_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1494,9 +1530,31 @@ mod tests {
     #[test]
     fn state_mapping_and_filename_sanitization() {
         assert_eq!(map_state("pausedDL", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("pausedUP", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("stoppedDL", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("stoppedUP", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("stoppedUP", 1.0), DownloadStatus::Paused);
         assert_eq!(map_state("uploading", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("stalledUP", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("queuedUP", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("checkingUP", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("forcedUP", 1.0), DownloadStatus::Seeding);
         assert_eq!(map_state("error", 0.0), DownloadStatus::Failed);
+        assert_eq!(map_state("missingFiles", 0.0), DownloadStatus::Failed);
         assert_eq!(map_state("downloading", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("metaDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("forcedMetaDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("queuedDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("stalledDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("checkingDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("forcedDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(
+            map_state("checkingResumeData", 0.3),
+            DownloadStatus::Downloading
+        );
+        assert_eq!(map_state("moving", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("unknown", 0.3), DownloadStatus::Queued);
+        assert_eq!(map_state("unknown", 1.0), DownloadStatus::Completed);
         assert_eq!(
             sanitize_filename("../../evil name.torrent"),
             "evilname.torrent"

@@ -20,6 +20,8 @@ import { watchPinchZoom } from './lib/viewport'
 import router from './router'
 import { initTheme } from './stores/theme'
 
+// 换页和刷新都从顶部开始，不用浏览器记的位置。
+history.scrollRestoration = 'manual'
 initTheme()
 watchPinchZoom()
 createApp(App).use(router).mount('#app-root')

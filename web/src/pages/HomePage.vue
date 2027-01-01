@@ -35,6 +35,7 @@ import {
 import { ambientImageUrl, backdropUrl, heroImageUrl, imageUrl, posterUrl } from '../lib/images'
 import { getMediaInfo } from '../lib/mediaCache'
 import { prefersReducedMotion } from '../lib/motion'
+import { pageTop } from '../lib/pageScroll'
 import { PALETTE_KEY } from '../lib/platform'
 import { bestSource, buildDownloadRequest, releaseBadges, searchMediaSources } from '../lib/sources'
 import { formatRequirement } from '../lib/status'
@@ -117,7 +118,6 @@ const seasonMap = reactive(new Map<string, SeasonInfo | null>())
 const heroIndex = ref(0)
 const heroProgress = ref(0)
 const emptyQuery = ref('')
-const homeRef = ref<HTMLElement | null>(null)
 
 const heroCheck = ref<Record<number, HeroButtonState>>({})
 const heroResume = ref<Record<number, HeroButtonState>>({})
@@ -131,7 +131,6 @@ const timers = new Set<number>()
 
 let heroRaf = 0
 let heroAnchor = 0
-let scrollEl: HTMLElement | null = null
 
 function later(callback: () => void, delay: number): void {
   const id = window.setTimeout(() => {
@@ -1157,7 +1156,7 @@ function heroTick(now: number): void {
     count < 2 ||
     detailOpen.value ||
     document.hidden ||
-    (scrollEl?.scrollTop ?? 0) > 300 ||
+    pageTop() > 300 ||
     prefersReducedMotion()
   if (paused) {
     heroAnchor = 0
@@ -1174,7 +1173,6 @@ function heroTick(now: number): void {
 }
 
 onMounted(() => {
-  scrollEl = homeRef.value?.closest('.scroll') as HTMLElement | null
   heroRaf = requestAnimationFrame(heroTick)
 })
 
@@ -1186,7 +1184,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="homeRef" class="home-page">
+  <div class="home-page">
     <template v-if="isEmptyHome">
       <section class="home-empty">
         <span class="home-empty-icon" aria-hidden="true">

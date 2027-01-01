@@ -10,7 +10,7 @@ html,
 body {
   height: 100dvh;
   overflow: hidden;
-  background: #000;
+  background: var(--bg);
   color: var(--t1);
   font: var(--w1) var(--fs17) / 1.5 var(--sans);
   -webkit-text-size-adjust: 100%;
@@ -155,6 +155,45 @@ h3 {
 
 .scroll::-webkit-scrollbar {
   display: none;
+}
+
+.app-overlays:empty {
+  display: none;
+}
+
+/*
+ * 手机：整页滚动，内容才能铺到浏览器工具栏后面。
+ * Safari 会看离底边 4px 的那一点：如果最上面是铺满窗口的固定元素，工具栏后面就填成实色。
+ * 所以平时固定的只有导航条本身（.bars 高度是 0），弹层打开时才有铺满的固定层。
+ */
+@media (max-width: 700px) {
+  html,
+  body,
+  #app {
+    height: auto;
+    overflow: visible;
+  }
+
+  .app {
+    min-height: 100svh;
+    container: none;
+  }
+
+  .app-overlays {
+    position: fixed;
+    container: app / size;
+  }
+
+  .scroll {
+    position: relative;
+    overflow: clip visible;
+    container: app / inline-size;
+  }
+
+  .locked .scroll {
+    position: fixed;
+    inset: auto 0;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

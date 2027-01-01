@@ -1,5 +1,6 @@
 import { onBeforeUnmount, nextTick, ref, watch, type Ref } from 'vue'
 import { prefersReducedMotion } from './motion'
+import { lockPage, unlockPage } from './pageScroll'
 
 export type InertTarget = string | HTMLElement | null | undefined
 
@@ -79,6 +80,7 @@ export function useModalOverlay(options: ModalOverlayOptions): ModalOverlayContr
     if (inertElement) {
       inertElement.inert = previousInert
       inertElement = null
+      unlockPage()
     }
   }
 
@@ -108,6 +110,7 @@ export function useModalOverlay(options: ModalOverlayOptions): ModalOverlayContr
       inertElement = target
       previousInert = target.inert
       target.inert = true
+      lockPage()
     }
     const dialog = options.dialogRef.value
     if (dialog) dialog.focus({ preventScroll: true })

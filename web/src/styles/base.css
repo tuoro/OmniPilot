@@ -131,18 +131,18 @@ h3 {
   transition: background var(--s);
 }
 
-/* iPhone 全屏打开时，底部横条只占最下面 13px，导航不必让开整个安全区。 */
+/*
+ * iPhone 上 Safari 的工具栏自带约 16px 空白，导航紧贴它的上沿；不能再往下伸，
+ * 滑到页面末尾时超出的部分会被裁掉。全屏打开时，底部横条只占最下面 13px，不必让开整个安全区。
+ */
 @supports (-webkit-touch-callout: none) {
   .app {
-    --tb: max(10px, calc(env(safe-area-inset-bottom, 0px) - 12px));
+    --tb: max(0px, calc(env(safe-area-inset-bottom, 0px) - 12px));
   }
 }
 
 .app-overlays {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
-  pointer-events: none;
+  display: contents;
 }
 
 .scroll {
@@ -157,14 +157,11 @@ h3 {
   display: none;
 }
 
-.app-overlays:empty {
-  display: none;
-}
-
 /*
  * 手机：整页滚动，内容才能铺到浏览器工具栏后面。
- * Safari 会看离底边 4px 的那一点：如果最上面是铺满窗口的固定元素，工具栏后面就填成实色。
- * 所以平时固定的只有导航条本身（.bars 高度是 0），弹层打开时才有铺满的固定层。
+ * Safari 会看离底边 4px 的那一点：只要那里有宽度或高度接近窗口的固定元素，工具栏后面
+ * 就填成实色。普通内容盖在上面也没用，裁剪和 pointer-events 也不算数。所以平时固定的
+ * 元素都要比窗口小，弹层打开时才有铺满的固定层。
  */
 @media (max-width: 700px) {
   html,
@@ -177,11 +174,6 @@ h3 {
   .app {
     min-height: 100svh;
     container: none;
-  }
-
-  .app-overlays {
-    position: fixed;
-    container: app / size;
   }
 
   .scroll {

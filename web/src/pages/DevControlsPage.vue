@@ -1369,14 +1369,14 @@ onBeforeUnmount(() => {
   font-size: var(--fs14);
 }
 
-@container app (max-width: 1080px) {
+@media (max-width: 1080px) {
   .dev-hero {
     grid-template-columns: minmax(0, 1fr);
     align-items: start;
   }
 }
 
-@container app (max-width: 700px) {
+@media (max-width: 700px) {
   .dev-page {
     padding: calc(var(--sat) + 70px) var(--px) 164px;
   }

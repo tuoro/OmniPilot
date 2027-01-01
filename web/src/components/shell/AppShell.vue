@@ -265,13 +265,9 @@ onBeforeUnmount(() => {
         </RouterView>
       </div>
     </main>
-    <div class="bars bars-top">
-      <TopBar />
-    </div>
-    <div class="bars">
-      <LiveCapsule />
-      <TabBar />
-    </div>
+    <TopBar />
+    <LiveCapsule />
+    <TabBar />
     <CommandPalette />
     <MediaDetailDrawer />
   </div>

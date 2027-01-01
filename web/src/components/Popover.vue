@@ -64,31 +64,21 @@ function updatePosition(): void {
   if (!props.open || !props.anchor) return
   const pop = root.value
   if (!pop) return
-  const app = pop.offsetParent
-  if (!(app instanceof HTMLElement)) return
-  const appRect = app.getBoundingClientRect()
-  const scale = app.offsetWidth ? appRect.width / app.offsetWidth || 1 : 1
-  const anchorRect = props.anchor.getBoundingClientRect()
-  const ax = (anchorRect.left - appRect.left) / scale
-  const ay = (anchorRect.top - appRect.top) / scale
-  const aw = anchorRect.width / scale
-  const ah = anchorRect.height / scale
-  const appWidth = app.clientWidth
-  const appHeight = app.clientHeight
+  const anchor = props.anchor.getBoundingClientRect()
   const width = pop.offsetWidth
   const naturalHeight = pop.offsetHeight
-  const left = Math.min(Math.max(ax + aw - width, 12), Math.max(12, appWidth - width - 12))
-  const down = appHeight - (ay + ah) - 20
-  const up = naturalHeight > down && ay > down
-  const maxHeight = Math.max(120, up ? ay - 20 : down)
+  const left = Math.min(Math.max(anchor.right - width, 12), Math.max(12, innerWidth - width - 12))
+  const down = innerHeight - anchor.bottom - 20
+  const up = naturalHeight > down && anchor.top > down
+  const maxHeight = Math.max(120, up ? anchor.top - 20 : down)
   const height = Math.min(naturalHeight, maxHeight)
-  const rawTop = up ? ay - height - 8 : ay + ah + 8
-  const top = Math.min(Math.max(rawTop, 12), Math.max(12, appHeight - height - 12))
+  const rawTop = up ? anchor.top - height - 8 : anchor.bottom + 8
+  const top = Math.min(Math.max(rawTop, 12), Math.max(12, innerHeight - height - 12))
 
   position.left = left
   position.top = top
   position.maxHeight = maxHeight
-  position.ox = `${ax + aw / 2 - left}px`
+  position.ox = `${anchor.left + anchor.width / 2 - left}px`
   position.oy = up ? '100%' : '0%'
 }
 

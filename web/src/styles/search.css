@@ -874,7 +874,7 @@
 }
 
 /* ---------- tablet ---------- */
-@container app (max-width: 1080px) {
+@media (max-width: 1080px) {
   .search-page .rr .score-best {
     display: none;
   }
@@ -899,7 +899,7 @@
 }
 
 /* ---------- phone ---------- */
-@container app (max-width: 700px) {
+@media (max-width: 700px) {
   .search-page .sfh {
     --sy: calc(var(--sat) + 12cqh);
   }
@@ -1299,7 +1299,7 @@
 }
 
 /* ---------- tiny phone ---------- */
-@container app (max-width: 370px) {
+@media (max-width: 370px) {
   .search-page .rm {
     gap: 0 7px;
   }

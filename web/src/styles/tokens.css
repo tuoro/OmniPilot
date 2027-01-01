@@ -39,6 +39,7 @@
   --g-bf: blur(10px) saturate(2.2) contrast(0.62) brightness(0.47);
   --g-pf: blur(52px) saturate(1.9);
   --g-modal: rgba(26, 26, 31, 0.62);
+  --g-solid: #1c1c21;
   --pill: rgba(255, 255, 255, 0.075);
   --ts: 0 0 7px rgba(0, 0, 0, 0.5);
   --pill-sh: inset 0 1.5px 1px -0.5px rgba(255, 255, 255, 0.5),
@@ -125,6 +126,7 @@
   --g-pf: blur(52px) saturate(1.5) contrast(0.5) brightness(1.4);
   --g-panel: rgba(253, 253, 255, 0.78);
   --g-modal: rgba(251, 251, 253, 0.9);
+  --g-solid: #fbfbfd;
   --pill: rgba(20, 20, 45, 0.07);
   --ts: none;
   --pill-sh: inset 0 1px 1px rgba(20, 20, 50, 0.07),

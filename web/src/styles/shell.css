@@ -1827,14 +1827,14 @@
   --ga: rgba(46, 46, 54, 0.96);
   --gb: rgba(32, 32, 38, 0.96);
   --g-panel: rgba(30, 30, 36, 0.98);
-  --g-modal: #1c1c21;
+  --g-modal: var(--g-solid);
 }
 
 .noblur[data-skin="light"] {
   --ga: rgba(255, 255, 255, 0.97);
   --gb: rgba(244, 244, 248, 0.97);
   --g-panel: rgba(252, 252, 254, 0.98);
-  --g-modal: #fbfbfd;
+  --g-modal: var(--g-solid);
 }
 
 .noblur[data-skin="light"] :is(.top, .tabs, .orb, .live).dk {

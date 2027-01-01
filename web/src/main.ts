@@ -16,8 +16,10 @@ import './styles/music.css'
 
 import { createApp } from 'vue'
 import App from './App.vue'
+import { watchPinchZoom } from './lib/viewport'
 import router from './router'
 import { initTheme } from './stores/theme'
 
 initTheme()
+watchPinchZoom()
 createApp(App).use(router).mount('#app-root')

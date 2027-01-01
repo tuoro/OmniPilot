@@ -8,13 +8,16 @@
 //! - 响应体受共享客户端 4 MiB 硬上限保护；错误文本在截断前完成 API Key 精确脱敏；
 //! - `Debug` 绝不输出 API Key。
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use moka::sync::Cache;
 use omni_core::MediaType;
-use omni_storage::{MediaServerKind, MediaServerRecord};
+use omni_storage::{
+    MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER, MediaServerKind, MediaServerRecord,
+};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use url::Url;
@@ -273,9 +276,29 @@ impl MediaServerClient {
         }
         match self.kind {
             MediaServerKind::Emby | MediaServerKind::Jellyfin => {
-                self.has_item_emby_like(query).await
+                Ok(self.find_item_emby_like(query).await?.is_some())
             }
-            MediaServerKind::Plex => self.has_item_plex(query).await,
+            MediaServerKind::Plex => Ok(self.find_item_plex(query).await?.is_some()),
+        }
+    }
+
+    /// 返回剧集在库中真实存在（有文件）的集号，按季过滤、升序去重、最多
+    /// [`MAX_DOWNLOADED_EPISODES`] 个；电影仍用 [`Self::has_item`]。
+    pub async fn library_episodes(
+        &self,
+        query: &MediaLibraryQuery,
+        season: Option<i64>,
+    ) -> Result<Vec<u32>, ClientError> {
+        if !matches!(query.media_type, MediaType::Tv)
+            || (query.title.trim().is_empty() && query.tmdb_id().is_none())
+        {
+            return Ok(Vec::new());
+        }
+        match self.kind {
+            MediaServerKind::Emby | MediaServerKind::Jellyfin => {
+                self.library_episodes_emby_like(query, season).await
+            }
+            MediaServerKind::Plex => self.library_episodes_plex(query, season).await,
         }
     }
 
@@ -424,7 +447,10 @@ impl MediaServerClient {
         }
     }
 
-    async fn has_item_emby_like(&self, query: &MediaLibraryQuery) -> Result<bool, ClientError> {
+    async fn find_item_emby_like(
+        &self,
+        query: &MediaLibraryQuery,
+    ) -> Result<Option<Value>, ClientError> {
         if let Some(tmdb_id) = query.tmdb_id() {
             let mut url = self.endpoint("/Items")?;
             {
@@ -437,11 +463,11 @@ impl MediaServerClient {
             }
             let value = self.get_json(&url).await?;
             if let Some(items) = value.get("Items").and_then(Value::as_array) {
-                if items
+                if let Some(item) = items
                     .iter()
-                    .any(|item| emby_item_matches(item, query, true))
+                    .find(|item| emby_item_matches(item, query, true))
                 {
-                    return Ok(true);
+                    return Ok(Some(item.clone()));
                 }
             }
         }
@@ -467,33 +493,77 @@ impl MediaServerClient {
             })?;
         Ok(items
             .iter()
-            .any(|item| emby_item_matches(item, query, false)))
+            .find(|item| emby_item_matches(item, query, false))
+            .cloned())
     }
 
-    async fn has_item_plex(&self, query: &MediaLibraryQuery) -> Result<bool, ClientError> {
+    async fn library_episodes_emby_like(
+        &self,
+        query: &MediaLibraryQuery,
+        season: Option<i64>,
+    ) -> Result<Vec<u32>, ClientError> {
+        let Some(item) = self.find_item_emby_like(query).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(series_id) = item.get("Id").and_then(Value::as_str) else {
+            return Ok(Vec::new());
+        };
+        let mut url = self.endpoint(&format!("/Shows/{series_id}/Episodes"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(season) = season {
+                pairs.append_pair("Season", &season.to_string());
+            }
+            pairs.append_pair("IsMissing", "false");
+            pairs.append_pair("Limit", &MAX_DOWNLOADED_EPISODES.to_string());
+        }
+        let value = self.get_json(&url).await?;
+        let Some(items) = value.get("Items").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        Ok(episode_numbers(
+            items,
+            season,
+            "ParentIndexNumber",
+            "IndexNumber",
+            |item| {
+                item.get("LocationType")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("virtual"))
+            },
+        ))
+    }
+
+    async fn find_item_plex(
+        &self,
+        query: &MediaLibraryQuery,
+    ) -> Result<Option<Value>, ClientError> {
         let mut url = self.endpoint("/library/all")?;
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("title", query.title.trim());
             pairs.append_pair("limit", &LIBRARY_QUERY_LIMIT.to_string());
         }
-        let library_result = self.get_json(&url).await;
-        match library_result {
-            Ok(value) => {
-                if plex_matches(&value, query) {
-                    return Ok(true);
-                }
-                if !query.title.trim().is_empty() {
-                    return self.search_plex_hubs(query).await;
-                }
-                Ok(false)
+        let value = match self.get_json(&url).await {
+            Ok(value) => value,
+            Err(error) if plex_fallback_allowed(&error) => {
+                return self.search_plex_hubs_item(query).await;
             }
-            Err(error) if plex_fallback_allowed(&error) => self.search_plex_hubs(query).await,
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if let Some(item) = plex_find_item(&value, query) {
+            return Ok(Some(item.clone()));
         }
+        if !query.title.trim().is_empty() {
+            return self.search_plex_hubs_item(query).await;
+        }
+        Ok(None)
     }
 
-    async fn search_plex_hubs(&self, query: &MediaLibraryQuery) -> Result<bool, ClientError> {
+    async fn search_plex_hubs_item(
+        &self,
+        query: &MediaLibraryQuery,
+    ) -> Result<Option<Value>, ClientError> {
         let mut url = self.endpoint("/hubs/search")?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -501,7 +571,48 @@ impl MediaServerClient {
             pairs.append_pair("limit", &PLEX_SEARCH_LIMIT.to_string());
         }
         let value = self.get_json(&url).await?;
-        Ok(plex_matches(&value, query))
+        Ok(plex_find_item(&value, query).cloned())
+    }
+
+    async fn library_episodes_plex(
+        &self,
+        query: &MediaLibraryQuery,
+        season: Option<i64>,
+    ) -> Result<Vec<u32>, ClientError> {
+        let Some(show) = self.find_item_plex(query).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(rating_key) = show.get("ratingKey").and_then(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| value.as_i64().map(|id| id.to_string()))
+        }) else {
+            return Ok(Vec::new());
+        };
+        let mut url = self.endpoint(&format!("/library/metadata/{rating_key}/allLeaves"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", &MAX_DOWNLOADED_EPISODES.to_string());
+        }
+        let value = self.get_json(&url).await?;
+        let Some(items) = plex_container(&value)
+            .and_then(|container| container.get("Metadata"))
+            .and_then(Value::as_array)
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(episode_numbers(
+            items,
+            season,
+            "parentIndex",
+            "index",
+            |item| {
+                item.get("Media")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            },
+        ))
     }
 }
 
@@ -630,23 +741,50 @@ fn plex_item_matches(item: &Value, query: &MediaLibraryQuery) -> bool {
     }
 }
 
-fn plex_matches(value: &Value, query: &MediaLibraryQuery) -> bool {
-    let Some(container) = plex_container(value) else {
-        return false;
-    };
+fn plex_find_item<'a>(value: &'a Value, query: &MediaLibraryQuery) -> Option<&'a Value> {
+    let container = plex_container(value)?;
     if let Some(items) = container.get("Metadata").and_then(Value::as_array) {
-        if items.iter().any(|item| plex_item_matches(item, query)) {
-            return true;
+        if let Some(item) = items.iter().find(|item| plex_item_matches(item, query)) {
+            return Some(item);
         }
     }
     if let Some(hubs) = container.get("Hub").and_then(Value::as_array) {
         for hub in hubs {
             if let Some(items) = hub.get("Metadata").and_then(Value::as_array) {
-                if items.iter().any(|item| plex_item_matches(item, query)) {
-                    return true;
+                if let Some(item) = items.iter().find(|item| plex_item_matches(item, query)) {
+                    return Some(item);
                 }
             }
         }
     }
-    false
+    None
+}
+
+/// 分集条目里的集号：只留指定季、有文件的，一个文件含多集时展开，升序去重并截到
+/// [`MAX_DOWNLOADED_EPISODES`]。`IndexNumberEnd` 只有 Emby / Jellyfin 有。
+fn episode_numbers(
+    items: &[Value],
+    season: Option<i64>,
+    season_field: &str,
+    index_field: &str,
+    has_no_file: impl Fn(&Value) -> bool,
+) -> Vec<u32> {
+    let number = |item: &Value, field: &str| item.get(field).and_then(Value::as_i64);
+    let mut episodes = BTreeSet::new();
+    for item in items {
+        let other_season = season
+            .zip(number(item, season_field))
+            .is_some_and(|(wanted, actual)| wanted != actual);
+        if other_season || has_no_file(item) {
+            continue;
+        }
+        let Some(start) = number(item, index_field).filter(|start| *start >= 1) else {
+            continue;
+        };
+        let end = number(item, "IndexNumberEnd")
+            .unwrap_or(start)
+            .min(MAX_EPISODE_NUMBER);
+        episodes.extend((start..=end).filter_map(|episode| u32::try_from(episode).ok()));
+    }
+    episodes.into_iter().take(MAX_DOWNLOADED_EPISODES).collect()
 }

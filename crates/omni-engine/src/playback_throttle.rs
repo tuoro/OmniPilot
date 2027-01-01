@@ -444,7 +444,7 @@ impl PlaybackThrottleService {
     }
 
     /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新。放手失败只记
-    /// warn（日志带原值）；更新成功后若类型变了或另一条记录已在新地址，就删掉账本
+    /// warn（日志带原值）；类型变了或另一条记录已在新地址，更新时就在同一个事务里删掉账本
     /// （放手成功时本就已删），免得旧机器的原值按新类型恢复或写进那一台。其他字段不必
     /// 等锁；任何更新都清运行态，丢弃旧退避。
     pub async fn update_downloader(
@@ -462,24 +462,22 @@ impl PlaybackThrottleService {
         } else {
             None
         };
+        let mut clear_throttle_state = false;
         if endpoint_changed {
+            let records = self.inner.downloaders.list_all().await?;
+            clear_throttle_state = next_endpoint.0 != old.kind
+                || records.iter().any(|record| {
+                    record.id != downloader_id && endpoint_key(record) == next_endpoint
+                });
             self.inner
                 .release_downloader_best_effort(downloader_id, "update")
                 .await;
         }
-        let updated = self.inner.downloaders.update(downloader_id, patch).await?;
-        if endpoint_changed {
-            let other_at_endpoint = self
-                .inner
-                .downloaders
-                .list_all()
-                .await?
-                .into_iter()
-                .any(|record| record.id != downloader_id && endpoint_key(&record) == next_endpoint);
-            if next_endpoint.0 != old.kind || other_at_endpoint {
-                self.inner.repo.delete_state(downloader_id).await?;
-            }
-        }
+        let updated = self
+            .inner
+            .downloaders
+            .update_clearing_throttle_state(downloader_id, patch, clear_throttle_state)
+            .await?;
         self.inner.forget_downloader(downloader_id);
         Ok(updated)
     }

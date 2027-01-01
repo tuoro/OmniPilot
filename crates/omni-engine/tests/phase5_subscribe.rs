@@ -4,14 +4,14 @@ mod common;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -32,6 +32,7 @@ const HASH_E1_720: &str = "2222222222222222222222222222222222222222";
 const HASH_E2_1080: &str = "3333333333333333333333333333333333333333";
 const HASH_MOVIE: &str = "4444444444444444444444444444444444444444";
 const HASH_OFFSET: &str = "5555555555555555555555555555555555555555";
+const HASH_E3_1080: &str = "6666666666666666666666666666666666666666";
 
 /// 跳过下载提交等其它事件，取指定类型的事件（最多消费 20 条，防止死循环）。
 fn take_event(events: &mut tokio::sync::broadcast::Receiver<Event>, kind: &str) -> Event {
@@ -382,16 +383,36 @@ async fn qb_info(State(mock): State<QbMock>, headers: HeaderMap, uri: Uri) -> Re
 #[derive(Clone)]
 struct EmbyMock {
     items: Arc<Mutex<Vec<Value>>>,
+    episodes: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     item_requests: Arc<AtomicUsize>,
+    episode_requests: Arc<AtomicUsize>,
+    fail: Arc<AtomicBool>,
+}
+
+impl EmbyMock {
+    fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
+    }
 }
 
 async fn spawn_emby_mock(items: Vec<Value>) -> (SocketAddr, EmbyMock) {
+    spawn_emby_mock_with_episodes(items, HashMap::new()).await
+}
+
+async fn spawn_emby_mock_with_episodes(
+    items: Vec<Value>,
+    episodes: HashMap<String, Vec<Value>>,
+) -> (SocketAddr, EmbyMock) {
     let mock = EmbyMock {
         items: Arc::new(Mutex::new(items)),
+        episodes: Arc::new(Mutex::new(episodes)),
         item_requests: Arc::new(AtomicUsize::new(0)),
+        episode_requests: Arc::new(AtomicUsize::new(0)),
+        fail: Arc::new(AtomicBool::new(false)),
     };
     let router = Router::new()
         .route("/Items", get(emby_items))
+        .route("/Shows/{id}/Episodes", get(emby_episodes))
         .route(
             "/System/Info",
             get(|| async { Json(json!({"ServerName":"Mock Emby","Version":"4.8.0"})) }),
@@ -401,10 +422,133 @@ async fn spawn_emby_mock(items: Vec<Value>) -> (SocketAddr, EmbyMock) {
     (addr, mock)
 }
 
-async fn emby_items(State(mock): State<EmbyMock>) -> Json<Value> {
+async fn emby_items(State(mock): State<EmbyMock>) -> Response {
     mock.item_requests.fetch_add(1, Ordering::SeqCst);
+    if mock.fail.load(Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "offline").into_response();
+    }
     let items = mock.items.lock().expect("emby lock").clone();
-    Json(json!({ "Items": items }))
+    Json(json!({ "Items": items })).into_response()
+}
+
+async fn emby_episodes(State(mock): State<EmbyMock>, Path(id): Path<String>) -> Response {
+    mock.episode_requests.fetch_add(1, Ordering::SeqCst);
+    if mock.fail.load(Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "offline").into_response();
+    }
+    let episodes = mock
+        .episodes
+        .lock()
+        .expect("emby episodes lock")
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    Json(json!({ "Items": episodes })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Plex mock
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct PlexMock {
+    library: Arc<Mutex<Vec<Value>>>,
+    leaves: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    fail: Arc<AtomicBool>,
+}
+
+async fn spawn_plex_mock(
+    library: Vec<Value>,
+    leaves: HashMap<String, Vec<Value>>,
+) -> (SocketAddr, PlexMock) {
+    let mock = PlexMock {
+        library: Arc::new(Mutex::new(library)),
+        leaves: Arc::new(Mutex::new(leaves)),
+        fail: Arc::new(AtomicBool::new(false)),
+    };
+    let router = Router::new()
+        .route("/library/all", get(plex_library))
+        .route("/library/metadata/{id}/allLeaves", get(plex_leaves))
+        .with_state(mock.clone());
+    let addr = spawn_router(router).await;
+    (addr, mock)
+}
+
+async fn plex_library(State(mock): State<PlexMock>) -> Response {
+    if mock.fail.load(Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "offline").into_response();
+    }
+    let library = mock.library.lock().expect("plex library lock").clone();
+    Json(json!({ "MediaContainer": { "Metadata": library } })).into_response()
+}
+
+async fn plex_leaves(State(mock): State<PlexMock>, Path(id): Path<String>) -> Response {
+    if mock.fail.load(Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "offline").into_response();
+    }
+    let leaves = mock
+        .leaves
+        .lock()
+        .expect("plex leaves lock")
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    Json(json!({ "MediaContainer": { "Metadata": leaves } })).into_response()
+}
+
+fn emby_episode(season: i64, index: i64) -> Value {
+    json!({
+        "Type": "Episode",
+        "IndexNumber": index,
+        "ParentIndexNumber": season,
+        "LocationType": "FileSystem"
+    })
+}
+
+fn emby_range_episode(season: i64, index: i64, end: i64) -> Value {
+    json!({
+        "Type": "Episode",
+        "IndexNumber": index,
+        "IndexNumberEnd": end,
+        "ParentIndexNumber": season,
+        "LocationType": "FileSystem"
+    })
+}
+
+fn emby_virtual_episode(season: i64, index: i64) -> Value {
+    json!({
+        "Type": "Episode",
+        "IndexNumber": index,
+        "ParentIndexNumber": season,
+        "LocationType": "Virtual"
+    })
+}
+
+fn tv_feed(episodes: &[u32]) -> Vec<FeedItem> {
+    episodes
+        .iter()
+        .map(|episode| match episode {
+            1 => FeedItem {
+                title: "Show Name S02E01 1080p WEB-DL",
+                hash: HASH_E1_1080,
+                seeders: 100,
+                size: 2_000_000_000,
+            },
+            2 => FeedItem {
+                title: "Show Name S02E02 1080p WEB-DL",
+                hash: HASH_E2_1080,
+                seeders: 50,
+                size: 2_100_000_000,
+            },
+            3 => FeedItem {
+                title: "Show Name S02E03 1080p WEB-DL",
+                hash: HASH_E3_1080,
+                seeders: 50,
+                size: 2_200_000_000,
+            },
+            other => panic!("unsupported episode {other}"),
+        })
+        .collect()
 }
 
 async fn add_qb_downloader(harness: &Harness, addr: SocketAddr) -> i64 {
@@ -677,6 +821,7 @@ async fn season_change_with_empty_history_searches_new_season() {
             &SubscriptionPatch {
                 season: Some(Some(2)),
                 downloaded_episodes: Some(Vec::new()),
+                total_episodes: Some(Some(2)),
                 ..SubscriptionPatch::default()
             },
         )
@@ -848,6 +993,7 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
         name: &'static str,
         title: &'static str,
         offset: i64,
+        total_episodes: Option<i64>,
         downloaded: &'static [u32],
         submitted: bool,
         new_episodes: &'static [u32],
@@ -859,6 +1005,7 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
             name: "negative offset maps S01E13 to episode 1",
             title: "Show Name S01E13 1080p WEB-DL",
             offset: -12,
+            total_episodes: None,
             downloaded: &[],
             submitted: true,
             new_episodes: &[1],
@@ -868,6 +1015,7 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
             name: "positive offset maps S01E13 to episode 14",
             title: "Show Name S01E13 1080p WEB-DL",
             offset: 1,
+            total_episodes: None,
             downloaded: &[],
             submitted: true,
             new_episodes: &[14],
@@ -877,6 +1025,7 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
             name: "offset below episode one is not submitted",
             title: "Show Name S01E13 1080p WEB-DL",
             offset: -13,
+            total_episodes: None,
             downloaded: &[],
             submitted: false,
             new_episodes: &[],
@@ -886,6 +1035,7 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
             name: "already downloaded shifted episode is not submitted",
             title: "Show Name S01E13 1080p WEB-DL",
             offset: -12,
+            total_episodes: None,
             downloaded: &[1],
             submitted: false,
             new_episodes: &[],
@@ -895,10 +1045,31 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
             name: "multi-episode range shifts together",
             title: "Show Name S01E13-E14 1080p WEB-DL",
             offset: -12,
+            total_episodes: None,
             downloaded: &[],
             submitted: true,
             new_episodes: &[1, 2],
             stored_episodes: &[1, 2],
+        },
+        Case {
+            name: "shifted episode above total_episodes is not submitted",
+            title: "Show Name S01E25 1080p WEB-DL",
+            offset: -12,
+            total_episodes: Some(12),
+            downloaded: &[],
+            submitted: false,
+            new_episodes: &[],
+            stored_episodes: &[],
+        },
+        Case {
+            name: "range crossing total_episodes only records episodes within it",
+            title: "Show Name S01E24-E25 1080p WEB-DL",
+            offset: -12,
+            total_episodes: Some(12),
+            downloaded: &[],
+            submitted: true,
+            new_episodes: &[12],
+            stored_episodes: &[12],
         },
     ];
 
@@ -918,7 +1089,7 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
         let downloader_id = add_qb_downloader(&harness, qb_addr).await;
         let mut input = tv_subscription(admin.id, downloader_id, site_id);
         input.season = Some(1);
-        input.total_episodes = None;
+        input.total_episodes = case.total_episodes;
         input.episode_offset = case.offset;
         input.downloaded_episodes = case.downloaded.to_vec();
         let record = harness
@@ -1166,6 +1337,454 @@ async fn library_present_completes_subscription_without_downloading() {
         "library hit must not submit downloads"
     );
     assert!(emby.item_requests.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emby_tv_library_episodes_drive_completion_and_search() {
+    struct Case {
+        name: &'static str,
+        library: Vec<Value>,
+        total_episodes: Option<i64>,
+        feed: &'static [u32],
+        library_hit: bool,
+        submitted: bool,
+        new_episodes: &'static [u32],
+        downloaded: &'static [u32],
+        status: SubscriptionStatus,
+    }
+    let cases = [
+        Case {
+            name: "only season one in library still searches season two",
+            library: vec![
+                emby_episode(1, 1),
+                emby_episode(1, 2),
+                emby_episode(2, 20_000),
+                emby_episode(2, 0),
+            ],
+            total_episodes: Some(2),
+            feed: &[1, 2],
+            library_hit: false,
+            submitted: true,
+            new_episodes: &[1],
+            downloaded: &[1],
+            status: SubscriptionStatus::Active,
+        },
+        Case {
+            name: "partial season only fills missing episodes and stays active",
+            library: vec![emby_episode(2, 1), emby_episode(2, 20_000)],
+            total_episodes: Some(3),
+            feed: &[1, 2],
+            library_hit: false,
+            submitted: true,
+            new_episodes: &[2],
+            downloaded: &[1, 2],
+            status: SubscriptionStatus::Active,
+        },
+        Case {
+            name: "complete season completes from library",
+            library: vec![emby_episode(2, 1), emby_episode(2, 2)],
+            total_episodes: Some(2),
+            feed: &[1, 2],
+            library_hit: true,
+            submitted: false,
+            new_episodes: &[],
+            downloaded: &[1, 2],
+            status: SubscriptionStatus::Completed,
+        },
+        Case {
+            name: "library episodes do not complete when total_episodes is unknown",
+            library: vec![emby_episode(2, 1), emby_episode(2, 2)],
+            total_episodes: None,
+            feed: &[1, 2],
+            library_hit: false,
+            submitted: false,
+            new_episodes: &[],
+            downloaded: &[1, 2],
+            status: SubscriptionStatus::Active,
+        },
+        Case {
+            name: "virtual episodes do not count as present",
+            library: vec![emby_episode(2, 1), emby_virtual_episode(2, 2)],
+            total_episodes: Some(2),
+            feed: &[1, 2],
+            library_hit: false,
+            submitted: true,
+            new_episodes: &[2],
+            downloaded: &[1, 2],
+            status: SubscriptionStatus::Completed,
+        },
+        Case {
+            name: "IndexNumberEnd expands one file into both episodes",
+            library: vec![emby_range_episode(2, 1, 2)],
+            total_episodes: Some(2),
+            feed: &[1, 2],
+            library_hit: true,
+            submitted: false,
+            new_episodes: &[],
+            downloaded: &[1, 2],
+            status: SubscriptionStatus::Completed,
+        },
+    ];
+
+    for (index, case) in cases.into_iter().enumerate() {
+        let feed_addr = spawn_feed(tv_feed(case.feed)).await;
+        let (qb_addr, qb) = spawn_qb_mock().await;
+        let mut episodes = HashMap::new();
+        episodes.insert("series-1".to_owned(), case.library);
+        let (emby_addr, _emby) = spawn_emby_mock_with_episodes(
+            vec![json!({
+                "Id": "series-1",
+                "Name": "Show Name",
+                "Type": "Series",
+                "ProductionYear": 2024,
+                "ProviderIds": {"Tmdb": "999"}
+            })],
+            episodes,
+        )
+        .await;
+        let harness = Harness::new(
+            &format!("emby-tv-library-{index}"),
+            ScraperConfig::default(),
+        )
+        .await;
+        let admin = harness.admin().await;
+        let site_id = add_site(&harness, "LibSite", feed_addr).await;
+        let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+        harness
+            .servers
+            .create(&NewMediaServer {
+                name: "Mock Emby".to_owned(),
+                kind: MediaServerKind::Emby,
+                base_url: format!("http://{emby_addr}"),
+                api_key: Some("emby-key".to_owned()),
+                is_active: true,
+                timeout_secs: 5,
+            })
+            .await
+            .expect("emby server creates");
+        let mut input = tv_subscription(admin.id, downloader_id, site_id);
+        input.total_episodes = case.total_episodes;
+        let record = harness
+            .subscription_service
+            .create(&admin, input)
+            .await
+            .expect("subscription creates");
+        let result = harness
+            .subscription_service
+            .check_subscription(&admin, record.id)
+            .await
+            .expect("check");
+        assert!(result.checked, "{}: {result:?}", case.name);
+        assert_eq!(
+            result.library_hit, case.library_hit,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.submitted, case.submitted,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.new_episodes, case.new_episodes,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.subscription.downloaded_episodes, case.downloaded,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.subscription.status, case.status,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            qb.add_requests(),
+            usize::from(case.submitted),
+            "{}: {result:?}",
+            case.name
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emby_tv_library_episodes_survive_offline_server() {
+    let feed_addr = spawn_feed(tv_feed(&[1, 2, 3])).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let mut episodes = HashMap::new();
+    episodes.insert("series-1".to_owned(), vec![emby_episode(2, 1)]);
+    let (emby_addr, emby) = spawn_emby_mock_with_episodes(
+        vec![json!({
+            "Id": "series-1",
+            "Name": "Show Name",
+            "Type": "Series",
+            "ProductionYear": 2024,
+            "ProviderIds": {"Tmdb": "999"}
+        })],
+        episodes,
+    )
+    .await;
+    let harness = Harness::new("emby-tv-offline", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "LibSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    harness
+        .servers
+        .create(&NewMediaServer {
+            name: "Mock Emby".to_owned(),
+            kind: MediaServerKind::Emby,
+            base_url: format!("http://{emby_addr}"),
+            api_key: Some("emby-key".to_owned()),
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("emby server creates");
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.total_episodes = Some(3);
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+    let first = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("first check");
+    assert!(first.checked && first.submitted, "{first:?}");
+    assert_eq!(first.subscription.downloaded_episodes.len(), 2, "{first:?}");
+    assert!(
+        first.subscription.downloaded_episodes.contains(&1),
+        "{first:?}"
+    );
+    assert_eq!(first.subscription.status, SubscriptionStatus::Active);
+
+    emby.set_fail(true);
+    let second = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("offline check");
+    assert!(second.checked && second.submitted, "{second:?}");
+    assert_eq!(
+        second.subscription.downloaded_episodes,
+        vec![1, 2, 3],
+        "offline search must keep previously merged library episodes: {second:?}"
+    );
+    assert_eq!(second.subscription.status, SubscriptionStatus::Completed);
+    assert_eq!(qb.add_requests(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plex_tv_library_episodes_filter_season_and_movies_stay_boolean() {
+    struct Case {
+        name: &'static str,
+        leaves: Vec<Value>,
+        feed: &'static [u32],
+        library_hit: bool,
+        submitted: bool,
+        new_episodes: &'static [u32],
+        downloaded: &'static [u32],
+        status: SubscriptionStatus,
+    }
+    let cases = [
+        Case {
+            name: "only season one in Plex still searches season two",
+            leaves: vec![
+                json!({"type": "episode", "parentIndex": 1, "index": 1, "Media": [{"id": 1}]}),
+                json!({"type": "episode", "parentIndex": 1, "index": 2, "Media": [{"id": 2}]}),
+            ],
+            feed: &[1, 2],
+            library_hit: false,
+            submitted: true,
+            new_episodes: &[1],
+            downloaded: &[1],
+            status: SubscriptionStatus::Active,
+        },
+        Case {
+            name: "partial Plex season only fills missing episodes",
+            leaves: vec![
+                json!({"type": "episode", "parentIndex": 2, "index": 1, "Media": [{"id": 1}]}),
+            ],
+            feed: &[1, 2],
+            library_hit: false,
+            submitted: true,
+            new_episodes: &[2],
+            downloaded: &[1, 2],
+            status: SubscriptionStatus::Completed,
+        },
+        Case {
+            name: "complete Plex season completes from library",
+            leaves: vec![
+                json!({"type": "episode", "parentIndex": 2, "index": 1, "Media": [{"id": 1}]}),
+                json!({"type": "episode", "parentIndex": 2, "index": 2, "Media": [{"id": 2}]}),
+            ],
+            feed: &[1, 2],
+            library_hit: true,
+            submitted: false,
+            new_episodes: &[],
+            downloaded: &[1, 2],
+            status: SubscriptionStatus::Completed,
+        },
+    ];
+
+    for (index, case) in cases.into_iter().enumerate() {
+        let feed_addr = spawn_feed(tv_feed(case.feed)).await;
+        let (qb_addr, qb) = spawn_qb_mock().await;
+        let mut leaves = HashMap::new();
+        leaves.insert("42".to_owned(), case.leaves);
+        let (plex_addr, _plex) = spawn_plex_mock(
+            vec![json!({
+                "type": "show",
+                "title": "Show Name",
+                "year": 2024,
+                "ratingKey": "42",
+                "guid": "plex://show/abc"
+            })],
+            leaves,
+        )
+        .await;
+        let harness = Harness::new(
+            &format!("plex-tv-library-{index}"),
+            ScraperConfig::default(),
+        )
+        .await;
+        let admin = harness.admin().await;
+        let site_id = add_site(&harness, "LibSite", feed_addr).await;
+        let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+        harness
+            .servers
+            .create(&NewMediaServer {
+                name: "Mock Plex".to_owned(),
+                kind: MediaServerKind::Plex,
+                base_url: format!("http://{plex_addr}"),
+                api_key: Some("plex-key".to_owned()),
+                is_active: true,
+                timeout_secs: 5,
+            })
+            .await
+            .expect("plex server creates");
+        let record = harness
+            .subscription_service
+            .create(&admin, tv_subscription(admin.id, downloader_id, site_id))
+            .await
+            .expect("subscription creates");
+        let result = harness
+            .subscription_service
+            .check_subscription(&admin, record.id)
+            .await
+            .expect("check");
+        assert!(result.checked, "{}: {result:?}", case.name);
+        assert_eq!(
+            result.library_hit, case.library_hit,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.submitted, case.submitted,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.new_episodes, case.new_episodes,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.subscription.downloaded_episodes, case.downloaded,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.subscription.status, case.status,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            qb.add_requests(),
+            usize::from(case.submitted),
+            "{}: {result:?}",
+            case.name
+        );
+    }
+
+    // 电影仍只问“库里有没有”。
+    let feed_addr = spawn_feed(vec![FeedItem {
+        title: "Library Movie 2020 1080p WEB-DL",
+        hash: HASH_MOVIE,
+        seeders: 50,
+        size: 1_500_000_000,
+    }])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let (plex_addr, _plex) = spawn_plex_mock(
+        vec![json!({
+            "type": "movie",
+            "title": "Library Movie",
+            "year": 2020,
+            "ratingKey": "7",
+            "guid": "plex://movie/abc"
+        })],
+        HashMap::new(),
+    )
+    .await;
+    let harness = Harness::new("plex-movie-library", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "LibSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    harness
+        .servers
+        .create(&NewMediaServer {
+            name: "Mock Plex".to_owned(),
+            kind: MediaServerKind::Plex,
+            base_url: format!("http://{plex_addr}"),
+            api_key: Some("plex-key".to_owned()),
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("plex server creates");
+    let record = harness
+        .subscription_service
+        .create(
+            &admin,
+            NewSubscription {
+                user_id: admin.id,
+                title: "Library Movie".to_owned(),
+                media_type: MediaType::Movie,
+                media_source: "tmdb".to_owned(),
+                media_id: "123".to_owned(),
+                year: Some(2020),
+                season: None,
+                episode_offset: 0,
+                total_episodes: None,
+                downloaded_episodes: Vec::new(),
+                quality_filter: None,
+                resolution_filter: None,
+                site_ids: vec![site_id],
+                downloader_id: Some(downloader_id),
+                save_path: None,
+                status: SubscriptionStatus::Active,
+                check_interval_secs: 300,
+                next_check_at: None,
+                priority_profile_id: None,
+            },
+        )
+        .await
+        .expect("movie subscription creates");
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("movie check");
+    assert!(result.checked && result.library_hit, "{result:?}");
+    assert!(!result.submitted, "{result:?}");
+    assert!(result.completed, "{result:?}");
+    assert_eq!(result.message, "library_present");
+    assert_eq!(qb.add_requests(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -574,6 +574,7 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
             &SubscriptionPatch {
                 season: Some(Some(2)),
                 episode_offset: None,
+                total_episodes: Some(Some(10)),
                 downloaded_episodes: Some(vec![1, 2, 3]),
                 ..SubscriptionPatch::default()
             },
@@ -621,6 +622,184 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
         .await
         .expect("list");
     assert_eq!(total, 0);
+}
+
+#[tokio::test]
+async fn subscription_patch_identity_requires_total_and_immediate_recheck() {
+    let (db, vault, _dir) = test_db("subscription-patch-guards").await;
+    let alice = create_user(&db, &vault, "alice").await;
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let new = |media_id: &str, season: i64, total: Option<i64>, downloaded: Vec<u32>, status| {
+        NewSubscription {
+            user_id: alice.id,
+            title: "Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: media_id.to_owned(),
+            year: Some(2020),
+            season: Some(season),
+            episode_offset: 0,
+            total_episodes: total,
+            downloaded_episodes: downloaded,
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status,
+            check_interval_secs: 3600,
+            next_check_at: Some(4_000_000_000),
+            priority_profile_id: None,
+        }
+    };
+
+    // 两个字段都缺时一次说全，且记录保持原样。
+    let both = repo
+        .create(&new("100", 1, Some(1), vec![1], SubscriptionStatus::Active))
+        .await
+        .expect("create both");
+    let original = repo.get_by_id(both.id).await.expect("get").expect("exists");
+    let error = repo
+        .update(
+            both.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("missing both");
+    assert!(
+        matches!(
+            &error,
+            StorageError::InvalidData(message)
+                if message.contains("downloaded_episodes") && message.contains("total_episodes")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        repo.get_by_id(both.id).await.expect("get").expect("exists"),
+        original
+    );
+
+    // total_episodes 传 null 可通过，并立刻进入检查。
+    let before = omni_storage::unix_now();
+    let patched = repo
+        .update(
+            both.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                downloaded_episodes: Some(Vec::new()),
+                total_episodes: Some(None),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("null total")
+        .expect("exists");
+    let after = omni_storage::unix_now();
+    assert_eq!(patched.season, Some(2));
+    assert_eq!(patched.total_episodes, None);
+    assert!(patched.downloaded_episodes.is_empty());
+    assert!(
+        patched.next_check_at >= before && patched.next_check_at <= after,
+        "identity change must schedule an immediate check: {} not in {before}..={after}",
+        patched.next_check_at
+    );
+
+    // 只缺总集数也拒绝；只改偏移不要求总集数，且总集数保持不变。
+    let only_total = repo
+        .create(&new(
+            "101",
+            1,
+            Some(12),
+            Vec::new(),
+            SubscriptionStatus::Active,
+        ))
+        .await
+        .expect("create only total");
+    let original = repo
+        .get_by_id(only_total.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    let error = repo
+        .update(
+            only_total.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("missing total");
+    assert!(
+        matches!(&error, StorageError::InvalidData(message) if message.contains("total_episodes")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        repo.get_by_id(only_total.id)
+            .await
+            .expect("get")
+            .expect("exists"),
+        original
+    );
+    let shifted = repo
+        .update(
+            only_total.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                episode_offset: Some(3),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("offset only")
+        .expect("exists");
+    assert_eq!(shifted.episode_offset, 3);
+    assert_eq!(shifted.total_episodes, Some(12));
+
+    // 已完结订阅修改季被拒绝，提示新建订阅。
+    let completed = repo
+        .create(&new(
+            "102",
+            1,
+            Some(1),
+            vec![1],
+            SubscriptionStatus::Completed,
+        ))
+        .await
+        .expect("create completed");
+    let original = repo
+        .get_by_id(completed.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    let error = repo
+        .update(
+            completed.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("completed season change");
+    assert!(
+        matches!(&error, StorageError::Conflict(message) if message.contains("new subscription")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        repo.get_by_id(completed.id)
+            .await
+            .expect("get")
+            .expect("exists"),
+        original
+    );
 }
 
 #[tokio::test]

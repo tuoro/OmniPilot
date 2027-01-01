@@ -318,6 +318,8 @@ fn map_subscribe_error(error: SubscribeError) -> ApiError {
                 )
             } else if let Some(message) = message.strip_prefix("downloaded_episodes: ") {
                 field_error("body", "downloaded_episodes", message)
+            } else if let Some(message) = message.strip_prefix("total_episodes: ") {
+                field_error("body", "total_episodes", message)
             } else {
                 field_error("body", "request", message)
             }
@@ -472,7 +474,11 @@ pub(crate) async fn get_subscription(
 /// 修改 `episode_offset`、`season`、`media_type`、`media_source` 或 `media_id`
 /// 且已有下载历史时，必须同时提交 `downloaded_episodes`（新的一季没下过就提交空列表，
 /// 旧记录仍然算数就原样提交，偏移填错了就按新偏移换算），否则返回 422
-/// （字段 `downloaded_episodes`）。
+/// （字段 `downloaded_episodes`）。修改 `season`、`media_type`、`media_source` 或
+/// `media_id` 且已有总集数时，还必须同时提交 `total_episodes`（不知道就传 `null`
+/// 清空），否则返回 422（字段 `total_episodes`）；两个字段都缺时一次返回两者。
+/// 已完结订阅修改季、偏移或媒体身份返回 409（请新建订阅）；修改季、偏移或媒体身份
+/// 且未指定 `next_check_at` 时立即进入检查。
 pub(crate) async fn patch_subscription(
     State(state): State<AppState>,
     auth: AuthUser,

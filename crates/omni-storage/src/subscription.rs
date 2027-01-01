@@ -191,7 +191,9 @@ pub struct NewSubscription {
 ///
 /// 可空字段遵循 `None` = 保留、`Some(None)` = 清空、`Some(Some(v))` = 设置。
 /// 修改 `media_type` / `media_source` / `media_id` / `season` / `episode_offset`
-/// 且已有下载历史时，必须同时提交 `downloaded_episodes`。
+/// 且已有下载历史时，必须同时提交 `downloaded_episodes`；修改 `media_type` /
+/// `media_source` / `media_id` / `season` 且已有 `total_episodes` 时，必须同时提交
+/// `total_episodes`（`Some(None)` 表示清空）。已完结订阅不可修改季、偏移或媒体身份。
 #[derive(Debug, Clone, Default)]
 pub struct SubscriptionPatch {
     /// 新标题。
@@ -1012,19 +1014,41 @@ fn merge_patch(
         Some(value) => validate_episode_offset(value)?,
         None => existing.episode_offset,
     };
-    let identity_changed = media_type != existing.media_type
+    let media_changed = media_type != existing.media_type
         || media_source != existing.media_source
         || media_id != existing.media_id
-        || season != existing.season
-        || episode_offset != existing.episode_offset;
+        || season != existing.season;
+    let identity_changed = media_changed || episode_offset != existing.episode_offset;
+    let status = patch.status.unwrap_or(existing.status);
+    if existing.status == SubscriptionStatus::Completed {
+        if status != SubscriptionStatus::Completed {
+            return Err(StorageError::Conflict(
+                "completed subscription is terminal and cannot change status".to_owned(),
+            ));
+        }
+        if identity_changed {
+            return Err(StorageError::Conflict(
+                "completed subscription cannot change season, episode_offset, or media identity; create a new subscription instead"
+                    .to_owned(),
+            ));
+        }
+    }
+    let mut missing = Vec::new();
     if identity_changed
         && !existing.downloaded_episodes.is_empty()
         && patch.downloaded_episodes.is_none()
     {
-        return Err(StorageError::InvalidData(
-            "downloaded_episodes: 修改季、集数偏移、媒体类型、数据源或媒体 ID 时，请同时提交已下载集数：新的一季没下过就提交空列表，旧记录仍然算数就原样提交，偏移填错了就按新偏移换算"
-                .to_owned(),
-        ));
+        missing.push(
+            "downloaded_episodes: 修改季、集数偏移、媒体类型、数据源或媒体 ID 时，请同时提交已下载集数：新的一季没下过就提交空列表，旧记录仍然算数就原样提交，偏移填错了就按新偏移换算",
+        );
+    }
+    if media_changed && existing.total_episodes.is_some() && patch.total_episodes.is_none() {
+        missing.push(
+            "total_episodes: 修改季、媒体类型、数据源或媒体 ID 时，请同时提交总集数：新的一季集数不同就提交新值，不知道就传 null",
+        );
+    }
+    if !missing.is_empty() {
+        return Err(StorageError::InvalidData(missing.join("；")));
     }
     let total_episodes = match patch.total_episodes {
         Some(value) => validate_total_episodes(value)?,
@@ -1058,12 +1082,6 @@ fn merge_patch(
         Some(value) => validate_priority_profile_id(value)?,
         None => existing.priority_profile_id,
     };
-    let status = patch.status.unwrap_or(existing.status);
-    if existing.status == SubscriptionStatus::Completed && status != SubscriptionStatus::Completed {
-        return Err(StorageError::Conflict(
-            "completed subscription is terminal and cannot change status".to_owned(),
-        ));
-    }
     let check_interval_secs = match patch.check_interval_secs {
         Some(value) => validate_interval(value)?,
         None => existing.check_interval_secs,
@@ -1072,7 +1090,11 @@ fn merge_patch(
         Some(value) => value,
         None => existing.last_checked_at,
     };
-    let next_check_at = patch.next_check_at.unwrap_or(existing.next_check_at);
+    let next_check_at = match patch.next_check_at {
+        Some(value) => value,
+        None if identity_changed => unix_now(),
+        None => existing.next_check_at,
+    };
     let last_error = match &patch.last_error {
         Some(value) => sanitize_error(value.as_deref()),
         None => existing.last_error,

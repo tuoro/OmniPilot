@@ -409,7 +409,7 @@ impl SubscriptionService {
 
     async fn run_check(
         &self,
-        record: SubscriptionRecord,
+        mut record: SubscriptionRecord,
         cancel: Option<&CancellationToken>,
     ) -> Result<SubscriptionCheckResult, SubscribeError> {
         let _guard = CheckGuard::try_enter(Arc::clone(&self.in_flight), record.id)?;
@@ -480,8 +480,7 @@ impl SubscriptionService {
         }
 
         // 1. 活跃媒体服务器快速判重（离线优雅降级）。
-        let library_hit = self.library_contains(&record).await;
-        if library_hit {
+        if self.library_complete(&mut record).await {
             return self
                 .finish(
                     record.clone(),
@@ -762,7 +761,9 @@ impl SubscriptionService {
         }
     }
 
-    async fn library_contains(&self, record: &SubscriptionRecord) -> bool {
+    /// 媒体库是否已经齐全。剧集先把库里这一季实际存在的集号并进 `downloaded_episodes`，
+    /// 后续选种与保存沿用同一份记录。
+    async fn library_complete(&self, record: &mut SubscriptionRecord) -> bool {
         let servers = match self.media_servers.list_active_limited(64).await {
             Ok(servers) => servers,
             Err(error) => {
@@ -780,26 +781,41 @@ impl SubscriptionService {
             record.media_source.clone(),
             record.media_id.clone(),
         );
+        let is_movie = record.media_type == MediaType::Movie;
         for server in servers {
             let client = match MediaServerClient::from_record(self.http.clone(), &server) {
                 Ok(client) => client,
                 Err(error) => {
                     tracing::debug!(
                         server_id = server.id,
-                        "media server client invalid: {error}"
+                        "media server client build failed: {error}"
                     );
                     continue;
                 }
             };
-            match client.has_item(&query).await {
-                Ok(true) => return true,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::debug!(server_id = server.id, "media server lookup failed: {error}");
+            let lookup = if is_movie {
+                match client.has_item(&query).await {
+                    Ok(true) => return true,
+                    other => other.map(|_| ()),
                 }
+            } else {
+                client
+                    .library_episodes(&query, record.season)
+                    .await
+                    .map(|found| record.downloaded_episodes.extend(found))
+            };
+            if let Err(error) = lookup {
+                tracing::debug!(server_id = server.id, "media server lookup failed: {error}");
             }
         }
-        false
+        if is_movie {
+            return false;
+        }
+        let episodes = &mut record.downloaded_episodes;
+        episodes.sort_unstable();
+        episodes.dedup();
+        episodes.truncate(MAX_DOWNLOADED_EPISODES);
+        is_completed(record.media_type, episodes, record.total_episodes)
     }
 
     async fn finish(
@@ -1110,8 +1126,14 @@ fn plan_candidate(
             {
                 return None;
             }
+            let total_episodes = record
+                .total_episodes
+                .and_then(|value| u32::try_from(value).ok());
             for episode in begin..=end {
                 let episode = u32::try_from(episode).ok()?;
+                if total_episodes.is_some_and(|total| episode > total) {
+                    continue;
+                }
                 if !downloaded.contains(&episode) {
                     new_episodes.push(episode);
                 }

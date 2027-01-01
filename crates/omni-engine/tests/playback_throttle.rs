@@ -2986,6 +2986,94 @@ async fn kind_change_after_failed_release_drops_old_ledger() {
 }
 
 #[tokio::test]
+async fn ledger_delete_failure_rolls_back_downloader_update() {
+    let fixture = setup().await;
+    let tr_mock = TrMock::new(json!({
+        "version": "4.0.6",
+        "speed-limit-up": 0,
+        "speed-limit-up-enabled": false,
+        "speed-limit-down": 0,
+        "speed-limit-down-enabled": false,
+        "alt-speed-up": 1024,
+        "alt-speed-down": 0,
+        "alt-speed-enabled": false
+    }));
+    let tr_addr = spawn_transmission_mock(tr_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(1_000, 1_000))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    let before = fixture
+        .harness
+        .downloaders
+        .get_by_id(fixture.downloader_id)
+        .await
+        .expect("get")
+        .expect("exists");
+
+    fixture.mock.state().fail_preferences = true;
+    sqlx::query(
+        "CREATE TRIGGER fail_ledger_delete BEFORE DELETE ON playback_throttle_state \
+         BEGIN SELECT RAISE(ABORT, 'ledger delete failed'); END",
+    )
+    .execute(fixture.harness.db.pool())
+    .await
+    .expect("trigger");
+    let patch = DownloaderPatch {
+        kind: Some(DownloaderKind::Transmission),
+        base_url: Some(format!("http://{tr_addr}")),
+        ..DownloaderPatch::default()
+    };
+    let error = fixture
+        .service
+        .update_downloader(fixture.downloader_id, &patch)
+        .await
+        .expect_err("ledger delete failure");
+    assert!(
+        matches!(
+            error,
+            omni_engine::PlaybackThrottleError::Storage(omni_storage::StorageError::Database(_))
+        ),
+        "{error:?}"
+    );
+    let after = fixture
+        .harness
+        .downloaders
+        .get_by_id(fixture.downloader_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(
+        after, before,
+        "failed ledger delete must roll back the update"
+    );
+    assert_eq!(
+        all_states(&fixture.harness).await.len(),
+        1,
+        "failed ledger delete must keep the old ledger"
+    );
+
+    sqlx::query("DROP TRIGGER fail_ledger_delete")
+        .execute(fixture.harness.db.pool())
+        .await
+        .expect("drop trigger");
+    let updated = fixture
+        .service
+        .update_downloader(fixture.downloader_id, &patch)
+        .await
+        .expect("kind update")
+        .expect("exists");
+    assert_eq!(updated.kind, DownloaderKind::Transmission);
+    assert!(
+        all_states(&fixture.harness).await.is_empty(),
+        "kind change must drop the old ledger after successful update"
+    );
+}
+
+#[tokio::test]
 async fn update_address_colliding_with_another_downloader_keeps_its_baseline() {
     for (old_baseline, other_baseline) in [(10_000_000u64, 0u64), (0, 10_000_000)] {
         let fixture = setup_with_interval(

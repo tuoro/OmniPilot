@@ -109,7 +109,7 @@ curl -s -X POST http://127.0.0.1:3001/api/v1/auth/login \
 | `OMNIPILOT_SECRET_KEY` | 自动生成 | JWT 认证签名密钥（≥ 32 字节） |
 | `OMNIPILOT_RESOURCE_SECRET_KEY` | 自动生成 | SSE / 封面资源 Cookie 签名密钥（≥ 32 字节） |
 | `OMNIPILOT_VAULT_KEY` | 自动生成 | 数据库敏感凭据静态加密（AEAD）主密钥（≥ 32 字节） |
-| `OMNIPILOT_TRUSTED_PROXIES` | 空（不信任） | 反向代理可信 IP/CIDR 白名单（如 `127.0.0.1,10.0.0.0/8`）；默认忽略 `X-Forwarded-*` |
+| `OMNIPILOT_TRUSTED_PROXIES` | 空（不信任） | 反向代理自己的 IP/CIDR，逗号分隔（如 `127.0.0.1`）；不要填整个局域网，否则局域网里的设备可以伪造来源 IP。默认忽略 `X-Forwarded-*` |
 | `OMNIPILOT_EMBY_ENABLED` | `false` | 是否开启内置 Emby Direct Play 服务 |
 | `OMNIPILOT_EMBY_BIND` | `0.0.0.0:8096` | 内置 Emby 监听地址 |
 | `OMNIPILOT_SUBSONIC_ENABLED` | `false` | 是否开启内置 OpenSubsonic 音乐服务 |

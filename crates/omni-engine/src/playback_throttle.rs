@@ -1,6 +1,6 @@
 //! 可选（默认关闭）播放智能限速引擎。
 //!
-//! 每个方向用纯函数 [`plan_direction`] 处理基线/目标/外部改动/恢复；一次对账
+//! 四个限速通道共用纯函数 [`plan_direction`] 处理基线/目标/外部改动/恢复；一次对账
 //! 只读一个 [`TransferSnapshot`]，同一快照用于限速、校验与预检；每下载器只有一个
 //! `next_check_at`：目标变化立即对账，成功 5 秒后再查，失败按 5/10/20/40/60 秒退避。
 
@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use omni_clients::{
-    DIAG_ALT_SPEED_ENABLED, DirectionSnapshot, DownloaderDriver, HttpClient,
-    QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, TransferSnapshot,
+    DirectionSnapshot, DownloaderDriver, HttpClient, QB_TCP_OVERHEAD_NOT_LIMITED,
+    QB_UTP_RATE_NOT_LIMITED, TransferSnapshot,
 };
 use omni_core::{PlaybackSessionSnapshot, PlaybackSessionTracker, SpeedLimit};
 use omni_storage::{
@@ -90,8 +90,6 @@ pub struct PlaybackThrottleDownloaderStatus {
     pub upload: PlaybackThrottleDirectionStatus,
     /// 下载方向状态。
     pub download: PlaybackThrottleDirectionStatus,
-    /// 备用限速模式是否生效。
-    pub alt_speed_enabled: Option<bool>,
 }
 
 /// 播放智能限速总览状态。
@@ -138,8 +136,6 @@ pub struct PlaybackThrottlePreflightEntry {
     pub utp_rate_limited: Option<bool>,
     /// qBittorrent `limit_tcp_overhead`（Transmission 为 `None`）。
     pub tcp_overhead_limited: Option<bool>,
-    /// 备用限速模式是否生效。
-    pub alt_speed_enabled: Option<bool>,
 }
 
 /// 播放智能限速服务（可克隆共享，内部串行化所有外部副作用）。
@@ -198,21 +194,25 @@ fn endpoint_key(record: &DownloaderRecord) -> (DownloaderKind, String) {
     (record.kind, normalize_base_url(&record.base_url))
 }
 
-/// 单方向纯函数：给定账本、当前常规限速、期望目标（已量化，None=放手）。
+/// 单通道纯函数：给定账本、当前限速、期望目标（已量化，None=放手）。
+///
+/// 常规/备用 × 上传/下载四个通道都走这里；`limit_cap` 区分不限速（None）与
+/// Transmission 的“0 = 完全停止”（Some(0)），后者不会被抬高。
 fn plan_direction(
     ledger: ThrottleLedger,
     current: SpeedLimit,
     desired: Option<u64>,
 ) -> DirectionPlan {
-    let current_eff = current.effective_bytes();
-    let ours = [ledger.target, ledger.applied].contains(&Some(current_eff));
+    let current_cap = current.limit_cap();
+    let ours =
+        current_cap.is_some_and(|cap| ledger.target == Some(cap) || ledger.applied == Some(cap));
     let baseline = ledger.baseline.filter(|_| ours);
-    let target = desired.map(
-        |value| match baseline.unwrap_or(current).effective_bytes() {
-            0 => value,
-            limit => value.min(limit),
-        },
-    );
+    let target = desired.map(|value| {
+        baseline
+            .unwrap_or(current)
+            .limit_cap()
+            .map_or(value, |limit| value.min(limit))
+    });
     let next = target
         .map(|bytes| SpeedLimit {
             bytes,
@@ -223,9 +223,9 @@ fn plan_direction(
         ledger: ThrottleLedger {
             baseline: baseline.or_else(|| target.map(|_| current)),
             target,
-            applied: ours.then_some(current_eff),
+            applied: current_cap.filter(|_| ours),
         },
-        write: next.filter(|next| next.effective_bytes() != current_eff),
+        write: next.filter(|next| next.limit_cap() != current_cap),
     }
 }
 
@@ -281,7 +281,6 @@ struct DownloaderRuntime {
     next_check_at: Option<Instant>,
     failure_streak: u32,
     last_target: Option<Target>,
-    alt_speed_enabled: Option<bool>,
     upload: DirectionRuntime,
     download: DirectionRuntime,
 }
@@ -636,8 +635,7 @@ impl Inner {
         {
             tracing::warn!(
                 downloader_id = record.id,
-                baseline_upload = ?state.upload.baseline,
-                baseline_download = ?state.download.baseline,
+                baselines = ?state.ledgers.map(|ledger| ledger.baseline),
                 "playback throttle release before downloader {action} failed: {error}"
             );
         }
@@ -745,30 +743,37 @@ impl Inner {
             .transfer_snapshot()
             .await
             .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
-        let upload_ledger = state.map_or_else(ThrottleLedger::default, |state| state.upload);
-        let download_ledger = state.map_or_else(ThrottleLedger::default, |state| state.download);
         let up_desired = target.upload.map(|value| driver.quantize_limit(value));
         let dl_desired = target.download.map(|value| driver.quantize_limit(value));
-        let up_plan = plan_direction(upload_ledger, snapshot.upload.regular, up_desired);
-        let dl_plan = plan_direction(download_ledger, snapshot.download.regular, dl_desired);
-        let intent = PlaybackThrottleState {
-            downloader_id: record.id,
-            upload: up_plan.ledger,
-            download: dl_plan.ledger,
-        };
-        let wrote_upload = up_plan.write.is_some();
-        let wrote_download = dl_plan.write.is_some();
+        let current = [
+            snapshot.upload.regular,
+            snapshot.download.regular,
+            snapshot.upload.alt,
+            snapshot.download.alt,
+        ];
+        let desired = [up_desired, dl_desired, up_desired, dl_desired];
+        let old = state.map_or([ThrottleLedger::default(); 4], |state| state.ledgers);
+        let mut intent = PlaybackThrottleState::new(record.id);
+        let mut writes = [None; 4];
+        for (index, ((ledger, current), desired)) in
+            old.into_iter().zip(current).zip(desired).enumerate()
+        {
+            let plan = plan_direction(ledger, current, desired);
+            intent.ledgers[index] = plan.ledger;
+            writes[index] = plan.write;
+        }
+        let wrote_upload = writes[0].is_some() || writes[2].is_some();
+        let wrote_download = writes[1].is_some() || writes[3].is_some();
         let has_write = wrote_upload || wrote_download;
         let mut final_state = intent.clone();
-        finalize_ledger(&mut final_state.upload, up_plan.ledger.target);
-        finalize_ledger(&mut final_state.download, dl_plan.ledger.target);
+        final_state.ledgers = intent.ledgers.map(ThrottleLedger::confirmed);
         if has_write {
             if state != Some(&intent) {
                 self.repo.save_state(&intent).await?;
                 self.runtime_lock().has_states = true;
             }
             driver
-                .set_global_transfer_limits(up_plan.write, dl_plan.write)
+                .set_global_transfer_limits(writes)
                 .await
                 .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
         }
@@ -783,7 +788,6 @@ impl Inner {
         }
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(record.id).or_default();
-        downloader.alt_speed_enabled = snapshot.alt_speed_enabled;
         let settle = self.check_interval * SETTLE_CHECKS;
         update_direction_runtime(
             &mut downloader.upload,
@@ -791,7 +795,9 @@ impl Inner {
             &snapshot,
             up_desired,
             wrote_upload,
-            final_state.upload.applied,
+            final_state.ledgers[0]
+                .applied
+                .max(final_state.ledgers[2].applied),
             settle,
         );
         update_direction_runtime(
@@ -800,7 +806,9 @@ impl Inner {
             &snapshot,
             dl_desired,
             wrote_download,
-            final_state.download.applied,
+            final_state.ledgers[1]
+                .applied
+                .max(final_state.ledgers[3].applied),
             settle,
         );
         Ok(())
@@ -862,12 +870,6 @@ impl Inner {
                 entry.upload_limit_enabled = snapshot.upload.regular.enabled;
                 entry.utp_rate_limited = snapshot.utp_rate_limited;
                 entry.tcp_overhead_limited = snapshot.tcp_overhead_limited;
-                entry.alt_speed_enabled = snapshot.alt_speed_enabled;
-                self.runtime_lock()
-                    .downloaders
-                    .entry(record.id)
-                    .or_default()
-                    .alt_speed_enabled = snapshot.alt_speed_enabled;
             }
             Err(_) => {
                 entry.error = Some("preflight_failed");
@@ -901,26 +903,16 @@ impl Inner {
                 kind: record.kind.as_str(),
                 active: state.is_some(),
                 upload: direction_status(
-                    state.map(|state| &state.upload),
+                    state.map(|state| &state.ledgers[0]),
                     downloader_runtime.map(|runtime| &runtime.upload),
                 ),
                 download: direction_status(
-                    state.map(|state| &state.download),
+                    state.map(|state| &state.ledgers[1]),
                     downloader_runtime.map(|runtime| &runtime.download),
                 ),
-                alt_speed_enabled: downloader_runtime.and_then(|runtime| runtime.alt_speed_enabled),
             });
         }
         Ok(result)
-    }
-}
-
-fn finalize_ledger(ledger: &mut ThrottleLedger, desired: Option<u64>) {
-    if let Some(value) = desired {
-        ledger.applied = Some(value);
-    } else {
-        ledger.applied = None;
-        ledger.baseline = None;
     }
 }
 
@@ -970,10 +962,6 @@ fn update_direction_runtime(
     runtime.observed_bps = Some(i64::try_from(direction.speed_bps).unwrap_or(i64::MAX));
     runtime.verification_ok = None;
     runtime.diagnostic = None;
-    if snapshot.alt_speed_enabled == Some(true) {
-        runtime.diagnostic = Some(DIAG_ALT_SPEED_ENABLED.to_owned());
-        return;
-    }
     if runtime.settles_at.is_some_and(|at| now < at) {
         return;
     }

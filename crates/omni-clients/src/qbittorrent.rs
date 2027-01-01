@@ -1034,17 +1034,11 @@ impl QBittorrentClient {
         }
     }
 
-    /// 一次读取传输快照：preferences 提供常规限速与风险开关，
-    /// transfer/info 提供当前生效限速与实时速度；两者不同即说明备用限速生效。
+    /// 一次读取传输快照：preferences 提供常规/备用限速与风险开关，
+    /// transfer/info 提供实时速度。
     pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
         let prefs = self.fetch_preferences().await?;
         let info = self.fetch_transfer_info().await?;
-        let regular_up = qb_preference_limit(prefs.up_limit);
-        let regular_down = qb_preference_limit(prefs.dl_limit);
-        let effective_up = qb_non_negative(info.up_rate_limit);
-        let effective_down = qb_non_negative(info.dl_rate_limit);
-        let alt_speed_enabled =
-            Some(effective_up != regular_up.bytes || effective_down != regular_down.bytes);
         let mut bypass_risks = Vec::new();
         if prefs.limit_utp_rate == Some(false) {
             bypass_risks.push(QB_UTP_RATE_NOT_LIMITED.to_owned());
@@ -1054,35 +1048,34 @@ impl QBittorrentClient {
         }
         Ok(TransferSnapshot {
             upload: DirectionSnapshot {
-                regular: regular_up,
+                regular: qb_preference_limit(prefs.up_limit),
+                alt: qb_preference_limit(prefs.alt_up_limit),
                 speed_bps: qb_non_negative(info.up_info_speed),
             },
             download: DirectionSnapshot {
-                regular: regular_down,
+                regular: qb_preference_limit(prefs.dl_limit),
+                alt: qb_preference_limit(prefs.alt_dl_limit),
                 speed_bps: qb_non_negative(info.dl_info_speed),
             },
             bypass_risks,
             utp_rate_limited: prefs.limit_utp_rate,
             tcp_overhead_limited: prefs.limit_tcp_overhead,
-            alt_speed_enabled,
         })
     }
 
-    /// 通过 `app/setPreferences` 写入常规限速（`up_limit`/`dl_limit`，字节/秒，0 为不限速）。
-    ///
-    /// 不写 `alt_up_limit`/`alt_dl_limit`，因此无论备用限速是否开启都不会改坏备用值；
-    /// 未修改的方向不发送。
+    /// 通过一次 `app/setPreferences` 写入四通道限速（字节/秒，0 为不限速）。
     pub async fn set_global_transfer_limits(
         &self,
-        upload: Option<SpeedLimit>,
-        download: Option<SpeedLimit>,
+        writes: [Option<SpeedLimit>; 4],
     ) -> Result<(), ClientError> {
         let mut preferences = serde_json::Map::new();
-        if let Some(update) = upload {
-            preferences.insert("up_limit".to_owned(), json!(update.effective_bytes()));
-        }
-        if let Some(update) = download {
-            preferences.insert("dl_limit".to_owned(), json!(update.effective_bytes()));
+        for (key, update) in ["up_limit", "dl_limit", "alt_up_limit", "alt_dl_limit"]
+            .into_iter()
+            .zip(writes)
+        {
+            if let Some(update) = update {
+                preferences.insert(key.to_owned(), json!(update.limit_cap().unwrap_or(0)));
+            }
         }
         if preferences.is_empty() {
             return Ok(());
@@ -1423,6 +1416,8 @@ struct QbPreferencesRaw {
     limit_tcp_overhead: Option<bool>,
     dl_limit: Option<i64>,
     up_limit: Option<i64>,
+    alt_dl_limit: Option<i64>,
+    alt_up_limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1430,8 +1425,6 @@ struct QbPreferencesRaw {
 struct QbTransferInfoRaw {
     up_info_speed: i64,
     dl_info_speed: i64,
-    up_rate_limit: i64,
-    dl_rate_limit: i64,
 }
 
 #[derive(Debug, Deserialize, Default)]

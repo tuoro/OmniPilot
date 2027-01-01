@@ -520,20 +520,16 @@ mod startup_recovery {
             .await
             .expect("downloader creates");
         let repo = PlaybackThrottleRepo::new(state.db.pool().clone());
-        repo.save_state(&PlaybackThrottleState {
-            downloader_id: downloader.id,
-            upload: ThrottleLedger {
-                baseline: Some(SpeedLimit {
-                    bytes: 512_000,
-                    enabled: true,
-                }),
-                target: Some(307_200),
-                applied: Some(307_200),
-            },
-            download: ThrottleLedger::default(),
-        })
-        .await
-        .expect("save state");
+        let mut ledger = PlaybackThrottleState::new(downloader.id);
+        ledger.ledgers[0] = ThrottleLedger {
+            baseline: Some(SpeedLimit {
+                bytes: 512_000,
+                enabled: true,
+            }),
+            target: Some(307_200),
+            applied: Some(307_200),
+        };
+        repo.save_state(&ledger).await.expect("save state");
         drop(state);
 
         let recovered_state = init_state(config).await.expect("second init_state");

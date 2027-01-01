@@ -48,10 +48,10 @@ pub use cookiecloud::{
 };
 pub use douban::{DoubanClient, DoubanConfig};
 pub use downloader::{
-    AddTorrentRequest, DIAG_ALT_SPEED_ENABLED, DOWNLOADER_CONTROL_MAX_CAPACITY,
-    DOWNLOADER_PER_CONCURRENCY, DOWNLOADER_SESSION_TTL, DirectionSnapshot, DownloaderAddOutcome,
-    DownloaderControlRegistry, DownloaderControlState, DownloaderDriver, DownloaderTaskUpdate,
-    DownloaderTorrent, MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_PATH_BYTES, MAX_SNAPSHOT_TIMEOUT_SECS,
+    AddTorrentRequest, DOWNLOADER_CONTROL_MAX_CAPACITY, DOWNLOADER_PER_CONCURRENCY,
+    DOWNLOADER_SESSION_TTL, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlRegistry,
+    DownloaderControlState, DownloaderDriver, DownloaderTaskUpdate, DownloaderTorrent,
+    MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_PATH_BYTES, MAX_SNAPSHOT_TIMEOUT_SECS,
     MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
     TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot,
 };

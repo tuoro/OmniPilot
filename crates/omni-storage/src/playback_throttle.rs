@@ -86,10 +86,6 @@ pub struct PlaybackThrottleConfigPatch {
     pub downloader_ids: Option<Vec<i64>>,
 }
 
-fn to_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
 /// 单方向账本：基线、目标、最后一次确认写入值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ThrottleLedger {
@@ -107,33 +103,49 @@ impl ThrottleLedger {
     pub fn is_occupied(&self) -> bool {
         self.target.is_some() || self.applied.is_some()
     }
+
+    /// 确认目标：target 存在时把 applied 设为 target，否则清空占用。
+    #[must_use]
+    pub fn confirmed(self) -> Self {
+        Self {
+            baseline: self.target.and(self.baseline),
+            applied: self.target,
+            target: self.target,
+        }
+    }
 }
 
 /// 每下载器限速账本状态（`playback_throttle_state`）。
+///
+/// 整行以单列 JSON 持久化；`ledgers` 顺序为常规上传、常规下载、备用上传、备用下载。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybackThrottleState {
     /// 下载器主键。
     pub downloader_id: i64,
-    /// 上传方向账本。
-    pub upload: ThrottleLedger,
-    /// 下载方向账本。
-    pub download: ThrottleLedger,
+    /// 四个通道账本。
+    pub ledgers: [ThrottleLedger; 4],
 }
 
 impl PlaybackThrottleState {
+    /// 新建空账本状态。
+    #[must_use]
+    pub fn new(downloader_id: i64) -> Self {
+        Self {
+            downloader_id,
+            ledgers: [ThrottleLedger::default(); 4],
+        }
+    }
+
     /// 是否仍占用该下载器。
     #[must_use]
     pub fn is_occupied(&self) -> bool {
-        self.upload.is_occupied() || self.download.is_occupied()
+        self.ledgers.iter().any(ThrottleLedger::is_occupied)
     }
 }
 
 const CONFIG_COLUMNS: &str = "id, enabled, total_upload_kib, wan_safety_factor, \
     min_upload_floor_kib, lan_download_limit_kib, cooldown_secs, downloader_ids_json, updated_at";
-const STATE_COLUMNS: &str = "downloader_id, baseline_up_limit_bytes, \
-    baseline_up_limit_enabled, target_up_limit_bytes, applied_up_limit_bytes, \
-    baseline_dl_limit_bytes, baseline_dl_limit_enabled, target_dl_limit_bytes, \
-    applied_dl_limit_bytes";
+const STATE_COLUMNS: &str = "downloader_id, ledger_json";
 fn validate_downloader_ids(ids: &[i64]) -> Result<Vec<i64>, StorageError> {
     if ids.len() > MAX_THROTTLE_DOWNLOADER_IDS {
         return Err(StorageError::InvalidData(format!(
@@ -175,29 +187,19 @@ fn config_from_row(row: &SqliteRow) -> Result<PlaybackThrottleConfig, StorageErr
     })
 }
 
+fn parse_ledgers(json: &str) -> Result<[ThrottleLedger; 4], StorageError> {
+    serde_json::from_str(json).map_err(|error| {
+        StorageError::CorruptData(format!(
+            "invalid playback_throttle_state.ledger_json: {error}"
+        ))
+    })
+}
+
 fn state_from_row(row: &SqliteRow) -> Result<PlaybackThrottleState, StorageError> {
-    let ledger = |prefix: &str| -> Result<ThrottleLedger, StorageError> {
-        let baseline_bytes: Option<i64> =
-            row.try_get(format!("baseline_{prefix}_limit_bytes").as_str())?;
-        let baseline_enabled: Option<i64> =
-            row.try_get(format!("baseline_{prefix}_limit_enabled").as_str())?;
-        Ok(ThrottleLedger {
-            baseline: baseline_bytes.map(|bytes| SpeedLimit {
-                bytes: u64::try_from(bytes.max(0)).unwrap_or(0),
-                enabled: baseline_enabled.unwrap_or(0) != 0,
-            }),
-            target: row
-                .try_get::<Option<i64>, _>(format!("target_{prefix}_limit_bytes").as_str())?
-                .and_then(|value| u64::try_from(value).ok()),
-            applied: row
-                .try_get::<Option<i64>, _>(format!("applied_{prefix}_limit_bytes").as_str())?
-                .and_then(|value| u64::try_from(value).ok()),
-        })
-    };
+    let json: String = row.try_get("ledger_json")?;
     Ok(PlaybackThrottleState {
         downloader_id: row.try_get("downloader_id")?,
-        upload: ledger("up")?,
-        download: ledger("dl")?,
+        ledgers: parse_ledgers(&json)?,
     })
 }
 
@@ -336,37 +338,16 @@ impl PlaybackThrottleRepo {
 
     /// 整行保存账本（`BEGIN IMMEDIATE`）。这是状态表唯一的写入口。
     pub async fn save_state(&self, state: &PlaybackThrottleState) -> Result<(), StorageError> {
+        let ledger_json = serde_json::to_string(&state.ledgers).map_err(|error| {
+            StorageError::InvalidData(format!("invalid throttle ledger JSON: {error}"))
+        })?;
         let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO playback_throttle_state \
-             (downloader_id, baseline_up_limit_bytes, baseline_up_limit_enabled, \
-              target_up_limit_bytes, applied_up_limit_bytes, baseline_dl_limit_bytes, \
-              baseline_dl_limit_enabled, target_dl_limit_bytes, applied_dl_limit_bytes) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(downloader_id) DO UPDATE SET \
-              baseline_up_limit_bytes = excluded.baseline_up_limit_bytes, \
-              baseline_up_limit_enabled = excluded.baseline_up_limit_enabled, \
-              target_up_limit_bytes = excluded.target_up_limit_bytes, \
-              applied_up_limit_bytes = excluded.applied_up_limit_bytes, \
-              baseline_dl_limit_bytes = excluded.baseline_dl_limit_bytes, \
-              baseline_dl_limit_enabled = excluded.baseline_dl_limit_enabled, \
-              target_dl_limit_bytes = excluded.target_dl_limit_bytes, \
-              applied_dl_limit_bytes = excluded.applied_dl_limit_bytes",
+            "INSERT INTO playback_throttle_state (downloader_id, ledger_json) VALUES (?, ?) \
+             ON CONFLICT(downloader_id) DO UPDATE SET ledger_json = excluded.ledger_json",
         )
         .bind(state.downloader_id)
-        .bind(state.upload.baseline.map(|limit| to_i64(limit.bytes)))
-        .bind(state.upload.baseline.map(|limit| i64::from(limit.enabled)))
-        .bind(state.upload.target.map(to_i64))
-        .bind(state.upload.applied.map(to_i64))
-        .bind(state.download.baseline.map(|limit| to_i64(limit.bytes)))
-        .bind(
-            state
-                .download
-                .baseline
-                .map(|limit| i64::from(limit.enabled)),
-        )
-        .bind(state.download.target.map(to_i64))
-        .bind(state.download.applied.map(to_i64))
+        .bind(&ledger_json)
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;

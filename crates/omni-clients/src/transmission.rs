@@ -18,11 +18,10 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::downloader::{
-    AddTorrentRequest, DIAG_ALT_SPEED_ENABLED, DirectionSnapshot, DownloaderAddOutcome,
-    DownloaderControlRegistry, DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS,
-    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource,
-    TransferSnapshot, endpoint_url, is_success, normalize_hash, sanitize_excerpt,
-    sanitize_torrent_relative_path, status_error,
+    AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlRegistry,
+    DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES,
+    SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url,
+    is_success, normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -784,56 +783,48 @@ impl TransmissionClient {
             ))
         })?;
         let regular = tr_session_limits(&raw);
-        let alt_enabled = raw.alt_speed_enabled == Some(true);
-        let mut bypass_risks = Vec::new();
-        if alt_enabled {
-            bypass_risks.push(DIAG_ALT_SPEED_ENABLED.to_owned());
-        }
         Ok(TransferSnapshot {
             upload: DirectionSnapshot {
                 regular: regular.0,
+                alt: tr_alt_limit(raw.alt_speed_up),
                 speed_bps: stats.upload_speed.max(0).unsigned_abs(),
             },
             download: DirectionSnapshot {
                 regular: regular.1,
+                alt: tr_alt_limit(raw.alt_speed_down),
                 speed_bps: stats.download_speed.max(0).unsigned_abs(),
             },
-            bypass_risks,
+            bypass_risks: Vec::new(),
             utp_rate_limited: raw.utp_enabled,
             tcp_overhead_limited: None,
-            alt_speed_enabled: raw.alt_speed_enabled,
         })
     }
 
-    /// `session-set`：按方向可选写入当前常规限速（kB/s，非零按 1 kB/s 向下取整，至少 1）。
+    /// `session-set`：一次写入四通道限速（kB/s，非零按 1 kB/s 向下取整，至少 1）。
     ///
-    /// 仅写入 `Some` 的方向；恢复禁用态预设时仍写回原始 kB 数值并置 `enabled=false`。
+    /// 常规方向同时写启用标志；备用方向没有启用开关，0 表示完全停止。
     /// 绝不发送 `alt-speed-enabled`，也不触碰替代限速模式。
     pub async fn set_global_transfer_limits(
         &self,
-        upload: Option<SpeedLimit>,
-        download: Option<SpeedLimit>,
+        writes: [Option<SpeedLimit>; 4],
     ) -> Result<(), ClientError> {
         let mut arguments = Map::new();
-        if let Some(update) = upload {
-            arguments.insert(
-                "speed-limit-up-enabled".to_owned(),
-                Value::Bool(update.enabled),
-            );
-            arguments.insert(
-                "speed-limit-up".to_owned(),
-                json!(tr_update_kib(update.bytes)),
-            );
-        }
-        if let Some(update) = download {
-            arguments.insert(
-                "speed-limit-down-enabled".to_owned(),
-                Value::Bool(update.enabled),
-            );
-            arguments.insert(
-                "speed-limit-down".to_owned(),
-                json!(tr_update_kib(update.bytes)),
-            );
+        for (key, update) in [
+            "speed-limit-up",
+            "speed-limit-down",
+            "alt-speed-up",
+            "alt-speed-down",
+        ]
+        .into_iter()
+        .zip(writes)
+        {
+            let Some(update) = update else {
+                continue;
+            };
+            if key.starts_with("speed-limit-") {
+                arguments.insert(format!("{key}-enabled"), Value::Bool(update.enabled));
+            }
+            arguments.insert(key.to_owned(), json!(tr_update_kib(update.bytes)));
         }
         if arguments.is_empty() {
             return Ok(());
@@ -924,6 +915,14 @@ fn tr_limit_bytes_raw(value_kib: Option<i64>) -> u64 {
         .max(0)
         .unsigned_abs()
         .saturating_mul(1000)
+}
+
+/// Transmission 备用限速没有启用开关：0 是“完全停止”，按硬上限 0 表示。
+fn tr_alt_limit(value_kib: Option<i64>) -> SpeedLimit {
+    SpeedLimit {
+        bytes: tr_limit_bytes_raw(value_kib),
+        enabled: true,
+    }
 }
 
 /// 更新方向限速时换算 KiB/s：保留禁用态非零预设值（仅 0 保持 0）。
@@ -1103,8 +1102,10 @@ struct TrSessionRaw {
     speed_limit_down_enabled: Option<bool>,
     #[serde(rename = "utp-enabled")]
     utp_enabled: Option<bool>,
-    #[serde(rename = "alt-speed-enabled")]
-    alt_speed_enabled: Option<bool>,
+    #[serde(rename = "alt-speed-up")]
+    alt_speed_up: Option<i64>,
+    #[serde(rename = "alt-speed-down")]
+    alt_speed_down: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]

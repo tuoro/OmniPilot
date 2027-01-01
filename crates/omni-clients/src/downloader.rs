@@ -518,19 +518,19 @@ pub struct DownloaderAddOutcome {
 pub const QB_UTP_RATE_NOT_LIMITED: &str = "qb_utp_rate_not_limited";
 /// qBittorrent 风险码：`limit_tcp_overhead == false`，TCP 开销不受限速约束。
 pub const QB_TCP_OVERHEAD_NOT_LIMITED: &str = "qb_tcp_overhead_not_limited";
-/// 诊断/风险码：备用限速模式处于生效状态（两种下载器共用）。
-pub const DIAG_ALT_SPEED_ENABLED: &str = "alt_speed_enabled";
 
-/// 单个方向的传输快照。
+/// 单个方向的传输快照（常规与备用两套限速）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DirectionSnapshot {
     /// 常规限速（qBittorrent preferences / Transmission speed-limit-*）。
     pub regular: SpeedLimit,
+    /// 备用限速（qBittorrent alt_*_limit / Transmission alt-speed-*）。
+    pub alt: SpeedLimit,
     /// 实时速度（字节/秒）。
     pub speed_bps: u64,
 }
 
-/// 一次读取得到的传输快照：常规限速、实时速度、绕过风险与模式状态。
+/// 一次读取得到的传输快照：两套限速、实时速度与绕过风险。
 ///
 /// 对账、速率校验与预检共用同一份快照，避免重复读取与额外 RPC。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -545,8 +545,6 @@ pub struct TransferSnapshot {
     pub utp_rate_limited: Option<bool>,
     /// TCP 开销是否计入限速（`None` 表示未知/不适用）。
     pub tcp_overhead_limited: Option<bool>,
-    /// 备用限速模式是否生效（`None` 表示未知）。
-    pub alt_speed_enabled: Option<bool>,
 }
 
 /// 统一下载器驱动枚举。
@@ -651,7 +649,7 @@ impl DownloaderDriver {
         }
     }
 
-    /// 一次读取完整传输快照（常规限速、当前生效限速、速度、风险与模式）。
+    /// 一次读取完整传输快照（常规/备用限速、速度与风险）。
     pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
         match self {
             Self::QBittorrent(client) => client.transfer_snapshot().await,
@@ -659,15 +657,14 @@ impl DownloaderDriver {
         }
     }
 
-    /// 按方向可选更新常规限速（字节/秒）；不动备用限速。
+    /// 一次请求更新四通道限速，顺序为常规上传、常规下载、备用上传、备用下载；`None` 表示不写。
     pub async fn set_global_transfer_limits(
         &self,
-        upload: Option<SpeedLimit>,
-        download: Option<SpeedLimit>,
+        writes: [Option<SpeedLimit>; 4],
     ) -> Result<(), ClientError> {
         match self {
-            Self::QBittorrent(client) => client.set_global_transfer_limits(upload, download).await,
-            Self::Transmission(client) => client.set_global_transfer_limits(upload, download).await,
+            Self::QBittorrent(client) => client.set_global_transfer_limits(writes).await,
+            Self::Transmission(client) => client.set_global_transfer_limits(writes).await,
         }
     }
 

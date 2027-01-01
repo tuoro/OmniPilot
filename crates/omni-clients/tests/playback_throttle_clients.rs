@@ -1,7 +1,7 @@
 //! 全局限速原语（qBittorrent / Transmission）的 mock HTTP 集成测试。
 //!
-//! 覆盖：qBittorrent 常规限速走 `app/preferences`/`app/setPreferences`、备用模式
-//! 只读推断、1024 字节量化；Transmission 1000 字节单位与禁用预设保留；
+//! 覆盖：qBittorrent 常规/备用限速走 `app/preferences`/`app/setPreferences`、
+//! 1024 字节量化；Transmission 常规/备用 1000 字节单位与禁用预设保留；
 //! 两者均绝不调用 qB `toggleSpeedLimitsMode` / 写 Transmission `alt-speed-enabled`。
 
 mod support;
@@ -77,8 +77,8 @@ fn qb_handler(request: &MockRequest) -> MockResponse {
             json!({
                 "up_info_speed": 111,
                 "dl_info_speed": 222,
-                "up_rate_limit": 2048,
-                "dl_rate_limit": 1024
+                "up_rate_limit": 4096,
+                "dl_rate_limit": 0
             }),
         ),
         "/api/v2/app/setPreferences" => {
@@ -94,7 +94,7 @@ fn qb_handler(request: &MockRequest) -> MockResponse {
 }
 
 #[tokio::test]
-async fn qb_snapshot_uses_preferences_regular_limits_and_infers_alt_mode() {
+async fn qb_snapshot_reads_both_limit_sets_from_preferences() {
     let server = MockServer::start(qb_handler).await;
     let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
     let snapshot = client.transfer_snapshot().await.expect("snapshot");
@@ -112,7 +112,20 @@ async fn qb_snapshot_uses_preferences_regular_limits_and_infers_alt_mode() {
             enabled: false
         }
     );
-    assert_eq!(snapshot.alt_speed_enabled, Some(true));
+    assert_eq!(
+        snapshot.upload.alt,
+        SpeedLimit {
+            bytes: 2048,
+            enabled: true
+        }
+    );
+    assert_eq!(
+        snapshot.download.alt,
+        SpeedLimit {
+            bytes: 1024,
+            enabled: true
+        }
+    );
     assert_eq!(snapshot.upload.speed_bps, 111);
     assert_eq!(snapshot.download.speed_bps, 222);
     assert!(snapshot.bypass_risks.is_empty());
@@ -173,20 +186,28 @@ fn assert_eq_no_writes(server: &MockServer) {
 }
 
 #[tokio::test]
-async fn qb_set_limits_writes_regular_preferences_only_and_quantizes_1024() {
+async fn qb_set_limits_writes_four_channels_in_one_request_and_quantizes_1024() {
     let server = MockServer::start(qb_handler).await;
     let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
+    let mut writes = [None; 4];
+    writes[0] = Some(SpeedLimit {
+        bytes: 2_000_000,
+        enabled: true,
+    });
+    writes[1] = Some(SpeedLimit {
+        bytes: 0,
+        enabled: false,
+    });
+    writes[2] = Some(SpeedLimit {
+        bytes: 4096,
+        enabled: true,
+    });
+    writes[3] = Some(SpeedLimit {
+        bytes: 0,
+        enabled: false,
+    });
     client
-        .set_global_transfer_limits(
-            Some(SpeedLimit {
-                bytes: 2_000_000,
-                enabled: true,
-            }),
-            Some(SpeedLimit {
-                bytes: 0,
-                enabled: false,
-            }),
-        )
+        .set_global_transfer_limits(writes)
         .await
         .expect("set preferences");
     let requests = server.requests();
@@ -197,8 +218,16 @@ async fn qb_set_limits_writes_regular_preferences_only_and_quantizes_1024() {
     assert_eq!(writes.len(), 1);
     let form = form_map(&writes[0].body);
     let payload: Value = serde_json::from_str(&form["json"]).expect("json payload");
-    // 客户端原样写 effective_bytes（量化由引擎在算目标时做一次）。
-    assert_eq!(payload, json!({"up_limit": 2_000_000, "dl_limit": 0}));
+    // 客户端原样写上限（量化由引擎在算目标时做一次）。
+    assert_eq!(
+        payload,
+        json!({
+            "up_limit": 2_000_000,
+            "dl_limit": 0,
+            "alt_up_limit": 4096,
+            "alt_dl_limit": 0
+        })
+    );
     assert_eq!(
         client.quantize_limit(2_000_000),
         1_999_872,
@@ -214,25 +243,22 @@ async fn qb_set_limits_writes_regular_preferences_only_and_quantizes_1024() {
 }
 
 #[tokio::test]
-async fn qb_set_limits_never_writes_alt_limits() {
+async fn qb_set_limits_only_writes_requested_channels() {
     let server = MockServer::start(qb_handler).await;
     let client = driver(DownloaderKind::Qbittorrent, &server.base_url());
+    let mut writes = [None; 4];
+    writes[0] = Some(SpeedLimit {
+        bytes: 4096,
+        enabled: true,
+    });
     client
-        .set_global_transfer_limits(
-            Some(SpeedLimit {
-                bytes: 4096,
-                enabled: true,
-            }),
-            None,
-        )
+        .set_global_transfer_limits(writes)
         .await
         .expect("set upload only");
     let body = &server.requests()[1].body;
     let form = form_map(body);
     let payload: Value = serde_json::from_str(&form["json"]).expect("json");
-    assert!(payload.get("up_limit").is_some());
-    assert!(payload.get("alt_up_limit").is_none());
-    assert!(payload.get("alt_dl_limit").is_none());
+    assert_eq!(payload, json!({"up_limit": 4096}));
 }
 
 fn tr_handler(
@@ -275,7 +301,7 @@ fn tr_handler(
 }
 
 #[tokio::test]
-async fn transmission_snapshot_uses_decimal_kb_and_reports_alt_mode() {
+async fn transmission_snapshot_uses_decimal_kb_and_alt_zero_means_stop() {
     let server = MockServer::start(tr_handler(
         json!({
             "version": "4.0.6",
@@ -283,7 +309,7 @@ async fn transmission_snapshot_uses_decimal_kb_and_reports_alt_mode() {
             "speed-limit-up-enabled": true,
             "speed-limit-down": 999,
             "speed-limit-down-enabled": false,
-            "alt-speed-up": 100,
+            "alt-speed-up": 0,
             "alt-speed-down": 200,
             "alt-speed-enabled": true,
             "utp-enabled": true
@@ -307,7 +333,23 @@ async fn transmission_snapshot_uses_decimal_kb_and_reports_alt_mode() {
             enabled: false
         }
     );
-    assert_eq!(snapshot.alt_speed_enabled, Some(true));
+    assert_eq!(
+        snapshot.upload.alt,
+        SpeedLimit {
+            bytes: 0,
+            enabled: true
+        },
+        "Transmission alt 0 is a stop cap, not unlimited"
+    );
+    assert_eq!(snapshot.upload.alt.limit_cap(), Some(0));
+    assert_eq!(
+        snapshot.download.alt,
+        SpeedLimit {
+            bytes: 200_000,
+            enabled: true
+        }
+    );
+    assert!(snapshot.bypass_risks.is_empty());
     assert_eq!(snapshot.upload.speed_bps, 12345);
     assert_eq!(snapshot.download.speed_bps, 67890);
     assert_eq!(client.quantize_limit(8_739_840), 8_739_000);
@@ -328,27 +370,38 @@ async fn transmission_set_limits_writes_decimal_kb_and_preserves_disabled_preset
     ))
     .await;
     let client = driver(DownloaderKind::Transmission, &server.base_url());
+    let mut writes = [None; 4];
+    writes[0] = Some(SpeedLimit {
+        bytes: 8_739_840,
+        enabled: true,
+    });
+    writes[1] = Some(SpeedLimit {
+        bytes: 1_500,
+        enabled: true,
+    });
+    writes[2] = Some(SpeedLimit {
+        bytes: 100_000,
+        enabled: true,
+    });
+    writes[3] = Some(SpeedLimit {
+        bytes: 200_000,
+        enabled: true,
+    });
     client
-        .set_global_transfer_limits(
-            Some(SpeedLimit {
-                bytes: 8_739_840,
-                enabled: true,
-            }),
-            Some(SpeedLimit {
-                bytes: 1_500,
-                enabled: true,
-            }),
-        )
+        .set_global_transfer_limits(writes)
         .await
         .expect("set limits");
+    let mut writes = [None; 4];
+    writes[0] = Some(SpeedLimit {
+        bytes: 500_000,
+        enabled: false,
+    });
+    writes[2] = Some(SpeedLimit {
+        bytes: 0,
+        enabled: true,
+    });
     client
-        .set_global_transfer_limits(
-            Some(SpeedLimit {
-                bytes: 500_000,
-                enabled: false,
-            }),
-            None,
-        )
+        .set_global_transfer_limits(writes)
         .await
         .expect("restore upload preset");
     let session_sets: Vec<Value> = server
@@ -366,7 +419,9 @@ async fn transmission_set_limits_writes_decimal_kb_and_preserves_disabled_preset
             "speed-limit-up-enabled": true,
             "speed-limit-up": 8739,
             "speed-limit-down-enabled": true,
-            "speed-limit-down": 1
+            "speed-limit-down": 1,
+            "alt-speed-up": 100,
+            "alt-speed-down": 200
         }),
         "decimal kB floor, non-zero at least 1 kB/s"
     );
@@ -374,9 +429,10 @@ async fn transmission_set_limits_writes_decimal_kb_and_preserves_disabled_preset
         session_sets[1],
         json!({
             "speed-limit-up-enabled": false,
-            "speed-limit-up": 500
+            "speed-limit-up": 500,
+            "alt-speed-up": 0
         }),
-        "disabled preset value and flag preserved"
+        "disabled preset value and flag preserved; alt 0 writes stop"
     );
     assert!(
         server.requests().iter().all(|request| {

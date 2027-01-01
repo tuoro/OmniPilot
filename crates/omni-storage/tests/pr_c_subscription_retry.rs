@@ -222,24 +222,22 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
     assert!(updated.enabled);
     assert_eq!(updated.downloader_ids, vec![downloader_id]);
 
-    let mut state = PlaybackThrottleState {
-        downloader_id,
-        upload: ThrottleLedger {
-            baseline: Some(SpeedLimit {
-                bytes: 500_000,
-                enabled: true,
-            }),
-            target: Some(300_000),
-            applied: Some(300_000),
-        },
-        download: ThrottleLedger {
-            baseline: Some(SpeedLimit {
-                bytes: 800_000,
-                enabled: false,
-            }),
-            target: Some(400_000),
-            applied: Some(400_000),
-        },
+    let mut state = PlaybackThrottleState::new(downloader_id);
+    state.ledgers[0] = ThrottleLedger {
+        baseline: Some(SpeedLimit {
+            bytes: 500_000,
+            enabled: true,
+        }),
+        target: Some(300_000),
+        applied: Some(300_000),
+    };
+    state.ledgers[1] = ThrottleLedger {
+        baseline: Some(SpeedLimit {
+            bytes: 800_000,
+            enabled: false,
+        }),
+        target: Some(400_000),
+        applied: Some(400_000),
     };
     repo.save_state(&state).await.expect("save state");
     let stored = repo
@@ -250,17 +248,17 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
     assert_eq!(stored, state);
     assert_eq!(repo.list_states().await.expect("list").len(), 1);
 
-    state.download.target = Some(200_000);
-    state.download.applied = Some(200_000);
+    state.ledgers[1].target = Some(200_000);
+    state.ledgers[1].applied = Some(200_000);
     repo.save_state(&state).await.expect("update state");
     let stored = repo
         .get_state(downloader_id)
         .await
         .expect("get state")
         .expect("exists");
-    assert_eq!(stored.download.target, Some(200_000));
+    assert_eq!(stored.ledgers[1].target, Some(200_000));
     assert_eq!(
-        stored.download.baseline.map(|limit| limit.enabled),
+        stored.ledgers[1].baseline.map(|limit| limit.enabled),
         Some(false)
     );
 

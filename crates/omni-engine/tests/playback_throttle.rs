@@ -189,7 +189,12 @@ async fn qb_set_preferences(State(mock): State<QbMock>, body: Bytes) -> Response
     if let Some(value) = payload.get("dl_limit").and_then(Value::as_u64) {
         state.regular_dl = value;
     }
-    // 官方 setPreferences 的 alt_* 是另一套值；本实现刻意忽略，用于断言我们不写它。
+    if let Some(value) = payload.get("alt_up_limit").and_then(Value::as_u64) {
+        state.alt_up = value;
+    }
+    if let Some(value) = payload.get("alt_dl_limit").and_then(Value::as_u64) {
+        state.alt_dl = value;
+    }
     (StatusCode::OK, "").into_response()
 }
 
@@ -266,7 +271,7 @@ async fn setup_alt() -> Fixture {
         "playback-throttle-alt",
         Duration::from_millis(40),
         20_000 * 1024,
-        1_000 * 1024,
+        20_000 * 1024,
     )
     .await
 }
@@ -331,46 +336,131 @@ fn restart_service(fixture: &Fixture) -> PlaybackThrottleService {
 const TARGET_UP: u64 = 8_739_840;
 
 #[tokio::test]
-async fn qb_alt_enabled_during_playback_preserves_regular_and_alt_values() {
-    let fixture = setup_alt().await;
-    fixture
-        .service
-        .update_config(enabled_config(10_000, 256))
-        .await
-        .expect("enable");
-    wan_session(&fixture, 8_000_000);
-    fixture.service.tick().await.expect("22:59 play start");
-    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
+async fn qb_alt_mode_switch_during_playback_caps_both_and_restores() {
+    for initial_alt_speed in [false, true] {
+        let fixture = setup_alt().await;
+        fixture.mock.state().alt_speed = initial_alt_speed;
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        wan_session(&fixture, 8_000_000);
+        fixture.service.tick().await.expect("22:59 play start");
+        assert_four(&fixture, TARGET_UP, TARGET_UP, 0, 0);
+        let writes = fixture.mock.state().set_preferences.len();
+        assert_eq!(writes, 1);
 
-    // 23:00 用户的定时备用限速开启。
-    fixture.mock.state().alt_speed = true;
-    wait_check().await;
-    fixture.service.tick().await.expect("23:00 alt mode on");
-    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
-    let status = fixture.service.status().await.expect("status");
-    assert_eq!(status.downloaders[0].alt_speed_enabled, Some(true));
-    assert_eq!(
-        status.downloaders[0].upload.diagnostic.as_deref(),
-        Some("alt_speed_enabled")
-    );
+        fixture.mock.state().alt_speed = !initial_alt_speed;
+        wait_check().await;
+        fixture.service.tick().await.expect("23:00 alt mode switch");
+        assert_four(&fixture, TARGET_UP, TARGET_UP, 0, 0);
+        assert_eq!(fixture.mock.state().set_preferences.len(), writes);
 
-    // 23:10 播放结束：自然走冷却后恢复。
-    fixture.tracker.clear();
-    fixture.service.tick().await.expect("cooldown start");
-    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
-    tokio::time::sleep(Duration::from_millis(5_200)).await;
-    fixture
-        .service
-        .tick()
-        .await
-        .expect("23:10 restore after cooldown");
-    assert_four(&fixture, 20_000 * 1024, 1_000 * 1024, 0, 0);
-    assert_no_alt_writes(&fixture);
+        fixture.tracker.clear();
+        fixture.service.tick().await.expect("cooldown start");
+        assert_four(&fixture, TARGET_UP, TARGET_UP, 0, 0);
+        tokio::time::sleep(Duration::from_millis(5_200)).await;
+        fixture
+            .service
+            .tick()
+            .await
+            .expect("23:10 restore after cooldown");
+        assert_four(&fixture, 20_000 * 1024, 20_000 * 1024, 0, 0);
+        assert_no_mode_writes(&fixture);
+    }
 }
 
 #[tokio::test]
-async fn qb_alt_disabled_during_playback_preserves_regular_and_alt_values() {
-    let fixture = setup_alt().await;
+async fn qb_alt_high_or_unlimited_is_capped_in_one_request_and_restored() {
+    for (label, regular, alt) in [("high", 20_000 * 1024, 20_000 * 1024), ("unlimited", 0, 0)] {
+        let fixture = setup().await;
+        set_limits(&fixture, regular, alt, regular, alt);
+        fixture.mock.state().alt_speed = true;
+        fixture
+            .service
+            .update_config(both_config())
+            .await
+            .expect("enable");
+        wan_session(&fixture, 8_000_000);
+        lan_session(&fixture);
+        fixture.service.tick().await.expect("apply both");
+        assert_four(&fixture, TARGET_UP, TARGET_UP, 500 * 1024, 500 * 1024);
+        {
+            let state = fixture.mock.state();
+            assert_eq!(
+                state.set_preferences.len(),
+                1,
+                "{label}: four values must be written in one setPreferences call"
+            );
+            let payload = &state.set_preferences[0];
+            assert_eq!(payload["up_limit"], json!(TARGET_UP));
+            assert_eq!(payload["dl_limit"], json!(500 * 1024));
+            assert_eq!(payload["alt_up_limit"], json!(TARGET_UP));
+            assert_eq!(payload["alt_dl_limit"], json!(500 * 1024));
+            assert!(state.requests.iter().all(|request| {
+                !request.contains("transfer/set") && !request.contains("toggleSpeedLimitsMode")
+            }));
+        }
+        fixture.tracker.clear();
+        fixture.service.restore_all().await.expect("restore");
+        assert_four(&fixture, regular, alt, regular, alt);
+    }
+}
+
+#[tokio::test]
+async fn qb_alt_lower_than_target_is_not_written() {
+    let fixture = setup_with_interval(
+        "alt-lower",
+        Duration::from_millis(40),
+        20_000 * 1024,
+        1024 * 1024,
+    )
+    .await;
+    set_limits(
+        &fixture,
+        20_000 * 1024,
+        1024 * 1024,
+        20_000 * 1024,
+        100 * 1024,
+    );
+    fixture.mock.state().alt_speed = true;
+    fixture
+        .service
+        .update_config(both_config())
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    lan_session(&fixture);
+    fixture.service.tick().await.expect("apply both");
+    assert_four(&fixture, TARGET_UP, 1024 * 1024, 500 * 1024, 100 * 1024);
+    {
+        let state = fixture.mock.state();
+        assert_eq!(state.set_preferences.len(), 1);
+        let payload = &state.set_preferences[0];
+        assert_eq!(payload["up_limit"], json!(TARGET_UP));
+        assert_eq!(payload["dl_limit"], json!(500 * 1024));
+        assert!(
+            payload.get("alt_up_limit").is_none() && payload.get("alt_dl_limit").is_none(),
+            "alt limits already below target must not be written at all: {payload}"
+        );
+    }
+    assert_no_alt_writes(&fixture);
+    fixture.tracker.clear();
+    fixture.service.restore_all().await.expect("restore");
+    assert_four(
+        &fixture,
+        20_000 * 1024,
+        1024 * 1024,
+        20_000 * 1024,
+        100 * 1024,
+    );
+}
+
+#[tokio::test]
+async fn qb_alt_user_change_during_playback_is_preserved_after_restore() {
+    let fixture =
+        setup_with_interval("alt-user-change", Duration::from_millis(40), 0, 1024 * 1024).await;
     fixture.mock.state().alt_speed = true;
     fixture
         .service
@@ -378,25 +468,34 @@ async fn qb_alt_disabled_during_playback_preserves_regular_and_alt_values() {
         .await
         .expect("enable");
     wan_session(&fixture, 8_000_000);
-    fixture.service.tick().await.expect("22:59 play start");
-    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
+    fixture.service.tick().await.expect("apply WAN");
+    assert_four(&fixture, TARGET_UP, 1024 * 1024, 0, 0);
+    assert!(
+        fixture.mock.state().set_preferences[0]
+            .get("alt_up_limit")
+            .is_none()
+    );
 
-    // 23:00 定时关闭备用限速，常规限速重新生效。
-    fixture.mock.state().alt_speed = false;
+    fixture.mock.state().alt_up = 20_000 * 1024;
     wait_check().await;
-    fixture.service.tick().await.expect("23:00 alt mode off");
-    assert_four(&fixture, TARGET_UP, 1_000 * 1024, 0, 0);
+    fixture.service.tick().await.expect("reapply changed alt");
+    assert_four(&fixture, TARGET_UP, TARGET_UP, 0, 0);
+    assert_eq!(
+        fixture.mock.state().set_preferences.last().expect("write")["alt_up_limit"],
+        json!(TARGET_UP)
+    );
 
     fixture.tracker.clear();
-    fixture.service.tick().await.expect("cooldown start");
-    tokio::time::sleep(Duration::from_millis(5_200)).await;
-    fixture
-        .service
-        .tick()
-        .await
-        .expect("23:10 restore after cooldown");
-    assert_four(&fixture, 20_000 * 1024, 1_000 * 1024, 0, 0);
-    assert_no_alt_writes(&fixture);
+    fixture.service.restore_all().await.expect("restore");
+    assert_four(&fixture, 0, 20_000 * 1024, 0, 0);
+}
+
+fn set_limits(fixture: &Fixture, regular_up: u64, alt_up: u64, regular_dl: u64, alt_dl: u64) {
+    let mut state = fixture.mock.state();
+    state.regular_up = regular_up;
+    state.alt_up = alt_up;
+    state.regular_dl = regular_dl;
+    state.alt_dl = alt_dl;
 }
 
 fn assert_four(fixture: &Fixture, regular_up: u64, alt_up: u64, regular_dl: u64, alt_dl: u64) {
@@ -408,13 +507,26 @@ fn assert_four(fixture: &Fixture, regular_up: u64, alt_up: u64, regular_dl: u64,
 }
 
 fn assert_no_alt_writes(fixture: &Fixture) {
+    {
+        let state = fixture.mock.state();
+        assert!(
+            state
+                .set_preferences
+                .iter()
+                .all(|payload| payload.get("alt_up_limit").is_none()
+                    && payload.get("alt_dl_limit").is_none())
+        );
+    }
+    assert_no_mode_writes(fixture);
+}
+
+fn assert_no_mode_writes(fixture: &Fixture) {
     let state = fixture.mock.state();
     assert!(
-        state
-            .set_preferences
-            .iter()
-            .all(|payload| payload.get("alt_up_limit").is_none()
-                && payload.get("alt_dl_limit").is_none())
+        state.set_preferences.iter().all(|payload| {
+            payload.get("alt-speed-enabled").is_none() && payload.get("alt_speed_enabled").is_none()
+        }),
+        "must never write an alt-speed-enabled switch"
     );
     assert!(state.requests.iter().all(|request| {
         !request.contains("transfer/set") && !request.contains("toggleSpeedLimitsMode")
@@ -529,16 +641,26 @@ async fn wan_keeps_lower_user_limit_and_only_writes_upload_direction() {
             state.regular_up, 200_000,
             "lower original must not be raised"
         );
-        assert!(state.set_preferences.is_empty());
+        assert_eq!(state.alt_up, TARGET_UP, "unlimited alt must be capped");
+        assert_eq!(state.set_preferences.len(), 1);
+        let payload = &state.set_preferences[0];
+        assert!(
+            payload.get("up_limit").is_none(),
+            "regular limit below target must not be written"
+        );
+        assert_eq!(payload["alt_up_limit"], json!(TARGET_UP));
         assert_eq!(state.regular_dl, 0);
+        assert_eq!(state.alt_dl, 0);
     }
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(
-        stored.upload.baseline.map(|limit| limit.bytes),
+        stored.ledgers[0].baseline.map(|limit| limit.bytes),
         Some(200_000)
     );
-    assert_eq!(stored.upload.target, Some(200_000));
-    assert_eq!(stored.upload.applied, Some(200_000));
+    assert_eq!(stored.ledgers[0].target, Some(200_000));
+    assert_eq!(stored.ledgers[0].applied, Some(200_000));
+    assert_eq!(stored.ledgers[2].target, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[2].applied, Some(TARGET_UP));
 }
 
 #[tokio::test]
@@ -558,8 +680,8 @@ async fn wan_applies_reserved_upload_target_and_restores_after_cooldown() {
         assert_eq!(state.set_preferences.len(), 1);
     }
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.upload.baseline.map(|limit| limit.bytes), Some(0));
-    assert_eq!(stored.upload.applied, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[0].baseline.map(|limit| limit.bytes), Some(0));
+    assert_eq!(stored.ledgers[0].applied, Some(TARGET_UP));
 
     fixture.tracker.clear();
     fixture.service.tick().await.expect("cooldown start");
@@ -597,7 +719,7 @@ async fn external_change_during_playback_is_reapplied_and_restored_as_new_baseli
     }
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(
-        stored.upload.baseline.map(|limit| limit.bytes),
+        stored.ledgers[0].baseline.map(|limit| limit.bytes),
         Some(20_000 * 1024)
     );
 
@@ -621,8 +743,15 @@ async fn release_leaves_external_value_untouched_when_changed_before_restore() {
     let writes_before = fixture.mock.state().set_preferences.len();
     fixture.tracker.clear();
     fixture.service.restore_all().await.expect("restore");
-    assert_eq!(fixture.mock.state().regular_up, 20_000 * 1024);
-    assert_eq!(fixture.mock.state().set_preferences.len(), writes_before);
+    {
+        let state = fixture.mock.state();
+        assert_eq!(state.regular_up, 20_000 * 1024);
+        assert_eq!(state.alt_up, 0, "owned alt limit still restores");
+        assert_eq!(state.set_preferences.len(), writes_before + 1);
+        let payload = state.set_preferences.last().expect("restore write");
+        assert!(payload.get("up_limit").is_none());
+        assert_eq!(payload["alt_up_limit"], json!(0));
+    }
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -664,8 +793,8 @@ async fn crash_before_set_cleans_up_without_leaving_limit() {
     fixture.mock.state().fail_set_preferences = true;
     fixture.service.tick().await.expect("tick records failure");
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.upload.target, Some(TARGET_UP));
-    assert_eq!(stored.upload.applied, None);
+    assert_eq!(stored.ledgers[0].target, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[0].applied, None);
     assert_eq!(fixture.mock.state().regular_up, 0);
 
     fixture.tracker.clear();
@@ -686,7 +815,6 @@ async fn crash_after_set_before_applied_record_restores_baseline() {
     wan_session(&fixture, 8_000_000);
     sqlx::query(
         "CREATE TRIGGER fail_applied BEFORE UPDATE ON playback_throttle_state \
-         WHEN NEW.applied_up_limit_bytes IS NOT NULL AND OLD.applied_up_limit_bytes IS NULL \
          BEGIN SELECT RAISE(ABORT, 'crash after set'); END",
     )
     .execute(fixture.harness.db.pool())
@@ -694,8 +822,8 @@ async fn crash_after_set_before_applied_record_restores_baseline() {
     .expect("trigger");
     fixture.service.tick().await.expect("tick records failure");
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.upload.target, Some(TARGET_UP));
-    assert_eq!(stored.upload.applied, None);
+    assert_eq!(stored.ledgers[0].target, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[0].applied, None);
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
 
     sqlx::query("DROP TRIGGER fail_applied")
@@ -727,8 +855,8 @@ async fn crash_release_before_restore_write_retries_on_restart() {
         .await
         .expect("restore attempt");
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.upload.target, None);
-    assert_eq!(stored.upload.applied, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[0].target, None);
+    assert_eq!(stored.ledgers[0].applied, Some(TARGET_UP));
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
 
     fixture.mock.state().fail_set_preferences = false;
@@ -763,8 +891,8 @@ async fn crash_release_after_restore_write_clears_state_on_restart() {
         .expect("restore attempt");
     assert_eq!(fixture.mock.state().regular_up, 0);
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.upload.target, None);
-    assert_eq!(stored.upload.applied, Some(TARGET_UP));
+    assert_eq!(stored.ledgers[0].target, None);
+    assert_eq!(stored.ledgers[0].applied, Some(TARGET_UP));
 
     sqlx::query("DROP TRIGGER fail_clear_applied")
         .execute(fixture.harness.db.pool())
@@ -774,6 +902,46 @@ async fn crash_release_after_restore_write_clears_state_on_restart() {
     restarted.tick().await.expect("recovery");
     assert_eq_original(&fixture);
     assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn corrupt_ledger_errors_reconcile_without_writes_and_keeps_row() {
+    let fixture = setup_with_interval("corrupt-ledger", Duration::from_millis(40), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    sqlx::query(
+        "INSERT INTO playback_throttle_state (downloader_id, ledger_json) VALUES (?, 'not-json')",
+    )
+    .bind(fixture.downloader_id)
+    .execute(fixture.harness.db.pool())
+    .await
+    .expect("seed corrupt ledger");
+    let requests_before = fixture.mock.state().requests.len();
+    let error = fixture
+        .service
+        .tick()
+        .await
+        .expect_err("corrupt ledger must error");
+    assert!(
+        matches!(
+            error,
+            omni_engine::PlaybackThrottleError::Storage(omni_storage::StorageError::CorruptData(_))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(fixture.mock.state().requests.len(), requests_before);
+    let raw: String = sqlx::query_scalar(
+        "SELECT ledger_json FROM playback_throttle_state WHERE downloader_id = ?",
+    )
+    .bind(fixture.downloader_id)
+    .fetch_one(fixture.harness.db.pool())
+    .await
+    .expect("raw row");
+    assert_eq!(raw, "not-json");
 }
 
 fn assert_eq_original(fixture: &Fixture) {
@@ -830,7 +998,6 @@ async fn preflight_reports_qb_bypass_risks_from_one_snapshot() {
     assert_eq!(entries.len(), 1);
     let entry = &entries[0];
     assert!(entry.ok);
-    assert_eq!(entry.alt_speed_enabled, Some(true));
     assert!(
         entry
             .bypass_risks
@@ -922,20 +1089,18 @@ async fn tr_rpc(State(mock): State<TrMock>, Json(payload): Json<Value>) -> Respo
     }
 }
 
-#[tokio::test]
-async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
-    let harness = Harness::new("transmission-presets", ScraperConfig::default()).await;
-    let mock = TrMock::new(json!({
-        "version": "4.0.6",
-        "speed-limit-up": 500,
-        "speed-limit-up-enabled": false,
-        "speed-limit-down": 800,
-        "speed-limit-down-enabled": false,
-        "alt-speed-up": 100,
-        "alt-speed-down": 200,
-        "utp-enabled": true,
-        "alt-speed-enabled": false
-    }));
+async fn setup_transmission(
+    label: &str,
+    session: Value,
+) -> (
+    Harness,
+    TrMock,
+    i64,
+    PlaybackSessionTracker,
+    PlaybackThrottleService,
+) {
+    let harness = Harness::new(label, ScraperConfig::default()).await;
+    let mock = TrMock::new(session);
     let router = Router::new()
         .route("/transmission/rpc", post(tr_rpc))
         .with_state(mock.clone());
@@ -967,6 +1132,89 @@ async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
         tracker.clone(),
     )
     .with_check_interval(Duration::from_millis(40));
+    (harness, mock, downloader_id, tracker, service)
+}
+
+#[tokio::test]
+async fn transmission_zero_means_stopped_and_is_never_raised() {
+    for (regular_up, alt_up) in [(0, 20_000), (20_000, 0)] {
+        let (_harness, mock, _id, tracker, service) = setup_transmission(
+            &format!("tr-zero-{regular_up}-{alt_up}"),
+            json!({
+                "version": "4.0.6",
+                "speed-limit-up": regular_up,
+                "speed-limit-up-enabled": true,
+                "speed-limit-down": 0,
+                "speed-limit-down-enabled": false,
+                "alt-speed-up": alt_up,
+                "alt-speed-down": 0,
+                "utp-enabled": true,
+                "alt-speed-enabled": false
+            }),
+        )
+        .await;
+        service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
+        service.tick().await.expect("apply WAN");
+        {
+            let state = mock.state();
+            assert_eq!(
+                state.session["speed-limit-up-enabled"],
+                json!(true),
+                "regular enabled flag must stay enabled"
+            );
+            if regular_up == 0 {
+                assert_eq!(
+                    state.session["speed-limit-up"],
+                    json!(0),
+                    "Transmission regular 0 (stop) must not be raised"
+                );
+                assert_eq!(state.session["alt-speed-up"], json!(8739));
+            } else {
+                assert_eq!(state.session["alt-speed-up"], json!(0));
+                assert_eq!(
+                    state.session["speed-limit-up"],
+                    json!(8739),
+                    "Transmission alt 0 (stop) must not be raised"
+                );
+            }
+            assert_eq!(state.set_arguments.len(), 1);
+            assert!(
+                state
+                    .set_arguments
+                    .iter()
+                    .all(|arguments| !arguments.to_string().contains("alt-speed-enabled"))
+            );
+        }
+        tracker.clear();
+        service.restore_all().await.expect("restore");
+        let state = mock.state();
+        assert_eq!(state.session["speed-limit-up"], json!(regular_up));
+        assert_eq!(state.session["alt-speed-up"], json!(alt_up));
+        assert_eq!(state.session["speed-limit-up-enabled"], json!(true));
+    }
+}
+
+#[tokio::test]
+async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
+    let (harness, mock, downloader_id, tracker, service) = setup_transmission(
+        "transmission-presets",
+        json!({
+            "version": "4.0.6",
+            "speed-limit-up": 500,
+            "speed-limit-up-enabled": false,
+            "speed-limit-down": 800,
+            "speed-limit-down-enabled": false,
+            "alt-speed-up": 100,
+            "alt-speed-down": 200,
+            "utp-enabled": true,
+            "alt-speed-enabled": false
+        }),
+    )
+    .await;
     service
         .update_config(enabled_config(10_000, 256))
         .await
@@ -994,14 +1242,14 @@ async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
         .expect("state")
         .expect("state row");
     assert_eq!(
-        stored.upload.baseline.map(|limit| limit.bytes),
+        stored.ledgers[0].baseline.map(|limit| limit.bytes),
         Some(500_000)
     );
     assert_eq!(
-        stored.upload.baseline.map(|limit| limit.enabled),
+        stored.ledgers[0].baseline.map(|limit| limit.enabled),
         Some(false)
     );
-    assert_eq!(stored.upload.applied, Some(8_739_000));
+    assert_eq!(stored.ledgers[0].applied, Some(8_739_000));
 
     tracker.clear();
     service.restore_all().await.expect("restore");
@@ -1211,20 +1459,16 @@ async fn update_downloader_address(
 async fn power_loss_after_target_clear_keeps_ownership_and_restores() {
     let fixture = setup().await;
     let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
-    repo.save_state(&PlaybackThrottleState {
-        downloader_id: fixture.downloader_id,
-        upload: ThrottleLedger {
-            baseline: Some(SpeedLimit {
-                bytes: 0,
-                enabled: false,
-            }),
-            target: Some(TARGET_UP),
-            applied: None,
-        },
-        download: ThrottleLedger::default(),
-    })
-    .await
-    .expect("save state");
+    let mut state = PlaybackThrottleState::new(fixture.downloader_id);
+    state.ledgers[0] = ThrottleLedger {
+        baseline: Some(SpeedLimit {
+            bytes: 0,
+            enabled: false,
+        }),
+        target: Some(TARGET_UP),
+        applied: None,
+    };
+    repo.save_state(&state).await.expect("save state");
     fixture.mock.state().regular_up = TARGET_UP;
     fixture.mock.state().fail_set_preferences = true;
     fixture.tracker.clear();
@@ -1234,9 +1478,9 @@ async fn power_loss_after_target_clear_keeps_ownership_and_restores() {
         .await
         .expect("release attempt");
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.upload.target, None);
+    assert_eq!(stored.ledgers[0].target, None);
     assert_eq!(
-        stored.upload.applied,
+        stored.ledgers[0].applied,
         Some(TARGET_UP),
         "release must remember the value it still owns"
     );
@@ -1252,20 +1496,16 @@ async fn timeout_after_t2_then_t3_does_not_treat_t2_as_user_value() {
     let fixture = setup().await;
     let t2 = TARGET_UP + 1024;
     let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
-    repo.save_state(&PlaybackThrottleState {
-        downloader_id: fixture.downloader_id,
-        upload: ThrottleLedger {
-            baseline: Some(SpeedLimit {
-                bytes: 0,
-                enabled: false,
-            }),
-            target: Some(t2),
-            applied: Some(TARGET_UP),
-        },
-        download: ThrottleLedger::default(),
-    })
-    .await
-    .expect("save state");
+    let mut state = PlaybackThrottleState::new(fixture.downloader_id);
+    state.ledgers[0] = ThrottleLedger {
+        baseline: Some(SpeedLimit {
+            bytes: 0,
+            enabled: false,
+        }),
+        target: Some(t2),
+        applied: Some(TARGET_UP),
+    };
+    repo.save_state(&state).await.expect("save state");
     fixture.mock.state().regular_up = t2;
     fixture.mock.state().fail_set_preferences = true;
     fixture
@@ -1276,7 +1516,7 @@ async fn timeout_after_t2_then_t3_does_not_treat_t2_as_user_value() {
     wan_session(&fixture, 8_000_000);
     fixture.service.tick().await.expect("T3 write fails");
     let stored = repo_state(&fixture).await.expect("state row");
-    assert_eq!(stored.upload.applied, Some(t2), "T2 is still ours");
+    assert_eq!(stored.ledgers[0].applied, Some(t2), "T2 is still ours");
     fixture.mock.state().fail_set_preferences = false;
     fixture.tracker.clear();
     let restarted = restart_service(&fixture);
@@ -1603,48 +1843,21 @@ async fn offline_failure_clears_verification_and_sets_check_failed() {
 
 #[tokio::test]
 async fn transmission_alt_mode_switch_during_playback_keeps_both_limits() {
-    let harness = Harness::new("transmission-alt", ScraperConfig::default()).await;
-    let mock = TrMock::new(json!({
-        "version": "4.0.6",
-        "speed-limit-up": 500,
-        "speed-limit-up-enabled": false,
-        "speed-limit-down": 800,
-        "speed-limit-down-enabled": false,
-        "alt-speed-up": 100,
-        "alt-speed-down": 200,
-        "utp-enabled": true,
-        "alt-speed-enabled": false
-    }));
-    let router = Router::new()
-        .route("/transmission/rpc", post(tr_rpc))
-        .with_state(mock.clone());
-    let addr = spawn_router(router).await;
-    harness
-        .downloaders
-        .create(&NewDownloader {
-            name: "tr-alt".to_owned(),
-            kind: DownloaderKind::Transmission,
-            base_url: format!("http://{addr}"),
-            username: Some("admin".to_owned()),
-            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
-            default_save_path: None,
-            default_category: None,
-            default_tags: Vec::new(),
-            path_mappings: Vec::new(),
-            is_default: true,
-            is_active: true,
-            timeout_secs: 5,
-        })
-        .await
-        .expect("downloader creates");
-    let tracker = PlaybackSessionTracker::new();
-    let service = PlaybackThrottleService::new(
-        PlaybackThrottleRepo::new(harness.db.pool().clone()),
-        harness.downloaders.clone(),
-        harness.http.clone(),
-        tracker.clone(),
+    let (_harness, mock, _downloader_id, tracker, service) = setup_transmission(
+        "transmission-alt",
+        json!({
+            "version": "4.0.6",
+            "speed-limit-up": 500,
+            "speed-limit-up-enabled": false,
+            "speed-limit-down": 800,
+            "speed-limit-down-enabled": false,
+            "alt-speed-up": 100,
+            "alt-speed-down": 200,
+            "utp-enabled": true,
+            "alt-speed-enabled": false
+        }),
     )
-    .with_check_interval(Duration::from_millis(40));
+    .await;
     service
         .update_config(enabled_config(10_000, 256))
         .await
@@ -1805,20 +2018,18 @@ async fn duplicate_address_has_single_owner_and_restores_cleanly() {
     // 历史版本可能给同一地址留下两条账本行：每轮只处理优先的一条，最终都清掉。
     let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
     for downloader_id in [owner, second_id] {
-        repo.save_state(&PlaybackThrottleState {
-            downloader_id,
-            upload: ThrottleLedger {
-                baseline: Some(SpeedLimit {
-                    bytes: 0,
-                    enabled: false,
-                }),
-                target: Some(TARGET_UP),
-                applied: Some(TARGET_UP),
-            },
-            download: ThrottleLedger::default(),
-        })
-        .await
-        .expect("seed historical ledger");
+        let mut state = PlaybackThrottleState::new(downloader_id);
+        state.ledgers[0] = ThrottleLedger {
+            baseline: Some(SpeedLimit {
+                bytes: 0,
+                enabled: false,
+            }),
+            target: Some(TARGET_UP),
+            applied: Some(TARGET_UP),
+        };
+        repo.save_state(&state)
+            .await
+            .expect("seed historical ledger");
     }
     fixture.mock.state().regular_up = TARGET_UP;
     let restarted = restart_service(&fixture);

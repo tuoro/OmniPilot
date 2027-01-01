@@ -20,12 +20,5 @@ VALUES (1, CAST(strftime('%s', 'now') AS INTEGER));
 
 CREATE TABLE playback_throttle_state (
     downloader_id INTEGER PRIMARY KEY REFERENCES downloaders(id) ON DELETE CASCADE,
-    baseline_up_limit_bytes INTEGER,
-    baseline_up_limit_enabled INTEGER,
-    target_up_limit_bytes INTEGER,
-    applied_up_limit_bytes INTEGER,
-    baseline_dl_limit_bytes INTEGER,
-    baseline_dl_limit_enabled INTEGER,
-    target_dl_limit_bytes INTEGER,
-    applied_dl_limit_bytes INTEGER
+    ledger_json TEXT NOT NULL
 );

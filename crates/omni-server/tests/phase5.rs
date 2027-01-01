@@ -1815,3 +1815,131 @@ fn blocking_pool_headroom_keeps_argon2_login_responsive() {
         }
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_tv_requires_season_in_api_and_mcp() {
+    let app = TestApp::new("season-required").await;
+    let (admin, _api_key) = app.bootstrap_admin("season").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/subscriptions",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "title": "Show Name",
+                "media_type": "tv",
+                "media_source": "tmdb",
+                "media_id": "999"
+            })),
+        )
+        .await;
+    assert_eq!(
+        created.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        created.text()
+    );
+    let body = created.json();
+    assert_eq!(body["details"][0]["location"], json!(["body", "season"]));
+    assert!(
+        body["details"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("剧集订阅必须指定季号")),
+        "{body}"
+    );
+
+    let admin_id = admin.user["id"].as_i64().expect("admin id");
+    sqlx::query(
+        "INSERT INTO subscriptions \
+         (user_id, title, media_type, media_source, media_id, season, status, \
+          check_interval_secs, next_check_at, created_at, updated_at) \
+         VALUES (?, 'Legacy Show', 'tv', 'tmdb', 'legacy-999', NULL, 'paused', 3600, 1, 1, 1)",
+    )
+    .bind(admin_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("legacy subscription");
+    let legacy_id: i64 =
+        sqlx::query_scalar("SELECT id FROM subscriptions WHERE media_id = 'legacy-999'")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("legacy id");
+    let resumed = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{legacy_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"status": "active"})),
+        )
+        .await;
+    assert_eq!(
+        resumed.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        resumed.text()
+    );
+    let body = resumed.json();
+    assert_eq!(body["details"][0]["location"], json!(["body", "season"]));
+    assert!(
+        body["details"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("剧集订阅必须指定季号")),
+        "{body}"
+    );
+
+    let resumed_endpoint = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/subscriptions/{legacy_id}/resume"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        resumed_endpoint.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        resumed_endpoint.text()
+    );
+    let body = resumed_endpoint.json();
+    assert_eq!(body["details"][0]["location"], json!(["body", "season"]));
+
+    let key = app
+        .request(
+            Method::POST,
+            "/api/v1/mcp/keys",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"name": "season-check", "scopes": ["subscriptions:write"]})),
+        )
+        .await;
+    assert_eq!(key.status, StatusCode::CREATED, "{}", key.text());
+    let raw_key = key.json()["raw_key"].as_str().expect("raw key").to_owned();
+    let mcp = app
+        .request(
+            Method::POST,
+            "/api/v1/mcp",
+            Auth::Bearer(&raw_key),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_subscription",
+                    "arguments": {
+                        "title": "MCP Show",
+                        "media_type": "tv",
+                        "media_source": "tmdb",
+                        "media_id": "1000"
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(mcp.status, StatusCode::OK, "{}", mcp.text());
+    let body = mcp.json();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool text");
+    assert!(text.contains("剧集订阅必须指定季号"), "{text}");
+}

@@ -41,6 +41,7 @@ pub struct QBittorrentClient {
     password: Option<String>,
     timeout: Duration,
     controls: std::sync::Arc<DownloaderControlRegistry>,
+    bypass_breaker: bool,
 }
 
 impl fmt::Debug for QBittorrentClient {
@@ -84,7 +85,12 @@ impl QBittorrentClient {
             password: record.password.clone(),
             timeout: Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs()),
             controls,
+            bypass_breaker: false,
         })
+    }
+
+    pub(crate) fn set_bypass_breaker(&mut self, value: bool) {
+        self.bypass_breaker = value;
     }
 
     fn secret_strings(&self, extra: &[&str]) -> Vec<String> {
@@ -127,6 +133,7 @@ impl QBittorrentClient {
                 body: Some(form.as_bytes()),
                 timeout: self.timeout,
                 secrets: &secrets,
+                bypass_breaker: self.bypass_breaker,
             })
             .await
             .map_err(|error| error.redact_secrets(&secrets))?;
@@ -258,6 +265,7 @@ impl QBittorrentClient {
                     body: body.as_deref(),
                     timeout: self.timeout,
                     secrets: &secrets,
+                    bypass_breaker: self.bypass_breaker,
                 })
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
@@ -1007,6 +1015,35 @@ impl QBittorrentClient {
         .await
     }
 
+    async fn fetch_speed_limits_mode(&self) -> Result<bool, ClientError> {
+        let response = self
+            .send(
+                HttpMethod::Get,
+                "/api/v2/transfer/speedLimitsMode",
+                None,
+                None,
+                &[],
+            )
+            .await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        if !is_success(&response) {
+            return Err(status_error(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent speed limits mode",
+            ));
+        }
+        match std::str::from_utf8(&response.body).map(str::trim) {
+            Ok("1") => Ok(true),
+            Ok("0") => Ok(false),
+            _ => Err(ClientError::InvalidResponse(
+                "qBittorrent returned invalid speed limits mode".to_owned(),
+            )),
+        }
+    }
+
     async fn fetch_transfer_info(&self) -> Result<QbTransferInfoRaw, ClientError> {
         let response = self
             .send(HttpMethod::Get, "/api/v2/transfer/info", None, None, &[])
@@ -1047,6 +1084,7 @@ impl QBittorrentClient {
     pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
         let info = self.fetch_transfer_info().await?;
         let prefs = self.fetch_preferences().await?;
+        let alt_speed_enabled = self.fetch_speed_limits_mode().await?;
         let mut bypass_risks = Vec::new();
         if prefs.limit_utp_rate == Some(false) {
             bypass_risks.push(QB_UTP_RATE_NOT_LIMITED.to_owned());
@@ -1068,6 +1106,7 @@ impl QBittorrentClient {
             bypass_risks,
             utp_rate_limited: prefs.limit_utp_rate,
             tcp_overhead_limited: prefs.limit_tcp_overhead,
+            alt_speed_enabled,
         })
     }
 
@@ -1082,7 +1121,10 @@ impl QBittorrentClient {
             .zip(writes)
         {
             if let Some(update) = update {
-                preferences.insert(key.to_owned(), json!(update.limit_cap().unwrap_or(0)));
+                preferences.insert(
+                    key.to_owned(),
+                    json!(Self::quantize_limit(update.limit_cap().unwrap_or(0))),
+                );
             }
         }
         if preferences.is_empty() {

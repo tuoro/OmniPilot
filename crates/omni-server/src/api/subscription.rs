@@ -173,6 +173,7 @@ fn validate_season(media_type: MediaType, season: Option<i64>) -> Result<Option<
         (MediaType::Movie, Some(_)) => {
             Err(field_error("body", "season", "电影订阅不能指定 season"))
         }
+        (MediaType::Tv, None) => Err(field_error("body", "season", "剧集订阅必须指定季号")),
         (MediaType::Tv, Some(value)) if !(0..=10_000).contains(&value) => Err(field_error(
             "body",
             "season",
@@ -316,6 +317,8 @@ fn map_subscribe_error(error: SubscribeError) -> ApiError {
                     "priority_profile_id",
                     "priority_profile_id 不存在或无效",
                 )
+            } else if let Some(message) = message.strip_prefix("season: ") {
+                field_error("body", "season", message)
             } else if let Some(message) = message.strip_prefix("downloaded_episodes: ") {
                 field_error("body", "downloaded_episodes", message)
             } else if let Some(message) = message.strip_prefix("total_episodes: ") {
@@ -476,7 +479,8 @@ pub(crate) async fn get_subscription(
 /// 旧记录仍然算数就原样提交，偏移填错了就按新偏移换算），否则返回 422
 /// （字段 `downloaded_episodes`）。修改 `season`、`media_type`、`media_source` 或
 /// `media_id` 且已有总集数时，还必须同时提交 `total_episodes`（不知道就传 `null`
-/// 清空），否则返回 422（字段 `total_episodes`）；两个字段都缺时一次返回两者。
+/// 清空），否则返回 422（字段 `total_episodes`）；两个字段都缺时 `message` 一次说明两者，
+/// `details` 只定位 `downloaded_episodes`。
 /// 已完结订阅修改季、偏移或媒体身份返回 409（请新建订阅）；修改季、偏移或媒体身份
 /// 且未指定 `next_check_at` 时立即进入检查。
 pub(crate) async fn patch_subscription(
@@ -643,4 +647,20 @@ pub(crate) async fn check_subscription(
         .await
         .map_err(map_subscribe_error)?;
     Ok(Json(result).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use omni_core::MediaType;
+
+    use super::validate_season;
+
+    #[test]
+    fn tv_subscription_requires_season() {
+        let error = validate_season(MediaType::Tv, None).expect_err("tv must specify season");
+        let debug = format!("{error:?}");
+        assert!(debug.contains("剧集订阅必须指定季号"), "{debug}");
+        assert!(validate_season(MediaType::Tv, Some(0)).is_ok());
+        assert!(validate_season(MediaType::Movie, Some(1)).is_err());
+    }
 }

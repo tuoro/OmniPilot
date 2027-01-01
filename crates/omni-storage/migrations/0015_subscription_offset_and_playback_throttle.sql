@@ -22,3 +22,11 @@ CREATE TABLE playback_throttle_state (
     downloader_id INTEGER PRIMARY KEY REFERENCES downloaders(id) ON DELETE CASCADE,
     ledger_json TEXT NOT NULL
 );
+
+-- 剧集订阅必须有季号：旧库中无季号的 active 剧集订阅先暂停，用户补季号后恢复。
+-- completed 订阅保持终态不动。
+UPDATE subscriptions
+SET status = 'paused',
+    last_error = '请填写季号后恢复订阅',
+    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+WHERE media_type = 'tv' AND season IS NULL AND status = 'active';

@@ -2345,6 +2345,94 @@ async fn abs_multi_file_playback_uses_track_bitrate_and_progress_preserves_it() 
 }
 
 #[tokio::test]
+async fn abs_progress_for_another_book_renews_session_without_overwriting_ip_or_bitrate() {
+    let h = harness_with_options(
+        Arc::new(FakeAuth),
+        TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies"),
+        Duration::from_millis(300),
+    )
+    .await;
+    let token = login(&h.router, USERNAME, CORRECT_PASSWORD).await.json()["user"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let auth = bearer(&token);
+    let tracker = h
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
+
+    // A 书（multi_id）track 0 以 240 bps、公网来源建立 WAN 会话。
+    let streamed = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", h.multi_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        Some("bytes=0-10"),
+    )
+    .await;
+    assert_eq!(streamed.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = axum::body::to_bytes(streamed.into_body(), usize::MAX)
+        .await
+        .expect("range body");
+    let before = tracker.snapshot();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].bitrate_bps, Some(240));
+    assert_eq!(
+        before[0].client_ip,
+        "203.0.113.10".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert!(!before[0].is_lan);
+
+    // B 书（single_id，估算 133 bps）的进度 PATCH 来自 LAN 地址：
+    // 会话键同为 abs:<session.id>，只应续期，不覆盖正在播放会话的码率/IP/LAN 分类。
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let progress = send_with_peer(
+        &h.router,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", h.single_id),
+        Some(&auth),
+        Some(br#"{"currentTime": 5.0}"#.to_vec()),
+        peer,
+        Some("192.168.1.50"),
+        None,
+    )
+    .await;
+    assert_eq!(progress.status(), StatusCode::OK);
+    let after = tracker.snapshot();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].bitrate_bps, before[0].bitrate_bps,
+        "progress for another book must not overwrite the active session bitrate"
+    );
+    assert_eq!(
+        after[0].client_ip, before[0].client_ip,
+        "progress for another book must not overwrite the active session client IP"
+    );
+    assert_eq!(
+        after[0].is_lan, before[0].is_lan,
+        "progress for another book must not overwrite the active session LAN classification"
+    );
+    assert_eq!(
+        after[0].session_key, before[0].session_key,
+        "progress for another book must not replace the active session key"
+    );
+
+    // 原 TTL 已过：进度 PATCH 必须已把会话续到新的 TTL 之后。
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        tracker.snapshot(),
+        before,
+        "progress for another book must renew the active session past its original TTL"
+    );
+}
+
+#[tokio::test]
 async fn abs_untrusted_peer_cannot_spoof_lan_with_forwarded_for() {
     let h = harness_with_options(
         Arc::new(FakeAuth),

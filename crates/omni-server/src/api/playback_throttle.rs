@@ -12,8 +12,8 @@ use omni_engine::{
     PlaybackThrottleStatus,
 };
 use omni_storage::{
-    MAX_COOLDOWN_SECS, MAX_THROTTLE_DOWNLOADER_IDS, MAX_THROTTLE_KIB, MIN_COOLDOWN_SECS,
-    PlaybackThrottleConfigPatch, StorageError,
+    MAX_COOLDOWN_SECS, MAX_THROTTLE_KIB, MIN_COOLDOWN_SECS, PlaybackThrottleConfigPatch,
+    StorageError, validate_downloader_ids,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -83,30 +83,6 @@ fn validate_cooldown(value: i64) -> Result<i64, ApiError> {
     Ok(value)
 }
 
-fn validate_downloader_ids(ids: &[i64]) -> Result<Vec<i64>, ApiError> {
-    if ids.len() > MAX_THROTTLE_DOWNLOADER_IDS {
-        return Err(field_error(
-            "body",
-            "downloader_ids",
-            format!("downloader_ids 不能超过 {MAX_THROTTLE_DOWNLOADER_IDS} 项"),
-        ));
-    }
-    let mut normalized = Vec::with_capacity(ids.len());
-    for id in ids {
-        if *id <= 0 {
-            return Err(field_error(
-                "body",
-                "downloader_ids",
-                "downloader_ids 必须为正整数",
-            ));
-        }
-        if !normalized.contains(id) {
-            normalized.push(*id);
-        }
-    }
-    Ok(normalized)
-}
-
 fn parse_optional_body<T: Default + for<'de> Deserialize<'de>>(
     body: &Bytes,
     field: &'static str,
@@ -141,13 +117,6 @@ fn map_error(error: PlaybackThrottleError) -> ApiError {
         }
         PlaybackThrottleError::Storage(other) => ApiError::internal(other),
         PlaybackThrottleError::Internal(_) => ApiError::internal("playback throttle error"),
-    }
-}
-
-fn map_storage(error: StorageError) -> ApiError {
-    match error {
-        StorageError::InvalidData(message) => field_error("body", "request", message),
-        other => ApiError::internal(other),
     }
 }
 
@@ -189,28 +158,6 @@ pub(crate) async fn patch_playback_throttle(
         .map(validate_safety_factor)
         .transpose()?;
     let cooldown_secs = request.cooldown_secs.map(validate_cooldown).transpose()?;
-    let downloader_ids = request
-        .downloader_ids
-        .as_deref()
-        .map(validate_downloader_ids)
-        .transpose()?;
-    if let Some(ids) = &downloader_ids {
-        for id in ids {
-            let exists = state
-                .downloaders
-                .get_by_id(*id)
-                .await
-                .map_err(map_storage)?
-                .is_some();
-            if !exists {
-                return Err(field_error(
-                    "body",
-                    "downloader_ids",
-                    format!("downloader_ids 包含不存在的下载器 {id}"),
-                ));
-            }
-        }
-    }
     let patch = PlaybackThrottleConfigPatch {
         enabled: request.enabled,
         total_upload_kib,
@@ -218,7 +165,7 @@ pub(crate) async fn patch_playback_throttle(
         min_upload_floor_kib,
         lan_download_limit_kib,
         cooldown_secs,
-        downloader_ids,
+        downloader_ids: request.downloader_ids,
     };
     let status = service(&state)
         .update_config(patch)
@@ -237,7 +184,10 @@ pub(crate) async fn preflight_playback_throttle(
     let downloader_ids = request
         .downloader_ids
         .as_deref()
-        .map(validate_downloader_ids)
+        .map(|ids| {
+            validate_downloader_ids(ids)
+                .map_err(|error| map_error(PlaybackThrottleError::Storage(error)))
+        })
         .transpose()?;
     let entries: Vec<PlaybackThrottlePreflightEntry> = service(&state)
         .preflight(downloader_ids)

@@ -1006,7 +1006,7 @@ fn build_l1(config: &ScraperConfig) -> Cache<String, L1Entry> {
                 .saturating_add(L1_ENTRY_OVERHEAD_BYTES);
             u32::try_from(weight).unwrap_or(u32::MAX)
         })
-        .time_to_live(config.cache_ttl)
+        .time_to_live(config.cache_ttl.max(EMPTY_RESULT_TTL))
         .build()
 }
 
@@ -1630,6 +1630,33 @@ mod tests {
         let entry = L1Entry::new("{}".to_owned(), EMPTY_RESULT_TTL);
         let remaining = entry.expires_at.saturating_duration_since(Instant::now());
         assert!(remaining > Duration::from_secs(599) && remaining <= Duration::from_secs(600));
+    }
+
+    #[test]
+    fn empty_results_keep_600s_l1_ttl_when_configured_ttl_is_shorter() {
+        let short = ScraperConfig {
+            cache_ttl: Duration::from_secs(60),
+            ..ScraperConfig::default()
+        };
+        let l1 = build_l1(&short);
+        assert_eq!(
+            l1.policy().time_to_live(),
+            Some(EMPTY_RESULT_TTL),
+            "L1 global TTL must not evict empty results before their 600s entry TTL"
+        );
+        let entry = L1Entry::new("{}".to_owned(), l1_ttl_for_payload(true, short.cache_ttl));
+        let remaining = entry.expires_at.saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::from_secs(599) && remaining <= Duration::from_secs(600));
+
+        let long = ScraperConfig {
+            cache_ttl: Duration::from_secs(900),
+            ..ScraperConfig::default()
+        };
+        assert_eq!(
+            build_l1(&long).policy().time_to_live(),
+            Some(Duration::from_secs(900)),
+            "configured TTL longer than the empty-result TTL must still apply"
+        );
     }
 
     #[tokio::test]

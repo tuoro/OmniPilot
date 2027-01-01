@@ -636,7 +636,7 @@ async fn scrobble(
     if submission_false {
         if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
             let session_key = subsonic_playback_session_key(user_id, params, ip);
-            tracker.refresh(&session_key, ip, estimate_bitrate_bps(&track));
+            tracker.renew(&session_key);
         }
     }
     if !submission_false {

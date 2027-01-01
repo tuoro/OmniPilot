@@ -81,6 +81,7 @@ fn qb_handler(request: &MockRequest) -> MockResponse {
                 "dl_rate_limit": 0
             }),
         ),
+        "/api/v2/transfer/speedLimitsMode" => MockResponse::text(200, "0"),
         "/api/v2/app/setPreferences" => {
             let form = form_map(&request.body);
             assert!(
@@ -134,7 +135,8 @@ async fn qb_snapshot_reads_both_limit_sets_from_preferences() {
         vec![
             "/api/v2/auth/login",
             "/api/v2/transfer/info",
-            "/api/v2/app/preferences"
+            "/api/v2/app/preferences",
+            "/api/v2/transfer/speedLimitsMode"
         ]
     );
 }
@@ -159,6 +161,7 @@ async fn qb_preflight_reports_risks_without_writing_preferences() {
             200,
             json!({"up_info_speed": 0, "dl_info_speed": 0, "up_rate_limit": 0, "dl_rate_limit": 0}),
         ),
+        "/api/v2/transfer/speedLimitsMode" => MockResponse::text(200, "0"),
         _ => MockResponse::text(404, "Not Found"),
     })
     .await;
@@ -218,11 +221,11 @@ async fn qb_set_limits_writes_four_channels_in_one_request_and_quantizes_1024() 
     assert_eq!(writes.len(), 1);
     let form = form_map(&writes[0].body);
     let payload: Value = serde_json::from_str(&form["json"]).expect("json payload");
-    // 客户端原样写上限（量化由引擎在算目标时做一次）。
+    // 客户端在写入边界按 1024 量化并封顶（引擎已量化一次，幂等）。
     assert_eq!(
         payload,
         json!({
-            "up_limit": 2_000_000,
+            "up_limit": 1_999_872,
             "dl_limit": 0,
             "alt_up_limit": 4096,
             "alt_dl_limit": 0
@@ -465,6 +468,7 @@ fn quantization_units_are_decimal_and_binary() {
     assert_eq!(qb.quantize_limit(0), 0);
     assert_eq!(qb.quantize_limit(1), 1024);
     assert_eq!(qb.quantize_limit(2_000_000), 1_999_872);
+    assert_eq!(qb.quantize_limit(u64::MAX), 2_147_482_624);
     assert_eq!(tr.quantize_limit(0), 0);
     assert_eq!(tr.quantize_limit(1), 1000);
     assert_eq!(tr.quantize_limit(8_739_840), 8_739_000);

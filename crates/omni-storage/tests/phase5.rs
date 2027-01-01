@@ -625,6 +625,142 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
 }
 
 #[tokio::test]
+async fn tv_subscription_requires_season() {
+    let (db, vault, _dir) = test_db("season-required").await;
+    let alice = create_user(&db, &vault, "alice").await;
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let mut input = NewSubscription {
+        user_id: alice.id,
+        title: "Show".to_owned(),
+        media_type: MediaType::Tv,
+        media_source: "tmdb".to_owned(),
+        media_id: "season-required".to_owned(),
+        year: Some(2024),
+        season: None,
+        episode_offset: 0,
+        total_episodes: Some(10),
+        downloaded_episodes: Vec::new(),
+        quality_filter: None,
+        resolution_filter: None,
+        site_ids: Vec::new(),
+        downloader_id: None,
+        save_path: None,
+        status: SubscriptionStatus::Active,
+        check_interval_secs: 3600,
+        next_check_at: None,
+        priority_profile_id: None,
+    };
+    let error = repo.create(&input).await.expect_err("tv without season");
+    match error {
+        StorageError::InvalidData(message) => {
+            assert!(
+                message.starts_with("season: "),
+                "message must start with season prefix: {message}"
+            );
+            assert!(
+                message.contains("必须指定季号"),
+                "message must explain season is required: {message}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    input.season = Some(0);
+    repo.create(&input).await.expect("season zero is valid");
+    input.media_id = "season-too-large".to_owned();
+    input.season = Some(10_001);
+    let error = repo.create(&input).await.expect_err("season range");
+    assert!(matches!(error, StorageError::InvalidData(_)));
+
+    input.media_type = MediaType::Movie;
+    input.media_id = "movie-with-season".to_owned();
+    input.season = Some(1);
+    let error = repo.create(&input).await.expect_err("movie season");
+    assert!(matches!(error, StorageError::InvalidData(_)));
+}
+
+#[tokio::test]
+async fn completed_legacy_tv_without_season_can_be_renamed() {
+    let (db, vault, _dir) = test_db("completed-legacy-season").await;
+    let alice = create_user(&db, &vault, "alice").await;
+    for (media_id, status) in [
+        ("legacy-completed", "completed"),
+        ("legacy-paused", "paused"),
+    ] {
+        sqlx::query(
+            "INSERT INTO subscriptions \
+             (user_id, title, media_type, media_source, media_id, season, status, \
+              check_interval_secs, next_check_at, created_at, updated_at) \
+             VALUES (?, 'Legacy Show', 'tv', 'tmdb', ?, NULL, ?, 3600, 1, 1, 1)",
+        )
+        .bind(alice.id)
+        .bind(media_id)
+        .bind(status)
+        .execute(db.pool())
+        .await
+        .expect("legacy subscription");
+    }
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let completed_id: i64 =
+        sqlx::query_scalar("SELECT id FROM subscriptions WHERE media_id = 'legacy-completed'")
+            .fetch_one(db.pool())
+            .await
+            .expect("completed id");
+    let updated = repo
+        .update(
+            completed_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                title: Some("Renamed Show".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("completed legacy patch")
+        .expect("completed exists");
+    assert_eq!(updated.title, "Renamed Show");
+    assert_eq!(updated.season, None);
+    assert_eq!(updated.status, SubscriptionStatus::Completed);
+
+    let change_season = repo
+        .update(
+            completed_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("completed cannot change season");
+    assert!(matches!(change_season, StorageError::Conflict(_)));
+
+    let paused_id: i64 =
+        sqlx::query_scalar("SELECT id FROM subscriptions WHERE media_id = 'legacy-paused'")
+            .fetch_one(db.pool())
+            .await
+            .expect("paused id");
+    let error = repo
+        .update(
+            paused_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                title: Some("Renamed Show".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("paused legacy still requires season");
+    match error {
+        StorageError::InvalidData(message) => {
+            assert!(message.starts_with("season: "), "{message}");
+            assert!(message.contains("必须指定季号"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn subscription_patch_identity_requires_total_and_immediate_recheck() {
     let (db, vault, _dir) = test_db("subscription-patch-guards").await;
     let alice = create_user(&db, &vault, "alice").await;

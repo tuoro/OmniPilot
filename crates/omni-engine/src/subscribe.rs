@@ -17,8 +17,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use omni_clients::{HttpClient, MediaLibraryQuery, MediaServerClient};
 use omni_core::{Event, EventBus, MediaType};
 use omni_storage::{
-    CheckStateUpdate, DownloaderRepo, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
-    MAX_EPISODE_OFFSET, MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription,
+    CheckStateUpdate, DownloadTaskRepo, DownloaderRepo, MAX_DOWNLOADED_EPISODES,
+    MAX_EPISODE_NUMBER, MAX_EPISODE_OFFSET, MAX_TOTAL_EPISODES, MediaServerRepo, NewSubscription,
     PriorityProfileRecord, PriorityProfileRepo, StorageError, SubscriptionPatch,
     SubscriptionRecord, SubscriptionRepo, SubscriptionStatus, User, UserRepo, unix_now,
     validate_episode_offset,
@@ -123,6 +123,7 @@ pub struct SubscriptionService {
     media_servers: MediaServerRepo,
     search: SearchEngine,
     downloads: DownloadService,
+    tasks: DownloadTaskRepo,
     http: HttpClient,
     events: EventBus,
     priority_profiles: PriorityProfileRepo,
@@ -156,6 +157,7 @@ impl SubscriptionService {
         media_servers: MediaServerRepo,
         search: SearchEngine,
         downloads: DownloadService,
+        tasks: DownloadTaskRepo,
         http: HttpClient,
         events: EventBus,
         priority_profiles: PriorityProfileRepo,
@@ -167,6 +169,7 @@ impl SubscriptionService {
             media_servers,
             search,
             downloads,
+            tasks,
             http,
             events,
             priority_profiles,
@@ -615,9 +618,26 @@ impl SubscriptionService {
                     .await;
             }
         };
+        let season_submitted = match record.season {
+            Some(season)
+                if record.total_episodes.is_none() && !record.downloaded_episodes.is_empty() =>
+            {
+                self.tasks
+                    .has_tv_submission(
+                        record.user_id,
+                        &record.media_source,
+                        &record.media_id,
+                        season,
+                    )
+                    .await?
+            }
+            _ => false,
+        };
         let mut best: Option<CandidatePlan> = None;
         for context in &outcome.results {
-            let Some(plan) = plan_candidate(context, &record, profile_rules.as_ref()) else {
+            let Some(plan) =
+                plan_candidate(context, &record, season_submitted, profile_rules.as_ref())
+            else {
                 continue;
             };
             let better = match &best {
@@ -762,10 +782,10 @@ impl SubscriptionService {
     }
 
     /// 媒体库是否已经齐全。剧集先把库里这一季实际存在的集号并进 `downloaded_episodes`，
-    /// 后续选种与保存沿用同一份记录；没有季号就分不清库里的集属于哪一季，不查媒体库。
+    /// 后续选种与保存沿用同一份记录；有集数偏移时分不清库里的集号对应哪一集
+    /// （我们入库的文件用原始集号，用户整理的可能是换算后的），不查媒体库，只看下载历史。
     async fn library_complete(&self, record: &mut SubscriptionRecord) -> bool {
-        let is_movie = record.media_type == MediaType::Movie;
-        if !is_movie && record.season.is_none() {
+        if record.media_type == MediaType::Tv && record.episode_offset != 0 {
             return false;
         }
         let servers = match self.media_servers.list_active_limited(64).await {
@@ -786,38 +806,31 @@ impl SubscriptionService {
             record.media_id.clone(),
         );
         for server in servers {
-            let client = match MediaServerClient::from_record(self.http.clone(), &server) {
-                Ok(client) => client,
-                Err(error) => {
-                    tracing::debug!(
-                        server_id = server.id,
-                        "media server client build failed: {error}"
-                    );
-                    continue;
-                }
-            };
-            let lookup = match record.season {
-                Some(season) => client
-                    .library_episodes(&query, season)
-                    .await
-                    .map(|found| record.downloaded_episodes.extend(found)),
-                None => match client.has_item(&query).await {
-                    Ok(true) => return true,
-                    other => other.map(|_| ()),
+            let lookup = match MediaServerClient::from_record(self.http.clone(), &server) {
+                // 剧集一定有季号（创建、修改、恢复都校验过），没有季号的就是电影。
+                Ok(client) => match record.season {
+                    Some(season) => client.library_episodes(&query, season).await.map(|found| {
+                        record.downloaded_episodes.extend(found);
+                        normalize_episodes(&mut record.downloaded_episodes);
+                        is_completed(
+                            record.media_type,
+                            &record.downloaded_episodes,
+                            record.total_episodes,
+                        )
+                    }),
+                    None => client.has_item(&query).await,
                 },
+                Err(error) => Err(error),
             };
-            if let Err(error) = lookup {
-                tracing::debug!(server_id = server.id, "media server lookup failed: {error}");
+            match lookup {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(server_id = server.id, "media server lookup failed: {error}");
+                }
             }
         }
-        if is_movie {
-            return false;
-        }
-        let episodes = &mut record.downloaded_episodes;
-        episodes.sort_unstable();
-        episodes.dedup();
-        episodes.truncate(MAX_DOWNLOADED_EPISODES);
-        is_completed(record.media_type, episodes, record.total_episodes)
+        false
     }
 
     async fn finish(
@@ -1018,6 +1031,12 @@ fn join_episodes(episodes: &[u32]) -> Option<String> {
     }
 }
 
+fn normalize_episodes(episodes: &mut Vec<u32>) {
+    episodes.sort_unstable();
+    episodes.dedup();
+    episodes.truncate(MAX_DOWNLOADED_EPISODES);
+}
+
 fn is_completed(media_type: MediaType, episodes: &[u32], total_episodes: Option<i64>) -> bool {
     match media_type {
         MediaType::Movie => true,
@@ -1041,6 +1060,7 @@ fn is_completed(media_type: MediaType, episodes: &[u32], total_episodes: Option<
 fn plan_candidate(
     context: &SearchContext,
     record: &SubscriptionRecord,
+    season_submitted: bool,
     profile: Option<&PriorityProfileRules>,
 ) -> Option<CandidatePlan> {
     let torrent = context.torrent_info.as_ref()?;
@@ -1098,8 +1118,8 @@ fn plan_candidate(
     if record.media_type == MediaType::Tv {
         let downloaded: HashSet<u32> = record.downloaded_episodes.iter().copied().collect();
         let candidate_season = meta.and_then(|meta| meta.begin_season);
-        if let (Some(wanted), Some(found)) = (record.season, candidate_season) {
-            if wanted != found {
+        if let Some(found) = candidate_season {
+            if record.season != Some(found) {
                 return None;
             }
         }
@@ -1159,8 +1179,8 @@ fn plan_candidate(
                     episodes_text = join_episodes(&new_episodes);
                 }
                 _ => {
-                    // 覆盖率未知的整季包：仅在尚未记录任何集时提交一次，避免重复推种。
-                    if !downloaded.is_empty() {
+                    // 覆盖率未知的整季包：已有集数且自己提交过这一季时不再重复推种。
+                    if season_submitted {
                         return None;
                     }
                 }
@@ -1465,9 +1485,29 @@ mod tests {
     }
 
     #[test]
+    fn normalize_episodes_sorts_dedups_and_truncates() {
+        let mut episodes = vec![3, 1, 2, 2];
+        normalize_episodes(&mut episodes);
+        assert_eq!(episodes, vec![1, 2, 3]);
+        let mut many: Vec<u32> = (1..=1_005).rev().collect();
+        normalize_episodes(&mut many);
+        assert_eq!(many.len(), MAX_DOWNLOADED_EPISODES);
+        assert_eq!(many.first().copied(), Some(1));
+        assert_eq!(many.last().copied(), Some(1_000));
+    }
+
+    #[test]
+    fn mismatched_season_is_rejected() {
+        let mut record = tv_record(0, Vec::new());
+        record.season = Some(1);
+        assert!(plan_candidate(&context(13, None), &record, false, None).is_none());
+    }
+
+    #[test]
     fn episode_offset_maps_absolute_episode_to_logical_episode() {
         let record = tv_record(-12, Vec::new());
-        let plan = plan_candidate(&context(13, None), &record, None).expect("candidate matches");
+        let plan =
+            plan_candidate(&context(13, None), &record, false, None).expect("candidate matches");
         assert_eq!(plan.new_episodes, vec![1]);
         assert_eq!(plan.episodes_text.as_deref(), Some("1"));
     }
@@ -1475,7 +1515,8 @@ mod tests {
     #[test]
     fn episode_offset_maps_absolute_range_to_logical_range() {
         let record = tv_record(-12, Vec::new());
-        let plan = plan_candidate(&context(13, Some(14)), &record, None).expect("range matches");
+        let plan =
+            plan_candidate(&context(13, Some(14)), &record, false, None).expect("range matches");
         assert_eq!(plan.new_episodes, vec![1, 2]);
         assert_eq!(plan.episodes_text.as_deref(), Some("1,2"));
     }
@@ -1483,29 +1524,30 @@ mod tests {
     #[test]
     fn episode_offset_skips_already_downloaded_logical_episodes() {
         let record = tv_record(-12, vec![1]);
-        let plan =
-            plan_candidate(&context(13, Some(14)), &record, None).expect("candidate matches");
+        let plan = plan_candidate(&context(13, Some(14)), &record, false, None)
+            .expect("candidate matches");
         assert_eq!(plan.new_episodes, vec![2]);
     }
 
     #[test]
     fn non_positive_episode_after_offset_is_rejected_without_panic() {
         let record = tv_record(-13, Vec::new());
-        assert!(plan_candidate(&context(13, None), &record, None).is_none());
+        assert!(plan_candidate(&context(13, None), &record, false, None).is_none());
         let record = tv_record(-2_000, Vec::new());
-        assert!(plan_candidate(&context(13, None), &record, None).is_none());
-        assert!(plan_candidate(&context(13, Some(14)), &record, None).is_none());
+        assert!(plan_candidate(&context(13, None), &record, false, None).is_none());
+        assert!(plan_candidate(&context(13, Some(14)), &record, false, None).is_none());
     }
 
     #[test]
     fn episode_after_offset_overflowing_upper_bound_is_rejected() {
         let record = tv_record(2_000, Vec::new());
-        assert!(plan_candidate(&context(10_000, None), &record, None).is_none());
-        assert!(plan_candidate(&context(9_999, Some(10_000)), &record, None).is_none());
+        assert!(plan_candidate(&context(10_000, None), &record, false, None).is_none());
+        assert!(plan_candidate(&context(9_999, Some(10_000)), &record, false, None).is_none());
         let record = tv_record(0, Vec::new());
-        assert!(plan_candidate(&context(13, None), &record, None).is_some());
+        assert!(plan_candidate(&context(13, None), &record, false, None).is_some());
         let record = tv_record(-12, Vec::new());
-        let plan = plan_candidate(&context(13, None), &record, None).expect("matching season");
+        let plan =
+            plan_candidate(&context(13, None), &record, false, None).expect("matching season");
         assert_eq!(plan.new_episodes, vec![1]);
     }
 }

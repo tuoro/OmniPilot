@@ -36,6 +36,7 @@ pub struct TransmissionClient {
     authorization: Option<String>,
     timeout: Duration,
     controls: std::sync::Arc<DownloaderControlRegistry>,
+    bypass_breaker: bool,
 }
 
 impl fmt::Debug for TransmissionClient {
@@ -91,7 +92,12 @@ impl TransmissionClient {
             authorization,
             timeout: Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs()),
             controls,
+            bypass_breaker: false,
         })
+    }
+
+    pub(crate) fn set_bypass_breaker(&mut self, value: bool) {
+        self.bypass_breaker = value;
     }
 
     fn secret_strings(&self, extra: &[&str]) -> Vec<String> {
@@ -145,6 +151,7 @@ impl TransmissionClient {
                     body: Some(&payload),
                     timeout: self.timeout,
                     secrets: &secrets,
+                    bypass_breaker: self.bypass_breaker,
                 })
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
@@ -798,6 +805,7 @@ impl TransmissionClient {
             bypass_risks: Vec::new(),
             utp_rate_limited: None,
             tcp_overhead_limited: None,
+            alt_speed_enabled: raw.alt_speed_enabled == Some(true),
         })
     }
 
@@ -1098,6 +1106,8 @@ struct TrSessionRaw {
     alt_speed_up: Option<i64>,
     #[serde(rename = "alt-speed-down")]
     alt_speed_down: Option<i64>,
+    #[serde(rename = "alt-speed-enabled")]
+    alt_speed_enabled: Option<bool>,
 }
 
 /// 3.00 的速度是小数（`12345.0000`），4.x 是整数，统一用 `f64` 接。

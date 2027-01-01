@@ -124,6 +124,7 @@ impl Harness {
             servers.clone(),
             search.clone(),
             downloads.clone(),
+            tasks.clone(),
             http.clone(),
             events.clone(),
             priority_profiles.clone(),

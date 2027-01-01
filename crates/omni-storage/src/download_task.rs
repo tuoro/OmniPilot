@@ -364,6 +364,29 @@ impl DownloadTaskRepo {
         }
     }
 
+    /// 是否存在同一用户、同一剧集身份（数据源 + 媒体 ID + 季号）的提交记录。
+    ///
+    /// 用于未知总集数的整季包判定：已有同身份任务时不再重复推种。
+    pub async fn has_tv_submission(
+        &self,
+        user_id: i64,
+        media_source: &str,
+        media_id: &str,
+        season: i64,
+    ) -> Result<bool, StorageError> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM download_tasks \
+             WHERE user_id = ? AND media_source = ? AND media_id = ? AND season = ?)",
+        )
+        .bind(user_id)
+        .bind(media_source)
+        .bind(media_id)
+        .bind(season)
+        .fetch_one(self.pools.read())
+        .await?;
+        Ok(exists != 0)
+    }
+
     /// 1-based 分页返回任务与总数；`user_id` 为 `None` 时返回全部用户的任务。
     pub async fn list_page(
         &self,

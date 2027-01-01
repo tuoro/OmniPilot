@@ -211,6 +211,30 @@ async fn playback_throttle_endpoints_require_superuser_and_reject_unknown_fields
             response.text()
         );
     }
+    // 不存在的下载器编号由存储事务拒绝，错误仍映射到 downloader_ids 字段并带编号。
+    let response = app
+        .request(
+            Method::PATCH,
+            "/api/v1/system/playback-throttle",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"downloader_ids": [999_999]})),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        response.text()
+    );
+    let body = response.json();
+    assert_eq!(
+        body["details"][0]["location"],
+        json!(["body", "downloader_ids"]),
+        "{body}"
+    );
+    let message = body["details"][0]["message"].as_str().expect("message");
+    assert!(message.contains("999999"), "{message}");
+    assert!(message.contains("不存在"), "{message}");
     // PATCH 合法更新与关闭。
     let response = app
         .request(
@@ -562,6 +586,7 @@ mod startup_recovery {
         let router = Router::new()
             .route("/api/v2/auth/login", post(login))
             .route("/api/v2/transfer/info", get(transfer_info))
+            .route("/api/v2/transfer/speedLimitsMode", get(speed_limits_mode))
             .route("/api/v2/app/preferences", get(preferences))
             .route("/api/v2/app/setPreferences", post(set_preferences))
             .fallback(fallback)
@@ -590,6 +615,10 @@ mod startup_recovery {
             })),
         )
             .into_response()
+    }
+
+    async fn speed_limits_mode() -> Response {
+        (StatusCode::OK, "0").into_response()
     }
 
     async fn preferences(State(mock): State<Mock>) -> Response {
@@ -665,8 +694,7 @@ mod startup_recovery {
                 bytes: 512_000,
                 enabled: true,
             }),
-            target: Some(307_200),
-            applied: Some(307_200),
+            written: vec![307_200],
         };
         repo.save_state(&ledger).await.expect("save state");
         drop(state);

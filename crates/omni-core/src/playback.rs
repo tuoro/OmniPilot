@@ -152,26 +152,24 @@ impl PlaybackSessionTracker {
         inner.sessions.remove(&key);
     }
 
-    /// 续期一个已存在的精确会话键（不创建新会话）。
+    /// 仅续期一个已存在的精确会话键（不创建新会话、不覆盖 IP/LAN/码率）。
     ///
-    /// 用于进度上报端点（例如 ABS 播放进度同步、Subsonic `submission=false`）在存在
-    /// 活跃播放流时延长其生命周期；若尚无会话则保持无操作，避免非播放请求注册会话。
-    pub fn refresh(&self, session_key: &str, client_ip: IpAddr, bitrate_bps: Option<u64>) -> bool {
+    /// 用于进度上报端点（例如 ABS 播放进度同步、Subsonic `submission=false`）：
+    /// 即使请求来自另一本书/另一 track，也只延长正在播放会话的生命周期。
+    pub fn renew(&self, session_key: &str) -> bool {
+        self.renew_at(session_key, Instant::now())
+    }
+
+    fn renew_at(&self, session_key: &str, now: Instant) -> bool {
         let key = sanitize_key(session_key.to_owned());
         if key.is_empty() {
             return false;
         }
-        let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         prune_expired(&mut inner, now);
         let Some(entry) = inner.sessions.get_mut(&key) else {
             return false;
         };
-        entry.client_ip = client_ip;
-        entry.is_lan = is_lan_ip(client_ip);
-        if let Some(bitrate) = bitrate_bps {
-            entry.bitrate_bps = Some(bitrate);
-        }
         entry.expires_at = now + self.ttl;
         entry.last_seen = now;
         true
@@ -212,6 +210,30 @@ impl PlaybackSessionTracker {
             .collect();
         sessions.sort_by(|a, b| a.session_key.cmp(&b.session_key));
         sessions
+    }
+
+    /// 当前未过期会话的 WAN/LAN 数量与 WAN 总码率，不复制或排序会话键。
+    #[must_use]
+    pub fn summary(&self, default_wan_bitrate_bps: u64) -> (usize, usize, u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_expired(&mut inner, Instant::now());
+        let mut wan = 0usize;
+        let mut lan = 0usize;
+        let mut total = 0u64;
+        for entry in inner.sessions.values() {
+            if entry.is_lan {
+                lan += 1;
+            } else {
+                wan += 1;
+                total = total.saturating_add(
+                    entry
+                        .bitrate_bps
+                        .filter(|value| *value > 0)
+                        .unwrap_or(default_wan_bitrate_bps),
+                );
+            }
+        }
+        (wan, lan, total)
     }
 
     /// 当前未过期会话数量。
@@ -306,32 +328,60 @@ mod tests {
         let later = start + Duration::from_secs(91);
         assert!(tracker.snapshot_at(later).is_empty());
     }
+
     #[test]
-    fn refresh_updates_only_the_exact_existing_session_and_never_creates() {
+    fn renew_extends_ttl_without_overwriting_client_ip_or_bitrate_and_never_creates() {
         let tracker = PlaybackSessionTracker::with_limits(Duration::from_secs(90), 8);
         let lan: IpAddr = "192.168.1.20".parse().expect("ip");
         let wan: IpAddr = "203.0.113.20".parse().expect("ip");
-        assert!(!tracker.refresh("abs:1", lan, Some(10)));
+        assert!(!tracker.renew("abs:1"));
         assert!(tracker.is_empty());
-        tracker.report("abs:1", lan, None);
-        tracker.report("abs:2", lan, None);
-        assert!(tracker.refresh("abs:1", wan, Some(99)));
-        let snapshot = tracker.snapshot();
+
+        let start = Instant::now();
+        tracker.report_at("abs:1".to_owned(), wan, Some(240), start);
+        tracker.report_at("abs:2".to_owned(), lan, Some(120), start);
+
+        // 精确匹配 abs:1：只延长 TTL，不覆盖 IP/LAN/码率，也不触碰其他会话。
+        let renewed_at = start + Duration::from_secs(60);
+        assert!(tracker.renew_at("abs:1", renewed_at));
+        assert!(
+            !tracker.renew("abs:"),
+            "prefix must not match an existing key"
+        );
+        let snapshot = tracker.snapshot_at(renewed_at);
         let first = snapshot
             .iter()
             .find(|session| session.session_key == "abs:1")
             .expect("exact key");
         assert_eq!(first.client_ip, wan);
         assert!(!first.is_lan);
-        assert_eq!(first.bitrate_bps, Some(99));
+        assert_eq!(first.bitrate_bps, Some(240));
         let second = snapshot
             .iter()
             .find(|session| session.session_key == "abs:2")
             .expect("other key");
         assert_eq!(second.client_ip, lan);
-        assert_eq!(second.bitrate_bps, None);
-        tracker.end("abs:1");
-        assert!(!tracker.refresh("abs:1", wan, Some(1)));
-        assert_eq!(tracker.len(), 1);
+        assert!(second.is_lan);
+        assert_eq!(second.bitrate_bps, Some(120));
+
+        // 原 TTL 到期后 abs:1 仍在（续到 renewed_at + 90s），abs:2 已过期。
+        assert_eq!(
+            tracker.snapshot_at(start + Duration::from_secs(91)).len(),
+            1
+        );
+        // 续期后的 TTL 到期即过期：renew 自身先清理过期条目，不复活旧会话。
+        assert!(!tracker.renew_at("abs:1", renewed_at + Duration::from_secs(91)));
+        assert!(
+            tracker
+                .snapshot_at(renewed_at + Duration::from_secs(90))
+                .is_empty()
+        );
+        assert!(tracker.is_empty());
+
+        // 显式结束的会话同样不可续活，且 renew 不会重建它。
+        tracker.report("abs:3", lan, Some(80));
+        tracker.end("abs:3");
+        assert!(!tracker.renew("abs:3"));
+        assert!(tracker.is_empty());
     }
 }

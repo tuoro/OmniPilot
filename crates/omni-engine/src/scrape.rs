@@ -423,8 +423,6 @@ impl ScrapeService {
 
         if options.tmdb_id.is_some() {
             validate_tmdb_scope(&options, &candidates)?;
-            // 显式 tmdb_id 的手动刮削：校验全部通过后清空 L1，立刻重新查询上游元数据。
-            self.scraper.invalidate_all();
         }
 
         // 混合根 / 托管模式：已有 `metadata_locked = 1` 条目保持原类型（电影/剧集）。
@@ -485,6 +483,11 @@ impl ScrapeService {
             }
             pending_count += 1;
             selected.push(candidate);
+        }
+
+        if options.tmdb_id.is_some() && !options.dry_run && !selected.is_empty() {
+            // 显式 tmdb_id 的手动刮削：只有真正有待写入条目时才清空 L1，立刻重新查询上游元数据。
+            self.scraper.invalidate_all();
         }
 
         let units = build_units(selected);

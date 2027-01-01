@@ -355,22 +355,11 @@ impl DownloaderControlRegistry {
         self.cache.invalidate(&downloader_id);
     }
 
-    /// 清空全部控制状态。
-    pub fn clear(&self) {
-        self.cache.invalidate_all();
-    }
-
-    /// 当前缓存条目数。
-    #[must_use]
-    pub fn len(&self) -> u64 {
+    /// 当前缓存条目数（仅测试用于验证容量上限）。
+    #[cfg(test)]
+    fn len(&self) -> u64 {
         self.cache.run_pending_tasks();
         self.cache.entry_count()
-    }
-
-    /// 缓存是否为空。
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -530,6 +519,18 @@ pub struct DirectionSnapshot {
     pub speed_bps: u64,
 }
 
+impl DirectionSnapshot {
+    /// 正在生效的那一套限速。
+    #[must_use]
+    pub fn active(&self, alt_speed_enabled: bool) -> SpeedLimit {
+        if alt_speed_enabled {
+            self.alt
+        } else {
+            self.regular
+        }
+    }
+}
+
 /// 一次读取得到的传输快照：两套限速、实时速度与绕过风险。
 ///
 /// 对账、速率校验与预检共用同一份快照，避免重复读取与额外 RPC。
@@ -545,6 +546,8 @@ pub struct TransferSnapshot {
     pub utp_rate_limited: Option<bool>,
     /// TCP 开销是否计入限速（`None` 表示未知/不适用）。
     pub tcp_overhead_limited: Option<bool>,
+    /// 当前是否启用备用限速模式。
+    pub alt_speed_enabled: bool,
 }
 
 /// 统一下载器驱动枚举。
@@ -576,6 +579,19 @@ impl DownloaderDriver {
             Self::QBittorrent(_) => DownloaderKind::Qbittorrent,
             Self::Transmission(_) => DownloaderKind::Transmission,
         }
+    }
+
+    /// 构造后台限速检查用驱动：请求绕过共享熔断器，由调用方自己的退避处理失败。
+    pub fn from_record_without_breaker(
+        http: HttpClient,
+        record: &DownloaderRecord,
+    ) -> Result<Self, ClientError> {
+        let mut driver = Self::from_record(http, record)?;
+        match &mut driver {
+            Self::QBittorrent(client) => client.set_bypass_breaker(true),
+            Self::Transmission(client) => client.set_bypass_breaker(true),
+        }
+        Ok(driver)
     }
 
     /// 测试连接并返回远端版本号。
@@ -817,6 +833,7 @@ mod tests {
             body: Some(b"password=super-secret"),
             timeout: Duration::from_secs(5),
             secrets: &["super-secret"],
+            bypass_breaker: false,
         };
         let debug = format!("{request:?}");
         assert!(!debug.contains("super-secret"));

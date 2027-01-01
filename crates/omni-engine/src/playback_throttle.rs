@@ -13,11 +13,11 @@ use omni_clients::{
     DirectionSnapshot, DownloaderDriver, HttpClient, QB_TCP_OVERHEAD_NOT_LIMITED,
     QB_UTP_RATE_NOT_LIMITED, TransferSnapshot,
 };
-use omni_core::{PlaybackSessionSnapshot, PlaybackSessionTracker, SpeedLimit};
+use omni_core::{PlaybackSessionTracker, SpeedLimit};
 use omni_storage::{
-    DownloaderKind, DownloaderPatch, DownloaderRecord, DownloaderRepo, PlaybackThrottleConfig,
-    PlaybackThrottleConfigPatch, PlaybackThrottleRepo, PlaybackThrottleState, StorageError,
-    ThrottleLedger,
+    DownloaderKind, DownloaderPatch, DownloaderRecord, DownloaderRepo, MAX_THROTTLE_WRITTEN,
+    PlaybackThrottleConfig, PlaybackThrottleConfigPatch, PlaybackThrottleRepo,
+    PlaybackThrottleState, StorageError, ThrottleLedger,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -169,37 +169,61 @@ impl Target {
 }
 
 /// 纯函数规划结果：新账本与需要写入下载器的值。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectionPlan {
     ledger: ThrottleLedger,
     write: Option<SpeedLimit>,
 }
 
-/// 规范化基地址：解析成功用解析后的字符串，失败用原文，最后统一去掉末尾斜杠
-/// 与 Transmission 完整 RPC 路径。
-fn normalize_base_url(raw: &str) -> String {
+/// 规范化基地址：解析成功用解析后的字符串，失败用原文，最后统一去掉末尾斜杠；
+/// 只有 Transmission 的完整 RPC 路径需要剥掉。
+fn normalize_base_url(kind: DownloaderKind, raw: &str) -> String {
     let parsed = Url::parse(raw).map_or_else(|_| raw.to_owned(), |url| url.to_string());
     let trimmed = parsed.trim_end_matches('/');
-    trimmed
-        .strip_suffix("/transmission/rpc")
-        .unwrap_or(trimmed)
-        .to_owned()
+    if kind == DownloaderKind::Transmission {
+        trimmed
+            .strip_suffix("/transmission/rpc")
+            .unwrap_or(trimmed)
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// 下载器端点去重键：按类型 + 规范化基地址。
 fn endpoint_key(record: &DownloaderRecord) -> (DownloaderKind, String) {
-    (record.kind, normalize_base_url(&record.base_url))
+    (
+        record.kind,
+        normalize_base_url(record.kind, &record.base_url),
+    )
 }
 
-/// 按补丁计算更新后的端点键（与 [`endpoint_key`] 共用同一套规范化）。
-fn updated_endpoint(old: &DownloaderRecord, patch: &DownloaderPatch) -> (DownloaderKind, String) {
-    let next_kind = patch.kind.unwrap_or(old.kind);
+/// 按补丁计算更新后的端点键（与 [`endpoint_key`] 共用同一套规范化
+/// 规则：同一类型的基地址末尾斜杠不影响比较）。
+fn updated_endpoint(
+    record: &DownloaderRecord,
+    patch: &DownloaderPatch,
+) -> (DownloaderKind, String) {
+    let next_kind = patch.kind.unwrap_or(record.kind);
     let next_base_url = patch
         .base_url
         .as_deref()
         .map(str::trim)
-        .unwrap_or(old.base_url.as_str());
-    (next_kind, normalize_base_url(next_base_url))
+        .unwrap_or(record.base_url.as_str());
+    (next_kind, normalize_base_url(next_kind, next_base_url))
+}
+
+/// 把目标放到 `written` 末尾，最多保留 [`MAX_THROTTLE_WRITTEN`] 个。
+fn remember_written(written: &mut Vec<u64>, target: u64) {
+    if written.last() == Some(&target) {
+        return;
+    }
+    written.retain(|value| *value != target);
+    written.push(target);
+    if written.len() > MAX_THROTTLE_WRITTEN {
+        let excess = written.len() - MAX_THROTTLE_WRITTEN;
+        written.drain(..excess);
+    }
 }
 
 /// 单通道纯函数：给定账本、当前限速、期望目标（已量化，None=放手）。
@@ -211,51 +235,49 @@ fn plan_direction(
     current: SpeedLimit,
     desired: Option<u64>,
 ) -> DirectionPlan {
-    // 归属只看数值：用户在 Transmission 里取消勾选后，数值仍是我们写的。
-    let ours = ledger.target == Some(current.bytes) || ledger.applied == Some(current.bytes);
-    // 我们写入时开关一定是开的，现在关着就是用户关的：放手，等他重新打开。和基线完全
-    // 一样则是还没写成或下载器重启后回到原值，要重写；qBittorrent 没有开关，关着时数值是 0。
-    let switched_off = ledger.target.is_some()
-        && !current.enabled
-        && current.bytes > 0
-        && ledger.baseline != Some(current);
-    if desired.is_some() && switched_off {
+    let ours = ledger.written.contains(&current.bytes);
+    let Some(desired) = desired else {
+        let Some(baseline) = ledger.baseline.filter(|_| ours) else {
+            return DirectionPlan {
+                ledger: ThrottleLedger::default(),
+                write: None,
+            };
+        };
+        let next = SpeedLimit {
+            bytes: baseline.bytes,
+            enabled: baseline.enabled && current.enabled,
+        };
         return DirectionPlan {
-            ledger: ThrottleLedger {
-                // 目标刚变、还没写成时，以实际生效的那个值为准，之后才认得出来。
-                target: if ours {
-                    Some(current.bytes)
-                } else {
-                    ledger.target
-                },
-                ..ledger
-            },
+            ledger: ThrottleLedger::default(),
+            write: (next != current).then_some(next),
+        };
+    };
+    // 我们写入时开关一定是开的，现在关着且不是基线，就是用户关的：放手。
+    if !current.enabled && ledger.baseline.is_some_and(|baseline| baseline != current) {
+        return DirectionPlan {
+            ledger,
             write: None,
         };
     }
-    let baseline = ledger.baseline.filter(|_| ours);
-    let target = desired.map(|value| {
-        baseline
-            .unwrap_or(current)
-            .limit_cap()
-            .map_or(value, |limit| value.min(limit))
-    });
-    let next = target
-        .map(|bytes| SpeedLimit {
-            bytes,
-            enabled: true,
-        })
-        .or(baseline.map(|baseline| SpeedLimit {
-            enabled: baseline.enabled && current.enabled,
-            ..baseline
-        }));
+    let (baseline, mut written) = if ours {
+        (ledger.baseline.unwrap_or(current), ledger.written)
+    } else {
+        (current, Vec::new())
+    };
+    let target = baseline
+        .limit_cap()
+        .map_or(desired, |limit| desired.min(limit));
+    remember_written(&mut written, target);
+    let next = SpeedLimit {
+        bytes: target,
+        enabled: true,
+    };
     DirectionPlan {
         ledger: ThrottleLedger {
-            baseline: baseline.or_else(|| target.map(|_| current)),
-            target,
-            applied: ours.then_some(current.bytes),
+            baseline: Some(baseline),
+            written,
         },
-        write: next.filter(|next| *next != current),
+        write: (next != current).then_some(next),
     }
 }
 
@@ -300,6 +322,7 @@ struct DirectionRuntime {
     verification_ok: Option<bool>,
     diagnostic: Option<String>,
     settles_at: Option<Instant>,
+    applied_limit: Option<u64>,
 }
 
 impl DirectionRuntime {
@@ -312,6 +335,7 @@ impl DirectionRuntime {
 
 #[derive(Debug, Default)]
 struct DownloaderRuntime {
+    alt_speed_enabled: bool,
     next_check_at: Option<Instant>,
     failure_streak: u32,
     last_target: Option<Target>,
@@ -435,7 +459,7 @@ impl PlaybackThrottleService {
     /// 管理员手动一键解除全部限速；播放尚未结束时锁存到本轮播放全部结束。
     pub async fn restore_all(&self) -> Result<(), PlaybackThrottleError> {
         let _guard = self.inner.operation_lock.lock().await;
-        let has_sessions = !self.inner.sessions.snapshot().is_empty();
+        let has_sessions = !self.inner.sessions.is_empty();
         {
             let mut runtime = self.inner.runtime_lock();
             runtime.manual_release = has_sessions;
@@ -506,7 +530,7 @@ impl PlaybackThrottleService {
     /// 读取总览状态（不触发下载器网络调用）。
     pub async fn status(&self) -> Result<PlaybackThrottleStatus, PlaybackThrottleError> {
         let config = self.inner.config().await?;
-        let (restore_pending_secs, snapshots) = {
+        let (restore_pending_secs, (wan_sessions, lan_sessions, wan_total_bitrate_bps)) = {
             let runtime = self.inner.runtime_lock();
             let now = Instant::now();
             let pending = [
@@ -516,9 +540,11 @@ impl PlaybackThrottleService {
             .into_iter()
             .flatten()
             .max();
-            (pending, self.inner.sessions.snapshot())
+            (
+                pending,
+                self.inner.sessions.summary(DEFAULT_WAN_BITRATE_BPS),
+            )
         };
-        let (wan_sessions, lan_sessions, wan_total_bitrate_bps) = summarize_sessions(&snapshots);
         let states = self.inner.repo.list_states().await?;
         let downloaders = self.inner.status_downloaders(&config, &states).await?;
         Ok(PlaybackThrottleStatus {
@@ -584,10 +610,8 @@ impl Inner {
         self.runtime_lock().downloaders.remove(&downloader_id);
     }
 
-    /// 管理员操作后立即重试：清掉冷却、退避与全部下载器熔断（包括功能关闭时
-    /// 预检连续失败打开的熔断），否则离线期间积累的失败会挡住这一次。
+    /// 管理员操作后立即重试：清掉冷却、退避与运行态。
     fn reset_schedule(&self) {
-        self.http.downloader_controls().clear();
         let mut runtime = self.runtime_lock();
         runtime.upload_cooldown.clear();
         runtime.download_cooldown.clear();
@@ -670,9 +694,7 @@ impl Inner {
             let (Some(record), Some(state)) = (record, state) else {
                 return Ok(());
             };
-            // 释放前淘汰熔断器状态，避免熔断打开时跳过唯一一次放手机会。
-            self.http.evict_downloader(downloader_id);
-            baselines = Some(state.ledgers.map(|ledger| ledger.baseline));
+            baselines = Some(state.ledgers.clone().map(|ledger| ledger.baseline));
             self.reconcile_downloader(&record, Some(&state), Target::default())
                 .await
         }
@@ -686,6 +708,24 @@ impl Inner {
         }
     }
 
+    /// 账本和已存的不同才写库，四个方向都放手后删掉这一行。
+    async fn persist_state(
+        &self,
+        stored: Option<&PlaybackThrottleState>,
+        next: &PlaybackThrottleState,
+    ) -> Result<(), PlaybackThrottleError> {
+        if stored == Some(next) {
+            return Ok(());
+        }
+        if next.is_occupied() {
+            self.repo.save_state(next).await?;
+            self.runtime_lock().has_states = true;
+        } else {
+            self.repo.delete_state(next.downloader_id).await?;
+        }
+        Ok(())
+    }
+
     async fn refresh_has_states(&self) -> Result<(), PlaybackThrottleError> {
         let has_states = !self.repo.list_states().await?.is_empty();
         self.runtime_lock().has_states = has_states;
@@ -697,6 +737,7 @@ impl Inner {
         let config = self.config().await?;
         let mut records = self.downloaders.list_all().await?;
         let states = self.repo.list_states().await?;
+        self.runtime_lock().has_states = !states.is_empty();
         let mut state_by_id: HashMap<i64, PlaybackThrottleState> = states
             .into_iter()
             .map(|state| (state.downloader_id, state))
@@ -724,21 +765,18 @@ impl Inner {
                 })
         });
         join_all(futures).await;
-        self.refresh_has_states().await?;
         Ok(())
     }
 
     async fn evaluate_locked(&self) -> Result<(), PlaybackThrottleError> {
         let now = Instant::now();
         let config = self.config().await?;
-        let snapshots = if config.enabled {
-            self.sessions.snapshot()
-        } else {
-            Vec::new()
-        };
+        let summary = config
+            .enabled
+            .then(|| self.sessions.summary(DEFAULT_WAN_BITRATE_BPS));
         let (has_states, manual_release) = {
             let mut runtime = self.runtime_lock();
-            if snapshots.is_empty() {
+            if summary.is_none_or(|(wan, lan, _)| wan + lan == 0) {
                 runtime.manual_release = false;
             }
             (runtime.has_states, runtime.manual_release)
@@ -746,7 +784,7 @@ impl Inner {
         let target = if !config.enabled || manual_release {
             Target::default()
         } else {
-            let (wan_sessions, lan_sessions, wan_total) = summarize_sessions(&snapshots);
+            let (wan_sessions, lan_sessions, wan_total) = summary.unwrap_or((0, 0, 0));
             let upload_raw = if wan_sessions > 0 && config.total_upload_kib > 0 {
                 let reserved = wan_reserved_kib(wan_total, config.wan_safety_factor);
                 let kib = config
@@ -786,7 +824,7 @@ impl Inner {
         state: Option<&PlaybackThrottleState>,
         target: Target,
     ) -> Result<(), PlaybackThrottleError> {
-        let driver = DownloaderDriver::from_record(self.http.clone(), record)
+        let driver = DownloaderDriver::from_record_without_breaker(self.http.clone(), record)
             .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
         let snapshot = driver
             .transfer_snapshot()
@@ -801,52 +839,44 @@ impl Inner {
             snapshot.download.alt,
         ];
         let desired = [up_desired, dl_desired, up_desired, dl_desired];
-        let old = state.map_or([ThrottleLedger::default(); 4], |state| state.ledgers);
-        let mut intent = PlaybackThrottleState::new(record.id);
+        let mut before = state
+            .cloned()
+            .unwrap_or_else(|| PlaybackThrottleState::new(record.id));
+        let mut after = PlaybackThrottleState::new(record.id);
         let mut writes = [None; 4];
-        for (index, ((ledger, current), desired)) in
-            old.into_iter().zip(current).zip(desired).enumerate()
-        {
-            let plan = plan_direction(ledger, current, desired);
-            intent.ledgers[index] = plan.ledger;
+        for (index, (current, desired)) in current.into_iter().zip(desired).enumerate() {
+            let plan = plan_direction(before.ledgers[index].clone(), current, desired);
+            // 新目标先记账再写；还原要等写成功才能忘掉旧账本，否则失败后就没法再还原。
+            if desired.is_some() {
+                before.ledgers[index] = plan.ledger.clone();
+            }
+            after.ledgers[index] = plan.ledger;
             writes[index] = plan.write;
         }
         let wrote_upload = writes[0].is_some() || writes[2].is_some();
         let wrote_download = writes[1].is_some() || writes[3].is_some();
-        let has_write = wrote_upload || wrote_download;
-        let mut final_state = intent.clone();
-        final_state.ledgers = intent.ledgers.map(ThrottleLedger::confirmed);
-        if has_write {
-            if state != Some(&intent) {
-                self.repo.save_state(&intent).await?;
-                self.runtime_lock().has_states = true;
-            }
+        let mut stored = state;
+        if wrote_upload || wrote_download {
+            self.persist_state(stored, &before).await?;
             driver
                 .set_global_transfer_limits(writes)
                 .await
                 .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+            stored = Some(&before);
         }
-        let stored = if has_write { Some(&intent) } else { state };
-        if final_state.is_occupied() {
-            if stored != Some(&final_state) {
-                self.repo.save_state(&final_state).await?;
-                self.runtime_lock().has_states = true;
-            }
-        } else if stored.is_some() {
-            self.repo.delete_state(record.id).await?;
-        }
+        self.persist_state(stored, &after).await?;
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(record.id).or_default();
+        downloader.alt_speed_enabled = snapshot.alt_speed_enabled;
         let settle = self.check_interval * SETTLE_CHECKS;
+        let [upload, download] = active_ledgers(&after, snapshot.alt_speed_enabled);
         update_direction_runtime(
             &mut downloader.upload,
             &snapshot.upload,
             &snapshot,
             up_desired,
             wrote_upload,
-            final_state.ledgers[0]
-                .applied
-                .max(final_state.ledgers[2].applied),
+            upload.written.last().copied(),
             settle,
         );
         update_direction_runtime(
@@ -855,9 +885,7 @@ impl Inner {
             &snapshot,
             dl_desired,
             wrote_download,
-            final_state.ledgers[1]
-                .applied
-                .max(final_state.ledgers[3].applied),
+            download.written.last().copied(),
             settle,
         );
         Ok(())
@@ -913,10 +941,12 @@ impl Inner {
             Ok(snapshot) => {
                 entry.ok = true;
                 entry.bypass_risks = snapshot.bypass_risks;
-                entry.download_limit_bytes = snapshot.download.regular.bytes;
-                entry.download_limit_enabled = snapshot.download.regular.enabled;
-                entry.upload_limit_bytes = snapshot.upload.regular.bytes;
-                entry.upload_limit_enabled = snapshot.upload.regular.enabled;
+                let download = snapshot.download.active(snapshot.alt_speed_enabled);
+                let upload = snapshot.upload.active(snapshot.alt_speed_enabled);
+                entry.download_limit_bytes = download.bytes;
+                entry.download_limit_enabled = download.enabled;
+                entry.upload_limit_bytes = upload.bytes;
+                entry.upload_limit_enabled = upload.enabled;
                 entry.utp_rate_limited = snapshot.utp_rate_limited;
                 entry.tcp_overhead_limited = snapshot.tcp_overhead_limited;
             }
@@ -945,17 +975,19 @@ impl Inner {
                 continue;
             }
             let downloader_runtime = runtime.downloaders.get(&record.id);
+            let alt = downloader_runtime.is_some_and(|runtime| runtime.alt_speed_enabled);
+            let ledgers = state.map(|state| active_ledgers(state, alt));
             result.push(PlaybackThrottleDownloaderStatus {
                 downloader_id: record.id,
                 name: record.name.clone(),
                 kind: record.kind.as_str(),
                 active: state.is_some(),
                 upload: direction_status(
-                    state.map(|state| &state.ledgers[0]),
+                    ledgers.map(|[upload, _]| upload),
                     downloader_runtime.map(|runtime| &runtime.upload),
                 ),
                 download: direction_status(
-                    state.map(|state| &state.ledgers[1]),
+                    ledgers.map(|[_, download]| download),
                     downloader_runtime.map(|runtime| &runtime.download),
                 ),
             });
@@ -964,10 +996,24 @@ impl Inner {
     }
 }
 
+/// 正在生效的那一套（常规或备用）的上传、下载账本。
+fn active_ledgers(state: &PlaybackThrottleState, alt: bool) -> [&ThrottleLedger; 2] {
+    let [upload, download, alt_upload, alt_download] = &state.ledgers;
+    if alt {
+        [alt_upload, alt_download]
+    } else {
+        [upload, download]
+    }
+}
+
 fn direction_status(
     ledger: Option<&ThrottleLedger>,
     runtime: Option<&DirectionRuntime>,
 ) -> PlaybackThrottleDirectionStatus {
+    let applied = match runtime {
+        Some(runtime) => runtime.applied_limit,
+        None => ledger.and_then(|ledger| ledger.written.last().copied()),
+    };
     PlaybackThrottleDirectionStatus {
         baseline_limit_bytes: ledger
             .and_then(|ledger| ledger.baseline)
@@ -975,9 +1021,7 @@ fn direction_status(
         baseline_limit_enabled: ledger
             .and_then(|ledger| ledger.baseline)
             .map(|limit| limit.enabled),
-        applied_limit_bytes: ledger
-            .and_then(|ledger| ledger.applied)
-            .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+        applied_limit_bytes: applied.map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
         observed_bps: runtime.and_then(|runtime| runtime.observed_bps),
         verification_ok: runtime.and_then(|runtime| runtime.verification_ok),
         diagnostic: runtime.and_then(|runtime| runtime.diagnostic.clone()),
@@ -997,23 +1041,18 @@ fn update_direction_runtime(
     if desired.is_none() || wrote {
         *runtime = DirectionRuntime {
             settles_at: wrote.then(|| now + settle),
+            applied_limit: applied,
             ..DirectionRuntime::default()
         };
         return;
     }
-    if !direction.regular.enabled {
-        *runtime = DirectionRuntime {
-            diagnostic: Some(DIAG_LIMIT_DISABLED.to_owned()),
-            ..DirectionRuntime::default()
-        };
-        return;
-    }
-    let Some(applied) = applied else {
+    runtime.applied_limit = applied;
+    let Some(limit) = direction.active(snapshot.alt_speed_enabled).limit_cap() else {
+        runtime.observed_bps = None;
+        runtime.verification_ok = None;
+        runtime.diagnostic = Some(DIAG_LIMIT_DISABLED.to_owned());
         return;
     };
-    if applied == 0 {
-        return;
-    }
     runtime.observed_bps = Some(i64::try_from(direction.speed_bps).unwrap_or(i64::MAX));
     runtime.verification_ok = None;
     runtime.diagnostic = None;
@@ -1021,7 +1060,7 @@ fn update_direction_runtime(
         return;
     }
     let threshold =
-        ((applied as f64) * VERIFICATION_TOLERANCE_FACTOR) as u64 + VERIFICATION_TOLERANCE_BYTES;
+        ((limit as f64) * VERIFICATION_TOLERANCE_FACTOR) as u64 + VERIFICATION_TOLERANCE_BYTES;
     let passed = direction.speed_bps <= threshold;
     runtime.verification_ok = Some(passed);
     runtime.diagnostic = if passed {
@@ -1037,27 +1076,6 @@ fn update_direction_runtime(
     };
 }
 
-fn summarize_sessions(sessions: &[PlaybackSessionSnapshot]) -> (usize, usize, u64) {
-    let mut wan = 0usize;
-    let mut lan = 0usize;
-    let mut total = 0u64;
-    for session in sessions {
-        if session.is_lan {
-            lan += 1;
-        } else {
-            wan += 1;
-            total = total.saturating_add(effective_bitrate(session.bitrate_bps));
-        }
-    }
-    (wan, lan, total)
-}
-
-fn effective_bitrate(bitrate_bps: Option<u64>) -> u64 {
-    bitrate_bps
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_WAN_BITRATE_BPS)
-}
-
 fn wan_reserved_kib(total_bps: u64, safety_factor: f64) -> i64 {
     (total_bps as f64 / 8192.0 * safety_factor).ceil() as i64
 }
@@ -1070,390 +1088,365 @@ mod tests {
         SpeedLimit { bytes, enabled }
     }
 
+    fn ledger(baseline: Option<SpeedLimit>, written: &[u64]) -> ThrottleLedger {
+        ThrottleLedger {
+            baseline,
+            written: written.to_vec(),
+        }
+    }
+
     #[test]
     fn plan_direction_table() {
         const T: u64 = 8_739_840;
-        let cases = [
+        const T2: u64 = T + 1024;
+        type PlanCase = (
+            &'static str,
+            ThrottleLedger,
+            SpeedLimit,
+            Option<u64>,
+            Option<SpeedLimit>,
+            Vec<u64>,
+            Option<SpeedLimit>,
+        );
+        let cases: Vec<PlanCase> = vec![
             (
-                "fresh lease",
-                ThrottleLedger::default(),
+                "fresh lease captures current baseline",
+                ledger(None, &[]),
                 limit(0, false),
-                Some(8_739_840),
+                Some(T),
                 Some(limit(0, false)),
-                Some(8_739_840),
-                Some(limit(8_739_840, true)),
-                None,
+                vec![T],
+                Some(limit(T, true)),
             ),
             (
                 "lower original is never raised",
-                ThrottleLedger::default(),
+                ledger(None, &[]),
                 limit(200_000, true),
-                Some(8_739_840),
+                Some(T),
                 Some(limit(200_000, true)),
-                Some(200_000),
-                None,
+                vec![200_000],
                 None,
             ),
             (
-                "disabled non-zero preset is enabled for target",
-                ThrottleLedger::default(),
+                "disabled nonzero preset is preserved",
+                ledger(None, &[]),
                 limit(500_000, false),
                 Some(300_000),
                 Some(limit(500_000, false)),
-                Some(300_000),
+                vec![300_000],
                 Some(limit(300_000, true)),
-                None,
             ),
             (
-                "already at target",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(8_739_840),
-                    applied: Some(8_739_840),
-                },
-                limit(8_739_840, true),
-                Some(8_739_840),
+                "already at target writes nothing",
+                ledger(Some(limit(0, false)), &[T]),
+                limit(T, true),
+                Some(T),
                 Some(limit(0, false)),
-                Some(8_739_840),
+                vec![T],
                 None,
-                Some(8_739_840),
             ),
             (
                 "external higher value becomes new baseline",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(8_739_840),
-                    applied: Some(8_739_840),
-                },
+                ledger(Some(limit(0, false)), &[T]),
                 limit(20_000_000, true),
-                Some(8_739_840),
+                Some(T),
                 Some(limit(20_000_000, true)),
-                Some(8_739_840),
-                Some(limit(8_739_840, true)),
+                vec![T],
+                Some(limit(T, true)),
+            ),
+            (
+                "external lower value caps target without write",
+                ledger(Some(limit(0, false)), &[T]),
+                limit(100_000, true),
+                Some(T),
+                Some(limit(100_000, true)),
+                vec![100_000],
                 None,
             ),
             (
-                "external lower value caps target",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(8_739_840),
-                    applied: Some(8_739_840),
-                },
-                limit(100_000, true),
-                Some(8_739_840),
-                Some(limit(100_000, true)),
-                Some(100_000),
-                None,
-                None,
+                "external value clears old written history",
+                ledger(Some(limit(0, false)), &[T, T2]),
+                limit(20_000_000, true),
+                Some(T2),
+                Some(limit(20_000_000, true)),
+                vec![T2],
+                Some(limit(T2, true)),
             ),
             (
                 "release restores baseline",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(8_739_840),
-                    applied: Some(8_739_840),
-                },
-                limit(8_739_840, true),
+                ledger(Some(limit(0, false)), &[T]),
+                limit(T, true),
                 None,
-                Some(limit(0, false)),
                 None,
+                vec![],
                 Some(limit(0, false)),
-                Some(8_739_840),
             ),
             (
                 "release restores disabled preset raw value",
-                ThrottleLedger {
-                    baseline: Some(limit(500_000, false)),
-                    target: Some(300_000),
-                    applied: Some(300_000),
-                },
+                ledger(Some(limit(500_000, false)), &[300_000]),
                 limit(300_000, true),
                 None,
-                Some(limit(500_000, false)),
                 None,
+                vec![],
                 Some(limit(500_000, false)),
-                Some(300_000),
             ),
             (
                 "release leaves external value untouched",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(8_739_840),
-                    applied: Some(8_739_840),
-                },
+                ledger(Some(limit(0, false)), &[T]),
                 limit(20_000_000, true),
                 None,
                 None,
-                None,
-                None,
+                vec![],
                 None,
             ),
             (
-                "release with no ownership is no-op",
-                ThrottleLedger::default(),
+                "release without ownership is a no-op",
+                ledger(None, &[]),
                 limit(0, false),
                 None,
                 None,
-                None,
-                None,
+                vec![],
                 None,
             ),
             (
-                "crash after set before applied record still restores",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(8_739_840),
-                    applied: None,
-                },
-                limit(8_739_840, true),
+                "crash after write before response still restores",
+                ledger(Some(limit(0, false)), &[T]),
+                limit(T, true),
                 None,
+                None,
+                vec![],
                 Some(limit(0, false)),
-                None,
-                Some(limit(0, false)),
-                Some(8_739_840),
             ),
             (
-                "crash before set leaves baseline untouched",
-                ThrottleLedger::default(),
-                limit(0, false),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            (
-                "pending write with original off value equal to target retries",
-                ThrottleLedger {
-                    baseline: Some(limit(T, false)),
-                    target: Some(T),
-                    applied: None,
-                },
+                "pending write equal to disabled original is retried",
+                ledger(Some(limit(T, false)), &[T]),
                 limit(T, false),
                 Some(T),
                 Some(limit(T, false)),
-                Some(T),
+                vec![T],
                 Some(limit(T, true)),
-                Some(T),
             ),
             (
-                "pending write with original off value different retries",
-                ThrottleLedger {
-                    baseline: Some(limit(100_000, false)),
-                    target: Some(T),
-                    applied: None,
-                },
+                "pending write differing from disabled original is retried",
+                ledger(Some(limit(100_000, false)), &[T]),
                 limit(100_000, false),
                 Some(T),
                 Some(limit(100_000, false)),
-                Some(T),
+                vec![T],
                 Some(limit(T, true)),
-                None,
             ),
             (
-                "pending write with original switch on retries",
-                ThrottleLedger {
-                    baseline: Some(limit(20_000_000, true)),
-                    target: Some(T),
-                    applied: None,
-                },
-                limit(20_000_000, true),
-                Some(T),
-                Some(limit(20_000_000, true)),
-                Some(T),
-                Some(limit(T, true)),
-                None,
-            ),
-            (
-                "response lost with switch on confirms applied without write",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T),
-                    applied: None,
-                },
+                "response lost with switch on confirms without write",
+                ledger(Some(limit(0, false)), &[T]),
                 limit(T, true),
                 Some(T),
                 Some(limit(0, false)),
-                Some(T),
+                vec![T],
                 None,
-                Some(T),
             ),
             (
-                "response lost then user turns switch off holds ledger",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T),
-                    applied: None,
-                },
+                "response lost then user switches off holds",
+                ledger(Some(limit(0, false)), &[T]),
                 limit(T, false),
                 Some(T),
                 Some(limit(0, false)),
-                Some(T),
-                None,
+                vec![T],
                 None,
             ),
             (
-                "qbittorrent set to unlimited becomes new baseline",
-                ThrottleLedger {
-                    baseline: Some(limit(100_000_000, true)),
-                    target: Some(T),
-                    applied: Some(T),
-                },
+                "qbittorrent set to unlimited lets go",
+                ledger(Some(limit(100_000_000, true)), &[T]),
                 limit(0, false),
                 Some(T),
-                Some(limit(0, false)),
-                Some(T),
-                Some(limit(T, true)),
+                Some(limit(100_000_000, true)),
+                vec![T],
                 None,
             ),
             (
-                "client restarted with original values is limited again",
-                ThrottleLedger {
-                    baseline: Some(limit(100_000, false)),
-                    target: Some(T),
-                    applied: Some(T),
-                },
+                "transmission uncheck and set zero lets go",
+                ledger(Some(limit(100_000, false)), &[T]),
+                limit(0, false),
+                Some(T),
+                Some(limit(100_000, false)),
+                vec![T],
+                None,
+            ),
+            (
+                "transmission enabled zero baseline uncheck lets go",
+                ledger(Some(limit(0, true)), &[0]),
+                limit(0, false),
+                Some(T),
+                Some(limit(0, true)),
+                vec![0],
+                None,
+            ),
+            (
+                "transmission alt zero is stop and becomes baseline",
+                ledger(Some(limit(100_000, true)), &[100_000]),
+                limit(0, true),
+                Some(T),
+                Some(limit(0, true)),
+                vec![0],
+                None,
+            ),
+            (
+                "client restart original values is limited again",
+                ledger(Some(limit(100_000, false)), &[T]),
                 limit(100_000, false),
                 Some(T),
                 Some(limit(100_000, false)),
-                Some(T),
+                vec![T],
                 Some(limit(T, true)),
-                None,
             ),
             (
-                "applied value match keeps ownership after target change",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T + 1024),
-                    applied: Some(T),
-                },
+                "target change keeps ownership and appends target",
+                ledger(Some(limit(0, false)), &[T]),
                 limit(T, true),
-                Some(T + 1024),
+                Some(T2),
                 Some(limit(0, false)),
-                Some(T + 1024),
-                Some(limit(T + 1024, true)),
-                Some(T),
+                vec![T, T2],
+                Some(limit(T2, true)),
             ),
             (
-                "applied value match with switch off holds after target change",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T + 1024),
-                    applied: Some(T),
-                },
+                "target change not written then user off holds",
+                ledger(Some(limit(0, false)), &[T]),
                 limit(T, false),
-                Some(T + 1024),
+                Some(T2),
                 Some(limit(0, false)),
-                Some(T),
+                vec![T],
                 None,
-                Some(T),
             ),
             (
-                "user turns switch off holds ledger",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T),
-                    applied: Some(T),
-                },
+                "release after held target change restores baseline",
+                ledger(Some(limit(0, false)), &[T]),
+                limit(T, false),
+                None,
+                None,
+                vec![],
+                Some(limit(0, false)),
+            ),
+            (
+                "user switches off holds",
+                ledger(Some(limit(0, false)), &[T]),
                 limit(T, false),
                 Some(T),
                 Some(limit(0, false)),
-                Some(T),
+                vec![T],
                 None,
-                Some(T),
             ),
             (
-                "user turns switch off and changes value still holds",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T),
-                    applied: Some(T),
-                },
+                "user switches off and changes value holds",
+                ledger(Some(limit(0, false)), &[T]),
                 limit(2_000_000, false),
                 Some(T),
                 Some(limit(0, false)),
-                Some(T),
+                vec![T],
                 None,
-                Some(T),
             ),
             (
                 "user re-enables resumes original baseline",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T),
-                    applied: Some(T),
-                },
+                ledger(Some(limit(0, false)), &[T]),
                 limit(T, true),
                 Some(T),
                 Some(limit(0, false)),
-                Some(T),
+                vec![T],
                 None,
-                Some(T),
             ),
             (
                 "user re-enables with changed value adopts new baseline",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T),
-                    applied: Some(T),
-                },
+                ledger(Some(limit(0, false)), &[T]),
                 limit(20_000_000, true),
                 Some(T),
                 Some(limit(20_000_000, true)),
-                Some(T),
+                vec![T],
                 Some(limit(T, true)),
-                None,
             ),
             (
-                "release while switch off restores baseline bytes and keeps switch off",
-                ThrottleLedger {
-                    baseline: Some(limit(100_000, true)),
-                    target: Some(T),
-                    applied: Some(T),
-                },
+                "release while switch off restores baseline bytes only",
+                ledger(Some(limit(100_000, true)), &[T]),
                 limit(T, false),
                 None,
-                Some(limit(100_000, true)),
                 None,
+                vec![],
                 Some(limit(100_000, false)),
-                Some(T),
             ),
             (
-                "release leaves value changed while switched off untouched",
-                ThrottleLedger {
-                    baseline: Some(limit(0, false)),
-                    target: Some(T),
-                    applied: Some(T),
-                },
+                "release leaves changed value while switch off untouched",
+                ledger(Some(limit(0, false)), &[T]),
                 limit(2_000_000, false),
                 None,
                 None,
-                None,
-                None,
+                vec![],
                 None,
             ),
             (
                 "release after pending write with switch off writes nothing",
-                ThrottleLedger {
-                    baseline: Some(limit(T, false)),
-                    target: Some(T),
-                    applied: None,
-                },
+                ledger(Some(limit(T, false)), &[T]),
                 limit(T, false),
                 None,
-                Some(limit(T, false)),
+                None,
+                vec![],
+                None,
+            ),
+            (
+                "stale readback matching older written value rewrites target",
+                ledger(Some(limit(0, false)), &[T, T2]),
+                limit(T, true),
+                Some(T2),
+                Some(limit(0, false)),
+                vec![T, T2],
+                Some(limit(T2, true)),
+            ),
+            (
+                "release with stale readback matching older value restores",
+                ledger(Some(limit(0, false)), &[T, T2]),
+                limit(T, true),
                 None,
                 None,
-                Some(T),
+                vec![],
+                Some(limit(0, false)),
             ),
         ];
-        for (name, ledger, current, desired, baseline, target, write, applied) in cases {
+        for (name, ledger, current, desired, baseline, written, write) in cases {
             let plan = plan_direction(ledger, current, desired);
             assert_eq!(plan.ledger.baseline, baseline, "{name}: baseline");
-            assert_eq!(plan.ledger.target, target, "{name}: target");
+            assert_eq!(plan.ledger.written, written, "{name}: written");
             assert_eq!(plan.write, write, "{name}: write");
-            assert_eq!(plan.ledger.applied, applied, "{name}: applied");
         }
+    }
+
+    #[test]
+    fn normalize_base_url_strips_rpc_path_only_for_transmission() {
+        assert_eq!(
+            normalize_base_url(
+                DownloaderKind::Transmission,
+                "http://host:9091/transmission/rpc/"
+            ),
+            "http://host:9091"
+        );
+        assert_eq!(
+            normalize_base_url(
+                DownloaderKind::Qbittorrent,
+                "http://host:8080/transmission/rpc/"
+            ),
+            "http://host:8080/transmission/rpc"
+        );
+    }
+
+    #[test]
+    fn remember_written_moves_target_to_end_and_caps_history() {
+        let mut written: Vec<u64> = (1..=MAX_THROTTLE_WRITTEN as u64).collect();
+        remember_written(&mut written, 5);
+        assert_eq!(written.last(), Some(&5));
+        assert_eq!(written.len(), MAX_THROTTLE_WRITTEN);
+        assert!(written.contains(&1));
+        remember_written(&mut written, 65);
+        assert_eq!(written.last(), Some(&65));
+        assert_eq!(written.len(), MAX_THROTTLE_WRITTEN);
+        assert!(!written.contains(&1));
+        let before = written.clone();
+        remember_written(&mut written, 65);
+        assert_eq!(written, before);
     }
 
     #[test]
@@ -1488,34 +1481,16 @@ mod tests {
     #[test]
     fn reserved_kib_uses_safety_factor_and_fallback() {
         assert_eq!(wan_reserved_kib(12_000_000, 1.5), 2198);
-        assert_eq!(wan_reserved_kib(12_000_000, 1.5), 2198);
         assert_eq!(wan_reserved_kib(1, 1.0), 1);
         assert_eq!(wan_reserved_kib(0, 1.5), 0);
     }
 
     #[test]
     fn session_summary_uses_effective_wan_bitrate() {
-        let sessions = vec![
-            PlaybackSessionSnapshot {
-                session_key: "a".to_owned(),
-                client_ip: "8.8.8.8".parse().expect("ip"),
-                is_lan: false,
-                bitrate_bps: None,
-            },
-            PlaybackSessionSnapshot {
-                session_key: "b".to_owned(),
-                client_ip: "10.0.0.1".parse().expect("ip"),
-                is_lan: true,
-                bitrate_bps: None,
-            },
-            PlaybackSessionSnapshot {
-                session_key: "c".to_owned(),
-                client_ip: "8.8.4.4".parse().expect("ip"),
-                is_lan: false,
-                bitrate_bps: Some(5_000_000),
-            },
-        ];
-        let (wan, lan, total) = summarize_sessions(&sessions);
-        assert_eq!((wan, lan, total), (2, 1, 17_000_000));
+        let tracker = PlaybackSessionTracker::new();
+        tracker.report("a", "8.8.8.8".parse().expect("ip"), None);
+        tracker.report("b", "10.0.0.1".parse().expect("ip"), None);
+        tracker.report("c", "8.8.4.4".parse().expect("ip"), Some(5_000_000));
+        assert_eq!(tracker.summary(DEFAULT_WAN_BITRATE_BPS), (2, 1, 17_000_000));
     }
 }

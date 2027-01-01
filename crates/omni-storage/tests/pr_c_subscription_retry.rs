@@ -347,6 +347,30 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
         .await
         .expect_err("unknown explicit downloader rejected");
     assert!(matches!(error, StorageError::InvalidData(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("999999"), "{message}");
+    assert!(message.contains("不存在"), "{message}");
+
+    let deduplicated = repo
+        .update_config(&PlaybackThrottleConfigPatch {
+            downloader_ids: Some(vec![downloader_id, downloader_id]),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("duplicate ids normalized");
+    assert_eq!(deduplicated.downloader_ids, vec![downloader_id]);
+
+    let too_many = repo
+        .update_config(&PlaybackThrottleConfigPatch {
+            downloader_ids: Some(vec![downloader_id; 65]),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect_err("more than 64 ids rejected in write path");
+    assert!(
+        matches!(too_many, StorageError::InvalidData(_)),
+        "{too_many:?}"
+    );
 
     let updated = repo
         .update_config(&PlaybackThrottleConfigPatch {
@@ -369,16 +393,14 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
             bytes: 500_000,
             enabled: true,
         }),
-        target: Some(300_000),
-        applied: Some(300_000),
+        written: vec![300_000],
     };
     state.ledgers[1] = ThrottleLedger {
         baseline: Some(SpeedLimit {
             bytes: 800_000,
             enabled: false,
         }),
-        target: Some(400_000),
-        applied: Some(400_000),
+        written: vec![400_000],
     };
     repo.save_state(&state).await.expect("save state");
     let stored = repo
@@ -389,15 +411,14 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
     assert_eq!(stored, state);
     assert_eq!(repo.list_states().await.expect("list").len(), 1);
 
-    state.ledgers[1].target = Some(200_000);
-    state.ledgers[1].applied = Some(200_000);
+    state.ledgers[1].written = vec![400_000, 200_000];
     repo.save_state(&state).await.expect("update state");
     let stored = repo
         .get_state(downloader_id)
         .await
         .expect("get state")
         .expect("exists");
-    assert_eq!(stored.ledgers[1].target, Some(200_000));
+    assert_eq!(stored.ledgers[1].written, vec![400_000, 200_000]);
     assert_eq!(
         stored.ledgers[1].baseline.map(|limit| limit.enabled),
         Some(false)
@@ -412,4 +433,40 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
             .expect("delete again")
     );
     assert!(repo.list_states().await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn stale_downloader_id_does_not_block_unrelated_config_patch() {
+    let (db, vault, _dir) = test_db("throttle-stale-id").await;
+    let downloader_id = create_downloader(&db, &vault, "qb-stale").await;
+    let repo = PlaybackThrottleRepo::new(db.pool().clone());
+    repo.update_config(&PlaybackThrottleConfigPatch {
+        downloader_ids: Some(vec![downloader_id]),
+        ..PlaybackThrottleConfigPatch::default()
+    })
+    .await
+    .expect("config stores downloader");
+    assert!(
+        DownloaderRepo::new(db.pool().clone(), vault.clone())
+            .delete(downloader_id)
+            .await
+            .expect("delete downloader")
+    );
+    let updated = repo
+        .update_config(&PlaybackThrottleConfigPatch {
+            enabled: Some(true),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("unrelated patch must not validate stale id");
+    assert!(updated.enabled);
+    assert_eq!(updated.downloader_ids, vec![downloader_id]);
+    let error = repo
+        .update_config(&PlaybackThrottleConfigPatch {
+            downloader_ids: Some(vec![downloader_id]),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect_err("newly submitted unknown id is still rejected");
+    assert!(error.to_string().contains("不存在"));
 }

@@ -593,13 +593,24 @@ mod tests {
     use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
     fn copy_legacy_migrations(target: &Path) {
+        copy_migrations_through(target, 3);
+    }
+
+    fn copy_migrations_through(target: &Path, max_version: u32) {
         let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        for file in [
-            "0001_initial.sql",
-            "0002_metadata_cache.sql",
-            "0003_sites_and_search.sql",
-        ] {
-            fs::copy(source_dir.join(file), target.join(file)).expect("legacy migration copied");
+        for entry in fs::read_dir(&source_dir).expect("migration directory readable") {
+            let entry = entry.expect("migration entry readable");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(version) = name
+                .split('_')
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if version <= max_version {
+                fs::copy(entry.path(), target.join(&name)).expect("legacy migration copied");
+            }
         }
     }
 
@@ -1551,6 +1562,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrade_0015_pauses_active_tv_without_season_and_keeps_completed() {
+        let dir = temp_dir("upgrade-0015-season");
+        let db_path = dir.path().join("omnipilot.db");
+        let legacy_migrations = temp_dir("upgrade-0015-season-migrations");
+        copy_migrations_through(legacy_migrations.path(), 14);
+        {
+            let pool = legacy_pool(&db_path, legacy_migrations.path()).await;
+            sqlx::query("INSERT INTO users (id, name) VALUES (1, 'legacy')")
+                .execute(&pool)
+                .await
+                .expect("legacy user");
+            sqlx::query(
+                "INSERT INTO subscriptions \
+                 (user_id, title, media_type, media_source, media_id, season, status, \
+                  check_interval_secs, next_check_at, created_at, updated_at) \
+                 VALUES \
+                 (1, 'Legacy Active', 'tv', 'tmdb', 'legacy-active', NULL, 'active', 3600, 1, 1, 1), \
+                 (1, 'Legacy Done', 'tv', 'tmdb', 'legacy-done', NULL, 'completed', 3600, 1, 1, 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("legacy subscriptions");
+            pool.close().await;
+        }
+        let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
+            .await
+            .expect("0015 applies");
+        let active: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, last_error FROM subscriptions WHERE media_id = 'legacy-active'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("active row");
+        assert_eq!(active.0, "paused");
+        assert_eq!(active.1.as_deref(), Some("请填写季号后恢复订阅"));
+        let completed: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, last_error FROM subscriptions WHERE media_id = 'legacy-done'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("completed row");
+        assert_eq!(completed.0, "completed");
+        assert_eq!(completed.1, None);
+        database.close().await;
+    }
+
+    #[tokio::test]
     async fn upgrade_0004_drops_obsolete_settings_normalizes_domains_and_keeps_sequences() {
         let dir = temp_dir("upgrade-0004-minor");
         let db_path = dir.path().join("omnipilot.db");
@@ -1749,16 +1807,7 @@ mod tests {
         let dir = temp_dir("phase8b-upgrade-0010");
         let db_path = dir.path().join("omnipilot.db");
         let legacy_migrations = temp_dir("phase8b-upgrade-0010-migrations");
-        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        for entry in fs::read_dir(&source_dir).expect("read migrations") {
-            let entry = entry.expect("migration entry");
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.ends_with(".sql") && name_text.as_ref() < "0011" {
-                fs::copy(entry.path(), legacy_migrations.path().join(&name))
-                    .expect("copy legacy migration");
-            }
-        }
+        copy_migrations_through(legacy_migrations.path(), 10);
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)
@@ -2001,16 +2050,7 @@ mod tests {
         let dir = temp_dir("virtual-library-upgrade-0012");
         let db_path = dir.path().join("omnipilot.db");
         let legacy_migrations = temp_dir("virtual-library-upgrade-0012-migrations");
-        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        for entry in fs::read_dir(&source_dir).expect("read migrations") {
-            let entry = entry.expect("migration entry");
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.ends_with(".sql") && name_text.as_ref() < "0013" {
-                fs::copy(entry.path(), legacy_migrations.path().join(&name))
-                    .expect("copy legacy migration");
-            }
-        }
+        copy_migrations_through(legacy_migrations.path(), 12);
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)

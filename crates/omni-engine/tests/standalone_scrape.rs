@@ -2681,6 +2681,108 @@ async fn scrape_path_explicit_tmdb_id_clears_empty_detail_cache() {
 }
 
 #[tokio::test]
+async fn scrape_path_explicit_tmdb_id_dry_run_keeps_cached_empty_detail() {
+    let (harness, mock, library, service) = setup("scrape-path-empty-cache-dryrun").await;
+    let root = root_dir(&harness, "movies-explicit-empty-dryrun");
+    create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    let movie = root.join("Fight Club (1999).mkv");
+    write_file(&movie, b"video-bytes");
+
+    mock.empty_detail.store(true, Ordering::SeqCst);
+    let empty = harness
+        .scraper
+        .detail("tmdb", "550", Some("movie"))
+        .await
+        .expect("empty detail");
+    assert!(empty.title.trim().is_empty());
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+
+    mock.empty_detail.store(false, Ordering::SeqCst);
+    let report = service
+        .scrape_path(
+            &path_str(&movie),
+            ScrapeOptions {
+                media_type: Some(MediaType::Movie),
+                tmdb_id: Some(550),
+                dry_run: true,
+                download_artwork: false,
+                storage_mode: ScrapeStorageMode::Sidecar,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect("dry-run scrape with explicit tmdb id");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+    assert_eq!(report.items.len(), 1);
+    let cached = harness
+        .scraper
+        .detail("tmdb", "550", Some("movie"))
+        .await
+        .expect("cached detail");
+    assert!(
+        cached.title.trim().is_empty(),
+        "dry_run with explicit tmdb_id must not clear the cache"
+    );
+    assert_eq!(
+        mock.tmdb_hits.load(Ordering::SeqCst),
+        1,
+        "dry_run must not refetch metadata"
+    );
+}
+
+#[tokio::test]
+async fn scrape_path_explicit_tmdb_id_all_complete_keeps_cached_empty_detail() {
+    let (harness, mock, library, service) = setup("scrape-path-empty-cache-complete").await;
+    let root = root_dir(&harness, "movies-explicit-empty-complete");
+    create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    let movie = root.join("Fight Club (1999).mkv");
+    write_file(&movie, b"video-bytes");
+    write_file(&root.join("Fight Club (1999).nfo"), b"<movie/>");
+    write_file(&root.join("poster.jpg"), b"poster");
+    write_file(&root.join("fanart.jpg"), b"fanart");
+
+    mock.empty_detail.store(true, Ordering::SeqCst);
+    let empty = harness
+        .scraper
+        .detail("tmdb", "550", Some("movie"))
+        .await
+        .expect("empty detail");
+    assert!(empty.title.trim().is_empty());
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+
+    mock.empty_detail.store(false, Ordering::SeqCst);
+    let report = service
+        .scrape_path(
+            &path_str(&movie),
+            ScrapeOptions {
+                media_type: Some(MediaType::Movie),
+                tmdb_id: Some(550),
+                download_artwork: true,
+                storage_mode: ScrapeStorageMode::Sidecar,
+                ..ScrapeOptions::default()
+            },
+        )
+        .await
+        .expect("scrape with complete sidecar files");
+    assert_eq!(report.skipped, 1, "{:?}", report.items);
+    assert_eq!(report.items.len(), 1);
+    let cached = harness
+        .scraper
+        .detail("tmdb", "550", Some("movie"))
+        .await
+        .expect("cached detail");
+    assert!(
+        cached.title.trim().is_empty(),
+        "all-complete scrape must not clear the cache"
+    );
+    assert_eq!(
+        mock.tmdb_hits.load(Ordering::SeqCst),
+        1,
+        "all candidates complete must not refetch metadata"
+    );
+}
+
+#[tokio::test]
 async fn scrape_path_validation_failure_keeps_cached_empty_detail() {
     let (harness, mock, library, service) = setup("scrape-path-invalid-cache").await;
     let root = root_dir(&harness, "movies-explicit-invalid");

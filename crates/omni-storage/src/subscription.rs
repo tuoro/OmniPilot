@@ -313,10 +313,13 @@ fn validate_season(
 ) -> Result<Option<i64>, StorageError> {
     match (media_type, season) {
         (MediaType::Movie, Some(_)) => Err(StorageError::InvalidData(
-            "movie subscription must not specify a season".to_owned(),
+            "season: 电影订阅不能指定季号".to_owned(),
+        )),
+        (MediaType::Tv, None) => Err(StorageError::InvalidData(
+            "season: 剧集订阅必须指定季号".to_owned(),
         )),
         (MediaType::Tv, Some(value)) if !(0..=10_000).contains(&value) => Err(
-            StorageError::InvalidData("subscription season must be between 0 and 10000".to_owned()),
+            StorageError::InvalidData("season: 季号必须在 0 到 10000 之间".to_owned()),
         ),
         (_, value) => Ok(value),
     }
@@ -936,6 +939,7 @@ impl SubscriptionRepo {
                 "completed subscription cannot be resumed".to_owned(),
             ));
         }
+        validate_season(existing.media_type, existing.season)?;
         let now = unix_now();
         let next_updated = now.max(existing.updated_at.saturating_add(1));
         let result = sqlx::query(
@@ -1008,6 +1012,8 @@ fn merge_patch(
     };
     let season = match patch.season {
         Some(value) => validate_season(media_type, value)?,
+        // 已完结的旧剧集订阅可能没有季号，又不允许再补，改标题等字段时不能拦。
+        None if existing.status == SubscriptionStatus::Completed => existing.season,
         None => validate_season(media_type, existing.season)?,
     };
     let episode_offset = match patch.episode_offset {

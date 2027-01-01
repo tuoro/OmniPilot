@@ -2577,3 +2577,76 @@ async fn subsonic_submission_true_does_not_refresh_session() {
         "submission=true must not refresh the active session"
     );
 }
+
+#[tokio::test]
+async fn subsonic_scrobble_for_another_track_renews_session_without_overwriting_ip_or_bitrate() {
+    let fixture = setup_with_ttl(Duration::from_millis(300)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+
+    // track1（估算约 1 bps）以 127.0.0.1 建立 LAN 会话。
+    let stream = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[("Range", "bytes=0-10")],
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = body_bytes(stream).await;
+    let before = tracker.snapshot();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].bitrate_bps, Some(1));
+    assert_eq!(
+        before[0].client_ip,
+        "127.0.0.1".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert!(before[0].is_lan);
+
+    // 另一 track（track2，估算约 3 bps）的 submission=false 来自同一客户端：
+    // 会话键匹配，只续期，不覆盖正在播放会话的码率/IP/LAN 分类。
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let renew = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=false",
+            fixture.track2_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(renew.status(), StatusCode::OK);
+    let _ = body_bytes(renew).await;
+    let after = tracker.snapshot();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].bitrate_bps, before[0].bitrate_bps,
+        "scrobble for another track must not overwrite the active session bitrate"
+    );
+    assert_eq!(
+        after[0].client_ip, before[0].client_ip,
+        "scrobble for another track must not overwrite the active session client IP"
+    );
+    assert_eq!(
+        after[0].is_lan, before[0].is_lan,
+        "scrobble for another track must not overwrite the active session LAN classification"
+    );
+    assert_eq!(
+        after[0].session_key, before[0].session_key,
+        "scrobble for another track must not replace the active session key"
+    );
+
+    // 原 TTL 已过：scrobble 必须已把会话续到新的 TTL 之后。
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        tracker.snapshot(),
+        before,
+        "scrobble for another track must renew the active session past its original TTL"
+    );
+}

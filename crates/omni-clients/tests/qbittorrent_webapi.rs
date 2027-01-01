@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use omni_clients::{
     AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, TorrentSource,
-    parse_torrent,
+    parse_magnet_infohashes_checked, parse_torrent,
 };
 use omni_storage::{DownloaderKind, DownloaderRecord};
 use serde_json::{Value, json};
@@ -44,14 +44,18 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn multipart_field(body: &[u8], name: &str) -> Option<String> {
+fn multipart_field_bytes(body: &[u8], name: &str) -> Option<Vec<u8>> {
     let needle = format!("name=\"{name}\"");
     let position = find_subslice(body, needle.as_bytes())?;
     let after = position + needle.len();
     let header_end = find_subslice(&body[after..], b"\r\n\r\n")? + after + 4;
     let rest = &body[header_end..];
     let end = find_subslice(rest, b"\r\n--")?;
-    String::from_utf8(rest[..end].to_vec()).ok()
+    Some(rest[..end].to_vec())
+}
+
+fn multipart_field(body: &[u8], name: &str) -> Option<String> {
+    String::from_utf8(multipart_field_bytes(body, name)?).ok()
 }
 
 fn torrent_bytes(name: &str) -> Vec<u8> {
@@ -139,6 +143,62 @@ fn metadata_less_torrent(hash: &str) -> Value {
     })
 }
 
+fn upsert_torrent(torrents: &mut Vec<Value>, hash: &str, name: &str) {
+    if let Some(existing) = torrents.iter_mut().find(|item| {
+        item["hash"]
+            .as_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case(hash))
+    }) {
+        existing["name"] = json!(name);
+        return;
+    }
+    let mut torrent = existing_torrent(hash);
+    torrent["name"] = json!(name);
+    torrents.push(torrent);
+}
+
+fn apply_share_limits(torrents: &mut [Value], form: &HashMap<String, String>) {
+    let Some(raw) = form.get("hashes") else {
+        return;
+    };
+    let wanted: Vec<String> = raw
+        .split('|')
+        .map(|value| value.trim().to_ascii_lowercase())
+        .collect();
+    for torrent in torrents {
+        let Some(hash) = torrent["hash"].as_str() else {
+            continue;
+        };
+        if !wanted.contains(&hash.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(value) = form
+            .get("ratioLimit")
+            .and_then(|value| value.parse::<f64>().ok())
+        {
+            torrent["ratio_limit"] = json!(value);
+        }
+        if let Some(value) = form
+            .get("seedingTimeLimit")
+            .and_then(|value| value.parse::<i64>().ok())
+        {
+            torrent["seeding_time_limit"] = json!(value);
+        }
+        if let Some(value) = form
+            .get("inactiveSeedingTimeLimit")
+            .and_then(|value| value.parse::<i64>().ok())
+        {
+            torrent["inactive_seeding_time_limit"] = json!(value);
+        }
+        if let Some(value) = form.get("shareLimitAction") {
+            torrent["share_limit_action"] = json!(value);
+        }
+        if let Some(value) = form.get("shareLimitsMode") {
+            torrent["share_limits_mode"] = json!(value);
+        }
+    }
+}
+
 fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockResponse + Send + Sync {
     move |request| {
         let mut state = state.lock().expect("qb lock");
@@ -194,7 +254,8 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     .get("content-type")
                     .cloned()
                     .unwrap_or_default();
-                let fields = if content_type.starts_with("multipart/form-data") {
+                let multipart = content_type.starts_with("multipart/form-data");
+                let fields = if multipart {
                     ["paused", "stopped", "savepath", "category", "tags"]
                         .into_iter()
                         .filter_map(|name| {
@@ -204,6 +265,17 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                         .collect::<HashMap<_, _>>()
                 } else {
                     form_map(&request.body)
+                };
+                let added = if multipart {
+                    multipart_field_bytes(&request.body, "torrents")
+                        .and_then(|bytes| parse_torrent(&bytes).ok())
+                        .map(|meta| (meta.info_hash, meta.name))
+                } else {
+                    fields
+                        .get("urls")
+                        .and_then(|url| parse_magnet_infohashes_checked(url).ok())
+                        .and_then(|hashes| hashes.into_iter().next())
+                        .map(|hash| (hash, "Magnet".to_owned()))
                 };
                 state.add_requests.push(fields);
                 state.add_attempted = true;
@@ -217,19 +289,18 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                         MockResponse::text(200, "Fails.")
                     };
                 }
-                if state.torrents.is_empty() {
-                    state.torrents.push(existing_torrent(HASH));
-                }
+                let added_hash = if let Some((hash, name)) = added {
+                    upsert_torrent(&mut state.torrents, &hash, &name);
+                    hash
+                } else {
+                    HASH.to_owned()
+                };
                 if state.modern {
-                    let status = if content_type.starts_with("multipart/form-data") {
-                        200
-                    } else {
-                        202
-                    };
+                    let status = if multipart { 200 } else { 202 };
                     MockResponse::json(
                         status,
                         json!({
-                            "added_torrent_ids": [HASH],
+                            "added_torrent_ids": [added_hash],
                             "failure_count": 0,
                             "pending_count": if status == 202 { 1 } else { 0 },
                             "success_count": if status == 202 { 0 } else { 1 }
@@ -281,7 +352,8 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                         );
                     }
                 }
-                state.share_forms.push(form);
+                state.share_forms.push(form.clone());
+                apply_share_limits(&mut state.torrents, &form);
                 MockResponse::text(200, "")
             }
             _ => MockResponse::text(404, "Not Found"),
@@ -356,11 +428,22 @@ async fn qb_add_sends_paused_and_stopped_for_magnet_and_file() {
                 .await
                 .unwrap_or_else(|error| panic!("modern={modern} paused={paused}: add: {error:?}"));
             assert!(!outcome.duplicate);
+            assert_eq!(
+                outcome.name.as_deref(),
+                Some("Magnet"),
+                "modern={modern} paused={paused}: magnet add must resolve the parsed torrent name"
+            );
+            let torrents = state.lock().expect("lock").torrents.clone();
+            assert_eq!(torrents.len(), 1, "modern={modern} paused={paused}");
+            assert_eq!(torrents[0]["hash"], json!(HASH));
+            assert_eq!(torrents[0]["name"], json!("Magnet"));
             state.lock().expect("lock").torrents.clear();
         }
+        let file_bytes = torrent_bytes("Movie");
+        let file_hash = parse_torrent(&file_bytes).expect("valid torrent").info_hash;
         let file = AddTorrentRequest {
             source: Some(TorrentSource::Torrent {
-                bytes: torrent_bytes("Movie"),
+                bytes: file_bytes,
                 filename: "Movie.torrent".to_owned(),
             }),
             paused: true,
@@ -371,6 +454,24 @@ async fn qb_add_sends_paused_and_stopped_for_magnet_and_file() {
             .await
             .unwrap_or_else(|error| panic!("modern={modern} file add: {error:?}"));
         assert!(!outcome.duplicate);
+        assert_eq!(
+            outcome.info_hash.as_deref(),
+            Some(file_hash.as_str()),
+            "modern={modern}: file add must resolve the parsed torrent hash"
+        );
+        assert_eq!(
+            outcome.name.as_deref(),
+            Some("Movie"),
+            "modern={modern}: file add must resolve the parsed torrent name"
+        );
+        let torrents = state.lock().expect("lock").torrents.clone();
+        assert_eq!(torrents.len(), 1, "modern={modern}");
+        assert_eq!(
+            torrents[0]["hash"],
+            json!(file_hash),
+            "modern={modern}: fake qBittorrent must register the real file hash, not the magnet hash"
+        );
+        assert_eq!(torrents[0]["name"], json!("Movie"), "modern={modern}");
         let requests = &state.lock().expect("lock").add_requests;
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[0].get("paused").map(String::as_str), Some("false"));
@@ -454,6 +555,23 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
                 Some("Default")
             );
         }
+        let torrents = state.lock().expect("lock").torrents.clone();
+        assert_eq!(
+            torrents[0]["ratio_limit"],
+            json!(2.0),
+            "modern={modern}: setShareLimits must update the torrent state"
+        );
+        if modern {
+            assert_eq!(torrents[0]["seeding_time_limit"], json!(120));
+            assert_eq!(torrents[0]["inactive_seeding_time_limit"], json!(240));
+            assert_eq!(torrents[0]["share_limit_action"], json!("Stop"));
+            assert_eq!(torrents[0]["share_limits_mode"], json!("MatchAll"));
+        } else {
+            assert_eq!(torrents[0]["seeding_time_limit"], json!(-2));
+            assert_eq!(torrents[0]["inactive_seeding_time_limit"], json!(-2));
+            assert_eq!(torrents[0]["share_limit_action"], json!("Default"));
+            assert_eq!(torrents[0]["share_limits_mode"], json!("Default"));
+        }
 
         state.lock().expect("lock").share_forms.clear();
         let update = DownloaderTaskUpdate {
@@ -472,8 +590,19 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
         );
         assert_eq!(
             forms[0].get("ratioLimit").map(String::as_str),
-            Some(if modern { "1.5" } else { "-2" }),
-            "unset ratio must keep current value (or legacy default)"
+            Some("2"),
+            "second update must keep the ratio written by the first update"
+        );
+        let torrents = state.lock().expect("lock").torrents.clone();
+        assert_eq!(
+            torrents[0]["ratio_limit"],
+            json!(2.0),
+            "modern={modern}: ratio written by the first update must survive"
+        );
+        assert_eq!(torrents[0]["seeding_time_limit"], json!(300));
+        assert_eq!(
+            torrents[0]["inactive_seeding_time_limit"],
+            json!(if modern { 240 } else { -2 })
         );
     }
 }

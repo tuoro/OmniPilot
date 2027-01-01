@@ -1111,9 +1111,7 @@ async fn me_progress_get(
 async fn me_progress_patch(
     State(state): State<AbsState>,
     auth: AbsAuth,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(item_id): AxumPath<String>,
-    headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Value>, AbsError> {
     let item_id = parse_item_id(&item_id)?;
@@ -1135,12 +1133,9 @@ async fn me_progress_patch(
     )?;
     let stored = state.progress.upsert(&computed).await?;
     if !stored.is_finished {
-        if let (Some(tracker), Some(ip)) = (
-            state.playback_sessions.as_ref(),
-            resolve_playback_client_ip(peer, &headers, &state.trusted_proxies),
-        ) {
+        if let Some(tracker) = state.playback_sessions.as_ref() {
             let session_key = abs_playback_session_key(&auth);
-            tracker.refresh(&session_key, ip, estimate_bitrate_bps(&item));
+            tracker.renew(&session_key);
         }
     }
     Ok(Json(progress_json(&stored)))

@@ -21,6 +21,8 @@ pub const MAX_THROTTLE_KIB: i64 = 1_000_000;
 pub const MIN_COOLDOWN_SECS: i64 = 5;
 /// 冷却时间上限（秒）。
 pub const MAX_COOLDOWN_SECS: i64 = 600;
+/// 单方向账本最多保留的写入值个数。
+pub const MAX_THROTTLE_WRITTEN: usize = 64;
 
 /// 播放智能限速配置（单行表 `playback_throttle_config`，`id = 1`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,32 +88,23 @@ pub struct PlaybackThrottleConfigPatch {
     pub downloader_ids: Option<Vec<i64>>,
 }
 
-/// 单方向账本：基线、目标、最后一次确认写入值。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// 单方向账本：用户基线与本次租约写过的所有数值。
+///
+/// `written` 按时间顺序保存，最后一项是当前目标；写入前先追加并落库，
+/// 因此没写成、响应丢失、写完断电和下载器读回任意旧值都能认出来。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ThrottleLedger {
     /// 用户基线（原始值，可为禁用但非零）。
     pub baseline: Option<SpeedLimit>,
-    /// 本次目标（下载器量化后的实际字节/秒）。
-    pub target: Option<u64>,
-    /// 最后一次确认写入的实际字节/秒。
-    pub applied: Option<u64>,
+    /// 本次租约写过的数值（最多 [`MAX_THROTTLE_WRITTEN`] 个，超出丢最旧的）。
+    pub written: Vec<u64>,
 }
 
 impl ThrottleLedger {
     /// 是否仍占用该方向。
     #[must_use]
     pub fn is_occupied(&self) -> bool {
-        self.target.is_some() || self.applied.is_some()
-    }
-
-    /// 确认目标：target 存在时把 applied 设为 target，否则清空占用。
-    #[must_use]
-    pub fn confirmed(self) -> Self {
-        Self {
-            baseline: self.target.and(self.baseline),
-            applied: self.target,
-            target: self.target,
-        }
+        self.baseline.is_some() || !self.written.is_empty()
     }
 }
 
@@ -132,7 +125,7 @@ impl PlaybackThrottleState {
     pub fn new(downloader_id: i64) -> Self {
         Self {
             downloader_id,
-            ledgers: [ThrottleLedger::default(); 4],
+            ledgers: std::array::from_fn(|_| ThrottleLedger::default()),
         }
     }
 
@@ -146,17 +139,18 @@ impl PlaybackThrottleState {
 const CONFIG_COLUMNS: &str = "id, enabled, total_upload_kib, wan_safety_factor, \
     min_upload_floor_kib, lan_download_limit_kib, cooldown_secs, downloader_ids_json, updated_at";
 const STATE_COLUMNS: &str = "downloader_id, ledger_json";
-fn validate_downloader_ids(ids: &[i64]) -> Result<Vec<i64>, StorageError> {
+/// 校验并归一化下载器编号白名单（正整数、去重、最多 64 项）。
+pub fn validate_downloader_ids(ids: &[i64]) -> Result<Vec<i64>, StorageError> {
     if ids.len() > MAX_THROTTLE_DOWNLOADER_IDS {
         return Err(StorageError::InvalidData(format!(
-            "downloader_ids exceeds {MAX_THROTTLE_DOWNLOADER_IDS} entries"
+            "downloader_ids 不能超过 {MAX_THROTTLE_DOWNLOADER_IDS} 项"
         )));
     }
     let mut normalized = Vec::with_capacity(ids.len());
     for id in ids {
         if *id <= 0 {
             return Err(StorageError::InvalidData(
-                "downloader_ids must be positive integers".to_owned(),
+                "downloader_ids 必须为正整数".to_owned(),
             ));
         }
         if !normalized.contains(id) {
@@ -237,6 +231,10 @@ impl PlaybackThrottleRepo {
             Some(row) => config_from_row(&row)?,
             None => PlaybackThrottleConfig::default(),
         };
+        let downloader_ids = match &patch.downloader_ids {
+            Some(ids) => validate_downloader_ids(ids)?,
+            None => existing.downloader_ids,
+        };
         let merged = PlaybackThrottleConfig {
             enabled: patch.enabled.unwrap_or(existing.enabled),
             total_upload_kib: patch.total_upload_kib.unwrap_or(existing.total_upload_kib),
@@ -250,10 +248,7 @@ impl PlaybackThrottleRepo {
                 .lan_download_limit_kib
                 .unwrap_or(existing.lan_download_limit_kib),
             cooldown_secs: patch.cooldown_secs.unwrap_or(existing.cooldown_secs),
-            downloader_ids: patch
-                .downloader_ids
-                .clone()
-                .unwrap_or(existing.downloader_ids),
+            downloader_ids,
             updated_at: existing.updated_at,
         };
         if merged.enabled
@@ -265,8 +260,8 @@ impl PlaybackThrottleRepo {
                 "min_upload_floor_kib 必须不大于 total_upload_kib".to_owned(),
             ));
         }
-        if let Some(ids) = &patch.downloader_ids {
-            for id in ids {
+        if patch.downloader_ids.is_some() {
+            for id in &merged.downloader_ids {
                 let exists: i64 =
                     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM downloaders WHERE id = ?)")
                         .bind(id)
@@ -275,7 +270,7 @@ impl PlaybackThrottleRepo {
                 if exists == 0 {
                     transaction.rollback().await?;
                     return Err(StorageError::InvalidData(format!(
-                        "downloader_ids contains unknown downloader id {id}"
+                        "downloader_ids 包含不存在的下载器 {id}"
                     )));
                 }
             }

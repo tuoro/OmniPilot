@@ -673,6 +673,7 @@ pub async fn init_state(mut config: AppConfig) -> Result<AppState, ServerError> 
         media_servers.clone(),
         search.clone(),
         downloads.clone(),
+        download_tasks.clone(),
         http.clone(),
         events.clone(),
         priority_profiles.clone(),

@@ -27,6 +27,7 @@ import {
 } from '../lib/format'
 import { ambientImageUrl, backdropUrl, posterThumbUrl, posterUrl } from '../lib/images'
 import { getMediaInfo, mediaCacheKey, peekMediaInfo } from '../lib/mediaCache'
+import { pageRest, watchPageScroll } from '../lib/pageScroll'
 import { transferModeLabel } from '../lib/status'
 import { setPageAmbient } from '../stores/ambient'
 import { useAuth } from '../stores/auth'
@@ -75,7 +76,6 @@ const LIMIT_OPTIONS = [
 
 const { isSuperuser, engineOnline } = useAuth()
 
-const root = ref<HTMLElement | null>(null)
 const selectedDownloader = ref('all')
 const bulkState = ref<BulkPhase>('idle')
 const bulkMode = ref<'pause' | 'resume'>('pause')
@@ -118,7 +118,7 @@ const watcherTimers = new Map<number, number>()
 
 let clockTimer: number | undefined
 let bulkTimer: number | undefined
-let scroller: HTMLElement | null = null
+let stopScroll: (() => void) | null = null
 let disposed = false
 
 const downloaderOptions = computed(() => {
@@ -679,17 +679,15 @@ function retryTransfers(): void {
   void loadTransfersFirstPage()
 }
 
-function onScrollerScroll(): void {
+function onPageScroll(): void {
   if (
-    !scroller ||
     !hasMoreTransfers.value ||
     transferLoading.value ||
     transferLoadingMore.value
   ) {
     return
   }
-  const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
-  if (distance < 280) void loadMoreTransfers()
+  if (pageRest() < 280) void loadMoreTransfers()
 }
 
 watch(liveTransfers, (list) => {
@@ -864,11 +862,7 @@ async function confirmRollback(record: TransferRecord): Promise<void> {
 onMounted(() => {
   void loadTransfersFirstPage()
   if (isSuperuser.value) void loadWatchers()
-  const scrollParent = root.value?.closest('.scroll')
-  if (scrollParent instanceof HTMLElement) {
-    scroller = scrollParent
-    scroller.addEventListener('scroll', onScrollerScroll, { passive: true })
-  }
+  stopScroll = watchPageScroll(onPageScroll)
   clockTimer = window.setInterval(() => {
     if (disposed || isStale.value) return
     const current = Date.now()
@@ -887,13 +881,12 @@ onBeforeUnmount(() => {
   if (bulkTimer !== undefined) window.clearTimeout(bulkTimer)
   for (const timer of watcherTimers.values()) window.clearTimeout(timer)
   watcherTimers.clear()
-  scroller?.removeEventListener('scroll', onScrollerScroll)
-  scroller = null
+  stopScroll?.()
 })
 </script>
 
 <template>
-  <div ref="root" class="transfer-page">
+  <div class="transfer-page">
     <div class="wrap">
       <header class="ph">
         <h1>传输</h1>

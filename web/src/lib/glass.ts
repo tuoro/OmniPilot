@@ -252,7 +252,7 @@ function behind(): GlassSource[] {
   const app = getApp()
   if (!app) return []
   const list: GlassSource[] = []
-  const appRect = app.getBoundingClientRect()
+  const appRect = new DOMRect(0, 0, innerWidth, innerHeight)
   const phone = app.clientWidth <= 700
   const ambient = app.querySelector<HTMLElement>('.amb i.on')
   if (ambient) {

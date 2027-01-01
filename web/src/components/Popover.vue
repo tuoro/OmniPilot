@@ -64,8 +64,8 @@ function updatePosition(): void {
   if (!props.open || !props.anchor) return
   const pop = root.value
   if (!pop) return
-  const app = pop.closest<HTMLElement>('.app') ?? document.querySelector<HTMLElement>('.app')
-  if (!app) return
+  const app = pop.offsetParent
+  if (!(app instanceof HTMLElement)) return
   const appRect = app.getBoundingClientRect()
   const scale = app.offsetWidth ? appRect.width / app.offsetWidth || 1 : 1
   const anchorRect = props.anchor.getBoundingClientRect()

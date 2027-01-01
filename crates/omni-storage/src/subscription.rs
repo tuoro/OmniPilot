@@ -1016,6 +1016,18 @@ fn merge_patch(
     };
     let downloaded_episodes = match &patch.downloaded_episodes {
         Some(value) => validate_episodes(value)?,
+        None if episode_offset != existing.episode_offset => {
+            let delta = episode_offset - existing.episode_offset;
+            // 整季包按 1..=total_episodes 记录，与偏移无关，也会随 delta 平移；
+            // 可接受：整季包下完通常已处于完成状态。
+            existing
+                .downloaded_episodes
+                .iter()
+                .map(|&episode| i64::from(episode) + delta)
+                .filter(|shifted| (1..=MAX_EPISODE_NUMBER).contains(shifted))
+                .filter_map(|shifted| u32::try_from(shifted).ok())
+                .collect()
+        }
         None => existing.downloaded_episodes,
     };
     let quality_filter = match &patch.quality_filter {

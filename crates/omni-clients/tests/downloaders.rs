@@ -1082,6 +1082,51 @@ async fn qbittorrent_btih_only_hybrid_metadata_migration_returns_current_torrent
 }
 
 #[tokio::test]
+async fn qbittorrent_share_limits_use_current_truncated_v2_torrent_id() {
+    let bytes = hybrid_torrent_bytes("Hybrid.ShareLimits");
+    let meta = parse_torrent(&bytes).expect("hybrid parse");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2 hash");
+    let truncated_v2 = v2[..40].to_owned();
+    let mut torrent = qb_torrent(&truncated_v2, "Hybrid.ShareLimits", "/downloads", "", "");
+    torrent["infohash_v1"] = json!(v1);
+    torrent["infohash_v2"] = json!(v2);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![torrent],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let update = DownloaderTaskUpdate {
+        ratio_limit: Some(2.0),
+        ..DownloaderTaskUpdate::default()
+    };
+    client
+        .update(&v1, &update)
+        .await
+        .expect("share limits update");
+
+    let requests = server.requests();
+    let share = requests
+        .iter()
+        .find(|item| item.path == "/api/v2/torrents/setShareLimits")
+        .expect("setShareLimits request");
+    let form = form_map(&share.body);
+    assert_eq!(
+        form.get("hashes").map(String::as_str),
+        Some(truncated_v2.as_str()),
+        "hybrid share limits must target qB's current truncated v2 TorrentID"
+    );
+}
+
+#[tokio::test]
 async fn qbittorrent_preflight_scans_full_response_beyond_display_limit() {
     let bytes = hybrid_torrent_bytes("Hybrid.2005");
     let meta = parse_torrent(&bytes).expect("hybrid parse");

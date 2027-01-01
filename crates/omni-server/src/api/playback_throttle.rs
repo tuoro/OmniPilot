@@ -12,7 +12,8 @@ use omni_engine::{
     PlaybackThrottleStatus,
 };
 use omni_storage::{
-    MAX_THROTTLE_DOWNLOADER_IDS, MAX_THROTTLE_KIB, PlaybackThrottleConfigPatch, StorageError,
+    MAX_COOLDOWN_SECS, MAX_THROTTLE_DOWNLOADER_IDS, MAX_THROTTLE_KIB, MIN_COOLDOWN_SECS,
+    PlaybackThrottleConfigPatch, StorageError,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -22,8 +23,6 @@ use crate::auth::Superuser;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-const MIN_COOLDOWN_SECS: i64 = 5;
-const MAX_COOLDOWN_SECS: i64 = 600;
 const MIN_FLOOR_KIB: i64 = 1;
 
 /// `PATCH /api/v1/system/playback-throttle` 请求体。

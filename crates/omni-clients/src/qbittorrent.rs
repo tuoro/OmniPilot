@@ -1217,7 +1217,7 @@ impl QBittorrentClient {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "Default".to_owned());
             let form = [
-                ("hashes", info_hash),
+                ("hashes", current.hash.as_str()),
                 ("ratioLimit", ratio.as_str()),
                 ("seedingTimeLimit", seeding.as_str()),
                 ("inactiveSeedingTimeLimit", inactive.as_str()),

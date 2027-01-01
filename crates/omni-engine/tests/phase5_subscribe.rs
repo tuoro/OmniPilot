@@ -682,6 +682,70 @@ async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn episode_offset_change_remaps_downloaded_episodes_and_skips_resubmission() {
+    let feed_addr = spawn_feed(vec![FeedItem {
+        title: "Show Name S01E13 1080p WEB-DL",
+        hash: HASH_OFFSET,
+        seeders: 100,
+        size: 2_000_000_000,
+    }])
+    .await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("episode-offset-change", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "OffsetSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.season = Some(1);
+    input.total_episodes = None;
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+
+    let first = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("first check");
+    assert!(first.submitted, "{first:?}");
+    assert_eq!(first.new_episodes, vec![13]);
+    assert_eq!(first.subscription.downloaded_episodes, vec![13]);
+    assert_eq!(qb.add_requests(), 1);
+
+    let updated = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                episode_offset: Some(-12),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("offset update");
+    assert_eq!(updated.episode_offset, -12);
+    assert_eq!(updated.downloaded_episodes, vec![1]);
+
+    let second = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("second check");
+    assert!(second.checked, "{second:?}");
+    assert!(!second.submitted, "{second:?}");
+    assert!(second.new_episodes.is_empty(), "{second:?}");
+    assert_eq!(second.subscription.downloaded_episodes, vec![1]);
+    assert_eq!(
+        qb.add_requests(),
+        1,
+        "same release must not be submitted twice: {second:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn library_present_completes_subscription_without_downloading() {
     let feed_addr = spawn_feed(vec![FeedItem {
         title: "Library Movie 2020 1080p WEB-DL",

@@ -162,6 +162,126 @@ async fn episode_offset_round_trip_and_range_validation() {
     assert_eq!(fetched.episode_offset, -2_000);
 }
 
+#[tokio::test]
+async fn episode_offset_change_remaps_downloaded_episodes() {
+    struct Step {
+        offset: Option<i64>,
+        downloaded: Option<&'static [u32]>,
+        expected: &'static [u32],
+    }
+    struct Case {
+        name: &'static str,
+        initial_offset: i64,
+        initial_downloaded: &'static [u32],
+        steps: &'static [Step],
+    }
+    let cases = [
+        Case {
+            name: "negative offset shifts episodes down",
+            initial_offset: 0,
+            initial_downloaded: &[13],
+            steps: &[Step {
+                offset: Some(-12),
+                downloaded: None,
+                expected: &[1],
+            }],
+        },
+        Case {
+            name: "positive offset shifts episodes up",
+            initial_offset: 0,
+            initial_downloaded: &[1],
+            steps: &[Step {
+                offset: Some(12),
+                downloaded: None,
+                expected: &[13],
+            }],
+        },
+        Case {
+            name: "episodes shifted below one are dropped",
+            initial_offset: 0,
+            initial_downloaded: &[1, 2, 13],
+            steps: &[Step {
+                offset: Some(-12),
+                downloaded: None,
+                expected: &[1],
+            }],
+        },
+        Case {
+            name: "episodes shifted above MAX_EPISODE_NUMBER are dropped",
+            initial_offset: 0,
+            initial_downloaded: &[1, 9_999, 10_000],
+            steps: &[Step {
+                offset: Some(12),
+                downloaded: None,
+                expected: &[13],
+            }],
+        },
+        Case {
+            name: "explicit downloaded episodes win over remapping",
+            initial_offset: 0,
+            initial_downloaded: &[13],
+            steps: &[Step {
+                offset: Some(-12),
+                downloaded: Some(&[5]),
+                expected: &[5],
+            }],
+        },
+        Case {
+            name: "unchanged offset leaves downloaded episodes untouched",
+            initial_offset: 0,
+            initial_downloaded: &[13],
+            steps: &[Step {
+                offset: Some(0),
+                downloaded: None,
+                expected: &[13],
+            }],
+        },
+        Case {
+            name: "offset changed away and back restores episodes",
+            initial_offset: 0,
+            initial_downloaded: &[13],
+            steps: &[
+                Step {
+                    offset: Some(-12),
+                    downloaded: None,
+                    expected: &[1],
+                },
+                Step {
+                    offset: Some(0),
+                    downloaded: None,
+                    expected: &[13],
+                },
+            ],
+        },
+    ];
+
+    let (db, vault, _dir) = test_db("offset-remap").await;
+    let user = create_user(&db, &vault, "alice").await;
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    for (index, case) in cases.into_iter().enumerate() {
+        let mut input = new_subscription(user.id, &format!("remap-{index}"), case.initial_offset);
+        input.downloaded_episodes = case.initial_downloaded.to_vec();
+        let mut record = repo.create(&input).await.expect("create");
+        for step in case.steps {
+            let patch = SubscriptionPatch {
+                episode_offset: step.offset,
+                downloaded_episodes: step.downloaded.map(<[u32]>::to_vec),
+                ..SubscriptionPatch::default()
+            };
+            record = repo
+                .update(record.id, Some(user.id), &patch)
+                .await
+                .expect("update")
+                .expect("exists");
+            assert_eq!(
+                record.downloaded_episodes, step.expected,
+                "{}: offset={:?}",
+                case.name, step.offset
+            );
+        }
+    }
+}
+
 async fn create_downloader(db: &Database, vault: &CredentialVault, name: &str) -> i64 {
     let repo = DownloaderRepo::new(db.pool().clone(), vault.clone());
     repo.create(&NewDownloader {

@@ -82,7 +82,7 @@ export function ink(): void {
   const lum = (g: DOMRect, W = 12, H = 4): number => {
     const kx = W / g.width
     const ky = H / g.height
-    probe.fillStyle = '#f3f3f6'
+    probe.fillStyle = '#fafafc'
     probe.fillRect(0, 0, W, H)
     for (const thing of things) {
       const r = thing.r

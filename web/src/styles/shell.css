@@ -27,6 +27,25 @@
   background: linear-gradient(180deg, rgba(6, 6, 8, 0.25), rgba(6, 6, 8, 0.74) 78%);
 }
 
+/* 浅色：干净的淡彩，没有模糊和遮罩，见 lib/tint.ts。 */
+[data-skin="light"] .amb i {
+  inset: 0;
+  filter: none;
+}
+
+[data-skin="light"] .amb i.on {
+  opacity: 1;
+}
+
+.amb .rest {
+  background-image: radial-gradient(75% 85% at 4% 0%, oklch(0.952 0.02 262), transparent),
+    radial-gradient(70% 75% at 100% 4%, oklch(0.96 0.02 55), transparent);
+}
+
+[data-skin="light"] .amb::after {
+  content: none;
+}
+
 /* ---------- WebGL rim canvas ---------- */
 .gx {
   position: absolute;

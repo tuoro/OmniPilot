@@ -80,7 +80,8 @@
   gap: 8px;
   padding: 48px 22px;
   border-radius: 24px;
-  background: var(--fill);
+  background: var(--card);
+  box-shadow: var(--card-sh);
   text-align: center;
 }
 
@@ -306,7 +307,8 @@
   margin: 12px 0;
   padding: 14px 18px;
   border-radius: 18px;
-  background: var(--fill);
+  background: var(--card);
+  box-shadow: var(--card-sh);
   font-size: var(--fs14);
   line-height: 1.5;
 }
@@ -347,7 +349,8 @@
   margin-top: 16px;
   padding: 14px 18px 18px;
   border-radius: 18px;
-  background: var(--fill);
+  background: var(--card);
+  box-shadow: var(--card-sh);
 }
 
 .music-page .music-match-head {
@@ -806,7 +809,8 @@
   height: 48px;
   padding: 0 16px;
   border-radius: 24px;
-  background: var(--fill);
+  background: var(--card);
+  box-shadow: var(--card-sh);
   font-size: var(--fs16);
 }
 

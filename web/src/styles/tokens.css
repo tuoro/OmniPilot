@@ -30,6 +30,8 @@
   --line: rgba(255, 255, 255, 0.1);
   --fill: rgba(255, 255, 255, 0.085);
   --fill2: rgba(255, 255, 255, 0.15);
+  --card: var(--fill);
+  --card-sh: none;
   --inv: #0a0a0c;
   --solid: #fff;
   --ga: rgba(36, 36, 44, 0.2);
@@ -105,13 +107,15 @@
 }
 
 [data-skin="light"] {
-  --bg: #f3f3f6;
+  --bg: #fafafc;
   --t1: #1c1c1f;
   --t2: rgba(40, 40, 48, 0.7);
-  --t3: rgba(40, 40, 48, 0.56);
+  --t3: rgba(40, 40, 48, 0.62);
   --line: rgba(0, 0, 0, 0.085);
   --fill: rgba(20, 20, 40, 0.055);
   --fill2: rgba(20, 20, 40, 0.11);
+  --card: rgba(255, 255, 255, 0.72);
+  --card-sh: 0 0 0 0.5px rgba(20, 20, 60, 0.07), 0 12px 32px -18px rgba(20, 20, 60, 0.2);
   --inv: #fff;
   --solid: #1c1c1f;
   --ga: rgba(255, 255, 255, 0.3);

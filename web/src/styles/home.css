@@ -532,7 +532,8 @@
   margin-top: 18px;
   padding: 18px;
   border-radius: 22px;
-  background: var(--fill);
+  background: var(--card);
+  box-shadow: var(--card-sh);
 }
 
 .best .hd0 {

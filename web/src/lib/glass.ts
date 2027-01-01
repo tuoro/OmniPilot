@@ -460,7 +460,7 @@ function paint(element: HTMLElement, entry: GlassEntry, all: GlassSource[]): voi
   if (!fbo) return
 
   const light = document.documentElement.dataset.skin === 'light'
-  const bg = light ? [0.95, 0.95, 0.965] : [0.03, 0.03, 0.04]
+  const bg = light ? [0.98, 0.98, 0.988] : [0.03, 0.03, 0.04]
   context.bindFramebuffer(context.FRAMEBUFFER, fbo)
   context.viewport(0, 0, sw, sh)
   context.clearColor(bg[0] ?? 0.03, bg[1] ?? 0.03, bg[2] ?? 0.04, 1)

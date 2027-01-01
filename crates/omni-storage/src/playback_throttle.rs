@@ -332,12 +332,16 @@ impl PlaybackThrottleRepo {
         rows.iter().map(state_from_row).collect()
     }
 
-    /// 整行保存账本（`BEGIN IMMEDIATE`）。这是状态表唯一的写入口。
+    /// 整行持久落盘（`synchronous = FULL` + `BEGIN IMMEDIATE`）。这是状态表唯一的写入口。
     pub async fn save_state(&self, state: &PlaybackThrottleState) -> Result<(), StorageError> {
         let ledger_json = serde_json::to_string(&state.ledgers).map_err(|error| {
             StorageError::InvalidData(format!("invalid throttle ledger JSON: {error}"))
         })?;
-        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self
+            .pools
+            .write()
+            .begin_with("PRAGMA synchronous = FULL; BEGIN IMMEDIATE")
+            .await?;
         sqlx::query(
             "INSERT INTO playback_throttle_state (downloader_id, ledger_json, endpoint) \
              VALUES (?, ?, ?) \

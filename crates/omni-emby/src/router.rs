@@ -2585,7 +2585,7 @@ struct PlaybackReport {
     #[serde(rename = "Played", default)]
     played: Option<bool>,
     #[serde(rename = "IsPaused", default)]
-    is_paused: Option<bool>,
+    is_paused: Value,
 }
 
 async fn session_playing(
@@ -2647,7 +2647,7 @@ async fn report_progress(
         if let Some(tracker) = state.playback_sessions.as_ref() {
             tracker.end(&playback_session_key(auth));
         }
-    } else if report.is_paused != Some(true) {
+    } else if report.is_paused.as_bool() != Some(true) {
         if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
             tracker.report(playback_session_key(auth), ip, estimate_bitrate_bps(&item));
         }

@@ -87,8 +87,8 @@ pub(crate) struct SubscriptionPatchRequest {
     year: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     season: Option<Option<i64>>,
-    #[serde(default)]
-    episode_offset: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    episode_offset: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     total_episodes: Option<Option<i64>>,
     #[serde(default)]
@@ -451,7 +451,7 @@ pub(crate) async fn patch_subscription(
             Some(value) => Some(validate_year(value)?),
         },
         season: request.season,
-        episode_offset: request.episode_offset,
+        episode_offset: request.episode_offset.map(Option::unwrap_or_default),
         total_episodes: request.total_episodes,
         downloaded_episodes: request.downloaded_episodes,
         quality_filter: match request.quality_filter {

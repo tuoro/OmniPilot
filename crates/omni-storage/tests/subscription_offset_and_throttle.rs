@@ -582,3 +582,100 @@ async fn stale_downloader_id_does_not_block_unrelated_config_patch() {
         .expect_err("newly submitted unknown id is still rejected");
     assert!(error.to_string().contains("不存在"));
 }
+
+async fn read_observed_sync_levels(database: &Database) -> (Vec<i64>, i64) {
+    let write_pool_level: i64 = sqlx::query_scalar("PRAGMA synchronous")
+        .fetch_one(database.write_pool())
+        .await
+        .expect("query write pool synchronous mode");
+    let committed_probe_levels: Vec<i64> =
+        sqlx::query_scalar("SELECT sync_level FROM sync_observation ORDER BY id")
+            .fetch_all(database.read_pool())
+            .await
+            .expect("query recorded commit synchronous modes");
+    (committed_probe_levels, write_pool_level)
+}
+
+#[tokio::test]
+async fn throttle_ledger_commit_uses_full_and_pool_remains_normal_on_error_and_cancel() {
+    let (database, credential_vault, temp_dir) = test_db("ledger-full-sync").await;
+    let downloader_id = create_downloader(&database, &credential_vault, "qb-sync").await;
+    let throttle_repo = PlaybackThrottleRepo::new(database.pools());
+    let expected_ledger = PlaybackThrottleState::new(downloader_id);
+
+    for (setup_label, sql) in [
+        ("enable trusted triggers", "PRAGMA trusted_schema = ON"),
+        (
+            "create probe table",
+            "CREATE TABLE sync_observation (id INTEGER PRIMARY KEY, sync_level INTEGER NOT NULL)",
+        ),
+        (
+            "create synchronous probe trigger",
+            "CREATE TRIGGER record_ledger_sync BEFORE INSERT ON playback_throttle_state BEGIN \
+             INSERT INTO sync_observation (sync_level) SELECT synchronous FROM pragma_synchronous; END",
+        ),
+    ] {
+        sqlx::query(sql)
+            .execute(database.write_pool())
+            .await
+            .expect(setup_label);
+    }
+
+    throttle_repo
+        .save_state(&expected_ledger)
+        .await
+        .expect("durable ledger save");
+    assert_eq!(read_observed_sync_levels(&database).await, (vec![2], 1));
+    assert_eq!(
+        throttle_repo
+            .get_state(downloader_id)
+            .await
+            .expect("read saved ledger"),
+        Some(expected_ledger.clone())
+    );
+
+    let mut missing_parent_ledger = expected_ledger.clone();
+    missing_parent_ledger.downloader_id += 100_000;
+    assert!(
+        throttle_repo
+            .save_state(&missing_parent_ledger)
+            .await
+            .is_err()
+    );
+    assert_eq!(read_observed_sync_levels(&database).await, (vec![2], 1));
+
+    let database_path_url = format!("sqlite://{}", temp_dir.path.join("omnipilot.db").display());
+    let external_pool = sqlx::SqlitePool::connect(&database_path_url)
+        .await
+        .expect("open second pool to hold writer lock");
+    let external_lock_tx = external_pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("acquire external SQLite write lock");
+    let save_pool = database.pools();
+    let cancelled_ledger = expected_ledger.clone();
+    let blocked_save_handle = tokio::spawn(async move {
+        PlaybackThrottleRepo::new(save_pool)
+            .save_state(&cancelled_ledger)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !blocked_save_handle.is_finished(),
+        "save should still wait on external write lock"
+    );
+    blocked_save_handle.abort();
+    let _ = blocked_save_handle.await;
+    external_lock_tx
+        .rollback()
+        .await
+        .expect("release external write lock");
+    external_pool.close().await;
+    assert_eq!(read_observed_sync_levels(&database).await, (vec![2], 1));
+
+    throttle_repo
+        .save_state(&expected_ledger)
+        .await
+        .expect("later ledger save after cancel");
+    assert_eq!(read_observed_sync_levels(&database).await, (vec![2, 2], 1));
+}

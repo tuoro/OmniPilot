@@ -1209,10 +1209,28 @@ async fn upsert_keeps_season_only_for_same_tv_show() {
     );
     let mut other_show = repush.clone();
     other_show.media_id = Some("show-2".to_owned());
-    assert_eq!(tasks.upsert(&other_show).await.expect("other").season, None);
+    let mut source_changed_show = repush.clone();
+    source_changed_show.media_source = Some("douban".to_owned());
     let mut movie = repush.clone();
     movie.media_type = MediaType::Movie;
-    assert_eq!(tasks.upsert(&movie).await.expect("movie").season, None);
+    for changed_task in [other_show, source_changed_show, movie] {
+        assert_eq!(
+            tasks
+                .upsert(&task)
+                .await
+                .expect("restore baseline task")
+                .season,
+            Some(2)
+        );
+        assert_eq!(
+            tasks
+                .upsert(&changed_task)
+                .await
+                .expect("changed show must not inherit season")
+                .season,
+            None
+        );
+    }
     let mut changed = task.clone();
     changed.season = Some(3);
     assert_eq!(

@@ -1430,15 +1430,14 @@ async fn create_subscription(
         .subscriptions
         .create(user, input)
         .await
-        .map_err(|error| {
-            let message = truncate_text(&error.to_string(), 512);
-            match error {
-                SubscribeError::InvalidInput { .. }
-                | SubscribeError::Storage(StorageError::InvalidData(_)) => {
-                    ToolError::InvalidParams(message)
-                }
-                _ => ToolError::Execution(message),
+        .map_err(|error| match &error {
+            SubscribeError::InvalidInput { .. } => {
+                ToolError::InvalidParams(truncate_text(&error.to_string(), 512))
             }
+            SubscribeError::Storage(StorageError::InvalidData(detail)) => {
+                ToolError::InvalidParams(truncate_text(detail, 512))
+            }
+            _ => ToolError::Execution(truncate_text(&error.to_string(), 512)),
         })?;
     serialize_sanitized(&record)
 }

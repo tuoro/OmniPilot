@@ -1014,6 +1014,90 @@ async fn subscription_patch_identity_requires_total_and_immediate_recheck() {
             .expect("exists"),
         original
     );
+
+    // 电影新建带非零偏移拒绝；0 偏移可正常保存。
+    let mut movie_input = new(
+        "movie-check",
+        1,
+        None,
+        Vec::new(),
+        SubscriptionStatus::Active,
+    );
+    movie_input.media_type = MediaType::Movie;
+    movie_input.season = None;
+    for offset_value in [4, -4] {
+        movie_input.episode_offset = offset_value;
+        let movie_error = repo
+            .create(&movie_input)
+            .await
+            .expect_err("movie with non-zero episode offset must fail creation");
+        assert!(matches!(
+            movie_error,
+            StorageError::InvalidData(ref message) if message.starts_with("episode_offset: ")
+        ));
+    }
+    movie_input.episode_offset = 0;
+    movie_input.total_episodes = Some(5);
+    let zero_movie = repo
+        .create(&movie_input)
+        .await
+        .expect("movie with zero offset and total five");
+
+    // 剧集改电影时：不带偏移清零失败；带 0 后成功。
+    let mut shifted_tv = new(
+        "switching-to-movie",
+        2,
+        None,
+        Vec::new(),
+        SubscriptionStatus::Active,
+    );
+    shifted_tv.episode_offset = 4;
+    let shifted_tv = repo
+        .create(&shifted_tv)
+        .await
+        .expect("create shifted TV subscription");
+    let forget_offset_patch = SubscriptionPatch {
+        media_type: Some(MediaType::Movie),
+        season: Some(None),
+        ..SubscriptionPatch::default()
+    };
+    let unset_clear_error = repo
+        .update(shifted_tv.id, Some(alice.id), &forget_offset_patch)
+        .await
+        .expect_err("TV to Movie without clearing offset must be rejected");
+    assert!(matches!(
+        unset_clear_error,
+        StorageError::InvalidData(ref message) if message.starts_with("episode_offset: ")
+    ));
+    let mut clear_offset_patch = forget_offset_patch.clone();
+    clear_offset_patch.episode_offset = Some(0);
+    let movie_result = repo
+        .update(shifted_tv.id, Some(alice.id), &clear_offset_patch)
+        .await
+        .expect("clearing offset on TV to Movie succeeds")
+        .expect("converted subscription exists");
+    assert_eq!(movie_result.media_type, MediaType::Movie);
+    assert_eq!(movie_result.episode_offset, 0);
+
+    // 电影改回剧集后又能设置偏移。
+    let back_to_tv = repo
+        .update(
+            movie_result.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                media_type: Some(MediaType::Tv),
+                season: Some(Some(3)),
+                episode_offset: Some(-4),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("Movie back to TV with episode offset")
+        .expect("back-converted subscription exists");
+    assert_eq!(back_to_tv.media_type, MediaType::Tv);
+    assert_eq!(zero_movie.episode_offset, 0);
+    assert_eq!(back_to_tv.season, Some(3));
+    assert_eq!(back_to_tv.episode_offset, -4);
 }
 
 #[tokio::test]

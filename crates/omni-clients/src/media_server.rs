@@ -35,7 +35,7 @@ const LIBRARY_QUERY_LIMIT: usize = 50;
 /// Plex 搜索最多返回的候选条目数。
 const PLEX_SEARCH_LIMIT: usize = 25;
 /// 分集分页每页条数（保持在 4 MiB 响应上限内）。
-const EPISODE_PAGE_SIZE: usize = 1_000;
+const EPISODE_PAGE_SIZE: usize = 200;
 /// 一次最多翻多少页；到了上限还没完就报错，不拿半截结果当全部。
 const MAX_LIBRARY_PAGES: usize = 1_000;
 
@@ -277,9 +277,9 @@ impl MediaServerClient {
         }
         match self.kind {
             MediaServerKind::Emby | MediaServerKind::Jellyfin => {
-                Ok(self.find_item_emby_like(query).await?.is_some())
+                Ok(!self.find_items_emby_like(query).await?.is_empty())
             }
-            MediaServerKind::Plex => Ok(self.find_item_plex(query).await?.is_some()),
+            MediaServerKind::Plex => Ok(!self.find_items_plex(query).await?.is_empty()),
         }
     }
 
@@ -388,11 +388,7 @@ impl MediaServerClient {
     async fn test_plex(&self) -> Result<MediaServerIdentity, ClientError> {
         let identity_url = self.endpoint("/identity")?;
         let identity = self.get_json(&identity_url).await?;
-        let container = plex_container(&identity).ok_or_else(|| {
-            ClientError::InvalidResponse(
-                "plex /identity response is missing MediaContainer".to_owned(),
-            )
-        })?;
+        let container = plex_container(&identity)?;
         let version = container
             .get("version")
             .and_then(Value::as_str)
@@ -412,7 +408,7 @@ impl MediaServerClient {
         let root_url = self.endpoint("/")?;
         match self.get_json(&root_url).await {
             Ok(root) => {
-                let root_container = plex_container(&root);
+                let root_container = plex_container(&root).ok();
                 let name = root_container
                     .and_then(|container| container.get("friendlyName"))
                     .and_then(Value::as_str)
@@ -464,10 +460,20 @@ impl MediaServerClient {
             })
     }
 
-    async fn find_item_emby_like(
+    async fn find_items_emby_like(
         &self,
         query: &MediaLibraryQuery,
-    ) -> Result<Option<Value>, ClientError> {
+    ) -> Result<Vec<String>, ClientError> {
+        let collect_ids = |items: &[Value], provider: bool| {
+            let mut ids: Vec<String> = items
+                .iter()
+                .filter(|item| emby_item_matches(item, query, provider))
+                .filter_map(|item| item.get("Id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
         if let Some(tmdb_id) = query.tmdb_id() {
             let mut url = self.endpoint("/Items")?;
             {
@@ -479,12 +485,9 @@ impl MediaServerClient {
                 pairs.append_pair("Limit", &LIBRARY_QUERY_LIMIT.to_string());
             }
             let value = self.get_json(&url).await?;
-            if let Some(item) = self
-                .emby_items(&value)?
-                .iter()
-                .find(|item| emby_item_matches(item, query, true))
-            {
-                return Ok(Some(item.clone()));
+            let ids = collect_ids(self.emby_items(&value)?, true);
+            if !ids.is_empty() {
+                return Ok(ids);
             }
         }
         // 标题（+年份）回退。
@@ -498,11 +501,7 @@ impl MediaServerClient {
             pairs.append_pair("Limit", &LIBRARY_QUERY_LIMIT.to_string());
         }
         let value = self.get_json(&url).await?;
-        let items = self.emby_items(&value)?;
-        Ok(items
-            .iter()
-            .find(|item| emby_item_matches(item, query, false))
-            .cloned())
+        Ok(collect_ids(self.emby_items(&value)?, false))
     }
 
     async fn library_episodes_emby_like(
@@ -510,46 +509,39 @@ impl MediaServerClient {
         query: &MediaLibraryQuery,
         season: i64,
     ) -> Result<Vec<u32>, ClientError> {
-        let Some(item) = self.find_item_emby_like(query).await? else {
-            return Ok(Vec::new());
-        };
-        let Some(series_id) = item.get("Id").and_then(Value::as_str) else {
-            return Ok(Vec::new());
-        };
         let mut episodes = Vec::new();
-        self.each_page(
-            |start| {
-                let mut url = self.endpoint(&format!("/Shows/{series_id}/Episodes"))?;
-                url.query_pairs_mut()
-                    .append_pair("Season", &season.to_string())
-                    .append_pair("IsMissing", "false")
-                    .append_pair("StartIndex", &start.to_string())
-                    .append_pair("Limit", &EPISODE_PAGE_SIZE.to_string());
-                Ok(url)
-            },
-            |value| Ok((self.emby_items(value)?, value.get("TotalRecordCount"))),
-            |items| {
-                episodes.extend(episode_numbers(
-                    items,
-                    season,
-                    "ParentIndexNumber",
-                    "IndexNumber",
-                    |item| {
-                        item.get("LocationType")
-                            .and_then(Value::as_str)
-                            .is_some_and(|kind| kind.eq_ignore_ascii_case("virtual"))
-                    },
-                ));
-            },
-        )
-        .await?;
+        for series_id in self.find_items_emby_like(query).await? {
+            self.each_page(
+                |start| {
+                    let mut url = self.endpoint(&format!("/Shows/{series_id}/Episodes"))?;
+                    url.query_pairs_mut()
+                        .append_pair("Season", &season.to_string())
+                        .append_pair("IsMissing", "false")
+                        .append_pair("StartIndex", &start.to_string())
+                        .append_pair("Limit", &EPISODE_PAGE_SIZE.to_string());
+                    Ok(url)
+                },
+                |value| self.emby_items(value),
+                |items| {
+                    episodes.extend(episode_numbers(
+                        items,
+                        season,
+                        "ParentIndexNumber",
+                        "IndexNumber",
+                        |item| {
+                            item.get("LocationType")
+                                .and_then(Value::as_str)
+                                .is_some_and(|kind| kind.eq_ignore_ascii_case("virtual"))
+                        },
+                    ));
+                },
+            )
+            .await?;
+        }
         Ok(episodes)
     }
 
-    async fn find_item_plex(
-        &self,
-        query: &MediaLibraryQuery,
-    ) -> Result<Option<Value>, ClientError> {
+    async fn find_items_plex(&self, query: &MediaLibraryQuery) -> Result<Vec<String>, ClientError> {
         let mut url = self.endpoint("/library/all")?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -559,23 +551,21 @@ impl MediaServerClient {
         let value = match self.get_json(&url).await {
             Ok(value) => value,
             Err(error) if plex_fallback_allowed(&error) => {
-                return self.search_plex_hubs_item(query).await;
+                return self.search_plex_hubs_items(query).await;
             }
             Err(error) => return Err(error),
         };
-        if let Some(item) = plex_find_item(&value, query) {
-            return Ok(Some(item.clone()));
+        let found = plex_find_items(&value, query)?;
+        if !found.is_empty() || query.title.trim().is_empty() {
+            return Ok(found);
         }
-        if !query.title.trim().is_empty() {
-            return self.search_plex_hubs_item(query).await;
-        }
-        Ok(None)
+        self.search_plex_hubs_items(query).await
     }
 
-    async fn search_plex_hubs_item(
+    async fn search_plex_hubs_items(
         &self,
         query: &MediaLibraryQuery,
-    ) -> Result<Option<Value>, ClientError> {
+    ) -> Result<Vec<String>, ClientError> {
         let mut url = self.endpoint("/hubs/search")?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -583,7 +573,7 @@ impl MediaServerClient {
             pairs.append_pair("limit", &PLEX_SEARCH_LIMIT.to_string());
         }
         let value = self.get_json(&url).await?;
-        Ok(plex_find_item(&value, query).cloned())
+        plex_find_items(&value, query)
     }
 
     async fn library_episodes_plex(
@@ -591,40 +581,36 @@ impl MediaServerClient {
         query: &MediaLibraryQuery,
         season: i64,
     ) -> Result<Vec<u32>, ClientError> {
-        let Some(show) = self.find_item_plex(query).await? else {
-            return Ok(Vec::new());
-        };
-        let Some(show_key) = plex_rating_key(&show) else {
-            return Ok(Vec::new());
-        };
-        let mut season_key = None;
-        self.plex_children(&show_key, |items| {
-            season_key = season_key.take().or_else(|| {
-                items
-                    .iter()
-                    .find(|item| item.get("index").and_then(Value::as_i64) == Some(season))
-                    .and_then(plex_rating_key)
-            });
-        })
-        .await?;
-        let Some(season_key) = season_key else {
-            return Ok(Vec::new());
-        };
         let mut episodes = Vec::new();
-        self.plex_children(&season_key, |items| {
-            episodes.extend(episode_numbers(
-                items,
-                season,
-                "parentIndex",
-                "index",
-                |item| {
-                    item.get("Media")
-                        .and_then(Value::as_array)
-                        .is_some_and(Vec::is_empty)
-                },
-            ));
-        })
-        .await?;
+        for show_key in self.find_items_plex(query).await? {
+            let mut season_key = None;
+            self.plex_children(&show_key, |items| {
+                season_key = season_key.take().or_else(|| {
+                    items
+                        .iter()
+                        .find(|item| item.get("index").and_then(Value::as_i64) == Some(season))
+                        .and_then(plex_rating_key)
+                });
+            })
+            .await?;
+            let Some(season_key) = season_key else {
+                continue;
+            };
+            self.plex_children(&season_key, |items| {
+                episodes.extend(episode_numbers(
+                    items,
+                    season,
+                    "parentIndex",
+                    "index",
+                    |item| {
+                        item.get("Media")
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty)
+                    },
+                ));
+            })
+            .await?;
+        }
         Ok(episodes)
     }
 
@@ -642,41 +628,35 @@ impl MediaServerClient {
                 Ok(url)
             },
             |value| {
-                let items = value
-                    .pointer("/MediaContainer/Metadata")
-                    .and_then(Value::as_array)
-                    .map_or(&[][..], Vec::as_slice);
-                Ok((items, value.pointer("/MediaContainer/totalSize")))
+                let Some(items) = plex_container(value)?.get("Metadata") else {
+                    return Ok(&[][..]);
+                };
+                items.as_array().map(Vec::as_slice).ok_or_else(|| {
+                    ClientError::InvalidResponse("plex Metadata is not an array".to_owned())
+                })
             },
             visit,
         )
         .await
     }
 
-    /// 按实际返回的条数往后翻：服务器给的可以比要求的少。读到总数（0 视为未提供）、
-    /// 空页，或者服务器不理会翻页参数、又给了同一页时停下。
+    /// 按实际返回的条数往后翻，读到空页或又给了同一页就停；服务器报的总数不一定准，不看。
     async fn each_page(
         &self,
         url_for: impl Fn(usize) -> Result<Url, ClientError>,
-        items_and_total: impl Fn(&Value) -> Result<(&[Value], Option<&Value>), ClientError>,
+        items_of: impl Fn(&Value) -> Result<&[Value], ClientError>,
         mut visit: impl FnMut(&[Value]),
     ) -> Result<(), ClientError> {
         let mut start = 0;
         let mut previous_first = None;
         for _ in 0..MAX_LIBRARY_PAGES {
             let value = self.get_json(&url_for(start)?).await?;
-            let (items, total) = items_and_total(&value)?;
+            let items = items_of(&value)?;
             if items.is_empty() || items.first() == previous_first.as_ref() {
                 return Ok(());
             }
             visit(items);
             start += items.len();
-            if total
-                .and_then(Value::as_u64)
-                .is_some_and(|total| total > 0 && start as u64 >= total)
-            {
-                return Ok(());
-            }
             previous_first = items.first().cloned();
         }
         Err(ClientError::InvalidResponse(format!(
@@ -706,8 +686,13 @@ fn plex_fallback_allowed(error: &ClientError) -> bool {
     )
 }
 
-fn plex_container(value: &Value) -> Option<&serde_json::Map<String, Value>> {
-    value.get("MediaContainer").and_then(Value::as_object)
+fn plex_container(value: &Value) -> Result<&serde_json::Map<String, Value>, ClientError> {
+    value
+        .get("MediaContainer")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            ClientError::InvalidResponse("plex response is missing MediaContainer".to_owned())
+        })
 }
 
 fn normalize_title(raw: &str) -> String {
@@ -820,23 +805,29 @@ fn plex_item_matches(item: &Value, query: &MediaLibraryQuery) -> bool {
     }
 }
 
-fn plex_find_item<'a>(value: &'a Value, query: &MediaLibraryQuery) -> Option<&'a Value> {
+fn plex_find_items(value: &Value, query: &MediaLibraryQuery) -> Result<Vec<String>, ClientError> {
     let container = plex_container(value)?;
-    if let Some(items) = container.get("Metadata").and_then(Value::as_array) {
-        if let Some(item) = items.iter().find(|item| plex_item_matches(item, query)) {
-            return Some(item);
-        }
-    }
-    if let Some(hubs) = container.get("Hub").and_then(Value::as_array) {
-        for hub in hubs {
-            if let Some(items) = hub.get("Metadata").and_then(Value::as_array) {
-                if let Some(item) = items.iter().find(|item| plex_item_matches(item, query)) {
-                    return Some(item);
-                }
-            }
-        }
-    }
-    None
+    let mut ids: Vec<String> = container
+        .get("Metadata")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(
+            container
+                .get("Hub")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|hub| hub.get("Metadata"))
+                .filter_map(Value::as_array)
+                .flatten(),
+        )
+        .filter(|item| plex_item_matches(item, query))
+        .filter_map(plex_rating_key)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// 分集条目里的集号：只留指定季、有文件的（缺季号的分不清归属，不算），一个文件含多集时
@@ -881,15 +872,15 @@ mod tests {
         let items: Vec<Value> = (0..5_000)
             .map(|_| {
                 serde_json::json!({
-                    "parentIndex": 1,
-                    "index": 1,
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 1,
                     "IndexNumberEnd": 10_000,
-                    "Media": [{"id": 1}]
+                    "LocationType": "FileSystem"
                 })
             })
             .collect();
         let started = std::time::Instant::now();
-        let episodes = episode_numbers(&items, 1, "parentIndex", "index", |_| false);
+        let episodes = episode_numbers(&items, 1, "ParentIndexNumber", "IndexNumber", |_| false);
         let elapsed = started.elapsed();
         assert_eq!(
             episodes,

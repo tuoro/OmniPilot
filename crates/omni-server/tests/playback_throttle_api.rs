@@ -627,6 +627,22 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
     assert_eq!(accepted.json()["episode_offset"], 11);
     assert_eq!(accepted.json()["downloaded_episodes"], json!([1]));
 
+    let null_reset_response = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"episode_offset": null, "downloaded_episodes": [1]})),
+        )
+        .await;
+    assert_eq!(
+        null_reset_response.status,
+        StatusCode::OK,
+        "{}",
+        null_reset_response.text()
+    );
+    assert_eq!(null_reset_response.json()["episode_offset"], 0);
+
     let huge: Vec<u32> = (1..=10_000).collect();
     let stored = app
         .request(
@@ -737,6 +753,13 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
         assert_eq!(response.status, StatusCode::OK, "{}", response.text());
         let body = response.json();
         assert_eq!(body["error"]["code"], -32602, "{body}");
+        let message = body["error"]["message"]
+            .as_str()
+            .expect("error message must be a JSON string");
+        assert!(
+            !message.starts_with("storage error") && !message.contains("invalid data:"),
+            "MCP message must not carry internal error prefixes, got: {message}"
+        );
     }
 }
 

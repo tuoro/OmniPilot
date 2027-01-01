@@ -1044,6 +1044,36 @@ async fn crash_after_restore_write_keeps_ledger_and_retries_until_confirmed() {
 }
 
 #[tokio::test]
+async fn limits_stay_untouched_when_the_ledger_cannot_be_saved() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    sqlx::query(
+        "CREATE TRIGGER refuse_ledger BEFORE INSERT ON playback_throttle_state \
+         BEGIN SELECT RAISE(ABORT, 'ledger refused'); END",
+    )
+    .execute(fixture.harness.db.pool())
+    .await
+    .expect("refuse ledger writes");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("tick");
+    assert!(
+        fixture.mock.state().set_preferences.is_empty(),
+        "a limit without a saved ledger could never be undone"
+    );
+
+    sqlx::query("DROP TRIGGER refuse_ledger")
+        .execute(fixture.harness.db.pool())
+        .await
+        .expect("accept ledger writes");
+    restart_service(&fixture).tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+}
+
+#[tokio::test]
 async fn corrupt_ledger_errors_reconcile_without_writes_and_keeps_row() {
     let fixture = setup_with_interval("corrupt-ledger", Duration::from_millis(40), 0, 0).await;
     fixture

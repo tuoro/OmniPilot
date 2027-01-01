@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use omni_storage::MAX_EPISODE_OFFSET;
+use omni_storage::{MAX_EPISODE_NUMBER, MAX_EPISODE_OFFSET};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -340,6 +340,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 },
                 "total_episodes": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_EPISODE_NUMBER,
                     "description": "最后一集换算后的集号，必须大于集数偏移；不知道就不填，总集数未知时不会按集数自动完结（整季包提交成功后仍直接完结）"
                 },
                 "quality_filter": {"type": "string"},

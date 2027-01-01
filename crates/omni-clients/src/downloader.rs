@@ -25,7 +25,7 @@ use crate::circuit::{CircuitBreaker, CircuitBreakerConfig};
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpResponse, HttpClient};
 use crate::qbittorrent::QBittorrentClient;
-use crate::redact::{redact_exact_secrets, redact_secrets_in_text};
+use crate::redact::{redact_exact_secrets, redact_secrets_in_text, sanitize_for_log};
 use crate::transmission::TransmissionClient;
 
 /// 下载器控制状态缓存容量上限（moka）。
@@ -791,7 +791,7 @@ pub(crate) fn sanitize_excerpt(body: &[u8], secrets: &[&str]) -> String {
     if redacted.chars().count() > MAX_ERROR_MESSAGE_CHARS {
         message.push('…');
     }
-    message
+    sanitize_for_log(&message)
 }
 
 /// 由非预期 HTTP 状态码构造脱敏错误。

@@ -100,6 +100,15 @@ impl Database {
             .max_connections(1)
             .min_connections(0)
             .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
+            // 播放限速记账时会临时提到 FULL；归还时恢复，免得后面的普通写跟着变慢。
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA synchronous = NORMAL")
+                        .execute(conn)
+                        .await?;
+                    Ok(true)
+                })
+            })
             .connect_with(options)
             .await?;
         if let Err(error) = verify_sqlite_database_location(&write_pool, &location).await {

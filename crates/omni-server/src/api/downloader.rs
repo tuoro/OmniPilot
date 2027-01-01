@@ -420,7 +420,7 @@ pub(crate) async fn patch_downloader(
             omni_engine::PlaybackThrottleError::Storage(error) => {
                 map_downloader_storage_error(error)
             }
-            other => ApiError::internal(other),
+            omni_engine::PlaybackThrottleError::NotFound(message) => ApiError::not_found(message),
         })?
         .ok_or_else(|| ApiError::not_found("下载器不存在"))?;
     Ok(Json(updated))

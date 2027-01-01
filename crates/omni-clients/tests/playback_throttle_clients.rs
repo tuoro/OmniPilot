@@ -6,7 +6,8 @@
 
 mod support;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use omni_clients::{
     ClientError, DownloaderDriver, HttpClient, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED,
@@ -785,45 +786,139 @@ fn tr_auth_handler(
     }
 }
 
+async fn assert_background_rejection_blocks_http(
+    server: &MockServer,
+    background_client: &DownloaderDriver,
+) {
+    let request_count_before = server.requests().len();
+    let error = background_client
+        .test_connection()
+        .await
+        .expect_err("background request must stay locally rejected");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert_eq!(
+        server.requests().len(),
+        request_count_before,
+        "locally rejected background request must not make an HTTP call"
+    );
+}
+
 #[tokio::test]
-async fn transmission_session_set_result_failure_is_an_error() {
-    let server = MockServer::start(|request| {
-        if request.path != "/transmission/rpc" {
-            return MockResponse::text(404, "Not Found");
-        }
-        if request
-            .headers
-            .get("x-transmission-session-id")
-            .map(String::as_str)
-            != Some("tr-session")
-        {
-            return MockResponse::text(409, "Conflict")
-                .header("X-Transmission-Session-Id", "tr-session");
-        }
-        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
-        if payload["method"] == "session-set" {
-            MockResponse::json(200, json!({"result": "failure", "arguments": {}}))
-        } else {
-            MockResponse::json(200, json!({"result": "success", "arguments": {}}))
-        }
+async fn transmission_only_real_success_clears_rejected_and_keeps_logs_single_line() {
+    let response_queue = Arc::new(Mutex::new(VecDeque::<MockResponse>::new()));
+    let queue_for_handler = Arc::clone(&response_queue);
+    let server = MockServer::start(move |_request| {
+        queue_for_handler
+            .lock()
+            .expect("response queue mutex lock")
+            .pop_front()
+            .unwrap_or_else(|| MockResponse::text(599, "unexpected extra HTTP request"))
     })
     .await;
-    let client = driver(DownloaderKind::Transmission, &server.base_url());
-    let error = client
-        .set_global_transfer_limits([
-            Some(SpeedLimit {
-                bytes: 1_000,
-                enabled: true,
-            }),
-            None,
-            None,
-            None,
-        ])
+
+    let http_client = HttpClient::new(8, 4).expect("HTTP client");
+    let downloader_record = record(DownloaderKind::Transmission, &server.base_url());
+    let user_client = DownloaderDriver::from_record(http_client.clone(), &downloader_record)
+        .expect("user-path driver");
+    let background_client =
+        DownloaderDriver::from_record_without_breaker(http_client, &downloader_record)
+            .expect("background driver");
+    let limits = [
+        Some(SpeedLimit {
+            bytes: 50_000,
+            enabled: true,
+        }),
+        None,
+        None,
+        None,
+    ];
+
+    let push_response = |item: MockResponse| {
+        response_queue
+            .lock()
+            .expect("response queue mutex lock")
+            .push_back(item);
+    };
+
+    push_response(MockResponse::text(401, "invalid credentials"));
+    let rejected_error = user_client
+        .set_global_transfer_limits(limits)
         .await
-        .expect_err("HTTP 200 with result=failure must fail the write");
-    assert!(
-        matches!(error, ClientError::InvalidResponse(_)),
-        "{error:?}"
+        .expect_err("incorrect credentials must be rejected");
+    assert!(matches!(rejected_error, ClientError::AuthRejected(_)));
+    assert_background_rejection_blocks_http(&server, &background_client).await;
+
+    for (http_status, upstream_body, expected_escape) in [
+        (
+            502,
+            "proxy gateway failure\u{000D}\u{000A}forged-line",
+            r"\r\nforged-line",
+        ),
+        (
+            503,
+            "temporarily unavailable\u{000A}retry-later",
+            r"\nretry-later",
+        ),
+    ] {
+        push_response(MockResponse::text(http_status, upstream_body));
+        let status_error = user_client
+            .set_global_transfer_limits(limits)
+            .await
+            .expect_err("non-success HTTP downloader response must fail");
+        let status_text = status_error.to_string();
+        assert!(
+            status_text.contains(expected_escape) && !status_text.contains(['\r', '\n', '\t']),
+            "status body must render as one log-safe line: {status_text:?}"
+        );
+        assert_background_rejection_blocks_http(&server, &background_client).await;
+    }
+
+    push_response(MockResponse::json(
+        200,
+        json!({"result": "not-success\u{000D}\u{000A}forged-line", "arguments": {}}),
+    ));
+    let result_error = user_client
+        .set_global_transfer_limits(limits)
+        .await
+        .expect_err("Transmission JSON result other than success must fail");
+    assert!(matches!(result_error, ClientError::InvalidResponse(_)));
+    assert!(!result_error.to_string().contains(['\r', '\n', '\t']));
+    assert_background_rejection_blocks_http(&server, &background_client).await;
+
+    let requests_before_session_refresh = server.requests().len();
+    response_queue
+        .lock()
+        .expect("response queue mutex lock")
+        .extend([
+            MockResponse::text(409, "refresh session required").header(
+                "X-Transmission-Session-Id",
+                "refreshed-transmission-session",
+            ),
+            MockResponse::json(200, json!({"result": "success", "arguments": {}})),
+            MockResponse::json(200, json!({"result": "success", "arguments": {}})),
+        ]);
+
+    user_client
+        .set_global_transfer_limits(limits)
+        .await
+        .expect("session-set after session-id refresh must succeed");
+    background_client
+        .set_global_transfer_limits(limits)
+        .await
+        .expect("background request runs after result=success clears rejection");
+
+    let requests_after = server.requests();
+    assert_eq!(
+        requests_after.len() - requests_before_session_refresh,
+        3,
+        "one 409 handshake, one automatic retry, and one released background request expected"
+    );
+    assert_eq!(
+        requests_after[requests_before_session_refresh + 1]
+            .headers
+            .get("x-transmission-session-id")
+            .map(String::as_str),
+        Some("refreshed-transmission-session")
     );
 }
 

@@ -1356,6 +1356,7 @@ async fn library_present_completes_subscription_without_downloading() {
     .await;
     let (qb_addr, qb) = spawn_qb_mock().await;
     let (emby_addr, emby) = spawn_emby_mock(vec![json!({
+        "Id": "library-movie-123",
         "Name": "Library Movie",
         "Type": "Movie",
         "ProductionYear": 2020,

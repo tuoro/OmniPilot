@@ -171,7 +171,6 @@ impl TransmissionClient {
                     "Transmission authentication",
                 )));
             }
-            self.state.clear_credentials_rejected();
             if response.status == 409 {
                 let next_session = response
                     .header("x-transmission-session-id")
@@ -217,6 +216,7 @@ impl TransmissionClient {
                     "Transmission {method} failed: {safe_result}"
                 )));
             }
+            self.state.clear_credentials_rejected();
             return Ok(parsed.get("arguments").cloned().unwrap_or(Value::Null));
         }
     }

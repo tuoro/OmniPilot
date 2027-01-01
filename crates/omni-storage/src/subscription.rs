@@ -330,7 +330,12 @@ fn validate_season(media_type: MediaType, season: Option<i64>) -> Result<(), Sto
     }
 }
 
-fn validate_episode_offset(value: i64) -> Result<i64, StorageError> {
+fn validate_episode_offset(media_type: MediaType, value: i64) -> Result<i64, StorageError> {
+    if media_type == MediaType::Movie && value != 0 {
+        return Err(StorageError::InvalidData(
+            "episode_offset: 电影订阅不能设置非零集数偏移".to_owned(),
+        ));
+    }
     if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&value) {
         return Err(StorageError::InvalidData(format!(
             "episode_offset: 集数偏移必须在 -{MAX_EPISODE_OFFSET} 到 {MAX_EPISODE_OFFSET} 之间"
@@ -542,7 +547,7 @@ impl SubscriptionRepo {
         let year = validate_year(subscription.year)?;
         let season = subscription.season;
         validate_season(media_type, season)?;
-        let episode_offset = validate_episode_offset(subscription.episode_offset)?;
+        let episode_offset = validate_episode_offset(media_type, subscription.episode_offset)?;
         let total_episodes = validate_total_episodes(subscription.total_episodes, episode_offset)?;
         let downloaded_episodes = validate_episodes(&subscription.downloaded_episodes)?;
         let quality_filter =
@@ -1029,10 +1034,8 @@ fn merge_patch(
     if media_type != existing.media_type || season != existing.season || resuming {
         validate_season(media_type, season)?;
     }
-    let episode_offset = match patch.episode_offset {
-        Some(value) => validate_episode_offset(value)?,
-        None => existing.episode_offset,
-    };
+    let episode_offset = patch.episode_offset.unwrap_or(existing.episode_offset);
+    validate_episode_offset(media_type, episode_offset)?;
     let media_changed = media_type != existing.media_type
         || media_source != existing.media_source
         || media_id != existing.media_id

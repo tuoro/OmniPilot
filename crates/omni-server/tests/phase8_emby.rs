@@ -1926,6 +1926,7 @@ async fn paused_emby_progress_lets_session_expire_and_resume_registers() {
     for body in [
         json!({"ItemId": item_id, "PositionTicks": 5_000}),
         json!({"ItemId": item_id, "PositionTicks": 6_000, "IsPaused": null}),
+        json!({"ItemId": item_id, "PositionTicks": 7_000, "IsPaused": "unrecognized"}),
     ] {
         tracker.clear();
         let response = send(
@@ -1941,9 +1942,34 @@ async fn paused_emby_progress_lets_session_expire_and_resume_registers() {
         assert_eq!(
             tracker.len(),
             1,
-            "missing or null IsPaused must register a session: {body}"
+            "missing/non-boolean IsPaused registers a playback session: {body}"
         );
     }
+
+    let item_url = format!("/Users/{uid}/Items/{item_id}");
+    let progress_item = send(&router, Method::GET, &item_url, &token, &[], None).await;
+    assert_eq!(
+        progress_item.json()["UserData"]["PlaybackPositionTicks"],
+        7_000
+    );
+
+    let stopped_response = send(
+        &router,
+        Method::POST,
+        "/Sessions/Playing/Stopped",
+        &token,
+        &[],
+        Some(&json!({
+            "ItemId": item_id, "PositionTicks": 12_345, "Played": false, "IsPaused": "stopped-flag"
+        })),
+    )
+    .await;
+    assert_eq!(stopped_response.status, StatusCode::NO_CONTENT);
+    let stopped_item = send(&router, Method::GET, &item_url, &token, &[], None).await;
+    assert_eq!(
+        stopped_item.json()["UserData"]["PlaybackPositionTicks"],
+        12_345
+    );
 }
 
 #[tokio::test]

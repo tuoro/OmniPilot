@@ -18,10 +18,11 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::downloader::{
-    AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlRegistry,
+    AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlState,
     DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES,
-    SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url,
-    is_success, normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error,
+    SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot,
+    credentials_fingerprint, endpoint_url, is_success, normalize_hash, sanitize_excerpt,
+    sanitize_torrent_relative_path, status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -35,7 +36,8 @@ pub struct TransmissionClient {
     password: Option<String>,
     authorization: Option<String>,
     timeout: Duration,
-    controls: std::sync::Arc<DownloaderControlRegistry>,
+    state: std::sync::Arc<DownloaderControlState>,
+    credentials: u64,
     bypass_breaker: bool,
 }
 
@@ -83,7 +85,7 @@ impl TransmissionClient {
         } else {
             None
         };
-        let controls = http.downloader_controls();
+        let state = http.downloader_controls().state(record.id);
         Ok(Self {
             http,
             downloader_id: record.id,
@@ -91,7 +93,8 @@ impl TransmissionClient {
             password,
             authorization,
             timeout: Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs()),
-            controls,
+            state,
+            credentials: credentials_fingerprint(record),
             bypass_breaker: false,
         })
     }
@@ -111,7 +114,7 @@ impl TransmissionClient {
                 secrets.push(encoded.to_owned());
             }
         }
-        if let Some(session_id) = self.controls.state(self.downloader_id).tr_session_id() {
+        if let Some(session_id) = self.state.tr_session_id() {
             secrets.push(session_id);
         }
         for value in extra {
@@ -130,13 +133,12 @@ impl TransmissionClient {
         .map_err(|error| ClientError::Serialization(error.to_string()))?;
         let mut attempts = 0_u8;
         loop {
-            let state = self.controls.state(self.downloader_id);
-            if self.bypass_breaker && state.credentials_rejected() {
+            if self.bypass_breaker && self.state.credentials_rejected(self.credentials) {
                 return Err(ClientError::AuthRejected(
                     "Transmission authentication rejected".to_owned(),
                 ));
             }
-            let session_id = state.tr_session_id();
+            let session_id = self.state.tr_session_id();
             let mut headers: Vec<(&str, &str)> = Vec::new();
             headers.push(("Content-Type", "application/json"));
             if let Some(authorization) = self.authorization.as_deref() {
@@ -162,13 +164,13 @@ impl TransmissionClient {
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
             if response.status == 401 || response.status == 403 {
-                state.mark_credentials_rejected();
+                self.state.mark_credentials_rejected(self.credentials);
                 return Err(ClientError::AuthRejected(format!(
                     "Transmission authentication rejected (HTTP {})",
                     response.status
                 )));
             }
-            state.clear_credentials_rejected();
+            self.state.clear_credentials_rejected();
             if response.status == 409 {
                 let next_session = response
                     .header("x-transmission-session-id")
@@ -182,7 +184,7 @@ impl TransmissionClient {
                 if attempts == 0 {
                     if let Some(next_session) = next_session {
                         attempts = attempts.saturating_add(1);
-                        state.set_tr_session_id(next_session);
+                        self.state.set_tr_session_id(next_session);
                         continue;
                     }
                 }

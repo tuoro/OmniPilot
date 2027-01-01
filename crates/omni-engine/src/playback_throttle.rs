@@ -328,7 +328,7 @@ struct DirectionRuntime {
     verification_ok: Option<bool>,
     diagnostic: Option<String>,
     settles_at: Option<Instant>,
-    applied_limit: Option<u64>,
+    applied_limit: Option<Option<u64>>,
 }
 
 impl DirectionRuntime {
@@ -838,6 +838,7 @@ impl Inner {
             Target { upload, download }
         };
         if target.is_release() && !has_states {
+            self.runtime_lock().downloaders.clear();
             return Ok(());
         }
         self.scan(target, now).await
@@ -1030,10 +1031,9 @@ fn direction_status(
     ledger: Option<&ThrottleLedger>,
     runtime: Option<&DirectionRuntime>,
 ) -> PlaybackThrottleDirectionStatus {
-    let applied = match runtime {
-        Some(runtime) => runtime.applied_limit,
-        None => ledger.and_then(|ledger| ledger.written.last().copied()),
-    };
+    let applied = runtime
+        .and_then(|runtime| runtime.applied_limit)
+        .unwrap_or_else(|| ledger.and_then(|ledger| ledger.written.last().copied()));
     PlaybackThrottleDirectionStatus {
         baseline_limit_bytes: ledger
             .and_then(|ledger| ledger.baseline)
@@ -1063,12 +1063,12 @@ fn update_direction_runtime(
         *runtime = DirectionRuntime {
             observed_bps: desired.map(|_| observed_bps),
             settles_at: wrote.then(|| now + settle),
-            applied_limit: desired.and(applied),
+            applied_limit: Some(desired.and(applied)),
             ..DirectionRuntime::default()
         };
         return;
     }
-    runtime.applied_limit = applied;
+    runtime.applied_limit = Some(applied);
     let Some(limit) = direction.active(snapshot.alt_speed_enabled).limit_cap() else {
         runtime.observed_bps = None;
         runtime.verification_ok = None;

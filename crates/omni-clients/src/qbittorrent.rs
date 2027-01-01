@@ -20,11 +20,12 @@ use url::Url;
 
 use crate::bencode::{parse_magnet_infohashes_checked, parse_torrent};
 use crate::downloader::{
-    AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlRegistry,
+    AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlState,
     DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS,
     MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
-    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success,
-    normalize_hash, sanitize_filename, sanitize_torrent_relative_path, status_error,
+    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, credentials_fingerprint,
+    endpoint_url, is_success, normalize_hash, sanitize_filename, sanitize_torrent_relative_path,
+    status_error,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, HttpMethod};
@@ -40,7 +41,8 @@ pub struct QBittorrentClient {
     username: String,
     password: Option<String>,
     timeout: Duration,
-    controls: std::sync::Arc<DownloaderControlRegistry>,
+    state: std::sync::Arc<DownloaderControlState>,
+    credentials: u64,
     bypass_breaker: bool,
 }
 
@@ -76,7 +78,7 @@ impl QBittorrentClient {
                 "invalid qbittorrent base_url".to_owned(),
             ));
         }
-        let controls = http.downloader_controls();
+        let state = http.downloader_controls().state(record.id);
         Ok(Self {
             http,
             downloader_id: record.id,
@@ -84,7 +86,8 @@ impl QBittorrentClient {
             username: record.username.clone().unwrap_or_default(),
             password: record.password.clone(),
             timeout: Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs()),
-            controls,
+            state,
+            credentials: credentials_fingerprint(record),
             bypass_breaker: false,
         })
     }
@@ -98,7 +101,7 @@ impl QBittorrentClient {
         if let Some(password) = self.password.as_deref().filter(|value| !value.is_empty()) {
             secrets.push(password.to_owned());
         }
-        if let Some(cookie) = self.controls.state(self.downloader_id).qb_cookie() {
+        if let Some(cookie) = self.state.qb_cookie() {
             secrets.push(cookie);
         }
         for value in extra {
@@ -138,9 +141,7 @@ impl QBittorrentClient {
             .await
             .map_err(|error| error.redact_secrets(&secrets))?;
         if matches!(response.status, 401 | 403) {
-            self.controls
-                .state(self.downloader_id)
-                .mark_credentials_rejected();
+            self.state.mark_credentials_rejected(self.credentials);
             return Err(ClientError::AuthRejected(format!(
                 "qBittorrent login rejected (HTTP {})",
                 response.status
@@ -157,9 +158,7 @@ impl QBittorrentClient {
         let body = String::from_utf8_lossy(&response.body);
         let trimmed = body.trim();
         if trimmed.eq_ignore_ascii_case("Fails.") || trimmed.starts_with("Fails") {
-            self.controls
-                .state(self.downloader_id)
-                .mark_credentials_rejected();
+            self.state.mark_credentials_rejected(self.credentials);
             return Err(ClientError::AuthRejected(
                 "qBittorrent login rejected: invalid credentials".to_owned(),
             ));
@@ -188,27 +187,24 @@ impl QBittorrentClient {
                 "qBittorrent login succeeded without a session cookie".to_owned(),
             ));
         };
-        self.controls
-            .state(self.downloader_id)
-            .set_qb_cookie(cookie);
+        self.state.set_qb_cookie(cookie);
         Ok(())
     }
 
     async fn ensure_login(&self, failed_cookie: Option<&str>) -> Result<(), ClientError> {
-        let state = self.controls.state(self.downloader_id);
-        let _guard = state.lock_qb_login().await;
-        if self.bypass_breaker && state.credentials_rejected() {
+        let _guard = self.state.lock_qb_login().await;
+        if self.bypass_breaker && self.state.credentials_rejected(self.credentials) {
             return Err(ClientError::AuthRejected(
                 "qBittorrent login rejected".to_owned(),
             ));
         }
-        let current = state.qb_cookie();
+        let current = self.state.qb_cookie();
         match failed_cookie {
             Some(failed) => {
                 if current.as_deref().is_some_and(|cookie| cookie != failed) {
                     return Ok(());
                 }
-                state.clear_qb_cookie();
+                self.state.clear_qb_cookie();
                 self.login_locked().await
             }
             None => {
@@ -232,21 +228,12 @@ impl QBittorrentClient {
         let url = self.endpoint(path)?;
         let mut relogin_attempts = 0_u8;
         loop {
-            if self
-                .controls
-                .state(self.downloader_id)
-                .qb_cookie()
-                .is_none()
-            {
+            if self.state.qb_cookie().is_none() {
                 self.ensure_login(None).await?;
             }
-            let cookie = self
-                .controls
-                .state(self.downloader_id)
-                .qb_cookie()
-                .ok_or_else(|| {
-                    ClientError::InvalidResponse("qBittorrent session is unavailable".to_owned())
-                })?;
+            let cookie = self.state.qb_cookie().ok_or_else(|| {
+                ClientError::InvalidResponse("qBittorrent session is unavailable".to_owned())
+            })?;
             let (content_type, body): (Option<String>, Option<Vec<u8>>) =
                 if let Some(multipart) = multipart {
                     (

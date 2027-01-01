@@ -469,6 +469,7 @@ async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
                 {"Type": "Episode", "IndexNumber": 20000, "ParentIndexNumber": 2, "LocationType": "FileSystem"},
                 {"Type": "Episode", "IndexNumber": 0, "ParentIndexNumber": 2, "LocationType": "FileSystem"},
                 {"Type": "Episode", "IndexNumber": 5, "IndexNumberEnd": 2, "ParentIndexNumber": 2, "LocationType": "FileSystem"},
+                {"Type": "Episode", "IndexNumber": 6, "IndexNumberEnd": 0, "ParentIndexNumber": 2, "LocationType": "FileSystem"},
                 {"Type": "Episode", "IndexNumber": 7, "LocationType": "FileSystem"}
             ] }),
         ),
@@ -481,7 +482,7 @@ async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
         let season = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
         assert_eq!(
             media.library_episodes(&season, 2).await.expect("episodes"),
-            vec![1, 3, 4],
+            vec![1, 3, 4, 5, 6],
             "{kind:?}"
         );
         let request = server

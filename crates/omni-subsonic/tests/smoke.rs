@@ -2293,7 +2293,7 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
         .clone()
         .expect("tracker configured");
 
-    // /rest/download 不注册播放会话。
+    // /rest/download 同样占上传带宽，注册播放会话。
     let download = send(
         &fixture.router,
         Method::GET,
@@ -2304,7 +2304,10 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
     .await;
     assert_eq!(download.status(), StatusCode::OK);
     let _ = body_bytes(download).await;
-    assert!(tracker.is_empty(), "download must not register session");
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1, "download must register a session");
+    assert!(snapshot[0].is_lan);
+    tracker.clear();
 
     // HEAD /rest/stream 不注册播放会话。
     let head = send(

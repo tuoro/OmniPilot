@@ -349,6 +349,7 @@ pub(crate) async fn list_subscriptions(
 /// `POST /api/v1/subscriptions`（201）。
 ///
 /// 剧集必须指定季号；总集数按换算后的逻辑集号计数，必须大于正偏移。
+/// 总集数未知（不传或 `null`）时不会按集数自动完结（整季包提交成功后仍直接完结）。
 pub(crate) async fn create_subscription(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -448,6 +449,7 @@ pub(crate) async fn get_subscription(
 /// 已完结订阅修改季、偏移或媒体身份返回 409（请新建订阅）；修改季、偏移或媒体身份
 /// 且未指定 `next_check_at` 时立即进入检查。修改 `episode_offset` 后已有
 /// `total_episodes` 不大于偏移时返回 422（字段 `total_episodes`）。
+/// 总集数未知时不会按集数自动完结（整季包提交成功后仍直接完结）。
 pub(crate) async fn patch_subscription(
     State(state): State<AppState>,
     auth: AuthUser,

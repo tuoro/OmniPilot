@@ -16,7 +16,7 @@
   - 名称不区分大小写唯一；`api_key` 经 `CredentialVault::encrypt_field("media_servers", "api_key", id, ...)` 加密，AAD 为 `omnipilot:v1:media_servers:api_key:{id}`。
 - `watch_directories`：`id, name, source_dir, target_dir, transfer_mode('hardlink'|'symlink'|'copy'|'move'), media_type, rename_template, overwrite_mode('skip'|'overwrite_larger'|'overwrite'), scrape_nfo, download_artwork, auto_refresh_media_servers, is_active, created_at, updated_at`。
 - `transfer_records`：`id, watch_directory_id, user_id, source_path, target_path, file_size, media_type, media_source, media_id, title, year, season, episode, status('pending'|'completed'|'skipped'|'failed'|'rolled_back'), nfo_written, artwork_written, error_message, created_at, updated_at`；`watch_directory_id ON DELETE SET NULL`、`user_id ON DELETE SET NULL`，保留历史记录。
-- `subscriptions`：`id, user_id, title, media_type, media_source, media_id, year, season, total_episodes, downloaded_episodes(JSON), quality_filter, resolution_filter, site_ids(JSON), downloader_id, save_path, status('active'|'paused'|'completed'), check_interval_secs, last_checked_at, next_check_at, last_error, created_at, updated_at`。
+- `subscriptions`：`id, user_id, title, media_type, media_source, media_id, year, season, episode_offset, total_episodes, downloaded_episodes(JSON), quality_filter, resolution_filter, site_ids(JSON), downloader_id, save_path, status('active'|'paused'|'completed'), check_interval_secs, last_checked_at, next_check_at, last_error, created_at, updated_at`。
   - 部分唯一索引 `ux_subscriptions_active ON subscriptions(user_id, media_source, media_id, COALESCE(season, -1)) WHERE status <> 'completed'`：同一用户同一媒体（同季）最多一个未完成订阅；仓储在 `BEGIN IMMEDIATE` 事务内先查重，唯一索引兜底并发。
 
 ### 1.2 仓储与校验
@@ -70,10 +70,10 @@
 
 - 权限：普通用户仅可见/可改自己的订阅（`owner_filter`），超管全量；`update/delete` 使用 `id + user_id` 原子条件，越权返回 `NotFound`。
 - 检查流程（`CheckGuard` 有界重入守卫，单订阅并发检查返回 `Conflict`）：
-  1. 活跃媒体服务器判存（离线/失败降级继续）；命中则置 `completed`、`message="library_present"`、不推种。
+  1. 活跃媒体服务器判存（离线/失败降级继续）；电影命中即置 `completed`、`message="library_present"`、不推种；TV 仅当这一季集数齐全时命中并置 `completed`，只命中部分集数不会完结。
   2. 搜索：优先按 `media_source/media_id` 的媒体搜索，失败或为空回退标题搜索；支持限定站点。
   3. 候选过滤与评分：画质/分辨率过滤（`4k/uhd/2160` 等别名）、TV 季号匹配、集数解析（单集或整季包）、跳过已下载集；按 `(score, seeders, size)` 选优。
-  4. 以订阅所有者身份调用 `DownloadService::submit_download`；成功后合并 `downloaded_episodes`、更新检查时间与下次检查时间；电影推种即 `completed`，TV 覆盖 `1..=total_episodes`（正偏移时从偏移+1 起）即 `completed`；失败写 `last_error` 保持 `active`。
+  4. 以订阅所有者身份调用 `DownloadService::submit_download`；成功后合并 `downloaded_episodes`、更新检查时间与下次检查时间；电影推种即 `completed`，TV 覆盖 `1..=total_episodes`（正偏移时从偏移+1 起）即 `completed`，总集数未知时只有整季包提交成功才完结；失败写 `last_error` 保持 `active`。
   5. 发布 `subscription_checked` 事件。
 - 已完成订阅再次检查返回 `checked=false, message="already_completed"`，不搜索、不推种；暂停订阅检查返回 `Conflict`；`pause` 幂等，`resume` 置 `active` 并立即可调度。
 - `SubscriptionScheduler`：单循环 `interval` + `list_due(now, batch)` + `FuturesUnordered` + `Semaphore(concurrency)`；默认 60 秒 tick、批量 16、并发 2；`shutdown().await` 在 5 秒有界超时内等待循环退出（超时显式 `abort()` 并 `warn`），`is_shutdown` 可观测；`Clone` 仅增 `Arc<SchedulerInner>` 引用计数，`Drop` 只在 `SchedulerInner` 上取消共享 token。

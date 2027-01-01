@@ -46,7 +46,7 @@
 
 - `DownloaderDriver` 枚举统一 qBittorrent / Transmission 的 `test_connection / add_torrent / list_torrents / pause / resume / delete / update`。
 - `HttpClient` 新增 `ProviderKind::Downloader`（独立数据源信号量），复用共享 `reqwest` 客户端（rustls、同源/标准升级重定向、4 MiB 流式上限）。
-- `DownloaderControlRegistry`（`moka` 硬容量 64、空闲 65 分钟过期）按 `downloader_id` 隔离：
+- `DownloaderControlRegistry`（`moka` 硬容量 64；凭据拒绝标记随控制状态保留，不按空闲时间淘汰）按 `downloader_id` 隔离：
   - 单下载器 `Semaphore(4)`；
   - `CircuitBreaker`；
   - 有界会话缓存（qB Cookie / Transmission Session-Id，TTL 30 分钟）。

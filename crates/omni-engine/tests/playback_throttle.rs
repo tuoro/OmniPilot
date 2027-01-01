@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,23 @@ use omni_storage::{
     PlaybackThrottleRepo, PlaybackThrottleState, ThrottleLedger,
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct Gate {
+    hold: AtomicBool,
+    started: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    async fn wait(&self) {
+        if self.hold.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
 
 fn form_map(body: &[u8]) -> HashMap<String, String> {
     body.split(|byte| *byte == b'&')
@@ -73,11 +90,13 @@ struct QbState {
 #[derive(Clone)]
 struct QbMock {
     inner: Arc<Mutex<QbState>>,
+    gate: Arc<Gate>,
 }
 
 impl QbMock {
     fn new(regular_up: u64, alt_up: u64) -> Self {
         Self {
+            gate: Arc::new(Gate::default()),
             inner: Arc::new(Mutex::new(QbState {
                 regular_up,
                 alt_up,
@@ -117,6 +136,7 @@ async fn spawn_qb_mock(mock: QbMock) -> SocketAddr {
 }
 
 async fn qb_login(State(mock): State<QbMock>, body: Bytes) -> Response {
+    mock.gate.wait().await;
     let mut state = mock.state();
     state.login_requests += 1;
     if let Some(status) = state.fail_login_status {
@@ -1336,6 +1356,7 @@ async fn preflight_reports_qb_bypass_risks_from_one_snapshot() {
 #[derive(Clone)]
 struct TrMock {
     inner: Arc<Mutex<TrState>>,
+    gate: Arc<Gate>,
 }
 
 struct TrState {
@@ -1343,16 +1364,21 @@ struct TrState {
     set_arguments: Vec<Value>,
     fail_set: bool,
     lose_set_response: bool,
+    authorization: String,
+    session_id: String,
 }
 
 impl TrMock {
     fn new(session: Value) -> Self {
         Self {
+            gate: Arc::new(Gate::default()),
             inner: Arc::new(Mutex::new(TrState {
                 session,
                 set_arguments: Vec::new(),
                 fail_set: false,
                 lose_set_response: false,
+                authorization: "Basic YWRtaW46e3tTRUNSRVRfOG40cGU1bWd9fQ==".to_owned(),
+                session_id: "tr-session-1".to_owned(),
             })),
         }
     }
@@ -1362,7 +1388,37 @@ impl TrMock {
     }
 }
 
-async fn tr_rpc(State(mock): State<TrMock>, Json(payload): Json<Value>) -> Response {
+async fn tr_rpc(
+    State(mock): State<TrMock>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    mock.gate.wait().await;
+    {
+        let state = mock.state();
+        if headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            != Some(state.authorization.as_str())
+        {
+            return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+        }
+        if headers
+            .get("x-transmission-session-id")
+            .and_then(|value| value.to_str().ok())
+            != Some(state.session_id.as_str())
+        {
+            return (
+                StatusCode::CONFLICT,
+                [(
+                    "X-Transmission-Session-Id",
+                    HeaderValue::from_str(&state.session_id).expect("session id header"),
+                )],
+                "Conflict",
+            )
+                .into_response();
+        }
+    }
     let method = payload
         .get("method")
         .and_then(Value::as_str)
@@ -4819,4 +4875,193 @@ fn rejected_login_is_visible_in_logs_and_test_result() {
                 });
         assert!(warned, "background failure log must say login rejected");
     });
+}
+
+#[tokio::test]
+async fn in_flight_qb_login_failure_does_not_mark_replaced_credentials() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.mock.gate.hold.store(true, Ordering::SeqCst);
+    let service = fixture.service.clone();
+    let tick = tokio::spawn(async move { service.tick().await });
+    fixture.mock.gate.started.notified().await;
+    fixture.mock.state().password = "new-password".to_owned();
+    fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                password: Some(Some("new-password".to_owned())),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("password update");
+    fixture.mock.gate.release.notify_one();
+    tick.await.expect("join").expect("old tick");
+    let logins = fixture.mock.state().login_requests;
+    fixture.service.tick().await.expect("new tick");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        logins + 1,
+        "the new password must get its own login attempt"
+    );
+    assert_four(&fixture, TARGET_UP, TARGET_UP, 0, 0);
+}
+
+#[tokio::test]
+async fn in_flight_qb_login_success_does_not_seed_replaced_session() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.mock.gate.hold.store(true, Ordering::SeqCst);
+    let service = fixture.service.clone();
+    let tick = tokio::spawn(async move { service.tick().await });
+    fixture.mock.gate.started.notified().await;
+    fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                password: Some(Some("new-password".to_owned())),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("password update");
+    fixture.mock.gate.release.notify_one();
+    tick.await.expect("join").expect("old tick");
+    let controls = fixture.harness.http.downloader_controls();
+    assert!(
+        controls.state(fixture.downloader_id).qb_cookie().is_none(),
+        "the old login cookie must stay on the replaced state"
+    );
+}
+
+#[tokio::test]
+async fn in_flight_transmission_request_does_not_affect_new_password() {
+    for old_password_works in [true, false] {
+        check_in_flight_transmission(old_password_works).await;
+    }
+}
+
+async fn check_in_flight_transmission(old_password_works: bool) {
+    let (harness, mock, downloader_id, tracker, service) = setup_transmission(
+        "tr-in-flight-handshake",
+        json!({
+            "version": "4.0.6",
+            "speed-limit-up": 0,
+            "speed-limit-up-enabled": false,
+            "speed-limit-down": 0,
+            "speed-limit-down-enabled": false,
+            "alt-speed-up": 0,
+            "alt-speed-down": 0,
+            "alt-speed-enabled": false
+        }),
+    )
+    .await;
+    service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
+    mock.gate.hold.store(true, Ordering::SeqCst);
+    let tick_service = service.clone();
+    let tick = tokio::spawn(async move { tick_service.tick().await });
+    mock.gate.started.notified().await;
+    let new_password = || "Basic YWRtaW46bmV3LXBhc3N3b3Jk".to_owned();
+    if !old_password_works {
+        mock.state().authorization = new_password();
+    }
+    service
+        .update_downloader(
+            downloader_id,
+            &DownloaderPatch {
+                password: Some(Some("new-password".to_owned())),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("password update");
+    mock.gate.release.notify_one();
+    tick.await.expect("join").expect("old tick");
+    assert_eq!(mock.state().set_arguments.is_empty(), !old_password_works);
+    assert!(
+        harness
+            .http
+            .downloader_controls()
+            .state(downloader_id)
+            .tr_session_id()
+            .is_none(),
+        "the old handshake must not seed the replaced state"
+    );
+    mock.state().authorization = new_password();
+    service.tick().await.expect("new tick");
+    assert_eq!(
+        mock.state().session["speed-limit-up"],
+        json!(8_739),
+        "the new password must apply the limit"
+    );
+}
+
+#[tokio::test]
+async fn restart_failure_reports_ledger_target() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(
+        repo_state(&fixture).await.expect("ledger").ledgers[0].written,
+        vec![TARGET_UP]
+    );
+    fixture.mock.state().fail_transfer_info = true;
+    let restarted = restart_service(&fixture);
+    restarted.tick().await.expect("restart check fails");
+    let status = restarted.status().await.expect("status");
+    assert!(status.downloaders[0].active);
+    assert_eq!(
+        status.downloaders[0].upload.applied_limit_bytes,
+        Some(i64::try_from(TARGET_UP).expect("fits"))
+    );
+}
+
+#[tokio::test]
+async fn ended_playback_without_ledger_clears_stale_diagnostic() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.mock.state().fail_transfer_info = true;
+    fixture.service.tick().await.expect("failed check");
+    assert!(repo_state(&fixture).await.is_none());
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("check_failed")
+    );
+    fixture.tracker.clear();
+    fixture.service.tick().await.expect("cooldown starts");
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    fixture.service.tick().await.expect("playback ends");
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic, None,
+        "ended playback must drop the stale failure diagnostic"
+    );
 }

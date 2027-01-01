@@ -1208,6 +1208,20 @@ async fn has_tv_submission_matches_lowercase_normalized_media_id() {
             .expect("lookup"),
         "different source must not match"
     );
+    let bob = insert_user(&database, "bob").await;
+    let mut movie = new_task(downloader.id, bob, &info_hash('f'));
+    movie.media_type = MediaType::Movie;
+    movie.media_source = Some("tmdb".to_owned());
+    movie.media_id = Some("abc-123".to_owned());
+    movie.season = Some(2);
+    tasks.upsert(&movie).await.expect("movie task insert");
+    assert!(
+        !tasks
+            .has_tv_submission(bob, "tmdb", "ABC-123", 2)
+            .await
+            .expect("lookup"),
+        "a manual movie download carrying a season must not block a season pack"
+    );
     database.close().await;
 }
 

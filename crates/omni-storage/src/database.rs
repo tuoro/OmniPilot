@@ -1596,7 +1596,10 @@ mod tests {
         .await
         .expect("active row");
         assert_eq!(active.0, "paused");
-        assert_eq!(active.1.as_deref(), Some("请填写季号后恢复订阅"));
+        assert_eq!(
+            active.1.as_deref(),
+            Some("请填写季号（有下载记录的还需确认已下载集数和总集数）后恢复订阅")
+        );
         let completed: (String, Option<String>) = sqlx::query_as(
             "SELECT status, last_error FROM subscriptions WHERE media_id = 'legacy-done'",
         )

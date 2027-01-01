@@ -93,9 +93,9 @@ impl TrustedProxies {
     ///
     /// - `peer` 不可信时忽略 XFF，返回归一化后的 `peer`；
     /// - `peer` 可信时要求整条 XFF 链合法走完：遇到不可信地址返回它；整条链都是
-    ///   可信代理且至少有一跳 XFF 时返回最左边的跳（例如整个内网段都设为可信代理时
-    ///   的真实局域网客户端）；缺少转发头、畸形/非 UTF-8 token、超过跳数上限、
-    ///   unspecified 或最终为 unspecified 时返回 `None`；
+    ///   可信代理且至少有一跳 XFF 时返回最左边的跳（注意：把整个内网段设为可信代理时
+    ///   最左跳可由客户端伪造，只应列入实际代理地址）；缺少转发头、畸形/非 UTF-8 token、
+    ///   超过跳数上限、unspecified 或最终为 unspecified 时返回 `None`；
     /// - 返回的客户端 IP 一律归一化（IPv4-mapped IPv6 转 IPv4）。
     #[must_use]
     pub fn resolve_client_ip_strict(&self, peer: IpAddr, xff_headers: &[&[u8]]) -> Option<IpAddr> {

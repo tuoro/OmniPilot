@@ -9,6 +9,7 @@
 //! 控制状态只保存在内存，下载器配置变更/删除时由调用方驱逐对应条目。
 
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -34,8 +35,6 @@ pub const DOWNLOADER_CONTROL_MAX_CAPACITY: u64 = 64;
 pub const DOWNLOADER_PER_CONCURRENCY: usize = 4;
 /// 认证会话缓存 TTL（30 分钟）。
 pub const DOWNLOADER_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
-/// 控制状态空闲过期时间（必须长于会话 TTL）。
-const DOWNLOADER_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(65 * 60);
 /// 单次下载器列表返回的最大种子数（响应体本身另受 4 MiB 上限约束）。
 pub(crate) const MAX_DOWNLOADER_TORRENTS: usize = 2_000;
 /// 单个种子最多解析的文件条目数量（响应体同时受 4 MiB 上限约束）。
@@ -211,7 +210,15 @@ impl SessionSlot {
 struct DownloaderSessions {
     qb_cookie: Option<SessionSlot>,
     tr_session_id: Option<SessionSlot>,
-    credentials_rejected: bool,
+    rejected_credentials: Option<u64>,
+}
+
+/// 账号密码的指纹，只在内存里比较。“被拒绝”跟着账号密码走：改密码前发出的请求
+/// 不管什么时候返回，都影响不到新密码。
+pub(crate) fn credentials_fingerprint(record: &DownloaderRecord) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (&record.username, &record.password).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// 单个下载器的控制状态：熔断器、并发信号量与有界会话缓存。
@@ -284,23 +291,23 @@ impl DownloaderControlState {
             value: Zeroizing::new(cookie),
             expires_at: Instant::now() + DOWNLOADER_SESSION_TTL,
         });
-        sessions.credentials_rejected = false;
+        sessions.rejected_credentials = None;
     }
 
     /// 这份账号密码是否刚被下载器拒绝（后台路径据此不再自动登录）。
     #[must_use]
-    pub fn credentials_rejected(&self) -> bool {
-        self.lock_sessions().credentials_rejected
+    pub fn credentials_rejected(&self, credentials: u64) -> bool {
+        self.lock_sessions().rejected_credentials == Some(credentials)
     }
 
     /// 记住这份账号密码刚被拒绝。
-    pub fn mark_credentials_rejected(&self) {
-        self.lock_sessions().credentials_rejected = true;
+    pub fn mark_credentials_rejected(&self, credentials: u64) {
+        self.lock_sessions().rejected_credentials = Some(credentials);
     }
 
     /// 清除“账号密码被拒绝”标记（登录成功或管理员手动操作后）。
     pub fn clear_credentials_rejected(&self) {
-        self.lock_sessions().credentials_rejected = false;
+        self.lock_sessions().rejected_credentials = None;
     }
 
     /// 清除 qBittorrent Cookie（403/401 或配置变更时）。
@@ -343,7 +350,7 @@ impl DownloaderControlState {
     }
 }
 
-/// 按下载器 ID 隔离的有界控制状态缓存（moka 容量 64，空闲 65 分钟过期）。
+/// 按下载器 ID 隔离的有界控制状态缓存（moka 容量 64）。
 #[derive(Debug, Clone)]
 pub struct DownloaderControlRegistry {
     cache: Cache<i64, Arc<DownloaderControlState>>,
@@ -356,7 +363,6 @@ impl DownloaderControlRegistry {
         Self {
             cache: Cache::builder()
                 .max_capacity(DOWNLOADER_CONTROL_MAX_CAPACITY)
-                .time_to_idle(DOWNLOADER_CONTROL_TIME_TO_IDLE)
                 .build(),
         }
     }
@@ -820,6 +826,10 @@ mod tests {
             state.set_tr_session_id(format!("tr-{id}"));
         }
         assert!(registry.len() <= DOWNLOADER_CONTROL_MAX_CAPACITY);
+        assert!(
+            registry.cache.policy().time_to_idle().is_none(),
+            "rejected credentials must not expire while idle"
+        );
         let state = registry.state(100);
         assert!(state.qb_cookie().is_some());
         assert!(state.tr_session_id().is_some());

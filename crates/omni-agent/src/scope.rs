@@ -340,7 +340,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 },
                 "total_episodes": {
                     "type": "integer",
-                    "description": "最后一集换算后的集号，必须大于集数偏移；不知道就不填"
+                    "description": "最后一集换算后的集号，必须大于集数偏移；不知道就不填，总集数未知时不会按集数自动完结（整季包提交成功后仍直接完结）"
                 },
                 "quality_filter": {"type": "string"},
                 "resolution_filter": {"type": "string"},

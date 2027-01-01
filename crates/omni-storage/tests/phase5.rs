@@ -779,11 +779,14 @@ async fn legacy_tv_without_season_can_be_renamed_and_paused_but_not_resumed() {
     }
 
     let set_error = || async {
-        sqlx::query("UPDATE subscriptions SET last_error = '请填写季号后恢复订阅' WHERE id = ?")
-            .bind(paused_id)
-            .execute(db.pool())
-            .await
-            .expect("seed last_error");
+        sqlx::query(
+            "UPDATE subscriptions SET last_error = \
+             '请填写季号（有下载记录的还需确认已下载集数和总集数）后恢复订阅' WHERE id = ?",
+        )
+        .bind(paused_id)
+        .execute(db.pool())
+        .await
+        .expect("seed last_error");
     };
     set_error().await;
     let activated = repo

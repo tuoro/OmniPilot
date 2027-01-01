@@ -785,8 +785,8 @@ async fn stream_response(
                 .insert(header::CONTENT_DISPOSITION, value);
         }
     }
-    // 仅真实播放流（非 download、非 HEAD、文件打开成功）才交给公共包装器登记/续期会话。
-    if !download && !head_only && response.status().is_success() {
+    // 真实播放流与下载（非 HEAD、文件打开成功）都占上传带宽，交给公共包装器登记/续期会话。
+    if !head_only && response.status().is_success() {
         let session_key = client_ip
             .map(|ip| subsonic_playback_session_key(user_id, params, ip))
             .unwrap_or_default();

@@ -778,7 +778,8 @@ fn plex_find_item<'a>(value: &'a Value, query: &MediaLibraryQuery) -> Option<&'a
 }
 
 /// 分集条目里的集号：只留指定季、有文件的（缺季号的分不清归属，不算），一个文件含多集时
-/// 展开，升序去重并截到 [`MAX_DOWNLOADED_EPISODES`]。`IndexNumberEnd` 只有 Emby / Jellyfin 有。
+/// 展开，升序去重并截到 [`MAX_DOWNLOADED_EPISODES`]。`IndexNumberEnd` 只有 Emby / Jellyfin 有，
+/// 比开始集号小（含 0）时当作没有。
 fn episode_numbers(
     items: &[Value],
     season: i64,
@@ -796,6 +797,7 @@ fn episode_numbers(
             continue;
         };
         let end = number(item, "IndexNumberEnd")
+            .filter(|end| *end >= start)
             .unwrap_or(start)
             .min(MAX_EPISODE_NUMBER);
         episodes.extend(

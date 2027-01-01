@@ -26,6 +26,6 @@ CREATE TABLE playback_throttle_state (
 -- completed 订阅保持终态不动。
 UPDATE subscriptions
 SET status = 'paused',
-    last_error = '请填写季号后恢复订阅',
+    last_error = '请填写季号（有下载记录的还需确认已下载集数和总集数）后恢复订阅',
     updated_at = CAST(strftime('%s', 'now') AS INTEGER)
 WHERE media_type = 'tv' AND season IS NULL AND status = 'active';

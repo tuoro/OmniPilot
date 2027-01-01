@@ -814,3 +814,35 @@ async fn transmission_background_stops_rejected_auth_and_user_path_recovers() {
     assert_eq!(snapshot.upload.speed_bps, 111);
     assert_eq!(state.lock().expect("lock").failed_auth, 2);
 }
+
+/// 更新密码和后台创建客户端可能交错：旧密码的客户端在新状态上被拒绝，新密码仍要能登录。
+#[tokio::test]
+async fn rejected_old_password_does_not_block_the_new_one() {
+    let qb_state = std::sync::Arc::new(std::sync::Mutex::new(QbAuthState {
+        password: "new-password".to_owned(),
+        cookie: "sid-1".to_owned(),
+        ban_duration: std::time::Duration::from_secs(3600),
+        ..QbAuthState::default()
+    }));
+    let qb = MockServer::start(move |request| qb_auth_handler(&qb_state, request)).await;
+    let tr_state = std::sync::Arc::new(std::sync::Mutex::new(TrAuthState {
+        password: "new-password".to_owned(),
+        ..TrAuthState::default()
+    }));
+    let tr = MockServer::start(move |request| tr_auth_handler(&tr_state, request)).await;
+    for (kind, server) in [
+        (DownloaderKind::Qbittorrent, &qb),
+        (DownloaderKind::Transmission, &tr),
+    ] {
+        let http = HttpClient::new(8, 4).expect("http client");
+        let old = record(kind, &server.base_url());
+        let mut new = old.clone();
+        new.password = Some("new-password".to_owned());
+        let driver = |record| {
+            DownloaderDriver::from_record_without_breaker(http.clone(), record).expect("driver")
+        };
+        let error = driver(&old).transfer_snapshot().await.expect_err("old");
+        assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+        driver(&new).transfer_snapshot().await.expect("new");
+    }
+}

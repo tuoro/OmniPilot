@@ -364,9 +364,9 @@ impl DownloadTaskRepo {
         }
     }
 
-    /// 是否存在同一用户、同一剧集身份（数据源 + 媒体 ID + 季号）的提交记录。
+    /// 是否存在同一用户、同一剧集身份（数据源 + 媒体 ID + 季号）的剧集提交记录。
     ///
-    /// 用于未知总集数的整季包判定：已有同身份任务时不再重复推种。
+    /// 用于未知总集数的整季包判定：已有同身份任务时不再重复推种。手动电影任务即使带季号也不算。
     pub async fn has_tv_submission(
         &self,
         user_id: i64,
@@ -376,7 +376,8 @@ impl DownloadTaskRepo {
     ) -> Result<bool, StorageError> {
         let exists: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM download_tasks \
-             WHERE user_id = ? AND media_source = ? AND media_id = ? AND season = ?)",
+             WHERE user_id = ? AND media_type = 'tv' AND media_source = ? AND media_id = ? \
+             AND season = ?)",
         )
         .bind(user_id)
         .bind(media_source.trim().to_ascii_lowercase())

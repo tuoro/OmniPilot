@@ -98,7 +98,7 @@ pub struct SubscriptionCheckResult {
     pub subscription: SubscriptionRecord,
     /// 是否实际执行了检查（已完结的订阅为 `false`）。
     pub checked: bool,
-    /// 是否命中媒体库已有条目（命中后自动完结并跳过推种）。
+    /// 是否命中媒体库已有条目（剧集需这一季集数齐全才命中；命中后自动完结并跳过推种）。
     pub library_hit: bool,
     /// 是否成功提交了下载。
     pub submitted: bool,
@@ -1079,7 +1079,7 @@ fn plan_candidate(
         let raw_end = meta.and_then(|meta| meta.end_episode);
         if let Some(raw_begin) = raw_begin {
             let raw_end = raw_end.unwrap_or(raw_begin);
-            // 发布标题中的绝对集数按订阅偏移换算为逻辑集数；越界/溢出/非正集号
+            // 发布标题中的集号按订阅偏移换算为逻辑集号；越界/溢出/非正集号
             // 一律视为不匹配，绝不 panic 或写入负集号。
             let offset = record.episode_offset;
             let begin = raw_begin.checked_add(offset)?;

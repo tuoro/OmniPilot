@@ -122,7 +122,7 @@ pub struct SubscriptionRecord {
     pub year: Option<i64>,
     /// 季号（电影为 `None`）。
     pub season: Option<i64>,
-    /// 集数偏移（`-2000..=2000`）；用于把发布标题里的绝对集数换算为逻辑集数。
+    /// 集数偏移（`-2000..=2000`）；换算后的集号 = 发布标题里的集号 + 偏移。
     pub episode_offset: i64,
     /// 可选总集数（按换算后的逻辑集号计数，必须大于正偏移；用于判断剧集自动完结）。
     pub total_episodes: Option<i64>,

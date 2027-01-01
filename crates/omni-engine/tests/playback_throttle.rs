@@ -1050,7 +1050,7 @@ async fn reset_clears_circuit_opened_by_preflight_while_disabled() {
             "preflight-circuit-restore"
         };
         let fixture = setup_with_interval(label, Duration::from_millis(5), 0, 0).await;
-        fixture.mock.state().fail_preferences = true;
+        fixture.mock.state().fail_transfer_info = true;
         for _ in 0..5 {
             let entries = fixture
                 .service
@@ -1065,7 +1065,7 @@ async fn reset_clears_circuit_opened_by_preflight_while_disabled() {
             CircuitState::Open,
             "{label}: five failed preflights must open the circuit"
         );
-        fixture.mock.state().fail_preferences = false;
+        fixture.mock.state().fail_transfer_info = false;
         if use_update {
             fixture
                 .service
@@ -1337,6 +1337,13 @@ async fn tr_rpc(State(mock): State<TrMock>, Json(payload): Json<Value>) -> Respo
     }
 }
 
+async fn spawn_transmission_mock(mock: TrMock) -> SocketAddr {
+    let router = Router::new()
+        .route("/transmission/rpc", post(tr_rpc))
+        .with_state(mock);
+    spawn_router(router).await
+}
+
 async fn setup_transmission(
     label: &str,
     session: Value,
@@ -1349,10 +1356,7 @@ async fn setup_transmission(
 ) {
     let harness = Harness::new(label, ScraperConfig::default()).await;
     let mock = TrMock::new(session);
-    let router = Router::new()
-        .route("/transmission/rpc", post(tr_rpc))
-        .with_state(mock.clone());
-    let addr = spawn_router(router).await;
+    let addr = spawn_transmission_mock(mock.clone()).await;
     let downloader_id = harness
         .downloaders
         .create(&NewDownloader {
@@ -1882,7 +1886,7 @@ fn trip_circuit(fixture: &Fixture) {
 }
 
 async fn fail_into_open_circuit(fixture: &Fixture) {
-    fixture.mock.state().fail_preferences = true;
+    fixture.mock.state().fail_transfer_info = true;
     for _ in 0..5 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         fixture.service.tick().await.expect("failing tick");
@@ -1898,7 +1902,7 @@ async fn fail_into_open_circuit(fixture: &Fixture) {
         CircuitState::Open,
         "five failing reconciles must open the circuit"
     );
-    fixture.mock.state().fail_preferences = false;
+    fixture.mock.state().fail_transfer_info = false;
 }
 
 async fn assert_update_clears_backoff(fixture: &Fixture, patch: DownloaderPatch) {
@@ -2867,6 +2871,118 @@ async fn update_address_offline_other_machine_keeps_its_own_limit() {
         "other machine's own limit must not be changed"
     );
     assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_update_keeps_ledger_for_old_endpoint() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+
+    let old_base_url = fixture
+        .harness
+        .downloaders
+        .get_by_id(fixture.downloader_id)
+        .await
+        .expect("get")
+        .expect("exists")
+        .base_url;
+    let (other_id, other_addr) =
+        add_qb_downloader(&fixture.harness, QbMock::new(0, 0), "qb-other").await;
+    fixture.mock.state().fail_preferences = true;
+    let error = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                name: Some("qb-other".to_owned()),
+                base_url: Some(format!("http://{other_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect_err("duplicate name must fail update");
+    assert!(
+        matches!(
+            error,
+            omni_engine::PlaybackThrottleError::Storage(
+                omni_storage::StorageError::DownloaderNameConflict(_)
+            )
+        ),
+        "{error:?}"
+    );
+    let record = fixture
+        .harness
+        .downloaders
+        .get_by_id(fixture.downloader_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(record.base_url, old_base_url);
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let states = all_states(&fixture.harness).await;
+    assert_eq!(states.len(), 1, "failed update must keep the old ledger");
+    assert_eq!(states[0].downloader_id, fixture.downloader_id);
+    assert!(states.iter().all(|state| state.downloader_id != other_id));
+}
+
+#[tokio::test]
+async fn kind_change_after_failed_release_drops_old_ledger() {
+    let fixture = setup().await;
+    let tr_mock = TrMock::new(json!({
+        "version": "4.0.6",
+        "speed-limit-up": 0,
+        "speed-limit-up-enabled": false,
+        "speed-limit-down": 0,
+        "speed-limit-down-enabled": false,
+        "alt-speed-up": 1024,
+        "alt-speed-down": 0,
+        "alt-speed-enabled": false
+    }));
+    let tr_addr = spawn_transmission_mock(tr_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(1_000, 1_000))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    assert_eq!(fixture.mock.state().regular_up, 1_024_000);
+
+    fixture.mock.state().fail_preferences = true;
+    let updated = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                kind: Some(DownloaderKind::Transmission),
+                base_url: Some(format!("http://{tr_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("kind update")
+        .expect("exists");
+    assert_eq!(updated.kind, DownloaderKind::Transmission);
+    assert!(
+        all_states(&fixture.harness).await.is_empty(),
+        "kind change must drop the old ledger after successful update"
+    );
+
+    fixture.tracker.clear();
+    fixture.service.restore_all().await.expect("restore");
+    let session = tr_mock.state().session.clone();
+    assert_eq!(
+        session["alt-speed-up"],
+        json!(1024),
+        "restore must not write qBittorrent's 0 into Transmission alt limit"
+    );
 }
 
 #[tokio::test]

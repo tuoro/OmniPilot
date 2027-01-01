@@ -160,7 +160,7 @@ impl QBittorrentClient {
                 sid = Some(pair.to_owned());
                 break;
             }
-            if name.eq_ignore_ascii_case("SID") {
+            if name.eq_ignore_ascii_case("SID") && legacy.is_none() {
                 legacy = Some(pair.to_owned());
             }
         }
@@ -1042,11 +1042,11 @@ impl QBittorrentClient {
         }
     }
 
-    /// 一次读取传输快照：preferences 提供常规/备用限速与风险开关，
-    /// transfer/info 提供实时速度。
+    /// 一次读取传输快照：先读 transfer/info 的实时速度，最后读 preferences 的常规/备用
+    /// 限速与风险开关。限速是随后写入决策的依据，读得越晚越不容易用旧值覆盖用户刚改的限速。
     pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
-        let prefs = self.fetch_preferences().await?;
         let info = self.fetch_transfer_info().await?;
+        let prefs = self.fetch_preferences().await?;
         let mut bypass_risks = Vec::new();
         if prefs.limit_utp_rate == Some(false) {
             bypass_risks.push(QB_UTP_RATE_NOT_LIMITED.to_owned());

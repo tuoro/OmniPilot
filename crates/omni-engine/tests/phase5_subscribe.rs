@@ -22,7 +22,8 @@ use omni_core::{Event, MediaType};
 use omni_engine::{SubscribeError, SubscriptionScheduler};
 use omni_storage::{
     DownloaderKind, MediaServerKind, NewDownloader, NewMediaServer, NewPriorityProfile, NewSite,
-    NewSubscription, PriorityProfilePatch, SubscriptionPatch, SubscriptionStatus, UserPatch,
+    NewSubscription, PriorityProfilePatch, StorageError, SubscriptionPatch, SubscriptionStatus,
+    UserPatch,
 };
 use serde_json::{Value, json};
 
@@ -623,6 +624,81 @@ async fn complete_history_completes_tv_without_search_but_not_movie() {
     assert_eq!(result.message, "no_candidates");
     assert_eq!(result.subscription.status, SubscriptionStatus::Active);
     assert_eq!(qb.add_requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn season_change_with_empty_history_searches_new_season() {
+    let feed_addr = spawn_feed(feed_items()).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("season-change", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "SeasonSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+
+    let mut input = tv_subscription(admin.id, downloader_id, site_id);
+    input.season = Some(1);
+    input.total_episodes = Some(2);
+    input.downloaded_episodes = vec![1, 2];
+    let record = harness
+        .subscription_service
+        .create(&admin, input)
+        .await
+        .expect("subscription creates");
+
+    let error = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("season change with history must require downloaded_episodes");
+    assert!(
+        matches!(error, SubscribeError::Storage(StorageError::InvalidData(_))),
+        "{error:?}"
+    );
+    let unchanged = harness
+        .subscription_service
+        .get(&admin, record.id)
+        .await
+        .expect("get");
+    assert_eq!(unchanged.season, Some(1));
+    assert_eq!(unchanged.downloaded_episodes, vec![1, 2]);
+
+    let updated = harness
+        .subscription_service
+        .update(
+            &admin,
+            record.id,
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                downloaded_episodes: Some(Vec::new()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("season change with empty history");
+    assert_eq!(updated.season, Some(2));
+    assert!(updated.downloaded_episodes.is_empty());
+    assert_eq!(updated.status, SubscriptionStatus::Active);
+
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("check");
+    assert!(result.checked, "{result:?}");
+    assert!(result.submitted, "{result:?}");
+    assert!(!result.completed, "{result:?}");
+    assert_eq!(result.new_episodes, vec![1]);
+    assert_eq!(result.subscription.downloaded_episodes, vec![1]);
+    assert_eq!(result.subscription.status, SubscriptionStatus::Active);
+    assert_eq!(result.message, "submitted");
+    assert_eq!(qb.add_requests(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

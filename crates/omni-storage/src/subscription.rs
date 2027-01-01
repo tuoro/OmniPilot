@@ -190,6 +190,8 @@ pub struct NewSubscription {
 /// 订阅部分更新补丁。
 ///
 /// 可空字段遵循 `None` = 保留、`Some(None)` = 清空、`Some(Some(v))` = 设置。
+/// 修改 `media_type` / `media_source` / `media_id` / `season` / `episode_offset`
+/// 且已有下载历史时，必须同时提交 `downloaded_episodes`。
 #[derive(Debug, Clone, Default)]
 pub struct SubscriptionPatch {
     /// 新标题。
@@ -992,11 +994,11 @@ fn merge_patch(
     };
     let media_source = match &patch.media_source {
         Some(raw) => validate_media_source(raw)?,
-        None => existing.media_source,
+        None => existing.media_source.clone(),
     };
     let media_id = match &patch.media_id {
         Some(raw) => validate_media_id(raw)?,
-        None => existing.media_id,
+        None => existing.media_id.clone(),
     };
     let year = match patch.year {
         Some(value) => validate_year(value)?,
@@ -1007,21 +1009,23 @@ fn merge_patch(
         None => validate_season(media_type, existing.season)?,
     };
     let episode_offset = match patch.episode_offset {
-        Some(value) => {
-            let value = validate_episode_offset(value)?;
-            if value != existing.episode_offset
-                && !existing.downloaded_episodes.is_empty()
-                && patch.downloaded_episodes.is_none()
-            {
-                return Err(StorageError::InvalidData(
-                    "downloaded_episodes: 修改集数偏移时，请同时提交已下载集数：之前填错了就按新偏移换算，只影响以后的发布就原样提交"
-                        .to_owned(),
-                ));
-            }
-            value
-        }
+        Some(value) => validate_episode_offset(value)?,
         None => existing.episode_offset,
     };
+    let identity_changed = media_type != existing.media_type
+        || media_source != existing.media_source
+        || media_id != existing.media_id
+        || season != existing.season
+        || episode_offset != existing.episode_offset;
+    if identity_changed
+        && !existing.downloaded_episodes.is_empty()
+        && patch.downloaded_episodes.is_none()
+    {
+        return Err(StorageError::InvalidData(
+            "downloaded_episodes: 修改季、集数偏移、媒体类型、数据源或媒体 ID 时，请同时提交已下载集数：新的一季没下过就提交空列表，旧记录仍然算数就原样提交，偏移填错了就按新偏移换算"
+                .to_owned(),
+        ));
+    }
     let total_episodes = match patch.total_episodes {
         Some(value) => validate_total_episodes(value)?,
         None => existing.total_episodes,

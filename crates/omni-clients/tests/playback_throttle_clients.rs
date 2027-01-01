@@ -133,8 +133,8 @@ async fn qb_snapshot_reads_both_limit_sets_from_preferences() {
         server.paths(),
         vec![
             "/api/v2/auth/login",
-            "/api/v2/app/preferences",
-            "/api/v2/transfer/info"
+            "/api/v2/transfer/info",
+            "/api/v2/app/preferences"
         ]
     );
 }
@@ -354,6 +354,13 @@ async fn transmission_snapshot_uses_decimal_kb_and_alt_zero_means_stop() {
     assert_eq!(snapshot.upload.speed_bps, 12345);
     assert_eq!(snapshot.download.speed_bps, 67890);
     assert_eq!(client.quantize_limit(8_739_840), 8_739_000);
+    let methods: Vec<String> = server
+        .requests()
+        .iter()
+        .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+        .filter_map(|payload| payload["method"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(methods, vec!["session-stats", "session-get"]);
 }
 
 #[tokio::test]
@@ -468,6 +475,10 @@ async fn qb_snapshot_errors_are_surfaced() {
     let server = MockServer::start(|request: &MockRequest| match request.path.as_str() {
         "/api/v2/auth/login" => MockResponse::text(200, "Ok.")
             .header("Set-Cookie", "SID=throttle-sid; HttpOnly; Path=/"),
+        "/api/v2/transfer/info" => MockResponse::json(
+            200,
+            json!({"up_info_speed": 0, "dl_info_speed": 0, "up_rate_limit": 0, "dl_rate_limit": 0}),
+        ),
         "/api/v2/app/preferences" => MockResponse::text(500, "boom"),
         _ => MockResponse::text(404, "Not Found"),
     })

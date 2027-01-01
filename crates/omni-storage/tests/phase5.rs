@@ -574,6 +574,7 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
             &SubscriptionPatch {
                 season: Some(Some(2)),
                 episode_offset: None,
+                downloaded_episodes: Some(vec![1, 2, 3]),
                 ..SubscriptionPatch::default()
             },
         )

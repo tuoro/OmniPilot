@@ -163,69 +163,144 @@ async fn episode_offset_round_trip_and_range_validation() {
 }
 
 #[tokio::test]
-async fn offset_change_with_history_requires_downloaded_episodes() {
-    let (db, vault, _dir) = test_db("offset-history").await;
+async fn identity_change_with_history_requires_downloaded_episodes() {
+    let (db, vault, _dir) = test_db("identity-history").await;
     let user = create_user(&db, &vault, "alice").await;
     let repo = SubscriptionRepo::new(db.pool().clone());
     let mut input = new_subscription(user.id, "101", 0);
+    input.season = Some(1);
     input.downloaded_episodes = vec![2];
     let created = repo.create(&input).await.expect("create");
 
-    let error = repo
+    let changes = [
+        (
+            "season",
+            SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        ),
+        (
+            "episode_offset",
+            SubscriptionPatch {
+                episode_offset: Some(-1),
+                ..SubscriptionPatch::default()
+            },
+        ),
+        (
+            "media_type",
+            SubscriptionPatch {
+                media_type: Some(MediaType::Movie),
+                season: Some(None),
+                ..SubscriptionPatch::default()
+            },
+        ),
+        (
+            "media_source",
+            SubscriptionPatch {
+                media_source: Some("douban".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        ),
+        (
+            "media_id",
+            SubscriptionPatch {
+                media_id: Some("202".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        ),
+    ];
+    for (field, patch) in &changes {
+        let error = repo
+            .update(created.id, Some(user.id), patch)
+            .await
+            .expect_err("identity change with history must require downloaded_episodes");
+        assert!(
+            matches!(&error, StorageError::InvalidData(_)),
+            "{field}: {error:?}"
+        );
+        let StorageError::InvalidData(message) = error else {
+            unreachable!("checked above");
+        };
+        assert!(
+            message.starts_with("downloaded_episodes: "),
+            "{field}: {message}"
+        );
+        for phrase in [
+            "新的一季没下过就提交空列表",
+            "旧记录仍然算数就原样提交",
+            "偏移填错了就按新偏移换算",
+        ] {
+            assert!(message.contains(phrase), "{field}: {message}");
+        }
+        let fetched = repo
+            .get_by_id(created.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(
+            fetched, created,
+            "{field}: rejected patch must not change record"
+        );
+    }
+
+    let unchanged = repo
         .update(
             created.id,
             Some(user.id),
             &SubscriptionPatch {
-                episode_offset: Some(-1),
+                media_type: Some(MediaType::Tv),
+                media_source: Some(" TMDB ".to_owned()),
+                media_id: Some(" 101 ".to_owned()),
+                season: Some(Some(1)),
+                episode_offset: Some(0),
                 ..SubscriptionPatch::default()
             },
         )
         .await
-        .expect_err("offset change with history must require downloaded_episodes");
-    assert!(matches!(&error, StorageError::InvalidData(_)), "{error:?}");
-    let StorageError::InvalidData(message) = error else {
-        unreachable!("checked above");
-    };
-    assert!(
-        message.contains("修改集数偏移时，请同时提交已下载集数"),
-        "{message}"
-    );
-    assert!(message.contains("之前填错了就按新偏移换算"), "{message}");
-    assert!(message.contains("只影响以后的发布就原样提交"), "{message}");
-
-    let unchanged = repo
-        .update(created.id, Some(user.id), &patch_offset(0))
-        .await
-        .expect("offset unchanged")
+        .expect("unchanged identity values pass")
         .expect("exists");
+    assert_eq!(unchanged.media_type, MediaType::Tv);
+    assert_eq!(unchanged.media_source, "tmdb");
+    assert_eq!(unchanged.media_id, "101");
+    assert_eq!(unchanged.season, Some(1));
     assert_eq!(unchanged.episode_offset, 0);
     assert_eq!(unchanged.downloaded_episodes, vec![2]);
+
+    let mut empty_input = new_subscription(user.id, "102", 0);
+    empty_input.season = Some(1);
+    let empty = repo.create(&empty_input).await.expect("create empty");
+    let updated = repo
+        .update(
+            empty.id,
+            Some(user.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                media_id: Some("103".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("identity change with empty history")
+        .expect("exists");
+    assert_eq!(updated.season, Some(2));
+    assert_eq!(updated.media_id, "103");
 
     let converted = repo
         .update(
             created.id,
             Some(user.id),
             &SubscriptionPatch {
-                episode_offset: Some(-1),
-                downloaded_episodes: Some(vec![1]),
+                season: Some(Some(2)),
+                downloaded_episodes: Some(Vec::new()),
                 ..SubscriptionPatch::default()
             },
         )
         .await
-        .expect("offset change with history")
+        .expect("identity change with explicit history")
         .expect("exists");
-    assert_eq!(converted.episode_offset, -1);
-    assert_eq!(converted.downloaded_episodes, vec![1]);
-
-    let mut empty = new_subscription(user.id, "102", 0);
-    empty.downloaded_episodes = Vec::new();
-    let empty = repo.create(&empty).await.expect("create empty");
-    let updated = repo
-        .update(empty.id, Some(user.id), &patch_offset(5))
-        .await
-        .expect("offset change with empty history")
-        .expect("exists");
-    assert_eq!(updated.episode_offset, 5);
+    assert_eq!(converted.season, Some(2));
+    assert!(converted.downloaded_episodes.is_empty());
 }
 
 async fn create_downloader(db: &Database, vault: &CredentialVault, name: &str) -> i64 {

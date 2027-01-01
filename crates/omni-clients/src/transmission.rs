@@ -773,10 +773,11 @@ impl TransmissionClient {
         tr_quantize_upload_limit(bytes)
     }
 
-    /// 一次读取传输快照：`session-get`（常规/备用限速、风险开关）+ `session-stats`（速度）。
+    /// 一次读取传输快照：先读 `session-stats`（速度），最后读 `session-get`（常规/备用
+    /// 限速、风险开关）。限速是随后写入决策的依据，读得越晚越不容易用旧值覆盖用户刚改的限速。
     pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
-        let raw = self.session_get().await?;
         let stats_value = self.rpc("session-stats", json!({})).await?;
+        let raw = self.session_get().await?;
         let stats: TrSessionStatsRaw = serde_json::from_value(stats_value).map_err(|error| {
             ClientError::InvalidResponse(format!(
                 "Transmission returned invalid session stats: {error}"

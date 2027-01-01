@@ -444,8 +444,9 @@ impl PlaybackThrottleService {
     }
 
     /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新。放手失败只记
-    /// warn 并保留账本，新地址若是同一台机器仍能还原；但另一条记录已在新地址时删掉账本，
-    /// 免得把旧机器的原值写进那一台。其他字段不必等锁；任何更新都清运行态，丢弃旧退避。
+    /// warn（日志带原值）；更新成功后若类型变了或另一条记录已在新地址，就删掉账本
+    /// （放手成功时本就已删），免得旧机器的原值按新类型恢复或写进那一台。其他字段不必
+    /// 等锁；任何更新都清运行态，丢弃旧退避。
     pub async fn update_downloader(
         &self,
         downloader_id: i64,
@@ -465,6 +466,9 @@ impl PlaybackThrottleService {
             self.inner
                 .release_downloader_best_effort(downloader_id, "update")
                 .await;
+        }
+        let updated = self.inner.downloaders.update(downloader_id, patch).await?;
+        if endpoint_changed {
             let other_at_endpoint = self
                 .inner
                 .downloaders
@@ -472,11 +476,10 @@ impl PlaybackThrottleService {
                 .await?
                 .into_iter()
                 .any(|record| record.id != downloader_id && endpoint_key(&record) == next_endpoint);
-            if other_at_endpoint {
+            if next_endpoint.0 != old.kind || other_at_endpoint {
                 self.inner.repo.delete_state(downloader_id).await?;
             }
         }
-        let updated = self.inner.downloaders.update(downloader_id, patch).await?;
         self.inner.forget_downloader(downloader_id);
         Ok(updated)
     }
@@ -709,10 +712,14 @@ impl Inner {
     async fn evaluate_locked(&self) -> Result<(), PlaybackThrottleError> {
         let now = Instant::now();
         let config = self.config().await?;
-        let snapshots = self.sessions.snapshot();
+        let snapshots = if config.enabled {
+            self.sessions.snapshot()
+        } else {
+            Vec::new()
+        };
         let (has_states, manual_release) = {
             let mut runtime = self.runtime_lock();
-            if runtime.manual_release && (snapshots.is_empty() || !config.enabled) {
+            if snapshots.is_empty() {
                 runtime.manual_release = false;
             }
             (runtime.has_states, runtime.manual_release)

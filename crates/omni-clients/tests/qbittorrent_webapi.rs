@@ -29,6 +29,7 @@ struct QbState {
     race_duplicate: bool,
     add_attempted: bool,
     add_status: Option<u16>,
+    legacy_cookies: Vec<String>,
 }
 
 fn form_map(body: &[u8]) -> HashMap<String, String> {
@@ -158,15 +159,22 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
             } else {
                 "SID=sid-old".to_owned()
             };
-            return if state.modern {
+            if state.modern {
                 // 反向代理可能附带自己的 `SID`，不能当成 qBittorrent 的会话。
-                MockResponse::new(204)
+                return MockResponse::new(204)
                     .header("Set-Cookie", "SID=proxy; Path=/")
-                    .header("Set-Cookie", &format!("{}; HttpOnly; Path=/", state.cookie))
+                    .header("Set-Cookie", &format!("{}; HttpOnly; Path=/", state.cookie));
+            }
+            let cookies = if state.legacy_cookies.is_empty() {
+                vec![state.cookie.clone()]
             } else {
-                MockResponse::text(200, "Ok.")
-                    .header("Set-Cookie", &format!("{}; HttpOnly; Path=/", state.cookie))
+                state.legacy_cookies.clone()
             };
+            let mut response = MockResponse::text(200, "Ok.");
+            for cookie in cookies {
+                response = response.header("Set-Cookie", &format!("{cookie}; HttpOnly; Path=/"));
+            }
+            return response;
         }
         let expected_cookie = if state.modern {
             "QBT_SID_8080=sid-new"
@@ -319,6 +327,18 @@ async fn qb_login_supports_old_and_new_webapi_success_and_failure() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn qb_legacy_login_keeps_first_sid_cookie() {
+    let (_server, state, client) = setup(false).await;
+    state.lock().expect("lock").legacy_cookies =
+        vec!["SID=sid-old".to_owned(), "SID=proxy".to_owned()];
+    let version = client
+        .test_connection()
+        .await
+        .expect("first SID must win over a later proxy SID");
+    assert_eq!(version, "v4.6.0");
 }
 
 #[tokio::test]

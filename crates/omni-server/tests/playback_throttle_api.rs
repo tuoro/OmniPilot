@@ -462,9 +462,10 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
     );
     let message = body["details"][0]["message"].as_str().expect("message");
     assert!(
-        message.contains("修改集数偏移时，请同时提交已下载集数"),
+        message.contains("修改季、集数偏移、媒体类型、数据源或媒体 ID 时，请同时提交已下载集数"),
         "{message}"
     );
+    assert!(message.contains("新的一季没下过就提交空列表"), "{message}");
     let accepted = app
         .request(
             Method::PATCH,

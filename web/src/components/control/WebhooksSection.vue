@@ -210,7 +210,7 @@ onBeforeUnmount(() => {
             <span class="s">事件发生时向你的地址发送 POST</span>
           </div>
           <div class="admin-head-actions">
-            <AppButton label="添加 Webhook" icon="plus" variant="pri" size="sm" @click="openCreate" />
+            <AppButton label="添加 Webhook" icon="plus" variant="sec" size="sm" @click="openCreate" />
           </div>
         </div>
 
@@ -319,7 +319,7 @@ onBeforeUnmount(() => {
         <AppButton
           label="复制插件开发契约"
           icon="copy"
-          variant="pri"
+          variant="sec"
           @click="copyContract"
         />
         <p v-if="contractState === 'copied'" class="webhook-copy-feedback good" role="status">

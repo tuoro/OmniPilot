@@ -249,7 +249,7 @@ onBeforeUnmount(() => {
               <Icon name="right" />
             </button>
             <span v-else-if="module.id === 'media_refresh'" class="module-fixed t3">
-              入库后触发
+              入库后
             </span>
             <button
               v-else

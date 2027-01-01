@@ -116,7 +116,7 @@ onMounted(() => {
         <AppButton
           label="添加媒体服务器"
           icon="plus"
-          variant="pri"
+          variant="sec"
           size="sm"
           @click="openCreate"
         />

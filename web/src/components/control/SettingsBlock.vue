@@ -167,7 +167,6 @@ onMounted(() => void load())
               v-else
               :label="def.label"
               :value="valueText(def)"
-              :action="rows[def.key]!.configured ? '修改' : '填写'"
               :open="openKey === def.key"
               :busy="rows[def.key]!.busy"
               :hint="def.hint"

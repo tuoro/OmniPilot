@@ -19,6 +19,7 @@ import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
 import FilterChip from '../FilterChip.vue'
 import Fold from '../Fold.vue'
+import Icon from '../Icon.vue'
 import TextField from '../TextField.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
 import SettingLine from './SettingLine.vue'
@@ -43,60 +44,64 @@ interface NumberDef {
   initial: number
 }
 
-const NUMBERS: readonly NumberDef[] = [
-  {
-    key: 'total_upload_kib',
-    label: '宽带上行速度',
-    unit: 'Mbps',
-    hint: '按运营商给的上行速度填。外网播放时，先给播放留够，剩下的才给做种。',
-    scale: 1_000_000 / 8192,
-    min: 1,
-    max: 8000,
-    none: '没有填写',
-    initial: 0,
-  },
-  {
-    key: 'wan_safety_factor',
-    label: '给播放预留',
-    unit: '倍码率',
-    hint: '留得比影片码率多一点，画面更稳。可以填 1 到 3。',
-    scale: 1,
-    min: 1,
-    max: 3,
-    initial: 1.5,
-  },
-  {
-    key: 'min_upload_floor_kib',
-    label: '做种至少保留',
-    unit: 'KB/s',
-    hint: '上行再紧张，也给做种留这么多。所有下载器合计。',
-    scale: 1,
-    min: 1,
-    max: 1_000_000,
-    initial: 256,
-  },
-  {
-    key: 'lan_download_limit_kib',
-    label: '局域网播放时，下载最多',
-    unit: 'MB/s',
-    hint: '局域网里有人播放时，所有下载器加起来最多下这么快。',
-    scale: 1024,
-    min: 0.1,
-    max: 900,
-    none: '不限制',
-    initial: 0,
-  },
-  {
-    key: 'cooldown_secs',
-    label: '播放结束后，多久恢复',
-    unit: '秒',
-    hint: '等一会儿再恢复，换下一集时速度不会忽高忽低。可以填 5 到 600。',
-    scale: 1,
-    min: 5,
-    max: 600,
-    initial: 45,
-  },
-]
+const NUMBERS: Record<'main' | 'details', readonly NumberDef[]> = {
+  main: [
+    {
+      key: 'total_upload_kib',
+      label: '宽带上行速度',
+      unit: 'Mbps',
+      hint: '按运营商给的上行速度填。外网播放时，先给播放留够，剩下的才给做种。',
+      scale: 1_000_000 / 8192,
+      min: 1,
+      max: 8000,
+      none: '没有填写',
+      initial: 0,
+    },
+    {
+      key: 'lan_download_limit_kib',
+      label: '局域网播放时，下载最多',
+      unit: 'MB/s',
+      hint: '局域网里有人播放时，所有下载器加起来最多下这么快。',
+      scale: 1024,
+      min: 0.1,
+      max: 900,
+      none: '不限制',
+      initial: 0,
+    },
+  ],
+  details: [
+    {
+      key: 'wan_safety_factor',
+      label: '给播放预留',
+      unit: '倍码率',
+      hint: '留得比影片码率多一点，画面更稳。可以填 1 到 3。',
+      scale: 1,
+      min: 1,
+      max: 3,
+      initial: 1.5,
+    },
+    {
+      key: 'min_upload_floor_kib',
+      label: '做种至少保留',
+      unit: 'KB/s',
+      hint: '上行再紧张，也给做种留这么多。所有下载器合计。',
+      scale: 1,
+      min: 1,
+      max: 1_000_000,
+      initial: 256,
+    },
+    {
+      key: 'cooldown_secs',
+      label: '播放结束后，多久恢复',
+      unit: '秒',
+      hint: '等一会儿再恢复，换下一集时速度不会忽高忽低。可以填 5 到 600。',
+      scale: 1,
+      min: 5,
+      max: 600,
+      initial: 45,
+    },
+  ],
+}
 
 const CHECK_EVERY_MS = 30_000
 
@@ -108,6 +113,7 @@ const stale = ref(false)
 const turningTo = ref<boolean | null>(null)
 const toggleError = ref('')
 const openKey = ref<string | null>(null)
+const showDetails = ref(false)
 const draft = ref('')
 const pickedIds = ref<number[]>([])
 const choices = ref<DownloaderChoice[]>([])
@@ -292,31 +298,20 @@ async function restore(): Promise<void> {
   }
 }
 
-const nowTitle = computed(() => {
-  const current = status.value
-  if (!current) return ''
-  const places = [
-    current.wan_sessions > 0 ? `外网 ${current.wan_sessions} 台` : '',
-    current.lan_sessions > 0 ? `局域网 ${current.lan_sessions} 台` : '',
-  ].filter(Boolean)
-  if (places.length > 0) return `正在播放：${places.join('，')}`
-  if (limited.value.length === 0) return '现在没有人在播放'
-  return current.restore_pending_secs === null
-    ? '正在恢复原来的速度'
-    : `播放结束了，${current.restore_pending_secs} 秒后恢复`
+const now = computed(() => {
+  const { wan_sessions: wan = 0, lan_sessions: lan = 0, restore_pending_secs: wait } =
+    status.value ?? {}
+  const limiting = limited.value.length > 0
+  const places = [wan && `外网 ${wan} 台`, lan && `局域网 ${lan} 台`].filter(Boolean)
+  if (places.length > 0) {
+    return { title: limiting ? '正在限速' : '没有限速', sub: `${places.join('，')}正在播放` }
+  }
+  if (!limiting) return { title: '没有人在播放' }
+  return {
+    title: '播放结束了',
+    sub: wait == null ? '正在恢复原来的速度' : `${wait} 秒后恢复原来的速度`,
+  }
 })
-
-/** 正在限速的下载器，每台一行。 */
-const limits = computed(() =>
-  limited.value.map(({ downloader_id: id, name, upload, download }) => ({
-    id,
-    parts: [
-      name,
-      upload.applied_limit_bytes && `上传限到 ${formatSpeed(upload.applied_limit_bytes)}`,
-      download.applied_limit_bytes && `下载限到 ${formatSpeed(download.applied_limit_bytes)}`,
-    ].filter((part): part is string => Boolean(part)),
-  })),
-)
 
 interface Note {
   text: string
@@ -354,8 +349,8 @@ const notes = computed<Note[]>(() => {
   const list: Note[] = []
   if (stale.value) list.push({ text: '状态没有更新出来，正在重试', warn: true })
   if (!current.config.enabled) return list
-  if (sessions.value > 0 && limited.value.length === 0) {
-    list.push({ text: released.value ? '已经恢复，这次播放结束前不再限速' : '没有在限速' })
+  if (released.value && limited.value.length === 0) {
+    list.push({ text: '已经恢复，这次播放结束前不再限速' })
   }
   if (!current.config.total_upload_kib) {
     list.push({ text: '填了宽带上行速度，外网播放时才会限速', warn: true })
@@ -382,9 +377,18 @@ const viewState = computed(() => (status.value ? 'ready' : loadError.value ? 'er
 
 <template>
   <section class="sct" aria-label="播放时自动限速">
-    <div class="sh">
-      <h2>播放时自动限速</h2>
-      <span class="s">有人用内置媒体服务看片时，给播放让出带宽</span>
+    <div class="section-head">
+      <div class="sh">
+        <h2>播放时自动限速</h2>
+        <span class="s">有人用内置媒体服务看片时，给播放让出带宽</span>
+      </div>
+      <ToggleSwitch
+        v-if="status"
+        :model-value="enabled"
+        ariaLabel="播放时自动限速"
+        :disabled="turningTo !== null"
+        @update:model-value="toggle"
+      />
     </div>
 
     <AsyncState
@@ -396,62 +400,56 @@ const viewState = computed(() => (status.value ? 'ready' : loadError.value ? 'er
       :rows="1"
       @retry="poller.trigger()"
     >
-      <div class="admin-list">
-        <div class="setting-row">
-          <div class="setting-line">
-            <span class="setting-label">启用</span>
-            <ToggleSwitch
-              :model-value="enabled"
-              ariaLabel="播放时自动限速"
-              :disabled="turningTo !== null"
-              @update:model-value="toggle"
+      <Fold :open="toggleError !== ''">
+        <p class="admin-hint warn setting-note" role="alert">{{ toggleError }}</p>
+      </Fold>
+
+      <Fold class="card-fold" :open="enabled || limited.length > 0">
+        <div class="now-card" :class="{ busy: sessions > 0 || limited.length > 0 }">
+          <div class="now-head">
+            <div>
+              <p class="now-title">{{ now.title }}</p>
+              <p v-if="now.sub" class="now-sub">{{ now.sub }}</p>
+            </div>
+            <AppButton
+              v-if="limited.length > 0"
+              label="立即恢复"
+              variant="sec"
+              size="xs"
+              :state="restoring ? 'loading' : 'idle'"
+              loading-text="恢复中…"
+              @click="restore"
             />
           </div>
-          <Fold :open="toggleError !== ''">
-            <p class="admin-hint warn setting-note" role="alert">{{ toggleError }}</p>
-          </Fold>
+          <dl v-if="limited.length > 0" class="now-limits">
+            <div v-for="item in limited" :key="item.downloader_id">
+              <dt class="el">{{ item.name }}</dt>
+              <dd v-if="item.upload.applied_limit_bytes">
+                <span role="img" aria-label="上传">↑</span> {{ formatSpeed(item.upload.applied_limit_bytes) }}
+              </dd>
+              <dd v-if="item.download.applied_limit_bytes">
+                <span role="img" aria-label="下载">↓</span> {{ formatSpeed(item.download.applied_limit_bytes) }}
+              </dd>
+            </div>
+          </dl>
+          <p v-for="note in notes" :key="note.text" class="admin-hint" :class="{ warn: note.warn }">
+            {{ note.text }}
+          </p>
         </div>
+      </Fold>
 
-        <Fold :open="enabled || limited.length > 0">
-          <div class="admin-row">
-            <div class="admin-row-main">
-              <span class="admin-row-title">
-                <span class="admin-row-name">{{ nowTitle }}</span>
-              </span>
-              <span v-for="item in limits" :key="item.id" class="admin-row-meta">
-                <span v-for="part in item.parts" :key="part">{{ part }}</span>
-              </span>
-            </div>
-            <div v-if="limited.length > 0" class="admin-row-actions">
-              <AppButton
-                label="立即恢复"
-                variant="sec"
-                size="xs"
-                :state="restoring ? 'loading' : 'idle'"
-                loading-text="恢复中…"
-                @click="restore"
-              />
-            </div>
-            <Fold class="admin-row-detail" :open="notes.length > 0">
-              <p
-                v-for="note in notes"
-                :key="note.text"
-                class="admin-hint"
-                :class="{ warn: note.warn }"
-              >
-                {{ note.text }}
-              </p>
-            </Fold>
-          </div>
-        </Fold>
-
-        <Fold :open="enabled">
+      <Fold
+        v-for="(items, group) in NUMBERS"
+        :key="group"
+        class="card-fold"
+        :open="enabled && (group === 'main' || showDetails)"
+      >
+        <div class="admin-list">
           <SettingLine
-            v-for="def in NUMBERS"
+            v-for="def in items"
             :key="def.key"
             :label="def.label"
             :value="numberText(def)"
-            :action="def.none && config?.[def.key] === 0 ? '填写' : '修改'"
             :open="openKey === def.key"
             :busy="openKey === def.key ? busy : null"
             :hint="def.hint"
@@ -471,35 +469,51 @@ const viewState = computed(() => (status.value ? 'ready' : loadError.value ? 'er
               @update:model-value="rowError = ''"
             />
           </SettingLine>
-          <SettingLine
-            label="给哪些下载器限速"
-            :value="scopeText"
-            action="修改"
-            :open="openKey === 'downloader_ids'"
-            :busy="openKey === 'downloader_ids' ? busy : null"
-            @toggle="openScope"
-            @save="saveScope"
-          >
-            <div class="setting-picks">
-              <FilterChip
-                label="全部"
-                :model-value="pickedIds.length === 0 ? 'include' : 'off'"
-                @update:model-value="pickedIds = []"
-              />
-              <FilterChip
-                v-for="item in choices"
-                :key="item.id"
-                :label="item.name"
-                :model-value="pickedIds.includes(item.id) ? 'include' : 'off'"
-                @update:model-value="pick(item.id)"
-              />
-              <p v-if="openKey === 'downloader_ids' && rowError" class="admin-hint warn" role="alert">
-                {{ rowError }}
-              </p>
+          <template v-if="group === 'main'">
+            <SettingLine
+              label="给哪些下载器限速"
+              :value="scopeText"
+              :open="openKey === 'downloader_ids'"
+              :busy="openKey === 'downloader_ids' ? busy : null"
+              @toggle="openScope"
+              @save="saveScope"
+            >
+              <div class="setting-picks">
+                <FilterChip
+                  label="全部"
+                  :model-value="pickedIds.length === 0 ? 'include' : 'off'"
+                  @update:model-value="pickedIds = []"
+                />
+                <FilterChip
+                  v-for="item in choices"
+                  :key="item.id"
+                  :label="item.name"
+                  :model-value="pickedIds.includes(item.id) ? 'include' : 'off'"
+                  @update:model-value="pick(item.id)"
+                />
+                <p
+                  v-if="openKey === 'downloader_ids' && rowError"
+                  class="admin-hint warn"
+                  role="alert"
+                >
+                  {{ rowError }}
+                </p>
+              </div>
+            </SettingLine>
+            <div class="setting-row">
+              <button
+                type="button"
+                class="setting-line more"
+                :aria-expanded="showDetails"
+                @click="showDetails = !showDetails"
+              >
+                <span class="setting-label">更多设置</span>
+                <Icon name="right" class="setting-go" />
+              </button>
             </div>
-          </SettingLine>
-        </Fold>
-      </div>
+          </template>
+        </div>
+      </Fold>
     </AsyncState>
   </section>
 </template>

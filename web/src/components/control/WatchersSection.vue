@@ -138,8 +138,8 @@ onMounted(() => {
           @delete="removeItem(item)"
         >
           <template #badges><Badge :label="transferModeLabel(item.transfer_mode)" /></template>
-          <span class="admin-path">{{ item.source_dir }}</span>
-          <span class="admin-path to">{{ item.target_dir }}</span>
+          <span class="admin-path"><span><bdi dir="ltr">{{ item.source_dir }}</bdi></span></span>
+          <span class="admin-path to"><span><bdi dir="ltr">{{ item.target_dir }}</bdi></span></span>
           <template #control>
             <ToggleSwitch
               :model-value="item.is_active"

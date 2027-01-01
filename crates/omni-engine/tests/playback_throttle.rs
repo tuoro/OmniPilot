@@ -960,25 +960,7 @@ async fn delete_downloader_releases_when_circuit_is_open() {
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
     assert!(repo_state(&fixture).await.is_some());
 
-    fixture.mock.state().fail_preferences = true;
-    for _ in 0..5 {
-        fixture
-            .service
-            .update_config(enabled_config(10_000, 256))
-            .await
-            .expect("failing reconcile");
-    }
-    assert_eq!(
-        fixture
-            .harness
-            .http
-            .downloader_controls()
-            .state(fixture.downloader_id)
-            .breaker
-            .state(),
-        CircuitState::Open,
-        "five consecutive failures must open the circuit"
-    );
+    trip_circuit(&fixture);
 
     fixture.mock.state().fail_preferences = false;
     assert!(
@@ -994,6 +976,64 @@ async fn delete_downloader_releases_when_circuit_is_open() {
         "delete must evict the open circuit and restore the limit before removing the ledger"
     );
     assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn restore_all_and_disable_release_immediately_after_circuit_opens() {
+    for disable in [false, true] {
+        let label = if disable {
+            "circuit-disable"
+        } else {
+            "circuit-restore"
+        };
+        let fixture = setup_with_interval(label, Duration::from_millis(5), 0, 0).await;
+        wan_session(&fixture, 8_000_000);
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+        fail_into_open_circuit(&fixture).await;
+        assert_eq!(
+            fixture.mock.state().regular_up,
+            TARGET_UP,
+            "{label}: limit stays applied while circuit is open"
+        );
+        if disable {
+            fixture
+                .service
+                .update_config(PlaybackThrottleConfigPatch {
+                    enabled: Some(false),
+                    ..PlaybackThrottleConfigPatch::default()
+                })
+                .await
+                .expect("disable");
+        } else {
+            fixture.tracker.clear();
+            fixture.service.restore_all().await.expect("restore");
+        }
+        assert_eq!(
+            fixture.mock.state().regular_up,
+            0,
+            "{label}: must release immediately without waiting for circuit/backoff"
+        );
+        assert_eq!(
+            fixture
+                .harness
+                .http
+                .downloader_controls()
+                .state(fixture.downloader_id)
+                .breaker
+                .state(),
+            CircuitState::Closed,
+            "{label}: circuit state must be evicted"
+        );
+        assert!(
+            all_states(&fixture.harness).await.is_empty(),
+            "{label}: ledger must be cleared"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1505,6 +1545,94 @@ async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
     );
 }
 
+#[tokio::test]
+async fn transmission_unchecking_limit_preserves_preset_and_switch() {
+    for (label, preset_enabled, run_check) in [
+        ("preset-off-mid-check", false, true),
+        ("preset-on-mid-check", true, true),
+        ("preset-off-immediate-end", false, false),
+        ("preset-on-immediate-end", true, false),
+    ] {
+        let (_harness, mock, _downloader_id, tracker, service) = setup_transmission(
+            &format!("tr-uncheck-{label}"),
+            json!({
+                "version": "4.0.6",
+                "speed-limit-up": 100,
+                "speed-limit-up-enabled": preset_enabled,
+                "speed-limit-down": 0,
+                "speed-limit-down-enabled": false,
+                "alt-speed-up": 0,
+                "alt-speed-down": 0,
+                "utp-enabled": true,
+                "alt-speed-enabled": false
+            }),
+        )
+        .await;
+        service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
+        service.tick().await.expect("apply WAN");
+        {
+            let state = mock.state();
+            let expected_initial = if preset_enabled { 100 } else { 8739 };
+            assert_eq!(
+                state.session["speed-limit-up"],
+                json!(expected_initial),
+                "{label}: initial applied value"
+            );
+            assert_eq!(
+                state.session["speed-limit-up-enabled"],
+                json!(true),
+                "{label}: initial enabled flag"
+            );
+        }
+        // 用户在 Transmission 里取消勾选：只把开关关掉，数值保持当前值。
+        mock.state().session["speed-limit-up-enabled"] = json!(false);
+        if run_check {
+            wait_check().await;
+            service.tick().await.expect("mid-playback check");
+            let state = mock.state();
+            assert_eq!(
+                state.session["speed-limit-up"],
+                json!(8739),
+                "{label}: playback target stays applied"
+            );
+            assert_eq!(
+                state.session["speed-limit-up-enabled"],
+                json!(true),
+                "{label}: playback target is re-enabled"
+            );
+        }
+        tracker.clear();
+        service.restore_all().await.expect("restore");
+        {
+            let state = mock.state();
+            assert_eq!(
+                state.session["speed-limit-up"],
+                json!(100),
+                "{label}: original preset value must be restored"
+            );
+            assert_eq!(
+                state.session["speed-limit-up-enabled"],
+                json!(false),
+                "{label}: unchecked switch must stay disabled"
+            );
+            assert_eq!(
+                state.session["speed-limit-down"],
+                json!(0),
+                "{label}: other value"
+            );
+            assert_eq!(
+                state.session["speed-limit-down-enabled"],
+                json!(false),
+                "{label}: other switch"
+            );
+        }
+    }
+}
+
 #[test]
 fn ipv4_mapped_ipv6_is_lan() {
     assert!(is_lan_ip("::ffff:192.168.1.10".parse().expect("ip")));
@@ -1688,6 +1816,42 @@ async fn fail_into_backoff(fixture: &Fixture) {
             .expect("failing reconcile");
     }
     fixture.mock.state().fail_transfer_info = false;
+}
+
+fn trip_circuit(fixture: &Fixture) {
+    let state = fixture
+        .harness
+        .http
+        .downloader_controls()
+        .state(fixture.downloader_id);
+    for _ in 0..5 {
+        state.breaker.record_failure();
+    }
+    assert_eq!(
+        state.breaker.state(),
+        CircuitState::Open,
+        "five consecutive failures must open the circuit"
+    );
+}
+
+async fn fail_into_open_circuit(fixture: &Fixture) {
+    fixture.mock.state().fail_preferences = true;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fixture.service.tick().await.expect("failing tick");
+    }
+    assert_eq!(
+        fixture
+            .harness
+            .http
+            .downloader_controls()
+            .state(fixture.downloader_id)
+            .breaker
+            .state(),
+        CircuitState::Open,
+        "five failing reconciles must open the circuit"
+    );
+    fixture.mock.state().fail_preferences = false;
 }
 
 async fn assert_update_clears_backoff(fixture: &Fixture, patch: DownloaderPatch) {
@@ -2266,6 +2430,54 @@ async fn preflight_runs_concurrently() {
 }
 
 #[tokio::test]
+async fn preflight_empty_list_selects_all_configured_downloaders() {
+    let fixture = setup().await;
+    let second_mock = QbMock::new(0, 0);
+    let (second_id, _) =
+        add_qb_downloader(&fixture.harness, second_mock, "preflight-unselected").await;
+    fixture
+        .service
+        .update_config(PlaybackThrottleConfigPatch {
+            enabled: Some(true),
+            downloader_ids: Some(vec![fixture.downloader_id]),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect("configure selection");
+    let configured = fixture
+        .service
+        .preflight(None)
+        .await
+        .expect("preflight all");
+    assert_eq!(configured.len(), 1);
+    assert_eq!(configured[0].downloader_id, fixture.downloader_id);
+    let empty = fixture
+        .service
+        .preflight(Some(Vec::new()))
+        .await
+        .expect("preflight empty list");
+    assert_eq!(
+        empty
+            .iter()
+            .map(|entry| entry.downloader_id)
+            .collect::<Vec<_>>(),
+        configured
+            .iter()
+            .map(|entry| entry.downloader_id)
+            .collect::<Vec<_>>(),
+        "empty list must select the same configured downloaders as None"
+    );
+    assert!(empty[0].ok);
+    let explicit = fixture
+        .service
+        .preflight(Some(vec![second_id]))
+        .await
+        .expect("preflight explicit");
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(explicit[0].downloader_id, second_id);
+}
+
+#[tokio::test]
 async fn duplicate_address_has_single_owner_and_restores_cleanly() {
     let fixture = setup().await;
     fixture
@@ -2549,6 +2761,71 @@ async fn update_address_offline_other_machine_keeps_its_own_limit() {
 }
 
 #[tokio::test]
+async fn update_address_colliding_with_another_downloader_keeps_its_baseline() {
+    for (old_baseline, other_baseline) in [(10_000_000u64, 0u64), (0, 10_000_000)] {
+        let fixture = setup_with_interval(
+            &format!("address-collision-{old_baseline}-{other_baseline}"),
+            Duration::from_millis(40),
+            0,
+            0,
+        )
+        .await;
+        fixture.mock.state().regular_up = old_baseline;
+        let other_mock = QbMock::new(other_baseline, 0);
+        let (other_id, other_addr) =
+            add_qb_downloader(&fixture.harness, other_mock.clone(), "qb-other").await;
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        wan_session(&fixture, 8_000_000);
+        fixture.service.tick().await.expect("apply both");
+        let target = fixture.mock.state().regular_up;
+        assert_eq!(target, 4_369_408);
+        assert_eq!(other_mock.state().regular_up, target);
+        let states = all_states(&fixture.harness).await;
+        assert_eq!(states.len(), 2);
+        let expected_other_baseline = SpeedLimit {
+            bytes: other_baseline,
+            enabled: other_baseline > 0,
+        };
+        let other_state = states
+            .iter()
+            .find(|state| state.downloader_id == other_id)
+            .expect("other ledger");
+        assert_eq!(
+            other_state.ledgers[0].baseline,
+            Some(expected_other_baseline)
+        );
+
+        fixture.mock.state().fail_preferences = true;
+        let updated = update_downloader_address(&fixture, format!("http://{other_addr}")).await;
+        assert!(updated.is_some());
+        let states = all_states(&fixture.harness).await;
+        assert_eq!(states.len(), 1, "colliding old ledger must be removed");
+        assert_eq!(
+            states[0].downloader_id, other_id,
+            "the machine at the new endpoint must keep its own ledger"
+        );
+        assert_eq!(
+            states[0].ledgers[0].baseline,
+            Some(expected_other_baseline),
+            "the new endpoint's baseline must be preserved"
+        );
+
+        fixture.tracker.clear();
+        fixture.service.restore_all().await.expect("restore");
+        assert_eq!(
+            other_mock.state().regular_up,
+            other_baseline,
+            "the machine at the new endpoint must return to its own baseline"
+        );
+        assert!(all_states(&fixture.harness).await.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn update_name_or_category_does_not_release_or_clear_ledger() {
     let fixture = setup().await;
     fixture
@@ -2620,24 +2897,7 @@ async fn update_address_clears_open_circuit_for_next_reconcile() {
         .expect("enable");
     wan_session(&fixture, 8_000_000);
     fixture.mock.state().fail_preferences = true;
-    for _ in 0..5 {
-        fixture
-            .service
-            .update_config(enabled_config(10_000, 256))
-            .await
-            .expect("failing reconcile");
-    }
-    assert_eq!(
-        fixture
-            .harness
-            .http
-            .downloader_controls()
-            .state(fixture.downloader_id)
-            .breaker
-            .state(),
-        CircuitState::Open,
-        "old address circuit must be open before update"
-    );
+    trip_circuit(&fixture);
 
     let updated = update_downloader_address(&fixture, format!("http://{new_addr}")).await;
     assert!(updated.is_some());

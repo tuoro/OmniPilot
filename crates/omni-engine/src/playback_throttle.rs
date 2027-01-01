@@ -184,19 +184,20 @@ fn normalize_base_url(raw: &str) -> String {
         .to_owned()
 }
 
-fn is_endpoint_changed(old: &DownloaderRecord, patch: &DownloaderPatch) -> bool {
+/// 下载器端点去重键：按类型 + 规范化基地址。
+fn endpoint_key(record: &DownloaderRecord) -> (DownloaderKind, String) {
+    (record.kind, normalize_base_url(&record.base_url))
+}
+
+/// 按补丁计算更新后的端点键（与 [`endpoint_key`] 共用同一套规范化）。
+fn updated_endpoint(old: &DownloaderRecord, patch: &DownloaderPatch) -> (DownloaderKind, String) {
     let next_kind = patch.kind.unwrap_or(old.kind);
     let next_base_url = patch
         .base_url
         .as_deref()
         .map(str::trim)
         .unwrap_or(old.base_url.as_str());
-    next_kind != old.kind || normalize_base_url(next_base_url) != normalize_base_url(&old.base_url)
-}
-
-/// 下载器端点去重键：按类型 + 规范化基地址。
-fn endpoint_key(record: &DownloaderRecord) -> (DownloaderKind, String) {
-    (record.kind, normalize_base_url(&record.base_url))
+    (next_kind, normalize_base_url(next_base_url))
 }
 
 /// 单通道纯函数：给定账本、当前限速、期望目标（已量化，None=放手）。
@@ -208,10 +209,13 @@ fn plan_direction(
     current: SpeedLimit,
     desired: Option<u64>,
 ) -> DirectionPlan {
-    let current_cap = current.limit_cap();
-    let ours =
-        current_cap.is_some_and(|cap| ledger.target == Some(cap) || ledger.applied == Some(cap));
-    let baseline = ledger.baseline.filter(|_| ours);
+    // 归属只看数值：用户在 Transmission 里取消勾选后数值仍是我们写的，预设值要还原，
+    // 开关以用户现在的为准。
+    let ours = ledger.target == Some(current.bytes) || ledger.applied == Some(current.bytes);
+    let baseline = ledger.baseline.filter(|_| ours).map(|baseline| SpeedLimit {
+        bytes: baseline.bytes,
+        enabled: baseline.enabled && current.enabled,
+    });
     let target = desired.map(|value| {
         baseline
             .unwrap_or(current)
@@ -228,9 +232,9 @@ fn plan_direction(
         ledger: ThrottleLedger {
             baseline: baseline.or_else(|| target.map(|_| current)),
             target,
-            applied: current_cap.filter(|_| ours),
+            applied: ours.then_some(current.bytes),
         },
-        write: next.filter(|next| next.limit_cap() != current_cap),
+        write: next.filter(|next| *next != current),
     }
 }
 
@@ -425,8 +429,7 @@ impl PlaybackThrottleService {
             .release_downloader_best_effort(downloader_id, "delete")
             .await;
         let removed = self.inner.downloaders.delete(downloader_id).await?;
-        self.inner.http.evict_downloader(downloader_id);
-        self.inner.runtime_lock().downloaders.remove(&downloader_id);
+        self.inner.forget_downloader(downloader_id);
         if let Err(error) = self.inner.refresh_has_states().await {
             tracing::warn!(
                 downloader_id,
@@ -436,9 +439,9 @@ impl PlaybackThrottleService {
         Ok(removed)
     }
 
-    /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新；放手失败只记
-    /// warn 并保留账本，新地址若是同一台机器仍能还原。其他字段不必等锁；任何更新都清
-    /// 运行态，丢弃旧退避。
+    /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新。放手失败只记
+    /// warn 并保留账本，新地址若是同一台机器仍能还原；但另一条记录已在新地址时删掉账本，
+    /// 免得把旧机器的原值写进那一台。其他字段不必等锁；任何更新都清运行态，丢弃旧退避。
     pub async fn update_downloader(
         &self,
         downloader_id: i64,
@@ -447,7 +450,8 @@ impl PlaybackThrottleService {
         let Some(old) = self.inner.downloaders.get_by_id(downloader_id).await? else {
             return Ok(None);
         };
-        let endpoint_changed = is_endpoint_changed(&old, patch);
+        let next_endpoint = updated_endpoint(&old, patch);
+        let endpoint_changed = next_endpoint != endpoint_key(&old);
         let _guard = if endpoint_changed {
             Some(self.inner.operation_lock.lock().await)
         } else {
@@ -457,10 +461,19 @@ impl PlaybackThrottleService {
             self.inner
                 .release_downloader_best_effort(downloader_id, "update")
                 .await;
+            let other_at_endpoint = self
+                .inner
+                .downloaders
+                .list_all()
+                .await?
+                .into_iter()
+                .any(|record| record.id != downloader_id && endpoint_key(&record) == next_endpoint);
+            if other_at_endpoint {
+                self.inner.repo.delete_state(downloader_id).await?;
+            }
         }
         let updated = self.inner.downloaders.update(downloader_id, patch).await?;
-        self.inner.http.evict_downloader(downloader_id);
-        self.inner.runtime_lock().downloaders.remove(&downloader_id);
+        self.inner.forget_downloader(downloader_id);
         Ok(updated)
     }
 
@@ -540,13 +553,19 @@ impl Inner {
         Ok(runtime.config.get_or_insert(config).clone())
     }
 
+    /// 丢弃单个下载器的熔断、登录会话与运行态。
+    fn forget_downloader(&self, downloader_id: i64) {
+        self.http.evict_downloader(downloader_id);
+        self.runtime_lock().downloaders.remove(&downloader_id);
+    }
+
+    /// 管理员操作后立即重试：清掉冷却、退避和熔断，否则离线期间积累的失败会挡住这一次。
     fn reset_schedule(&self) {
         let mut runtime = self.runtime_lock();
         runtime.upload_cooldown.clear();
         runtime.download_cooldown.clear();
-        for downloader in runtime.downloaders.values_mut() {
-            downloader.next_check_at = None;
-            downloader.last_target = None;
+        for (downloader_id, _) in runtime.downloaders.drain() {
+            self.http.evict_downloader(downloader_id);
         }
     }
 
@@ -832,7 +851,7 @@ impl Inner {
         &self,
         downloader_ids: Option<Vec<i64>>,
     ) -> Result<Vec<DownloaderRecord>, PlaybackThrottleError> {
-        if let Some(ids) = downloader_ids {
+        if let Some(ids) = downloader_ids.filter(|ids| !ids.is_empty()) {
             let mut records = Vec::with_capacity(ids.len());
             for id in ids {
                 let record =

@@ -12,7 +12,7 @@ body {
   overflow: hidden;
   background: #000;
   color: var(--t1);
-  font: var(--w1) var(--fs16) / 1.5 var(--sans);
+  font: var(--w1) var(--fs17) / 1.5 var(--sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }

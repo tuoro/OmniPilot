@@ -68,7 +68,7 @@
 .cc-item > svg:first-child {
   grid-row: 1 / 3;
   align-self: center;
-  font-size: 22px;
+  font-size: var(--ic22);
 }
 
 .cc-item:hover,
@@ -77,14 +77,14 @@
 }
 
 .cc-label {
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   line-height: 1.35;
 }
 
 .cc-now {
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.4;
 }
 
@@ -179,12 +179,12 @@
 .control-page .control-inline-error,
 .sheet .control-inline-error {
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
 }
 
 .control-page .control-inline-note {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.6;
   margin: -6px 0 14px;
 }
@@ -219,7 +219,7 @@
   border-radius: 20px;
   padding: 18px 20px;
   font-family: var(--mono);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.65;
   overflow-x: auto;
   white-space: pre;
@@ -252,7 +252,7 @@
 
 .control-page .mcp-code-hint {
   margin-top: 10px;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
 }
 
@@ -273,7 +273,7 @@
 }
 
 .control-page .mcp-subtitle {
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w3);
 }
 
@@ -291,7 +291,7 @@
 }
 
 .control-page .mcp-empty .t3 {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   margin-top: 2px;
 }
 
@@ -324,12 +324,12 @@
 }
 
 .control-page .mcp-key-name {
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
 }
 
 .control-page .mcp-key-prefix {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t2);
   margin-top: 3px;
 }
@@ -339,7 +339,7 @@
   flex-wrap: wrap;
   column-gap: 10px;
   row-gap: 2px;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   margin-top: 5px;
 }
@@ -371,7 +371,7 @@
 
 .control-page .mcp-audit-head {
   padding: 8px 0 6px;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t3);
 }
 
@@ -419,7 +419,7 @@
 }
 
 .control-page .profile-name {
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   min-width: 0;
 }
@@ -446,7 +446,7 @@
 }
 
 .control-page .profile-gist span {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   padding: 3px 9px;
   border-radius: 8px;
   background: var(--fill2);
@@ -468,12 +468,12 @@
   gap: 10px;
   margin-top: auto;
   min-height: 32px;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t2);
 }
 
 .control-page .profile-usage {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .control-page .profile-card .control-inline-error {
@@ -485,7 +485,7 @@
 }
 
 .control-page .profile-delete-text {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t2);
   line-height: 1.55;
   margin-bottom: 10px;
@@ -529,7 +529,7 @@
   display: grid;
   place-items: center;
   background: var(--fill2);
-  font-size: var(--fs18);
+  font-size: var(--ic18);
   color: var(--t2);
 }
 
@@ -544,7 +544,7 @@
 
 .control-page .module-name {
   grid-area: 1 / 2;
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w3);
 }
 
@@ -554,18 +554,18 @@
 }
 
 .control-page .module-summary {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
 }
 
 .control-page .module-last {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   margin-top: 3px;
 }
 
 .control-page .module-desc {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.55;
 }
 
@@ -582,7 +582,7 @@
 }
 
 .control-page .module-interval {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t2);
   padding: 6px 8px;
   margin: -6px -8px;
@@ -596,7 +596,7 @@
 }
 
 .control-page .module-fixed {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   white-space: nowrap;
 }
 
@@ -642,19 +642,19 @@
 }
 
 .control-page .webhook-name {
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   min-width: 0;
 }
 
 .control-page .webhook-edit {
   flex: none;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t2);
 }
 
 .control-page .webhook-url {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t2);
   margin-top: 4px;
   overflow: hidden;
@@ -670,7 +670,7 @@
 }
 
 .control-page .webhook-event {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   padding: 3px 9px;
   border-radius: 8px;
   background: var(--fill2);
@@ -687,7 +687,7 @@
 .control-page .webhook-secret-state {
   flex: 1 0 100%;
   order: -1;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .control-page .webhook-actions .admin-delete {
@@ -705,23 +705,23 @@
 }
 
 .control-page .webhook-result {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   font-weight: var(--w2);
 }
 
 .control-page .webhook-result-msg {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   margin-top: 2px;
   overflow-wrap: break-word;
 }
 
 .control-page .webhook-sig-toggle {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   margin-top: 6px;
 }
 
 .control-page .webhook-sig-text {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.55;
   margin-top: 6px;
 }
@@ -740,7 +740,7 @@
 }
 
 .control-page .webhook-copy-feedback {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 /* ---------- 弹层：共用的多选按钮 ---------- */
@@ -775,7 +775,7 @@
   height: 20px;
   margin-top: 1px;
   border-radius: 50%;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: transparent;
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--t1) 42%, transparent);
   transition: background var(--f), color var(--f);
@@ -797,7 +797,7 @@
 }
 
 .sheet .scope-text small {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.35;
   color: var(--t3);
   overflow-wrap: break-word;
@@ -805,7 +805,7 @@
 
 .sheet .pf-editor-error {
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.4;
 }
 
@@ -909,7 +909,7 @@
 }
 
 .sheet.priority-editor .wgroup-title {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   font-weight: var(--w2);
   color: var(--t2);
   margin: 0 0 4px;
@@ -976,7 +976,7 @@
   width: 32px;
   height: 34px;
   border-radius: 99px;
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   color: var(--t2);
   transition: background var(--f), color var(--f);
@@ -1067,7 +1067,7 @@
   }
 
   .control-page .ph h1 {
-    font-size: var(--fs34);
+    font-size: var(--fs30);
   }
 
   .control-page .ph.sub {
@@ -1081,11 +1081,11 @@
     min-height: 44px;
     margin-left: -6px;
     color: var(--t2);
-    font-size: var(--fs16);
+    font-size: var(--fs17);
   }
 
   .cc-back svg {
-    font-size: 22px;
+    font-size: var(--ic22);
   }
 
   .cc {
@@ -1112,14 +1112,13 @@
   }
 
   .cc-now {
-    font-size: var(--fs14);
     text-align: right;
   }
 
   .cc-go {
     grid-column: 4;
     color: var(--t3);
-    font-size: 18px;
+    font-size: var(--ic18);
   }
 
   .control-page .sct + .sct {
@@ -1159,14 +1158,14 @@
   .control-page .mcp-audit-time {
     grid-column: 1;
     grid-row: 1;
-    font-size: var(--fs13);
+    font-size: var(--fs14);
   }
 
   .control-page .mcp-audit-status {
     grid-column: 2;
     grid-row: 1;
     text-align: right;
-    font-size: var(--fs13);
+    font-size: var(--fs14);
   }
 
   .control-page .mcp-audit-action {
@@ -1177,13 +1176,13 @@
   .control-page .mcp-audit-duration {
     grid-column: 2;
     grid-row: 2;
-    font-size: var(--fs13);
+    font-size: var(--fs14);
   }
 
   .control-page .mcp-audit-key {
     grid-column: 1 / -1;
     grid-row: 3;
-    font-size: var(--fs13);
+    font-size: var(--fs14);
   }
 
   .control-page .profile-grid {
@@ -1258,7 +1257,7 @@
 
   .sheet.priority-editor .crw-input,
   .sheet.priority-editor .crw-amount-input {
-    font-size: var(--fs16);
+    font-size: var(--fs17);
   }
 
   .sheet.priority-editor .crw-name {

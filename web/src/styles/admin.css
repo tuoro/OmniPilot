@@ -8,7 +8,7 @@
 }
 
 .admin-head-note {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   color: var(--t2);
 }
@@ -47,7 +47,7 @@
 .admin-link,
 .sheet.admin-sheet .admin-link {
   color: var(--t1);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   text-decoration: underline;
   text-underline-offset: 3px;
   text-decoration-color: var(--t2);
@@ -78,7 +78,7 @@
 }
 
 .admin-delete-text {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   color: var(--t2);
   text-align: right;
@@ -93,7 +93,7 @@
 }
 
 .admin-delete-disabled {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.4;
   color: var(--t3);
   max-width: 14em;
@@ -102,7 +102,7 @@
 
 .admin-hint,
 .sheet.admin-sheet .admin-hint {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.55;
   color: var(--t2);
 }
@@ -175,7 +175,7 @@
 }
 
 .sheet.admin-sheet .admin-toggle-copy small {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.45;
   color: var(--t3);
 }
@@ -201,7 +201,7 @@
 
 .sheet.admin-sheet .admin-seg-field .field-label {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .sheet.admin-sheet .admin-seg-field .seg {
@@ -246,7 +246,7 @@
 }
 
 .admin-row-name {
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   line-height: 1.35;
   overflow-wrap: anywhere;
@@ -264,7 +264,7 @@
   flex-wrap: wrap;
   gap: 1px 14px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -349,7 +349,7 @@
 .setting-label {
   flex: 1;
   min-width: 0;
-  font-size: var(--fs16);
+  font-size: var(--fs17);
 }
 
 .setting-line.more .setting-label {
@@ -360,7 +360,7 @@
   min-width: 0;
   max-width: 62%;
   color: var(--t2);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-variant-numeric: tabular-nums;
 }
 
@@ -368,7 +368,7 @@
   flex: none;
   margin-right: -4px;
   color: var(--t3);
-  font-size: 18px;
+  font-size: var(--ic18);
   transition: transform var(--f) var(--spring);
 }
 
@@ -404,14 +404,14 @@
 
 .now-title {
   color: var(--t2);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w2);
   line-height: 1.35;
 }
 
 .now-card.busy .now-title {
   color: var(--t1);
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w3);
 }
 
@@ -441,7 +441,7 @@
 }
 
 .now-limits dd {
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   font-variant-numeric: tabular-nums;
 }

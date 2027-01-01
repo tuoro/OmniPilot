@@ -116,7 +116,7 @@
   margin: 0 0 14px;
   overflow: hidden;
   color: #fff;
-  font-size: var(--fs46);
+  font-size: var(--fs40);
   font-weight: var(--wd);
   line-height: 1.08;
   letter-spacing: -0.02em;
@@ -142,7 +142,7 @@
   margin: 0 0 22px;
   overflow: hidden;
   color: rgba(255, 255, 255, 0.93);
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   line-height: 1.55;
   text-wrap: pretty;
   -webkit-box-orient: vertical;
@@ -166,14 +166,14 @@
 .hc .hero-error {
   margin: 6px 0 0;
   color: #ffb3a3;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .hero .btn {
   height: 48px;
   border-radius: 24px;
   padding: 0 24px;
-  font-size: var(--fs16);
+  font-size: var(--fs17);
 }
 
 .hero .btn.glass {
@@ -340,7 +340,7 @@
 
 .wc .wc-error {
   color: #ffb3a3;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .wc:focus-visible {
@@ -368,12 +368,12 @@
   border-radius: 50%;
   background: var(--fill2);
   color: var(--t2);
-  font-size: 30px;
+  font-size: var(--ic26);
 }
 
 .home-empty h1 {
   margin: 4px 0 0;
-  font-size: var(--fs26);
+  font-size: var(--fs30);
   font-weight: var(--w3);
 }
 
@@ -381,7 +381,7 @@
   max-width: 520px;
   margin: 0;
   color: var(--t2);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   line-height: 1.6;
 }
 
@@ -401,7 +401,7 @@
 .home-search > svg {
   flex: none;
   color: var(--t3);
-  font-size: var(--fs18);
+  font-size: var(--ic18);
 }
 
 .home-search input {
@@ -412,7 +412,7 @@
   outline: none;
   background: transparent;
   color: var(--t1);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
 }
 
 .home-search input::placeholder {
@@ -431,7 +431,7 @@
   justify-content: center;
   gap: 14px;
   margin-top: 4px;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 /* ---------- media detail drawer ---------- */
@@ -475,7 +475,7 @@
   width: 100%;
   height: 100%;
   color: var(--t3);
-  font-size: 26px;
+  font-size: var(--ic26);
 }
 
 .dr .md-head .md-nx {
@@ -489,7 +489,7 @@
   display: -webkit-box;
   overflow: hidden;
   color: var(--t1);
-  font-size: var(--fs26);
+  font-size: var(--fs22);
   font-weight: var(--w3);
   line-height: 1.25;
   -webkit-box-orient: vertical;
@@ -518,7 +518,7 @@
 
 .dr .md-body h3 {
   margin: 28px 0 6px;
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w3);
 }
 
@@ -550,7 +550,7 @@
 }
 
 .best .big {
-  font-size: var(--fs34);
+  font-size: var(--fs30);
   font-weight: var(--wd);
   line-height: 1;
 }
@@ -571,7 +571,7 @@
 .best .why-btn {
   margin-top: 6px;
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .best .why-btn:hover {
@@ -593,7 +593,7 @@
 .best .md-error-line {
   margin-top: 10px;
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
 }
 
@@ -639,7 +639,7 @@
 .pfr small {
   display: block;
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .pfr .md-select {
@@ -650,7 +650,7 @@
   border-radius: 16px;
   background: var(--fill);
   color: var(--t1);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   outline: none;
 }
 
@@ -673,7 +673,7 @@
 
 .md-msg {
   margin: 8px 0 0;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
 }
 
@@ -714,7 +714,7 @@
   border-radius: 15px;
   background: var(--fill);
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .md-season-seg button.on {
@@ -758,7 +758,7 @@ button.epr:hover {
 .epr .ep-date {
   display: block;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .epr .z {
@@ -907,18 +907,16 @@ button.epr:hover {
 
   .hero .hero-title {
     margin-bottom: 12px;
-    font-size: var(--fs34);
+    font-size: var(--fs30);
   }
 
   .hc .mt {
     justify-content: center;
     gap: 8px;
-    font-size: var(--fs14);
   }
 
   .hc .hero-line {
     margin-bottom: 16px;
-    font-size: var(--fs16);
   }
 
   .hc .ac {
@@ -929,7 +927,6 @@ button.epr:hover {
   .hero .btn {
     height: 46px;
     padding: 0 20px;
-    font-size: var(--fs16);
   }
 
   .hero .btn.pri {
@@ -1062,10 +1059,6 @@ button.epr:hover {
     left: 132px;
     right: 18px;
   }
-
-  .dr .md-nx b {
-    font-size: var(--fs22);
-  }
 }
 
 .live .live-th-fallback {
@@ -1073,7 +1066,7 @@ button.epr:hover {
   place-items: center;
   background: var(--fill2);
   color: var(--t3);
-  font-size: 18px;
+  font-size: var(--ic18);
 }
 
 /* ---------- command palette additions ---------- */
@@ -1082,7 +1075,7 @@ button.epr:hover {
   place-items: center;
   background: var(--fill2);
   color: var(--t3);
-  font-size: 26px;
+  font-size: var(--ic26);
 }
 
 .cmdk-fields {
@@ -1096,7 +1089,7 @@ button.epr:hover {
 
 .why-btn {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   text-decoration: underline;
   text-underline-offset: 3px;
 }

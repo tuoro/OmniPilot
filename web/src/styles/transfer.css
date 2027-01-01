@@ -77,7 +77,7 @@
 
 .transfer-page .speed-number {
   min-width: 2.85em;
-  font-size: var(--fs46);
+  font-size: var(--fs40);
   font-weight: var(--wd);
   line-height: 1;
   letter-spacing: -0.02em;
@@ -106,7 +106,7 @@
   border-radius: 9px;
   background: var(--solid);
   color: var(--inv);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.4;
   white-space: nowrap;
   pointer-events: none;
@@ -127,7 +127,7 @@
 .transfer-page .transfer-stale-note {
   margin: 0 0 12px;
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
 }
 
@@ -168,7 +168,7 @@
   display: grid;
   place-items: center;
   color: var(--t3);
-  font-size: var(--fs22);
+  font-size: var(--ic22);
 }
 
 .transfer-page .dl-row.is-paused .dl-thumb {
@@ -193,7 +193,7 @@
 }
 
 .transfer-page .dl-title {
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   line-height: 1.4;
   overflow-wrap: anywhere;
@@ -210,7 +210,7 @@
   margin: 0 0 10px;
   overflow: hidden;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -239,7 +239,7 @@
 .transfer-page .dl-row-error {
   margin: 7px 0 0;
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -255,7 +255,7 @@
 
 .transfer-page .dl-status b {
   color: var(--t1);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   font-variant-numeric: tabular-nums;
 }
@@ -263,7 +263,7 @@
 .transfer-page .dl-status .dl-limit {
   margin-left: 4px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .transfer-page .dl-status .is-failed {
@@ -273,7 +273,7 @@
 
 .transfer-page .dl-status .dl-reason {
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .transfer-page .dl-actions {
@@ -350,7 +350,7 @@
 .transfer-page .watcher-icon {
   flex: none;
   color: var(--t2);
-  font-size: var(--fs22);
+  font-size: var(--ic22);
 }
 
 .transfer-page .watcher-info {
@@ -359,7 +359,7 @@
 }
 
 .transfer-page .watcher-name {
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   line-height: 1.4;
   overflow-wrap: anywhere;
@@ -367,7 +367,7 @@
 
 .transfer-page .watcher-path {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -375,7 +375,7 @@
 .transfer-page .watcher-error {
   margin-top: 4px;
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -423,7 +423,7 @@
 
 .transfer-page .tf-title {
   display: block;
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   line-height: 1.4;
   text-align: left;
@@ -437,7 +437,7 @@
 .transfer-page .tf-path {
   margin-top: 2px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -478,7 +478,7 @@
 
 .transfer-page .tf-reason {
   margin-top: 2px;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -526,7 +526,7 @@
 .transfer-page .tf-rollback-error {
   margin-top: 8px;
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -551,7 +551,7 @@
 .transfer-page .transfer-history-end {
   padding: 18px 0 0;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   text-align: center;
 }
 
@@ -579,7 +579,7 @@
   }
 
   .transfer-page .ph h1 {
-    font-size: var(--fs34);
+    font-size: var(--fs30);
   }
 
   .transfer-page .head-actions {
@@ -609,10 +609,6 @@
     grid-column: 1 / -1;
     height: 78px;
     margin-top: 4px;
-  }
-
-  .transfer-page .speed-number {
-    font-size: var(--fs40);
   }
 
   .transfer-page .dl-row {

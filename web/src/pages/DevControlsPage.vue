@@ -278,18 +278,7 @@ function openDrawer(): void {
   drawerOpen.value = true
 }
 
-const fontSizes = [
-  { token: '--fs11', px: 11 },
-  { token: '--fs13', px: 13 },
-  { token: '--fs14', px: 14 },
-  { token: '--fs16', px: 16 },
-  { token: '--fs18', px: 18 },
-  { token: '--fs22', px: 22 },
-  { token: '--fs26', px: 26 },
-  { token: '--fs34', px: 34 },
-  { token: '--fs40', px: 40 },
-  { token: '--fs46', px: 46 },
-]
+const fontSizes = [11, 14, 17, 22, 30, 40].map((px) => ({ token: `--fs${px}`, px }))
 
 const fontWeights = [
   { value: 430, label: '430 · 正文' },
@@ -936,7 +925,7 @@ onBeforeUnmount(() => {
 
 .dev-hero h1 {
   margin-bottom: 14px;
-  font-size: var(--fs46);
+  font-size: var(--fs40);
   font-weight: var(--wd);
   line-height: 1.05;
   letter-spacing: -0.02em;
@@ -945,7 +934,7 @@ onBeforeUnmount(() => {
 .dev-lead {
   max-width: 62ch;
   color: var(--t2);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   line-height: 1.65;
 }
 
@@ -971,14 +960,14 @@ onBeforeUnmount(() => {
 
 .toolbar-label {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   white-space: nowrap;
 }
 
 .toolbar-status {
   margin-top: 3px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
 }
 
@@ -1030,7 +1019,7 @@ onBeforeUnmount(() => {
 }
 
 .dev-section-head h2 {
-  font-size: var(--fs26);
+  font-size: var(--fs22);
   font-weight: var(--w3);
   line-height: 1.2;
 }
@@ -1056,7 +1045,7 @@ onBeforeUnmount(() => {
 .demo-label {
   margin-bottom: 12px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   letter-spacing: 0.02em;
 }
 
@@ -1083,7 +1072,7 @@ onBeforeUnmount(() => {
 .demo-note {
   margin-top: 10px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.6;
 }
 
@@ -1183,7 +1172,7 @@ onBeforeUnmount(() => {
 
 .weight-sample {
   margin-top: 8px;
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -1206,7 +1195,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 8px 18px;
   color: var(--t1);
-  font-size: var(--fs18);
+  font-size: var(--fs17);
 }
 
 .dev-code {
@@ -1216,7 +1205,7 @@ onBeforeUnmount(() => {
   background: var(--fill);
   color: var(--t1);
   font-family: var(--mono);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1240,7 +1229,7 @@ onBeforeUnmount(() => {
   border-radius: 16px;
   background: var(--fill);
   color: var(--t1);
-  font-size: var(--fs26);
+  font-size: var(--fs22);
 }
 
 .icon-cell span {
@@ -1330,13 +1319,13 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   background: var(--fill);
   color: var(--t3);
-  font-size: var(--fs26);
+  font-size: var(--fs22);
   box-shadow: inset 0 0 0 1px var(--line);
 }
 
 .drawer-head h3 {
   margin: 6px 0 8px;
-  font-size: var(--fs26);
+  font-size: var(--fs22);
   font-weight: var(--w3);
   line-height: 1.2;
 }
@@ -1377,7 +1366,7 @@ onBeforeUnmount(() => {
   padding-top: 20px;
   border-top: 1px solid var(--line);
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 @container app (max-width: 1080px) {
@@ -1398,7 +1387,7 @@ onBeforeUnmount(() => {
   }
 
   .dev-hero h1 {
-    font-size: var(--fs34);
+    font-size: var(--fs30);
   }
 
   .dev-lead {

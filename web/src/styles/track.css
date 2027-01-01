@@ -136,7 +136,7 @@
   display: block;
   margin-top: 2px;
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -206,7 +206,7 @@
   display: grid;
   place-items: center;
   color: var(--t3);
-  font-size: var(--fs26);
+  font-size: var(--ic26);
 }
 
 .track-page .track-row.is-paused .track-thumb {
@@ -224,7 +224,7 @@
 
 .track-page .track-title {
   margin-bottom: 4px;
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   line-height: 1.4;
   overflow-wrap: anywhere;
@@ -268,7 +268,7 @@
   border-radius: 50%;
   background: var(--fill2);
   color: var(--t1);
-  font-size: 11px;
+  font-size: var(--fs11);
   font-style: normal;
   line-height: 1;
   flex: none;
@@ -317,7 +317,7 @@
   }
 
   .track-page .ph h1 {
-    font-size: var(--fs34);
+    font-size: var(--fs30);
   }
 
   .track-page .head-actions {
@@ -385,8 +385,13 @@
     margin-top: 0;
   }
 
+  .track-page .track-episodes .mx {
+    display: grid;
+    grid-template-columns: repeat(10, minmax(0, 1fr));
+  }
+
   .track-page .track-episodes .mx .ep {
-    width: 34px;
+    width: auto;
     height: 30px;
     line-height: 30px;
   }

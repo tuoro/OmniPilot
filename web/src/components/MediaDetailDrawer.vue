@@ -865,7 +865,7 @@ onBeforeUnmount(() => {
 
 <template>
   <Drawer :open="detailOpen" :ariaLabel="ariaLabel" @update:open="onDrawerToggle">
-    <button class="ib glass md-close" type="button" aria-label="关闭" @click="closeDetail">
+    <button class="ib glass md-close dk" type="button" aria-label="关闭" @click="closeDetail">
       <Icon name="x" />
     </button>
     <AsyncState

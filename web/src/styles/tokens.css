@@ -120,7 +120,7 @@
   --solid: #1c1c1f;
   --ga: rgba(255, 255, 255, 0.3);
   --gb: rgba(255, 255, 255, 0.18);
-  --g-bf: blur(12px) saturate(1.9) contrast(0.42) brightness(1.41);
+  --g-bf: blur(12px) saturate(1.35) contrast(0.42) brightness(1.41);
   --g-pf: blur(52px) saturate(1.5) contrast(0.5) brightness(1.4);
   --g-panel: rgba(253, 253, 255, 0.78);
   --g-modal: rgba(251, 251, 253, 0.9);

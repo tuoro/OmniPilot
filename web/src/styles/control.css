@@ -518,7 +518,7 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  min-height: 208px;
+  min-height: 184px;
   background: var(--card);
   box-shadow: var(--card-sh);
   border-radius: 24px;

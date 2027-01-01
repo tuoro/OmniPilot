@@ -203,8 +203,8 @@ onBeforeUnmount(() => {
         @error="onImageError"
       />
       <canvas v-if="!isPhone" ref="canvasRef" aria-hidden="true"></canvas>
+      <div class="hs" aria-hidden="true"></div>
     </div>
-    <div class="hs" aria-hidden="true"></div>
 
     <div v-if="current" class="hc">
       <h1 class="hero-title">{{ current.title }}</h1>

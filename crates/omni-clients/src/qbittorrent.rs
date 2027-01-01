@@ -710,7 +710,7 @@ impl QBittorrentClient {
             state,
             progress,
             total_size_bytes: if item.total_size > 0 {
-                item.total_size
+                qb_non_negative(item.total_size)
             } else {
                 item.size
             },
@@ -876,7 +876,7 @@ impl QBittorrentClient {
             };
             let status = map_state(&item.state, progress);
             let size_bytes = if item.total_size > 0 {
-                item.total_size
+                qb_non_negative(item.total_size)
             } else {
                 item.size
             };
@@ -1426,7 +1426,7 @@ struct QbTorrentRaw {
     upspeed: u64,
     eta: i64,
     size: u64,
-    total_size: u64,
+    total_size: i64,
     save_path: String,
     category: String,
     tags: String,

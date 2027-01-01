@@ -112,6 +112,32 @@ fn existing_torrent(hash: &str) -> Value {
     })
 }
 
+fn metadata_less_torrent(hash: &str) -> Value {
+    json!({
+        "hash": hash,
+        "name": "seed-c",
+        "state": "stoppedDL",
+        "progress": 0.0,
+        "dlspeed": 0,
+        "upspeed": 0,
+        "eta": 8_640_000,
+        "size": 0,
+        "total_size": -1,
+        "save_path": "/downloads",
+        "category": "",
+        "tags": "",
+        "ratio": 0.0,
+        "seeding_time": 0,
+        "num_seeds": 0,
+        "num_leechs": 0,
+        "added_on": 1,
+        "completion_on": 0,
+        "dl_limit": -1,
+        "up_limit": -1,
+        "has_metadata": false
+    })
+}
+
 fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockResponse + Send + Sync {
     move |request| {
         let mut state = state.lock().expect("qb lock");
@@ -228,6 +254,7 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     .collect();
                 MockResponse::json(200, json!(items))
             }
+            "/api/v2/torrents/files" => MockResponse::json(200, json!([])),
             "/api/v2/torrents/setShareLimits" => {
                 let form = form_map(&request.body);
                 if state.modern {
@@ -482,5 +509,70 @@ async fn qb_other_add_failures_still_error_in_both_modes() {
             matches!(error, omni_clients::ClientError::Status { status: 415, .. }),
             "modern={modern}: unexpected error: {error:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn qb_metadata_less_magnet_lists_with_zero_size_and_keeps_other_torrents() {
+    const MAGNET_HASH: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    for modern in [false, true] {
+        let (_server, state, client) = setup(modern).await;
+        {
+            let mut guard = state.lock().expect("lock");
+            guard.torrents.push(existing_torrent(HASH));
+            guard.torrents.push(metadata_less_torrent(MAGNET_HASH));
+            guard.add_attempted = true;
+        }
+        let torrents = client.list_torrents().await.unwrap_or_else(|error| {
+            panic!("modern={modern}: metadata-less magnet must not break list: {error:?}")
+        });
+        assert_eq!(torrents.len(), 2, "modern={modern}");
+        let magnet = torrents
+            .iter()
+            .find(|item| item.info_hash == MAGNET_HASH)
+            .expect("metadata-less magnet listed");
+        assert_eq!(magnet.size_bytes, 0, "modern={modern}");
+        assert_eq!(magnet.downloaded_bytes, 0, "modern={modern}");
+        assert_eq!(magnet.progress, 0.0, "modern={modern}");
+        assert_eq!(
+            magnet.status,
+            omni_storage::DownloadStatus::Paused,
+            "modern={modern}"
+        );
+        assert_eq!(magnet.eta, None, "modern={modern}");
+        let other = torrents
+            .iter()
+            .find(|item| item.info_hash == HASH)
+            .expect("other torrent listed");
+        assert_eq!(other.size_bytes, 1024, "modern={modern}");
+        assert_eq!(other.downloaded_bytes, 102, "modern={modern}");
+        assert_eq!(
+            other.status,
+            omni_storage::DownloadStatus::Downloading,
+            "modern={modern}"
+        );
+
+        let details = client.list_torrent_details().await.unwrap_or_else(|error| {
+            panic!("modern={modern}: metadata-less magnet must not break details: {error:?}")
+        });
+        let magnet = details
+            .iter()
+            .find(|item| item.hash == MAGNET_HASH)
+            .expect("metadata-less magnet detail");
+        assert_eq!(magnet.total_size_bytes, 0, "modern={modern}");
+        assert_eq!(magnet.progress, 0.0, "modern={modern}");
+        assert!(!magnet.is_complete, "modern={modern}");
+        assert!(!magnet.is_seeding, "modern={modern}");
+        assert!(
+            magnet.is_downloading,
+            "modern={modern}: stoppedDL is still an unfinished download"
+        );
+        assert!(magnet.files.is_empty(), "modern={modern}");
+        let other = details
+            .iter()
+            .find(|item| item.hash == HASH)
+            .expect("other torrent detail");
+        assert_eq!(other.total_size_bytes, 1024, "modern={modern}");
+        assert!(!other.is_complete, "modern={modern}");
     }
 }

@@ -497,3 +497,26 @@ async fn transmission_snapshot_errors_are_surfaced() {
         .expect_err("snapshot fails");
     assert!(matches!(error, ClientError::Status { status: 500, .. }));
 }
+
+#[tokio::test]
+async fn transmission_3_00_real_session_stats_speeds_parse() {
+    let server = MockServer::start(tr_handler(
+        json!({
+            "version": "3.00",
+            "speed-limit-up": 0,
+            "speed-limit-up-enabled": false,
+            "speed-limit-down": 0,
+            "speed-limit-down-enabled": false,
+            "alt-speed-up": 0,
+            "alt-speed-down": 0
+        }),
+        json!({"uploadSpeed": 12345.0, "downloadSpeed": 67890.0}),
+    ))
+    .await;
+    let client = driver(DownloaderKind::Transmission, &server.base_url());
+    let snapshot = client.transfer_snapshot().await.unwrap_or_else(|error| {
+        panic!("Transmission 3.00 serializes session-stats speeds as reals: {error:?}")
+    });
+    assert_eq!(snapshot.upload.speed_bps, 12345);
+    assert_eq!(snapshot.download.speed_bps, 67890);
+}

@@ -787,12 +787,12 @@ impl TransmissionClient {
             upload: DirectionSnapshot {
                 regular: regular.0,
                 alt: tr_alt_limit(raw.alt_speed_up),
-                speed_bps: stats.upload_speed.max(0).unsigned_abs(),
+                speed_bps: stats.upload_speed as u64,
             },
             download: DirectionSnapshot {
                 regular: regular.1,
                 alt: tr_alt_limit(raw.alt_speed_down),
-                speed_bps: stats.download_speed.max(0).unsigned_abs(),
+                speed_bps: stats.download_speed as u64,
             },
             bypass_risks: Vec::new(),
             utp_rate_limited: None,
@@ -1106,13 +1106,14 @@ struct TrSessionRaw {
     alt_speed_down: Option<i64>,
 }
 
+/// 3.00 的速度是小数（`12345.0000`），4.x 是整数，统一用 `f64` 接。
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct TrSessionStatsRaw {
     #[serde(rename = "uploadSpeed")]
-    upload_speed: i64,
+    upload_speed: f64,
     #[serde(rename = "downloadSpeed")]
-    download_speed: i64,
+    download_speed: f64,
 }
 
 #[cfg(test)]

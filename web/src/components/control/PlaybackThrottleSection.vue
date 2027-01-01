@@ -9,6 +9,7 @@ import {
 import type {
   DownloaderChoice,
   PlaybackThrottleCheck,
+  PlaybackThrottleDirection,
   PlaybackThrottleDownloader,
   PlaybackThrottlePatch,
   PlaybackThrottleStatus,
@@ -132,6 +133,9 @@ const limited = computed(
         item.upload.applied_limit_bytes !== null || item.download.applied_limit_bytes !== null,
     ) ?? [],
 )
+/** 用户自己在下载器里关掉了限速，要等他重新打开。 */
+const switchedOff = (direction: PlaybackThrottleDirection): boolean =>
+  direction.diagnostic === 'limit_disabled'
 const sessions = computed(() =>
   status.value ? status.value.wan_sessions + status.value.lan_sessions : 0,
 )
@@ -301,7 +305,9 @@ async function restore(): Promise<void> {
 const now = computed(() => {
   const { wan_sessions: wan = 0, lan_sessions: lan = 0, restore_pending_secs: wait } =
     status.value ?? {}
-  const limiting = limited.value.length > 0
+  const limiting = limited.value.some(({ upload, download }) =>
+    [upload, download].some((item) => item.applied_limit_bytes !== null && !switchedOff(item)),
+  )
   const places = [wan && `外网 ${wan} 台`, lan && `局域网 ${lan} 台`].filter(Boolean)
   if (places.length > 0) {
     return { title: limiting ? '正在限速' : '没有限速', sub: `${places.join('，')}正在播放` }
@@ -312,6 +318,9 @@ const now = computed(() => {
     sub: wait == null ? '正在恢复原来的速度' : `${wait} 秒后恢复原来的速度`,
   }
 })
+
+const limitText = (direction: PlaybackThrottleDirection): string =>
+  switchedOff(direction) ? '已关闭' : formatSpeed(direction.applied_limit_bytes ?? 0)
 
 interface Note {
   text: string
@@ -361,6 +370,9 @@ const notes = computed<Note[]>(() => {
   for (const item of current.downloaders) {
     if (unreachable(item)) list.push({ text: `连不上 ${item.name}，正在重试`, warn: true })
     else list.push(...exceeded(item))
+    if (switchedOff(item.upload) || switchedOff(item.download)) {
+      list.push({ text: `你在 ${item.name} 里关掉了限速，重新打开后会继续` })
+    }
   }
   for (const entry of checks.value) {
     if (entry.utp_rate_limited !== false) continue
@@ -425,10 +437,10 @@ const viewState = computed(() => (status.value ? 'ready' : loadError.value ? 'er
             <div v-for="item in limited" :key="item.downloader_id">
               <dt class="el">{{ item.name }}</dt>
               <dd v-if="item.upload.applied_limit_bytes">
-                <span role="img" aria-label="上传">↑</span> {{ formatSpeed(item.upload.applied_limit_bytes) }}
+                <span role="img" aria-label="上传">↑</span> {{ limitText(item.upload) }}
               </dd>
               <dd v-if="item.download.applied_limit_bytes">
-                <span role="img" aria-label="下载">↓</span> {{ formatSpeed(item.download.applied_limit_bytes) }}
+                <span role="img" aria-label="下载">↓</span> {{ limitText(item.download) }}
               </dd>
             </div>
           </dl>

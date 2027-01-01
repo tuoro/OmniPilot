@@ -242,11 +242,10 @@ onBeforeUnmount(() => {
             <button
               v-if="module.id === 'notifications'"
               type="button"
-              class="ib module-arrow"
-              aria-label="打开通知渠道"
+              class="module-interval"
               @click="channelsOpen = true"
             >
-              <Icon name="right" />
+              通知渠道
             </button>
             <span v-else-if="module.id === 'media_refresh'" class="module-fixed t3">
               入库后

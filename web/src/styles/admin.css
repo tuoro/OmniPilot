@@ -21,12 +21,9 @@
   color: var(--warn);
 }
 
-/* 一组条目共用一块底色，组内不画线；鼠标指到或正在填写的那一行变亮。 */
+/* 不加框也不画线，靠标题、字重和留白分主次；鼠标指到或正在填写的那一行变亮。 */
 .admin-list {
-  padding: 6px;
-  border-radius: 24px;
-  background: var(--card);
-  box-shadow: var(--card-sh);
+  margin: 0 -12px;
 }
 
 .admin-row,
@@ -126,14 +123,6 @@
 }
 
 /* ---------- 弹层表单 ---------- */
-
-/* 面板本身已经是一块底色，里面的列表不再加一层。 */
-.sheet.admin-sheet .admin-list {
-  margin: 0 -12px;
-  padding: 0;
-  background: none;
-  box-shadow: none;
-}
 
 .sheet.admin-sheet {
   width: min(560px, calc(100% - 32px));
@@ -257,7 +246,7 @@
 }
 
 .admin-row-name {
-  font-size: var(--fs16);
+  font-size: var(--fs18);
   font-weight: var(--w3);
   line-height: 1.35;
   overflow-wrap: anywhere;
@@ -353,7 +342,7 @@
   align-items: center;
   gap: 14px;
   width: 100%;
-  min-height: 56px;
+  min-height: 52px;
   text-align: left;
 }
 
@@ -389,10 +378,17 @@
 
 /* ---------- 现在的状态 ---------- */
 
+/* 整页只有正在发生的事有底色。 */
 .now-card {
   display: flex;
   flex-direction: column;
+  gap: 8px;
+  padding-bottom: 8px;
+}
+
+.now-card.busy {
   gap: 14px;
+  margin-bottom: 22px;
   padding: 18px;
   border-radius: 24px;
   background: var(--card);
@@ -462,10 +458,6 @@
 
 .card-fold > div {
   padding: 0 20px;
-}
-
-.card-fold.on > div {
-  padding-bottom: 12px;
 }
 
 .setting-note {

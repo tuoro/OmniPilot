@@ -144,7 +144,10 @@ onMounted(() => {
           @delete="removeItem(item)"
         >
           <template #badges>
-            <Badge :label="downloaderKindLabel(item.kind)" />
+            <Badge
+              v-if="downloaderKindLabel(item.kind) !== item.name"
+              :label="downloaderKindLabel(item.kind)"
+            />
             <Badge v-if="item.is_default" label="默认" />
           </template>
           <span>{{ item.base_url }}</span>

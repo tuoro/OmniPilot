@@ -46,14 +46,29 @@
   content: none;
 }
 
+/* 固定的容器没有大小，光自己铺满窗口（深色四周多铺 12%，盖住模糊的边），Safari 才不会把它当成固定栏，见 base.css。 */
 @media (max-width: 700px) {
   .amb {
+    --o: 12;
     position: fixed;
+    inset: 0 auto auto 0;
+    overflow: visible;
   }
 
-  /* 工具栏后面只有页面底色，氛围光到底边时要正好融进去。 */
+  [data-skin="light"] .amb {
+    --o: 0;
+  }
+
+  .amb i,
   .amb::after {
-    background: linear-gradient(180deg, rgba(6, 6, 8, 0.25), rgba(6, 6, 8, 0.74) 78%, var(--bg));
+    inset: calc(var(--o) * -1dvh) auto auto calc(var(--o) * -1vw);
+    width: calc(100vw + var(--o) * 2vw);
+    height: calc(100dvh + var(--o) * 2dvh);
+  }
+
+  /* 工具栏后面只有页面底色，氛围光到窗口底边（90% 处）时要正好融进去。 */
+  .amb::after {
+    background: linear-gradient(180deg, rgba(6, 6, 8, 0.25) 10%, rgba(6, 6, 8, 0.74) 73%, var(--bg) 90%);
   }
 }
 
@@ -100,29 +115,6 @@
 
 .onpic .nav {
   --pill: rgba(255, 255, 255, 0.025);
-}
-
-/* ---------- fixed bars: no box of their own on the desktop ---------- */
-.bars {
-  display: contents;
-}
-
-@media (max-width: 700px) {
-  .page {
-    min-height: 100svh;
-  }
-
-  .bars {
-    position: fixed;
-    inset: auto 0 0;
-    z-index: 12;
-    display: block;
-    container: app / inline-size;
-  }
-
-  .bars-top {
-    inset: 0 0 auto;
-  }
 }
 
 /* ---------- desktop top bar ---------- */
@@ -413,6 +405,9 @@
 
 .live-fold > div {
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end; /* 收起时多出来的部分朝上，不伸到窗口底边，见 base.css */
   overflow: hidden;
   opacity: 0;
   transition: opacity 180ms;
@@ -1478,7 +1473,7 @@
 }
 
 /* ---------- tablet ---------- */
-@container app (max-width: 1080px) {
+@media (max-width: 1080px) {
   .cmdk span,
   .cmdk kbd {
     display: none;
@@ -1494,7 +1489,7 @@
 }
 
 /* ---------- phone ---------- */
-@container app (max-width: 700px) {
+@media (max-width: 700px) {
   .top {
     grid-template-columns: 1fr auto;
     top: calc(var(--sat) + 6px);
@@ -1516,7 +1511,15 @@
   }
 
   .page {
+    min-height: 100svh;
     padding-bottom: calc(var(--tb) + 164px);
+  }
+
+  .top,
+  .tabs,
+  .orb,
+  .live {
+    position: fixed;
   }
 
   .tabs {
@@ -1577,7 +1580,6 @@
   }
 
   .orb {
-    position: absolute;
     right: 20px;
     bottom: var(--tb);
     z-index: 12;
@@ -1598,6 +1600,10 @@
     width: auto;
     margin: 0;
     border-radius: 28px;
+  }
+
+  .live.off {
+    transform: translateY(70px); /* 从导航背后升起，不经过窗口底边，见 base.css */
   }
 
   .live .hd {
@@ -1784,7 +1790,7 @@
 }
 
 /* ---------- tiny phone ---------- */
-@container app (max-width: 370px) {
+@media (max-width: 370px) {
   .op-wrap {
     padding-right: 18px;
     padding-left: 18px;

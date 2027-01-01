@@ -39,7 +39,7 @@
 
 .auth-title {
   color: var(--t1);
-  font-size: var(--fs26);
+  font-size: var(--fs30);
   font-weight: var(--w3);
   letter-spacing: -0.02em;
   line-height: 1.2;
@@ -62,14 +62,14 @@
 
 .auth-label-row .field-label {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .auth-link {
   padding: 4px 8px;
   border-radius: 9px;
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   transition: color var(--f), background var(--f);
 }
 
@@ -84,7 +84,7 @@
 
 .auth-key-field input {
   font-family: var(--mono);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   letter-spacing: 0.01em;
 }
 
@@ -101,7 +101,7 @@
   border-radius: 13px;
   background: color-mix(in srgb, var(--bad) 13%, transparent);
   color: var(--bad);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.55;
 }
 
@@ -112,7 +112,7 @@
 
 .auth-note {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   text-align: center;
 }
 
@@ -143,7 +143,7 @@
 }
 
 .auth-boot-spin {
-  font-size: var(--fs16);
+  font-size: var(--fs17);
 }
 
 @media (max-width: 400px) {

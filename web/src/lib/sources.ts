@@ -9,6 +9,7 @@ import { searchApi } from '../api/client'
 import type {
   DownloadCreateRequest,
   MediaType,
+  MetaInfo,
   SearchContext,
   SearchMediaParams,
   TorrentInfo,
@@ -131,11 +132,18 @@ export function bestSource(result: SourceSearchResult | null): SearchContext | n
   return result.items.find((item) => item.torrent_info && item.score_breakdown) ?? result.items[0] ?? null
 }
 
-/** 从识别结果与种子标题提取画质徽章（用于最佳片源框）。 */
+/** 从识别结果与种子标题提取画质徽章。 */
 export function torrentBadges(item: SearchContext): string[] {
-  const meta = item.meta_info
-  const title = item.torrent_info?.title ?? ''
-  const haystack = `${title} ${item.torrent_info?.description ?? ''}`.toLowerCase()
+  return releaseBadges(
+    item.torrent_info?.title ?? '',
+    item.torrent_info?.description ?? '',
+    item.meta_info,
+  )
+}
+
+/** 从发布名提取画质徽章；有识别结果和副标题时一起参考。 */
+export function releaseBadges(title: string, description = '', meta?: MetaInfo | null): string[] {
+  const haystack = `${title} ${description}`.toLowerCase()
   const badges: string[] = []
 
   const pix = (meta?.resource_pix ?? '').toLowerCase()
@@ -156,7 +164,7 @@ export function torrentBadges(item: SearchContext): string[] {
   else if (typeText.includes('hdtv')) badges.push('HDTV')
 
   const effect = `${meta?.resource_effect ?? ''} ${title}`.toLowerCase()
-  if (/dovi|dolby[\s._-]?vision|杜比视界/.test(effect)) badges.push('DOLBY VISION')
+  if (/\bdv\b|dovi|dolby[\s._-]?vision|杜比视界/.test(effect)) badges.push('DOLBY VISION')
   else if (effect.includes('hdr10+')) badges.push('HDR10+')
   else if (effect.includes('hdr')) badges.push('HDR')
 
@@ -164,8 +172,8 @@ export function torrentBadges(item: SearchContext): string[] {
   if (audio.includes('atmos')) badges.push('ATMOS')
   else if (/dts[\s._-]?hd/.test(audio)) badges.push('DTS-HD MA')
 
-  if (/中字|中英|双语|简繁|简中|繁中/.test(title)) badges.push('中字')
-  else if (title.includes('国语')) badges.push('国语')
+  if (/中字|中英|双语|简繁|简中|繁中/.test(haystack)) badges.push('中字')
+  else if (haystack.includes('国语')) badges.push('国语')
 
   return badges
 }

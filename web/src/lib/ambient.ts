@@ -1,5 +1,4 @@
 import { reactive } from 'vue'
-import { AMBIENT_IMAGES } from './ambientArt'
 import { Glass } from './glass'
 
 export interface AmbientLayerState {
@@ -35,14 +34,7 @@ export function amb(source: string | null | undefined, opacity = 0.5): void {
     clearAmbient()
     return
   }
-  const url = AMBIENT_IMAGES[source as keyof typeof AMBIENT_IMAGES] ??
-    (/^(https?:|data:|\/)/i.test(source) ? source : undefined)
-  if (!url) {
-    clearAmbient()
-    return
-  }
-
-  const key = `${url}:${opacity}`
+  const key = `${source}:${opacity}`
   if (ambientState.key === key) return
   ambientState.key = key
 
@@ -50,7 +42,7 @@ export function amb(source: string | null | undefined, opacity = 0.5): void {
   const previous = ambientState.layers[ambientState.index]
   const next = ambientState.layers[nextIndex]
   previous.active = false
-  next.image = url
+  next.image = source
   next.opacity = opacity
   next.active = true
   ambientState.index = nextIndex

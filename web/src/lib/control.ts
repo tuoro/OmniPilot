@@ -33,8 +33,22 @@ export async function copyText(text: string): Promise<boolean> {
     await navigator.clipboard.writeText(text)
     return true
   } catch {
-    return false
+    return copyBySelection(text)
   }
+}
+
+/** 用局域网地址（http）打开时浏览器不给剪贴板接口，退回选中再复制。 */
+function copyBySelection(text: string): boolean {
+  const focused = document.activeElement as HTMLElement | null
+  const box = document.createElement('textarea')
+  box.value = text
+  box.style.cssText = 'position:fixed;opacity:0'
+  document.body.append(box)
+  box.select()
+  const copied = document.execCommand('copy')
+  box.remove()
+  focused?.focus({ preventScroll: true })
+  return copied
 }
 
 /* ---------- MCP 接入 ---------- */

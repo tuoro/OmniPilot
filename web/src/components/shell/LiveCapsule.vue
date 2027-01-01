@@ -7,8 +7,9 @@ import ProgressRing from '../ProgressRing.vue'
 import { Glass } from '../../lib/glass'
 import { episodeText } from '../../lib/episodes'
 import { formatEta, formatPercent, formatSpeed } from '../../lib/format'
-import { posterThumbUrl } from '../../lib/images'
+import { ambientImageUrl, posterThumbUrl } from '../../lib/images'
 import { getMediaInfo } from '../../lib/mediaCache'
+import { setFallbackAmbient } from '../../stores/ambient'
 import { completion, completionLabel, downloadingTasks } from '../../stores/live'
 import { useShell } from '../../stores/shell'
 
@@ -19,6 +20,7 @@ const { tabsCollapsed } = useShell()
 const liveRef = ref<HTMLElement | null>(null)
 const expanded = ref(false)
 const posters = reactive(new Map<string, string | null>())
+const titles = reactive(new Map<string, string>())
 
 const activeDownloads = computed(() => downloadingTasks.value)
 const firstTask = computed(() => activeDownloads.value[0] ?? null)
@@ -36,16 +38,16 @@ const totalSpeed = computed(() =>
 const headerImage = computed(() => {
   const task = firstTask.value
   if (!task?.media_source || !task.media_id) return ''
-  const type = task.media_type === 'tv' ? 'tv' : 'movie'
-  return posters.get(`${task.media_source}:${type}:${task.media_id}`) ?? ''
+  return posters.get(mediaKey(task.media_source, task.media_type, task.media_id)) ?? ''
 })
 
 const headerTitle = computed(() => {
-  if (completion.value) return completion.value.title
-  const task = firstTask.value
-  if (!task) return ''
-  const ep = episodeText(task.episodes)
-  return ep ? `${task.title} · ${ep}` : task.title
+  if (completion.value) {
+    const { mediaSource, mediaType, mediaId, title } = completion.value
+    const known = mediaSource && mediaId ? titles.get(mediaKey(mediaSource, mediaType, mediaId)) : ''
+    return known || title
+  }
+  return firstTask.value ? taskTitle(firstTask.value) : ''
 })
 
 const headerSub = computed(() => {
@@ -76,16 +78,31 @@ function taskEta(task: (typeof activeDownloads.value)[number]): string {
   return formatEta(task.eta) || formatPercent(task.progress, 0)
 }
 
-function resolvePoster(): void {
-  const task = firstTask.value
+function mediaKey(source: string, type: string | null | undefined, id: string): string {
+  return `${source}:${type === 'tv' ? 'tv' : 'movie'}:${id}`
+}
+
+/** 影片名加集数；还没识别出影片时才显示发布名。 */
+function taskTitle(task: (typeof activeDownloads.value)[number]): string {
+  const known =
+    task.media_source && task.media_id
+      ? titles.get(mediaKey(task.media_source, task.media_type, task.media_id))
+      : undefined
+  return known ? `${known} ${episodeText(task.episodes)}`.trim() : task.title
+}
+
+function resolveMedia(task: (typeof activeDownloads.value)[number] | null | undefined): void {
   if (!task?.media_source || !task.media_id) return
   const type = task.media_type === 'tv' ? 'tv' : 'movie'
-  const key = `${task.media_source}:${type}:${task.media_id}`
+  const key = mediaKey(task.media_source, type, task.media_id)
   if (posters.has(key)) return
   posters.set(key, null)
   void getMediaInfo(task.media_source, type, task.media_id)
     .then((info) => {
-      posters.set(key, posterThumbUrl(info?.poster_path))
+      const poster = posterThumbUrl(info?.poster_path)
+      posters.set(key, poster)
+      if (info?.title) titles.set(key, info.title)
+      setFallbackAmbient(ambientImageUrl(info?.poster_path))
     })
     .catch(() => undefined)
 }
@@ -113,9 +130,9 @@ function onDocumentKeydown(event: KeyboardEvent): void {
 }
 
 watch(
-  () => firstTask.value,
-  () => {
-    resolvePoster()
+  () => (expanded.value ? activeDownloads.value : [firstTask.value]),
+  (tasks) => {
+    tasks.forEach(resolveMedia)
   },
   { immediate: true },
 )
@@ -195,11 +212,11 @@ onBeforeUnmount(() => {
         <div class="bdy">
           <div v-if="activeDownloads.length" class="live-list">
             <div v-for="task in activeDownloads" :key="`${task.downloader_id}:${task.info_hash}`" class="lr">
-              <span class="lr-title">{{ task.title }} {{ episodeText(task.episodes) }}</span>
+              <span class="lr-title">{{ taskTitle(task) }}</span>
               <span class="lr-eta">{{ taskEta(task) }}</span>
               <ProgressBar
                 :value="task.progress * 100"
-                :aria-label="`${task.title} 下载进度`"
+                :aria-label="`${taskTitle(task)} 下载进度`"
               />
             </div>
           </div>

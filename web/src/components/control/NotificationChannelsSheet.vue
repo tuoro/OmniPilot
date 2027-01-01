@@ -8,6 +8,7 @@ import type {
   NotificationView,
 } from '../../api/types'
 import { isRecord, isRedactedText, configString } from '../../lib/admin'
+import type { RowNote } from '../../lib/connectionTest'
 import { WEBHOOK_EVENTS, notificationKindLabel } from '../../lib/control'
 import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
@@ -17,17 +18,10 @@ import SegmentedControl from '../SegmentedControl.vue'
 import Sheet from '../Sheet.vue'
 import TextField from '../TextField.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
-import type { IconName } from '../Icon.vue'
-import AdminDeleteConfirm from './AdminDeleteConfirm.vue'
+import AdminRow from './AdminRow.vue'
 
 type ListState = 'loading' | 'error' | 'empty' | 'ready'
 type SheetView = 'list' | 'form'
-
-interface TestState {
-  phase: 'idle' | 'loading' | 'done'
-  ok: boolean
-  message: string
-}
 
 interface OriginalConfig {
   chatId: string
@@ -70,7 +64,7 @@ const channels = ref<NotificationView[]>([])
 const loaded = ref(false)
 const loading = ref(false)
 const loadError = ref<string | null>(null)
-const testStates = reactive<Record<number, TestState>>({})
+const testNotes = reactive<Record<number, RowNote>>({})
 const rowErrors = reactive<Record<number, string>>({})
 const toggling = reactive(new Set<number>())
 const deletingId = ref<number | null>(null)
@@ -135,7 +129,7 @@ watch(
     loadError.value = null
     view.value = 'list'
     editing.value = null
-    for (const key of Object.keys(testStates)) delete testStates[Number(key)]
+    for (const key of Object.keys(testNotes)) delete testNotes[Number(key)]
     for (const key of Object.keys(rowErrors)) delete rowErrors[Number(key)]
     for (const key of Object.keys(deleteErrors)) delete deleteErrors[Number(key)]
     toggling.clear()
@@ -482,37 +476,17 @@ async function saveChannel(): Promise<void> {
   }
 }
 
-function testLabel(id: number): string {
-  const stateForRow = testStates[id]
-  if (!stateForRow || stateForRow.phase === 'idle') return '发送测试'
-  if (stateForRow.phase === 'loading') return '发送中…'
-  return stateForRow.ok ? '已送达' : '发送失败'
-}
-
-function testIcon(id: number): IconName | undefined {
-  const stateForRow = testStates[id]
-  if (!stateForRow || stateForRow.phase !== 'done') return undefined
-  return stateForRow.ok ? 'check' : 'x'
-}
-
-function testMessage(id: number): string {
-  const stateForRow = testStates[id]
-  return stateForRow && stateForRow.phase === 'done' ? stateForRow.message : ''
-}
-
-async function sendTest(channel: NotificationView): Promise<void> {
-  if (testStates[channel.id]?.phase === 'loading') return
-  delete rowErrors[channel.id]
-  testStates[channel.id] = { phase: 'loading', ok: false, message: '' }
+async function sendTest({ id }: NotificationView): Promise<void> {
+  if (testNotes[id]?.tone === 'busy') return
+  delete rowErrors[id]
+  testNotes[id] = { tone: 'busy', text: '正在发送…' }
   try {
-    const result = await notificationsApi.test(channel.id)
-    testStates[channel.id] = { phase: 'done', ok: result.ok, message: result.message }
+    const { ok, message } = await notificationsApi.test(id)
+    testNotes[id] = ok
+      ? { tone: 'good', text: '测试消息已送达' }
+      : { tone: 'warn', text: `没有送达：${message}` }
   } catch (error) {
-    testStates[channel.id] = {
-      phase: 'done',
-      ok: false,
-      message: errorMessage(error, '发送测试失败'),
-    }
+    testNotes[id] = { tone: 'warn', text: errorMessage(error, '测试消息没有发送成功') }
   }
 }
 
@@ -581,56 +555,30 @@ function onSheetOpen(value: boolean): void {
         @retry="load"
       >
         <div class="admin-list">
-          <article v-for="channel in channels" :key="channel.id" class="admin-row">
-            <div class="admin-row-main">
-              <div class="admin-row-title">
-                <span class="admin-row-name">{{ channel.name }}</span>
-                <Badge :label="notificationKindLabel(channel.kind)" />
-              </div>
-              <div class="admin-row-meta">
-                <span>{{ eventsText(channel) }}</span>
-              </div>
-            </div>
-            <div class="admin-row-actions">
-              <AppButton
-                :label="testLabel(channel.id)"
-                :icon="testIcon(channel.id)"
-                variant="sec"
-                size="xs"
-                :state="testStates[channel.id]?.phase === 'loading' ? 'loading' : 'idle'"
-                loading-text="发送中…"
-                @click="sendTest(channel)"
-              />
+          <AdminRow
+            v-for="channel in channels"
+            :key="channel.id"
+            :name="channel.name"
+            :dim="!channel.enabled"
+            :actions="[{ label: '发送测试', icon: 'bell', run: () => void sendTest(channel) }]"
+            :note="testNotes[channel.id]"
+            :error="rowErrors[channel.id] || deleteErrors[channel.id]"
+            :delete-note="`删除渠道「${channel.name}」后无法恢复，后续事件不再通知。`"
+            :deleting="deletingId === channel.id"
+            @edit="openEdit(channel)"
+            @delete="removeChannel(channel)"
+          >
+            <template #badges><Badge :label="notificationKindLabel(channel.kind)" /></template>
+            <span>{{ eventsText(channel) }}</span>
+            <template #control>
               <ToggleSwitch
                 :model-value="channel.enabled"
                 :ariaLabel="`${channel.name}开关`"
                 :disabled="toggling.has(channel.id)"
                 @update:model-value="(next: boolean) => toggleChannel(channel, next)"
               />
-              <AppButton label="编辑" variant="sec" size="xs" @click="openEdit(channel)" />
-              <AdminDeleteConfirm
-                :busy="deletingId === channel.id"
-                :error="deleteErrors[channel.id] ?? ''"
-                :note="`删除渠道「${channel.name}」后无法恢复，后续事件不再通知。`"
-                @confirm="removeChannel(channel)"
-              />
-            </div>
-            <div
-              v-if="testMessage(channel.id) || rowErrors[channel.id]"
-              class="admin-row-detail"
-            >
-              <p
-                v-if="testMessage(channel.id)"
-                class="admin-test-result"
-                :class="testStates[channel.id]?.ok ? 'good' : 'warn'"
-              >
-                {{ testMessage(channel.id) }}
-              </p>
-              <p v-if="rowErrors[channel.id]" class="control-inline-error" role="alert">
-                {{ rowErrors[channel.id] }}
-              </p>
-            </div>
-          </article>
+            </template>
+          </AdminRow>
         </div>
       </AsyncState>
     </template>

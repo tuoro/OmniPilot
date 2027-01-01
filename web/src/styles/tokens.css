@@ -24,12 +24,15 @@
 :root,
 .dk,
 [data-skin="light"] .dk {
+  color-scheme: dark; /* 下拉框等系统控件跟着主题，也不让手机浏览器再强行变暗 */
   --t1: rgba(255, 255, 255, 0.96);
   --t2: rgba(235, 235, 245, 0.66);
   --t3: rgba(235, 235, 245, 0.46);
   --line: rgba(255, 255, 255, 0.1);
   --fill: rgba(255, 255, 255, 0.085);
   --fill2: rgba(255, 255, 255, 0.15);
+  --card: var(--fill);
+  --card-sh: none;
   --inv: #0a0a0c;
   --solid: #fff;
   --ga: rgba(36, 36, 44, 0.2);
@@ -37,6 +40,7 @@
   --g-bf: blur(10px) saturate(2.2) contrast(0.62) brightness(0.47);
   --g-pf: blur(52px) saturate(1.9);
   --g-modal: rgba(26, 26, 31, 0.62);
+  --g-solid: #1c1c21;
   --pill: rgba(255, 255, 255, 0.075);
   --ts: 0 0 7px rgba(0, 0, 0, 0.5);
   --pill-sh: inset 0 1.5px 1px -0.5px rgba(255, 255, 255, 0.5),
@@ -88,16 +92,17 @@
   --s: 420ms;
   --ink: --gl var(--b), scale var(--b) var(--spring), --ga var(--b), --gb var(--b), --g-panel var(--b),
     color var(--b);
-  --fs11: 11px;
-  --fs13: 13px;
-  --fs14: 14px;
-  --fs16: 16px;
-  --fs18: 18px;
-  --fs22: 22px;
-  --fs26: 26px;
-  --fs34: 34px;
-  --fs40: 40px;
-  --fs46: 46px;
+  /* 字号只有这 6 档，不够用先改排版，不加新的。 */
+  --fs11: 11px; /* 徽章、底部标签 */
+  --fs14: 14px; /* 说明、次要信息、小按钮 */
+  --fs17: 17px; /* 正文、条目名、按钮、输入框 */
+  --fs22: 22px; /* 分区标题、弹层标题 */
+  --fs30: 30px; /* 手机页面标题、控制中心分区标题 */
+  --fs40: 40px; /* 电脑页面标题、首页大图、传输速度 */
+  --ic18: 18px; /* 图标 */
+  --ic22: 22px;
+  --ic26: 26px;
+  --ic40: 40px;
   --w1: 430;
   --w2: 500;
   --w3: 590;
@@ -105,21 +110,25 @@
 }
 
 [data-skin="light"] {
-  --bg: #f3f3f6;
+  color-scheme: light;
+  --bg: #fafafc;
   --t1: #1c1c1f;
   --t2: rgba(40, 40, 48, 0.7);
-  --t3: rgba(40, 40, 48, 0.56);
+  --t3: rgba(40, 40, 48, 0.62);
   --line: rgba(0, 0, 0, 0.085);
   --fill: rgba(20, 20, 40, 0.055);
   --fill2: rgba(20, 20, 40, 0.11);
+  --card: rgba(255, 255, 255, 0.72);
+  --card-sh: 0 0 0 0.5px rgba(20, 20, 60, 0.07), 0 12px 32px -18px rgba(20, 20, 60, 0.2);
   --inv: #fff;
   --solid: #1c1c1f;
   --ga: rgba(255, 255, 255, 0.3);
   --gb: rgba(255, 255, 255, 0.18);
-  --g-bf: blur(12px) saturate(1.9) contrast(0.42) brightness(1.41);
+  --g-bf: blur(12px) saturate(1.35) contrast(0.42) brightness(1.41);
   --g-pf: blur(52px) saturate(1.5) contrast(0.5) brightness(1.4);
   --g-panel: rgba(253, 253, 255, 0.78);
   --g-modal: rgba(251, 251, 253, 0.9);
+  --g-solid: #fbfbfd;
   --pill: rgba(20, 20, 45, 0.07);
   --ts: none;
   --pill-sh: inset 0 1px 1px rgba(20, 20, 50, 0.07),

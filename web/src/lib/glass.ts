@@ -75,11 +75,11 @@ const VERTEX_SHADER =
   'attribute vec2 p;uniform vec4 r;uniform float up;varying vec2 v;void main(){v=p;vec2 q=(r.xy+p*r.zw)*2.-1.;gl_Position=vec4(q.x,q.y*up,0.,1.);}'
 const PICTURE_SHADER =
   'precision mediump float;varying vec2 v;uniform sampler2D t;uniform vec4 c,flat_;uniform vec3 k;uniform float o,dim;void main(){vec2 q=abs(v*k.xy-k.xy*.5)-(k.xy*.5-k.z);float a=clamp(k.z-length(max(q,0.))-min(max(q.x,q.y),0.)+.5,0.,1.)*o;vec3 x=mix(texture2D(t,c.xy+v*c.zw).rgb*dim,flat_.rgb,flat_.a);gl_FragColor=vec4(x*a,a);}'
-const RIM_SHADER = `precision highp float;varying vec2 v;uniform sampler2D t;uniform vec2 s,used;uniform float pad,rad,bez,amt,px,lit,shade,bare,press;uniform vec3 tone;uniform vec4 tint,veil;uniform vec2 vy;
+const RIM_SHADER = `precision highp float;varying vec2 v;uniform sampler2D t;uniform vec2 s,used;uniform float pad,rad,bez,amt,px,lit,shade,bare,press;uniform vec3 tone;uniform vec4 tint;
 vec3 at(vec2 o){return texture2D(t,(v*s+pad-o)/(s+2.*pad)*used).rgb;}
 void main(){vec2 p=v*s-s*.5,q=abs(p)-(s*.5-rad),m=max(q,0.);float l=length(m),d=rad-l-min(max(q.x,q.y),0.);
 vec2 n=l>.001?m/l*sign(p):q.x>q.y?vec2(sign(p.x),0.):vec2(0.,sign(p.y));float h=clamp(1.-d/bez,0.,1.),b=h*h*(1.6-.6*h)*amt;
-vec3 c=vec3(at(n*b).r,at(n*b*.955).g,at(n*b*.91).b);c=mix(c,veil.rgb,veil.a*clamp(1.-(vy.x+v.y*s.y)/vy.y,0.,1.));
+vec3 c=vec3(at(n*b).r,at(n*b*.955).g,at(n*b*.91).b);
 c=mix(vec3(dot(c,vec3(.213,.715,.072))),c,tone.x);c=((c-.5)*tone.y+.5)*tone.z*(1.+.3*h*h);c=clamp(c,0.,1.);c*=1.-press*dot(c,vec3(.213,.715,.072));c=mix(c,tint.rgb,tint.a);
 float f=dot(n,vec2(-.5,-.866)),key=max(f,0.)*mix(1.,.45,v.x),back=max(-f,0.)*mix(.4,1.,v.x);
 float line=exp(-d*d/1.1),soft=exp(-d/4.2),g=(line*(.95*pow(key,1.4)+.6*back*back+.05)+soft*(.3*key*key+.2*back*back))*lit;
@@ -376,7 +376,7 @@ function behind(): GlassSource[] {
   return list
 }
 
-function paint(element: HTMLElement, entry: GlassEntry, all: GlassSource[], veiled: boolean): void {
+function paint(element: HTMLElement, entry: GlassEntry, all: GlassSource[]): void {
   const app = getApp()
   if (!app || !gl || !pic || !rim) return
   const context = gl
@@ -404,12 +404,10 @@ function paint(element: HTMLElement, entry: GlassEntry, all: GlassSource[], veil
           item.y < bounds.bottom + pad &&
           item.y + item.h > bounds.top - pad,
       )
-  const veil = veiled && !!element.closest('.top')
   const key = [
     width,
     height,
     dark,
-    veil,
     app.classList.contains('onpic'),
     ...near.flatMap((item) => [
       item.u.slice(-12),
@@ -462,7 +460,7 @@ function paint(element: HTMLElement, entry: GlassEntry, all: GlassSource[], veil
   if (!fbo) return
 
   const light = document.documentElement.dataset.skin === 'light'
-  const bg = light ? [0.95, 0.95, 0.965] : [0.03, 0.03, 0.04]
+  const bg = light ? [0.98, 0.98, 0.988] : [0.03, 0.03, 0.04]
   context.bindFramebuffer(context.FRAMEBUFFER, fbo)
   context.viewport(0, 0, sw, sh)
   context.clearColor(bg[0] ?? 0.03, bg[1] ?? 0.03, bg[2] ?? 0.04, 1)
@@ -541,16 +539,6 @@ function paint(element: HTMLElement, entry: GlassEntry, all: GlassSource[], veil
   context.uniform1f(u.press ?? null, tone.press)
   context.uniform3f(u.tone ?? null, tone.tone[0], tone.tone[1], tone.tone[2])
   context.uniform4f(u.tint ?? null, tone.tint[0], tone.tint[1], tone.tint[2], tone.tint[3])
-  const veilColor: readonly [number, number, number] =
-    light && !dark ? [0.95, 0.95, 0.965] : [0.024, 0.024, 0.035]
-  context.uniform4f(
-    u.veil ?? null,
-    veilColor[0],
-    veilColor[1],
-    veilColor[2],
-    veil ? 0.58 : 0,
-  )
-  context.uniform2f(u.vy ?? null, bounds.top - app.getBoundingClientRect().top, 104)
   context.drawArrays(context.TRIANGLE_STRIP, 0, 4)
 
   const canvas = entry.c
@@ -568,11 +556,9 @@ function run(): void {
   raf = 0
   if (!gl || document.hidden) return
   const all = behind()
-  const edge = document.querySelector<HTMLElement>('.edge')
-  const veiled = edge?.classList.contains('on') ?? false
   els.forEach((entry, element) => {
     if (element.isConnected) {
-      paint(element, entry, all, veiled)
+      paint(element, entry, all)
     } else {
       entry.observer.disconnect()
       els.delete(element)

@@ -27,12 +27,23 @@
   background: linear-gradient(180deg, rgba(6, 6, 8, 0.25), rgba(6, 6, 8, 0.74) 78%);
 }
 
+/* 浅色：干净的淡彩，没有模糊和遮罩，见 lib/tint.ts。 */
+[data-skin="light"] .amb i {
+  inset: 0;
+  filter: none;
+}
+
 [data-skin="light"] .amb i.on {
-  opacity: calc(var(--ao, 0.5) * 0.85);
+  opacity: 1;
+}
+
+.amb .rest {
+  background-image: radial-gradient(75% 85% at 4% 0%, oklch(0.952 0.02 262), transparent),
+    radial-gradient(70% 75% at 100% 4%, oklch(0.96 0.02 55), transparent);
 }
 
 [data-skin="light"] .amb::after {
-  background: linear-gradient(180deg, rgba(246, 246, 249, 0.5), rgba(246, 246, 249, 0.8) 70%);
+  content: none;
 }
 
 /* ---------- WebGL rim canvas ---------- */
@@ -57,7 +68,7 @@
   opacity: 0;
 }
 
-/* ---------- shell page and edge veil ---------- */
+/* ---------- shell page ---------- */
 .page {
   position: relative;
   z-index: 1;
@@ -74,29 +85,6 @@
     opacity: 0;
     transform: translateY(8px);
   }
-}
-
-.edge {
-  position: absolute;
-  inset: 0 0 auto;
-  height: calc(var(--sat) + 104px);
-  z-index: 9;
-  pointer-events: none;
-  opacity: 0;
-  --v: var(--bg);
-  transition: opacity var(--b), --v var(--b);
-  background:
-    radial-gradient(300px 70px at 40px 34px, color-mix(in srgb, var(--v) 78%, transparent) 34%, transparent),
-    linear-gradient(color-mix(in srgb, var(--v) 58%, transparent), transparent);
-}
-
-.edge.on {
-  opacity: 1;
-}
-
-.onpic .edge,
-.app:has(.top.dk) .edge {
-  --v: #060609;
 }
 
 .onpic .nav {
@@ -125,10 +113,16 @@
   gap: 10px;
   justify-self: start;
   color: var(--t1);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   letter-spacing: -0.01em;
-  transition: color var(--b);
+  transition: color var(--b), opacity var(--b);
+}
+
+/* 标志没有自己的底，内容滑上来会叠字，所以离开页面顶部就淡出。 */
+.app.scrolled .brand:not(:focus-visible) {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .onpic .brand {
@@ -218,7 +212,7 @@
 .cmdk svg {
   flex: none;
   color: var(--t1);
-  font-size: var(--fs18);
+  font-size: var(--ic18);
 }
 
 .cmdk span {
@@ -227,7 +221,7 @@
 
 .cmdk kbd {
   color: var(--t3);
-  font: var(--w2) var(--fs13) var(--sans);
+  font: var(--w2) var(--fs14) var(--sans);
   white-space: nowrap;
 }
 
@@ -350,7 +344,7 @@
 }
 
 .live .tx > span {
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   color: var(--t2);
 }
 
@@ -368,7 +362,7 @@
 }
 
 .live-state-icon--large {
-  font-size: var(--fs22);
+  font-size: var(--ic22);
 }
 
 .live .progress-ring {
@@ -428,7 +422,7 @@
 .live-empty {
   padding: 10px 0;
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .live-all {
@@ -452,7 +446,7 @@
 }
 
 .live-all svg {
-  font-size: var(--fs16);
+  font-size: var(--ic18);
 }
 
 /* ---------- command palette ---------- */
@@ -492,7 +486,7 @@
 .cmdk-input-row > svg {
   flex: none;
   color: var(--t2);
-  font-size: var(--fs18);
+  font-size: var(--ic18);
 }
 
 .cmdk-input {
@@ -501,7 +495,7 @@
   min-width: 0;
   border-radius: 10px;
   color: var(--t1);
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w2);
 }
 
@@ -561,7 +555,7 @@
   border-radius: 13px;
   background: var(--fill);
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.5;
   text-align: left;
   transition: background var(--f), color var(--f);
@@ -580,7 +574,7 @@
 .cmdk-sample svg {
   flex: none;
   margin-top: 1px;
-  font-size: var(--fs16);
+  font-size: var(--ic18);
 }
 
 .cmdk-sample span {
@@ -619,7 +613,7 @@
 .cmdk-item > svg {
   flex: none;
   color: var(--t2);
-  font-size: var(--fs18);
+  font-size: var(--ic18);
 }
 
 .cmdk-item-poster {
@@ -649,7 +643,7 @@
 .cmdk-item-copy small {
   overflow: hidden;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -657,7 +651,7 @@
 .cmdk-item kbd {
   flex: none;
   color: var(--t3);
-  font: var(--w2) var(--fs13) var(--sans);
+  font: var(--w2) var(--fs14) var(--sans);
 }
 
 .cmdk-item.is-disabled {
@@ -702,14 +696,14 @@
 .cmdk-meta {
   margin-top: 2px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .cmdk-raw {
   margin-top: 10px;
   color: var(--t2);
   font-family: var(--mono);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.9;
   word-break: break-all;
 }
@@ -761,7 +755,7 @@
 .cmdk-field dd {
   margin-top: 1px;
   color: var(--t1);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .cmdk-foot {
@@ -773,7 +767,7 @@
   padding: 10px 20px 12px;
   border-top: 1px solid var(--line);
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .cmdk-foot kbd {
@@ -826,7 +820,7 @@
   padding: 5px 8px;
   border-radius: 9px;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   white-space: nowrap;
   transition: background var(--f), color var(--f);
 }
@@ -852,7 +846,7 @@
 
 .eng-title span {
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .eng-metrics {
@@ -880,7 +874,7 @@
 
 .eng-metric b {
   overflow: hidden;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   font-weight: var(--w2);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -896,7 +890,7 @@
   justify-content: space-between;
   gap: 12px;
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .eng-row b {
@@ -920,7 +914,7 @@
   height: 34px;
   border-radius: 17px;
   background: var(--fill2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   font-weight: var(--w3);
 }
 
@@ -938,7 +932,7 @@
 
 .eng-user-copy span {
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .eng-item > span {
@@ -949,7 +943,7 @@
 
 .eng-item small {
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   font-weight: 400;
 }
 
@@ -1016,13 +1010,13 @@
 
 .op-kicker {
   color: rgba(255, 255, 255, 0.72);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   letter-spacing: 0.12em;
 }
 
 .op-hero h1 {
   color: #fff;
-  font-size: var(--fs46);
+  font-size: var(--fs40);
   font-weight: var(--wd);
   letter-spacing: -0.02em;
   line-height: 1.05;
@@ -1032,7 +1026,7 @@
 .op-lead {
   max-width: 620px;
   color: rgba(255, 255, 255, 0.78);
-  font-size: var(--fs18);
+  font-size: var(--fs17);
 }
 
 .op-hero-actions {
@@ -1085,7 +1079,7 @@
 
 .op-section-head span {
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .op-media-panel {
@@ -1125,7 +1119,7 @@
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.12);
   color: #fff;
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .op-media-copy h3 {
@@ -1194,7 +1188,7 @@
 .op-poster-copy span {
   overflow: hidden;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1217,7 +1211,7 @@
 }
 
 .op-card h3 {
-  font-size: var(--fs18);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   line-height: 1.3;
 }
@@ -1230,7 +1224,7 @@
 
 .op-card .op-card-note {
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .op-card-actions {
@@ -1262,7 +1256,7 @@
 
 .op-field dt {
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .op-field dd {
@@ -1277,7 +1271,7 @@
   background: var(--fill);
   color: var(--t2);
   font-family: var(--mono);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   word-break: break-all;
 }
 
@@ -1328,7 +1322,7 @@
 .op-track-row span:not(.op-track-status) {
   overflow: hidden;
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1339,7 +1333,7 @@
   border-radius: 999px;
   background: var(--fill2);
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   white-space: nowrap;
 }
 
@@ -1380,7 +1374,7 @@
 
 .op-download-copy > span {
   color: var(--t2);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .op-download-copy .bar {
@@ -1420,7 +1414,7 @@
 
 .op-album span {
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 .op-code {
@@ -1431,7 +1425,7 @@
   background: #0c0c10;
   color: #d7dbea;
   font-family: var(--mono);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
   line-height: 1.65;
   white-space: pre;
 }
@@ -1444,7 +1438,7 @@
   padding-top: 20px;
   border-top: 1px solid var(--line);
   color: var(--t3);
-  font-size: var(--fs13);
+  font-size: var(--fs14);
 }
 
 /* ---------- tablet ---------- */
@@ -1520,7 +1514,7 @@
   }
 
   .tabs .tab-item svg {
-    font-size: var(--fs26);
+    font-size: var(--ic26);
     stroke-width: 1.6;
   }
 
@@ -1556,7 +1550,7 @@
     height: 62px;
     border-radius: 31px;
     color: var(--t1);
-    font-size: var(--fs26);
+    font-size: var(--ic26);
     text-decoration: none;
   }
 
@@ -1630,11 +1624,7 @@
   }
 
   .op-hero h1 {
-    font-size: var(--fs34);
-  }
-
-  .op-lead {
-    font-size: var(--fs16);
+    font-size: var(--fs30);
   }
 
   .op-hero-actions .btn {
@@ -1661,11 +1651,7 @@
   }
 
   .op-media-copy h3 {
-    font-size: var(--fs18);
-  }
-
-  .op-media-copy p {
-    font-size: var(--fs13);
+    font-size: var(--fs17);
   }
 
   .op-strip {
@@ -1725,7 +1711,6 @@
 
   .op-footer {
     margin-top: 38px;
-    font-size: var(--fs13);
   }
 
   .cmdk-panel {
@@ -1736,10 +1721,6 @@
 
   .cmdk-input-row {
     padding: 0 16px;
-  }
-
-  .cmdk-input {
-    font-size: var(--fs18);
   }
 
   .cmdk-body {
@@ -1757,11 +1738,7 @@
   }
 
   .cmdk-title {
-    font-size: var(--fs18);
-  }
-
-  .cmdk-raw {
-    font-size: var(--fs13);
+    font-size: var(--fs17);
   }
 
   .cmdk-foot {
@@ -1779,10 +1756,6 @@
   .op-hero-copy {
     padding-right: 18px;
     padding-left: 18px;
-  }
-
-  .op-hero h1 {
-    font-size: var(--fs34);
   }
 
   .op-strip {
@@ -1805,7 +1778,7 @@
   }
 
   .op-media-copy h3 {
-    font-size: var(--fs16);
+    font-size: var(--fs17);
   }
 
   .op-download-row {
@@ -1854,14 +1827,14 @@
   --ga: rgba(46, 46, 54, 0.96);
   --gb: rgba(32, 32, 38, 0.96);
   --g-panel: rgba(30, 30, 36, 0.98);
-  --g-modal: #1c1c21;
+  --g-modal: var(--g-solid);
 }
 
 .noblur[data-skin="light"] {
   --ga: rgba(255, 255, 255, 0.97);
   --gb: rgba(244, 244, 248, 0.97);
   --g-panel: rgba(252, 252, 254, 0.98);
-  --g-modal: #fbfbfd;
+  --g-modal: var(--g-solid);
 }
 
 .noblur[data-skin="light"] :is(.top, .tabs, .orb, .live).dk {

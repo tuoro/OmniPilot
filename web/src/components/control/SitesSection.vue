@@ -1,22 +1,20 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import {
   errorMessage,
   sitesApi,
   type CookieCloudSyncResult,
   type SitePriorityUpdate,
 } from '../../api/client'
-import type { SiteRecord, SiteTestResult } from '../../api/types'
+import type { SiteRecord } from '../../api/types'
+import { useConnectionTest } from '../../lib/connectionTest'
 import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
-import Badge from '../Badge.vue'
-import IconButton from '../IconButton.vue'
-import AdminDeleteConfirm from './AdminDeleteConfirm.vue'
+import AdminRow, { type RowAction } from './AdminRow.vue'
 import SiteCookieSheet from './SiteCookieSheet.vue'
 import SiteEditSheet from './SiteEditSheet.vue'
 
 type ListState = 'loading' | 'error' | 'empty' | 'ready'
-type TestPhase = 'idle' | 'loading' | 'success' | 'error'
 
 const sites = ref<SiteRecord[]>([])
 const loaded = ref(false)
@@ -39,11 +37,6 @@ const editOpen = ref(false)
 const editing = ref<SiteRecord | null>(null)
 const cookieOpen = ref(false)
 const cookieSite = ref<SiteRecord | null>(null)
-
-const testPhases = reactive<Record<number, TestPhase>>({})
-const testResults = reactive<Record<number, SiteTestResult>>({})
-const testErrors = reactive<Record<number, string>>({})
-const testTimers = new Map<number, number>()
 
 const deletingId = ref<number | null>(null)
 const deleteErrors = reactive<Record<number, string>>({})
@@ -120,65 +113,35 @@ async function moveSite(index: number, direction: -1 | 1): Promise<void> {
   }
 }
 
-function testLabel(id: number): string {
-  const phase = testPhases[id] ?? 'idle'
-  if (phase === 'loading') return '测试中…'
-  if (phase === 'error') return '连接失败'
-  if (phase === 'success') return '已连接'
-  return '测试连接'
+const { notes: testNotes, run: testSite } = useConnectionTest((id) => sitesApi.test(id))
+
+const testingAll = ref(false)
+
+async function testAll(): Promise<void> {
+  testingAll.value = true
+  await Promise.all(
+    sortedSites.value.filter((site) => site.is_active).map((site) => testSite(site.id)),
+  )
+  testingAll.value = false
 }
 
-function testIcon(id: number): 'check' | 'x' | undefined {
-  const phase = testPhases[id] ?? 'idle'
-  if (phase === 'success') return 'check'
-  if (phase === 'error') return 'x'
-  return undefined
-}
-
-function testNote(id: number): string {
-  const result = testResults[id]
-  if (result) {
-    const head = result.ok
-      ? `连接成功${result.status_code !== null ? ` · HTTP ${result.status_code}` : ''} · ${result.elapsed_ms} ms`
-      : `连接失败${result.status_code !== null ? ` · HTTP ${result.status_code}` : ''} · ${result.elapsed_ms} ms`
-    return result.message.trim() ? `${head} · ${result.message.trim()}` : head
-  }
-  return testErrors[id] ?? ''
-}
-
-function testOk(id: number): boolean {
-  return testResults[id]?.ok === true
-}
-
-function scheduleRevert(id: number): void {
-  const existing = testTimers.get(id)
-  if (existing !== undefined) window.clearTimeout(existing)
-  const timer = window.setTimeout(() => {
-    testTimers.delete(id)
-    if (testPhases[id] === 'error') testPhases[id] = 'idle'
-  }, 2000)
-  testTimers.set(id, timer)
-}
-
-async function testSite(site: SiteRecord): Promise<void> {
-  if (testPhases[site.id] === 'loading') return
-  delete testErrors[site.id]
-  delete testResults[site.id]
-  testPhases[site.id] = 'loading'
-  try {
-    const result = await sitesApi.test(site.id)
-    testResults[site.id] = result
-    if (result.ok) {
-      testPhases[site.id] = 'success'
-    } else {
-      testPhases[site.id] = 'error'
-      scheduleRevert(site.id)
-    }
-  } catch (error) {
-    testErrors[site.id] = errorMessage(error, '测试连接失败')
-    testPhases[site.id] = 'error'
-    scheduleRevert(site.id)
-  }
+function siteActions(site: SiteRecord, index: number): RowAction[] {
+  return [
+    { label: '更新 Cookie', icon: 'key', run: () => openCookie(site) },
+    { label: '测试连接', icon: 'link', run: () => void testSite(site.id) },
+    {
+      label: '上移',
+      icon: 'up',
+      disabled: priorityBusy.value || index === 0,
+      run: () => void moveSite(index, -1),
+    },
+    {
+      label: '下移',
+      icon: 'dn',
+      disabled: priorityBusy.value || index === sortedSites.value.length - 1,
+      run: () => void moveSite(index, 1),
+    },
+  ]
 }
 
 async function removeSite(site: SiteRecord): Promise<void> {
@@ -225,18 +188,14 @@ onMounted(() => {
   void loadSites()
 })
 
-onBeforeUnmount(() => {
-  for (const timer of testTimers.values()) window.clearTimeout(timer)
-  testTimers.clear()
-})
 </script>
 
 <template>
-  <section class="sct control-sites" aria-label="站点管理">
+  <section class="sct control-sites" aria-label="站点">
     <div class="section-head">
       <div class="sh">
-        <h2>站点管理</h2>
-        <span class="s">搜索时按优先级从高到低访问</span>
+        <h2>站点</h2>
+        <span class="s">从上到下依次优先</span>
       </div>
       <div class="admin-head-actions">
         <span
@@ -248,8 +207,16 @@ onBeforeUnmount(() => {
           {{ syncNote }}
         </span>
         <AppButton
-          label="CookieCloud 同步"
-          icon="cc"
+          v-if="sites.length > 0"
+          label="测试全部"
+          variant="sec"
+          size="sm"
+          :state="testingAll ? 'loading' : 'idle'"
+          loading-text="测试中…"
+          @click="testAll"
+        />
+        <AppButton
+          label="同步 Cookie"
           variant="sec"
           size="sm"
           :state="syncing ? 'loading' : 'idle'"
@@ -275,61 +242,23 @@ onBeforeUnmount(() => {
       @retry="loadSites"
     >
       <div class="admin-list">
-        <article v-for="(site, index) in sortedSites" :key="site.id" class="admin-row">
-          <div class="admin-row-main">
-            <div class="admin-row-title">
-              <span class="admin-row-name">{{ site.name }}</span>
-              <Badge :label="site.is_active ? '启用' : '停用'" />
-            </div>
-            <div class="admin-row-meta">
-              <span class="mono">{{ site.domain }}</span>
-              <span class="mono">{{ site.url }}</span>
-              <span>优先级 {{ site.priority }}</span>
-            </div>
-          </div>
-
-          <div class="admin-row-actions">
-            <div class="admin-priority" role="group" :aria-label="`${site.name} 的优先级`">
-              <IconButton
-                icon="up"
-                :ariaLabel="`${site.name} 上移`"
-                :disabled="priorityBusy || index === 0"
-                @click="moveSite(index, -1)"
-              />
-              <IconButton
-                icon="dn"
-                :ariaLabel="`${site.name} 下移`"
-                :disabled="priorityBusy || index === sortedSites.length - 1"
-                @click="moveSite(index, 1)"
-              />
-            </div>
-            <AppButton label="Cookie" variant="sec" size="xs" @click="openCookie(site)" />
-            <AppButton
-              :label="testLabel(site.id)"
-              :icon="testIcon(site.id)"
-              variant="sec"
-              size="xs"
-              :state="testPhases[site.id] === 'loading' ? 'loading' : testPhases[site.id] === 'error' ? 'error' : 'idle'"
-              loading-text="测试中…"
-              error-text="连接失败"
-              @click="testSite(site)"
-            />
-            <span
-              v-if="testNote(site.id)"
-              class="admin-test-result"
-              :class="testOk(site.id) ? 'good' : 'warn'"
-            >
-              {{ testNote(site.id) }}
-            </span>
-            <AppButton label="编辑" variant="sec" size="xs" @click="openEdit(site)" />
-            <AdminDeleteConfirm
-              :busy="deletingId === site.id"
-              :error="deleteErrors[site.id] ?? ''"
-              :note="`删除站点「${site.name}」后无法恢复，相关下载记录的来源站点会置空。`"
-              @confirm="removeSite(site)"
-            />
-          </div>
-        </article>
+        <AdminRow
+          v-for="(site, index) in sortedSites"
+          :key="site.id"
+          :name="site.name"
+          :dim="!site.is_active"
+          :actions="siteActions(site, index)"
+          :note="testNotes[site.id]"
+          :error="deleteErrors[site.id]"
+          :delete-note="`删除站点「${site.name}」后无法恢复，相关下载记录的来源站点会置空。`"
+          :deleting="deletingId === site.id"
+          @edit="openEdit(site)"
+          @delete="removeSite(site)"
+        >
+          <template #badges><span class="admin-row-order">{{ index + 1 }}</span></template>
+          <span>{{ site.domain }}</span>
+          <span v-if="!site.is_active">已停用</span>
+        </AdminRow>
       </div>
     </AsyncState>
 

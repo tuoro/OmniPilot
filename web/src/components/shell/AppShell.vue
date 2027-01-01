@@ -12,7 +12,7 @@ import { inkSoon, startInk } from '../../lib/ink'
 import { SHELL_PAGE_BY_ID, type ShellPageId } from '../../lib/shellPages'
 import { usePoller } from '../../lib/poller'
 import { useTheme } from '../../stores/theme'
-import { useShell } from '../../stores/shell'
+import { heroVisible, useShell } from '../../stores/shell'
 import { useAuth } from '../../stores/auth'
 import { applyPageAmbient } from '../../stores/ambient'
 import { detailOpen } from '../../stores/detail'
@@ -36,7 +36,7 @@ usePoller({
 
 const appRef = ref<HTMLElement | null>(null)
 const scrollRef = ref<HTMLElement | null>(null)
-const edgeVisible = ref(false)
+const scrolled = ref(false)
 const onpic = ref(false)
 
 let stopInk: (() => void) | null = null
@@ -50,6 +50,7 @@ function syncAppClasses(): void {
   if (!app) return
   app.classList.toggle('min', tabsCollapsed.value)
   app.classList.toggle('onpic', onpic.value)
+  app.classList.toggle('scrolled', scrolled.value)
 }
 
 const pageId = computed<ShellPageId>(() => {
@@ -62,10 +63,13 @@ function updateScrollState(): void {
   const app = appRef.value
   if (!scroll || !app) return
   const y = scroll.scrollTop
-  edgeVisible.value = y > 40
+  scrolled.value = y > 40
 
   const hero = document.querySelector<HTMLElement>('#page .hm')
-  const over = pageId.value === 'home' && !!hero && y < hero.offsetHeight - 270
+  const over =
+    heroVisible.value &&
+    !!hero &&
+    y < hero.offsetHeight - Math.min(270, hero.offsetHeight * 0.4)
   onpic.value = over
 
   const liveExpanded = document.querySelector('.live.ex') !== null
@@ -142,7 +146,7 @@ function syncPageGlass(): void {
 function resetForRoute(): void {
   tabsCollapsed.value = false
   lastScrollTop = 0
-  edgeVisible.value = false
+  scrolled.value = false
   onpic.value = false
   const scroll = scrollRef.value
   if (scroll) scroll.scrollTop = 0
@@ -169,6 +173,12 @@ watch(
   },
 )
 
+watch(heroVisible, async () => {
+  await nextTick()
+  updateScrollState()
+  inkSoon(0)
+})
+
 watch(theme, async () => {
   await nextTick()
   Glass.poke(320)
@@ -187,7 +197,7 @@ watch(engineOpen, (open) => {
   if (open) paletteOpen.value = false
 })
 
-watch([tabsCollapsed, onpic], syncAppClasses, { flush: 'post' })
+watch([tabsCollapsed, onpic, scrolled], syncAppClasses, { flush: 'post' })
 
 onMounted(() => {
   paletteOpen.value = false
@@ -218,7 +228,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   const app = appRef.value
-  app?.classList.remove('min', 'onpic')
+  app?.classList.remove('min', 'onpic', 'scrolled')
   app?.removeEventListener('pointermove', handleSpotlight)
   app?.removeEventListener('pointerdown', handleSpotlight)
   app?.removeEventListener('pointerleave', handleSpotlight)
@@ -248,12 +258,11 @@ onBeforeUnmount(() => {
       <div id="page" class="page" @scroll.capture.passive="onPageScroll">
         <RouterView v-slot="{ Component }">
           <Transition name="page">
-            <component :is="Component" :key="route.path" />
+            <component :is="Component" :key="String(route.name)" />
           </Transition>
         </RouterView>
       </div>
     </main>
-    <div class="edge" :class="{ on: edgeVisible }" aria-hidden="true"></div>
     <TopBar />
     <LiveCapsule />
     <TabBar />

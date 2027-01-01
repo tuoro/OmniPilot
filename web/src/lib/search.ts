@@ -10,6 +10,7 @@
 import type { LocationQuery } from 'vue-router'
 import { getApiPrefix } from '../api/client'
 import type {
+  MediaInfo,
   MediaType,
   MetaInfo,
   PriorityProfileView,
@@ -893,6 +894,8 @@ export interface SearchTarget {
   episode: number | null
   title: string
   year: string | null
+  /** 用户说明这不是影片，只按名称找。 */
+  byName?: boolean
 }
 
 function validMediaId(value: string | null | undefined): string | null {
@@ -914,30 +917,26 @@ export function titleTarget(keyword: string, options: Partial<SearchTarget> = {}
     episode: options.episode ?? null,
     title: options.title ?? keyword,
     year: options.year ?? null,
+    byName: options.byName,
   }
+}
+
+/** 影片在资料库里的唯一编号；没有有效编号时为 null。 */
+export function mediaRef(info: MediaInfo): { source: 'tmdb' | 'douban'; id: string; key: string } | null {
+  const tmdb = info.tmdb_id === null ? null : validMediaId(String(info.tmdb_id))
+  const douban = validMediaId(info.douban_id)
+  const source = tmdb !== null && (info.source !== 'douban' || douban === null) ? 'tmdb' : 'douban'
+  const id = source === 'tmdb' ? tmdb : douban
+  return id === null ? null : { source, id, key: `${source}:${info.type}:${id}` }
 }
 
 /** 识别结果 → 精准影片目标（tmdb/douban 且有有效 ID）或识别片名关键词目标。 */
 export function targetFromRecognition(context: RecognizeContext, raw: string): SearchTarget {
   const meta = context.meta_info
   const info = context.media_info
-  let source: string | null = null
-  let id: string | null = null
-  if (info) {
-    if (info.source === 'tmdb' && info.tmdb_id !== null) {
-      source = 'tmdb'
-      id = validMediaId(String(info.tmdb_id))
-    } else if (info.source === 'douban' && info.douban_id) {
-      source = 'douban'
-      id = validMediaId(info.douban_id)
-    } else if (info.tmdb_id !== null) {
-      source = 'tmdb'
-      id = validMediaId(String(info.tmdb_id))
-    } else if (info.douban_id) {
-      source = 'douban'
-      id = validMediaId(info.douban_id)
-    }
-  }
+  const ref = info ? mediaRef(info) : null
+  let source: string | null = ref?.source ?? null
+  let id: string | null = ref?.id ?? null
   if ((source === null || id === null) && (meta.media_source === 'tmdb' || meta.media_source === 'douban')) {
     source = meta.media_source
     id = validMediaId(meta.media_id)

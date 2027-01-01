@@ -14,6 +14,7 @@ import { prefersReducedMotion } from '../../lib/motion'
 import { SHELL_PAGES } from '../../lib/shellPages'
 import { posterThumbUrl } from '../../lib/images'
 import { getSeasonDetail } from '../../lib/episodes'
+import { MOD_KEY } from '../../lib/platform'
 import { useShell } from '../../stores/shell'
 import { useAuth } from '../../stores/auth'
 import { useTheme } from '../../stores/theme'
@@ -83,8 +84,7 @@ let debounceTimer: number | undefined
 let openTimer: number | undefined
 let searchSeq = 0
 
-const modKey = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? '⌘' : 'Ctrl'
-const modEnter = `${modKey}↵`
+const modEnter = `${MOD_KEY}↵`
 
 const { rendered, active, onBackdrop } = useModalOverlay({
   open: () => paletteOpen.value,
@@ -467,7 +467,7 @@ const actionItems = computed<PaletteItem[]>(() => {
       label: '管理优先级方案',
       hint: '前往控制中心',
       icon: 'filter',
-      run: () => goPage('/control'),
+      run: () => goPage('/control/profiles'),
     })
   }
   items.push(

@@ -101,7 +101,8 @@
   min-width: 0;
   padding: 22px;
   border-radius: 20px;
-  background: var(--fill);
+  background: var(--card);
+  box-shadow: var(--card-sh);
 }
 
 .async-error {
@@ -122,12 +123,12 @@
   border-radius: 50%;
   background: var(--fill2);
   color: var(--t3);
-  font-size: 26px;
+  font-size: var(--ic26);
 }
 
 .async-title {
   color: var(--t1);
-  font-size: var(--fs16);
+  font-size: var(--fs17);
   font-weight: var(--w3);
   line-height: 1.4;
 }

@@ -4,6 +4,8 @@ import { ref } from 'vue'
 export const paletteOpen = ref(false)
 export const engineOpen = ref(false)
 export const tabsCollapsed = ref(false)
+/** 页面顶部正在显示影片大图。 */
+export const heroVisible = ref(false)
 
 export function useShell() {
   return {

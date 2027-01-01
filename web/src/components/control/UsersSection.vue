@@ -6,7 +6,7 @@ import { useAuth } from '../../stores/auth'
 import AppButton from '../AppButton.vue'
 import AsyncState from '../AsyncState.vue'
 import Badge from '../Badge.vue'
-import AdminDeleteConfirm from './AdminDeleteConfirm.vue'
+import AdminRow from './AdminRow.vue'
 import UserEditSheet from './UserEditSheet.vue'
 
 type ListState = 'loading' | 'error' | 'empty' | 'ready'
@@ -87,11 +87,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="sct control-users" aria-label="成员管理">
+  <section class="sct control-users" aria-label="成员">
     <div class="section-head">
       <div class="sh">
-        <h2>成员管理</h2>
-        <span class="s">管理员可以查看全部后台配置，普通成员只能使用自己的功能</span>
+        <h2>成员</h2>
+        <span class="s">普通成员看不到站点、下载器这些配置</span>
       </div>
       <div class="admin-head-actions">
         <AppButton label="添加成员" icon="plus" variant="pri" size="sm" @click="openCreate" />
@@ -111,31 +111,28 @@ onMounted(() => {
       @retry="loadUsers"
     >
       <div class="admin-list">
-        <article v-for="item in users" :key="item.id" class="admin-row">
-          <div class="admin-row-main">
-            <div class="admin-row-title">
-              <span class="admin-row-name">{{ item.name }}</span>
-              <Badge :label="item.is_superuser ? '管理员' : '普通成员'" />
-              <Badge v-if="isSelf(item)" label="当前账号" />
-            </div>
-            <div class="admin-row-meta">
-              <span :class="item.is_active ? 'good' : 't3'">{{ item.is_active ? '启用' : '停用' }}</span>
-              <span v-if="item.email">{{ item.email }}</span>
-            </div>
-          </div>
-
-          <div class="admin-row-actions">
-            <AppButton label="编辑" variant="sec" size="xs" @click="openEdit(item)" />
-            <AdminDeleteConfirm
-              :busy="deletingId === item.id"
-              :error="deleteErrors[item.id] ?? ''"
-              :disabled="isSelf(item)"
-              disabled-reason="当前登录账号不能删除"
-              :note="`删除成员「${item.name}」后无法恢复，该成员登录的令牌会一并失效。`"
-              @confirm="removeItem(item)"
-            />
-          </div>
-        </article>
+        <AdminRow
+          v-for="item in users"
+          :key="item.id"
+          :name="item.name"
+          :dim="!item.is_active"
+          :error="deleteErrors[item.id]"
+          :delete-note="
+            isSelf(item)
+              ? undefined
+              : `删除成员「${item.name}」后无法恢复，该成员的登录会立即失效。`
+          "
+          :deleting="deletingId === item.id"
+          @edit="openEdit(item)"
+          @delete="removeItem(item)"
+        >
+          <template #badges>
+            <Badge v-if="item.is_superuser" label="管理员" />
+            <Badge v-if="isSelf(item)" label="当前账号" />
+          </template>
+          <span v-if="item.email">{{ item.email }}</span>
+          <span>{{ item.is_active ? '可以登录' : '已停用' }}</span>
+        </AdminRow>
       </div>
     </AsyncState>
 

@@ -917,7 +917,8 @@ fn tr_limit_bytes_raw(value_kib: Option<i64>) -> u64 {
         .saturating_mul(1000)
 }
 
-/// Transmission 备用限速没有启用开关：0 是“完全停止”，按硬上限 0 表示。
+/// Transmission 备用限速没有启用开关：0 是“完全停止”，按硬上限 0 表示。带宽层看似不限速，
+/// 但种子层的 `is_piece_transfer_allowed` 会禁止传输（3.00 与 4.1.5 相同，真机验证过）。
 fn tr_alt_limit(value_kib: Option<i64>) -> SpeedLimit {
     SpeedLimit {
         bytes: tr_limit_bytes_raw(value_kib),

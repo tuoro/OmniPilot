@@ -173,10 +173,15 @@ struct DirectionPlan {
     write: Option<SpeedLimit>,
 }
 
-/// 规范化基地址：解析成功用解析后的字符串，失败用原文，最后统一去掉末尾斜杠。
+/// 规范化基地址：解析成功用解析后的字符串，失败用原文，最后统一去掉末尾斜杠
+/// 与 Transmission 完整 RPC 路径。
 fn normalize_base_url(raw: &str) -> String {
     let parsed = Url::parse(raw).map_or_else(|_| raw.to_owned(), |url| url.to_string());
-    parsed.trim_end_matches('/').to_owned()
+    let trimmed = parsed.trim_end_matches('/');
+    trimmed
+        .strip_suffix("/transmission/rpc")
+        .unwrap_or(trimmed)
+        .to_owned()
 }
 
 fn is_endpoint_changed(old: &DownloaderRecord, patch: &DownloaderPatch) -> bool {
@@ -630,7 +635,7 @@ impl Inner {
         if let Err(error) = result {
             tracing::warn!(
                 downloader_id,
-                baselines = ?baselines,
+                ?baselines,
                 "playback throttle release before downloader {action} failed: {error}"
             );
         }

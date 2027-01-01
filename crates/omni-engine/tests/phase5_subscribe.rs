@@ -30,6 +30,7 @@ const HASH_E1_1080: &str = "1111111111111111111111111111111111111111";
 const HASH_E1_720: &str = "2222222222222222222222222222222222222222";
 const HASH_E2_1080: &str = "3333333333333333333333333333333333333333";
 const HASH_MOVIE: &str = "4444444444444444444444444444444444444444";
+const HASH_OFFSET: &str = "5555555555555555555555555555555555555555";
 
 /// 跳过下载提交等其它事件，取指定类型的事件（最多消费 20 条，防止死循环）。
 fn take_event(events: &mut tokio::sync::broadcast::Receiver<Event>, kind: &str) -> Event {
@@ -564,6 +565,120 @@ async fn tv_subscription_submits_each_episode_once_and_completes() {
         .await
         .expect("still visible");
     assert_eq!(still_completed.status, SubscriptionStatus::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn episode_offset_shifts_submitted_and_downloaded_episodes() {
+    struct Case {
+        name: &'static str,
+        title: &'static str,
+        offset: i64,
+        downloaded: &'static [u32],
+        submitted: bool,
+        new_episodes: &'static [u32],
+        stored_episodes: &'static [u32],
+    }
+
+    let cases = [
+        Case {
+            name: "negative offset maps S01E13 to episode 1",
+            title: "Show Name S01E13 1080p WEB-DL",
+            offset: -12,
+            downloaded: &[],
+            submitted: true,
+            new_episodes: &[1],
+            stored_episodes: &[1],
+        },
+        Case {
+            name: "positive offset maps S01E13 to episode 14",
+            title: "Show Name S01E13 1080p WEB-DL",
+            offset: 1,
+            downloaded: &[],
+            submitted: true,
+            new_episodes: &[14],
+            stored_episodes: &[14],
+        },
+        Case {
+            name: "offset below episode one is not submitted",
+            title: "Show Name S01E13 1080p WEB-DL",
+            offset: -13,
+            downloaded: &[],
+            submitted: false,
+            new_episodes: &[],
+            stored_episodes: &[],
+        },
+        Case {
+            name: "already downloaded shifted episode is not submitted",
+            title: "Show Name S01E13 1080p WEB-DL",
+            offset: -12,
+            downloaded: &[1],
+            submitted: false,
+            new_episodes: &[],
+            stored_episodes: &[1],
+        },
+        Case {
+            name: "multi-episode range shifts together",
+            title: "Show Name S01E13-E14 1080p WEB-DL",
+            offset: -12,
+            downloaded: &[],
+            submitted: true,
+            new_episodes: &[1, 2],
+            stored_episodes: &[1, 2],
+        },
+    ];
+
+    for (index, case) in cases.into_iter().enumerate() {
+        let feed_addr = spawn_feed(vec![FeedItem {
+            title: case.title,
+            hash: HASH_OFFSET,
+            seeders: 100,
+            size: 2_000_000_000,
+        }])
+        .await;
+        let (qb_addr, qb) = spawn_qb_mock().await;
+        let harness =
+            Harness::new(&format!("episode-offset-{index}"), ScraperConfig::default()).await;
+        let admin = harness.admin().await;
+        let site_id = add_site(&harness, "OffsetSite", feed_addr).await;
+        let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+        let mut input = tv_subscription(admin.id, downloader_id, site_id);
+        input.season = Some(1);
+        input.total_episodes = None;
+        input.episode_offset = case.offset;
+        input.downloaded_episodes = case.downloaded.to_vec();
+        let record = harness
+            .subscription_service
+            .create(&admin, input)
+            .await
+            .expect("subscription creates");
+        let result = harness
+            .subscription_service
+            .check_subscription(&admin, record.id)
+            .await
+            .expect("subscription check");
+        assert!(result.checked, "{}: {result:?}", case.name);
+        assert_eq!(
+            result.submitted, case.submitted,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.new_episodes, case.new_episodes,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            result.subscription.downloaded_episodes, case.stored_episodes,
+            "{}: {result:?}",
+            case.name
+        );
+        assert_eq!(
+            qb.add_requests(),
+            usize::from(case.submitted),
+            "{}: {result:?}",
+            case.name
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

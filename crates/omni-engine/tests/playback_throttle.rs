@@ -1207,6 +1207,67 @@ async fn setup_transmission(
 }
 
 #[tokio::test]
+async fn equivalent_transmission_rpc_urls_share_one_write_and_keep_full_total() {
+    let (harness, mock, downloader_id, tracker, service) = setup_transmission(
+        "transmission-rpc-dedupe",
+        json!({
+            "version": "4.0.6",
+            "speed-limit-up": 0,
+            "speed-limit-up-enabled": false,
+            "speed-limit-down": 0,
+            "speed-limit-down-enabled": false,
+            "alt-speed-up": 0,
+            "alt-speed-down": 0,
+            "alt-speed-enabled": false,
+            "utp-enabled": true
+        }),
+    )
+    .await;
+    let base_url = harness
+        .downloaders
+        .get_by_id(downloader_id)
+        .await
+        .expect("downloader read")
+        .expect("downloader exists")
+        .base_url;
+    harness
+        .downloaders
+        .create(&NewDownloader {
+            name: "tr-mock-rpc".to_owned(),
+            kind: DownloaderKind::Transmission,
+            base_url: format!("{}/transmission/rpc", base_url.trim_end_matches('/')),
+            username: Some("admin".to_owned()),
+            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: false,
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("second downloader creates");
+    service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    tracker.report("wan", "8.8.8.8".parse().expect("ip"), Some(8_000_000));
+    service.tick().await.expect("apply WAN");
+    let state = mock.state();
+    assert_eq!(
+        state.session["speed-limit-up"],
+        json!(8739),
+        "equivalent Transmission RPC URLs must not split the upload total"
+    );
+    assert_eq!(
+        state.set_arguments.len(),
+        1,
+        "equivalent Transmission RPC URLs must dedupe to one write"
+    );
+}
+
+#[tokio::test]
 async fn transmission_zero_means_stopped_and_is_never_raised() {
     for (regular_up, alt_up) in [(0, 20_000), (20_000, 0)] {
         let (_harness, mock, _id, tracker, service) = setup_transmission(

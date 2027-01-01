@@ -392,12 +392,14 @@ async fn qb_login_supports_old_and_new_webapi_success_and_failure() {
             .test_connection()
             .await
             .expect_err("wrong password must fail");
-        if modern {
-            assert!(
-                matches!(error, omni_clients::ClientError::Status { status: 401, .. }),
-                "modern=true: wrong password error: {error:?}"
-            );
-        }
+        assert!(
+            matches!(error, omni_clients::ClientError::AuthRejected(_)),
+            "modern={modern}: wrong password error: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("login rejected"),
+            "modern={modern}: error must say login rejected: {error}"
+        );
     }
 }
 

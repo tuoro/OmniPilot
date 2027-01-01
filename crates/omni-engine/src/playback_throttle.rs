@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use omni_clients::{
-    DirectionSnapshot, DownloaderDriver, HttpClient, QB_TCP_OVERHEAD_NOT_LIMITED,
+    ClientError, DirectionSnapshot, DownloaderDriver, HttpClient, QB_TCP_OVERHEAD_NOT_LIMITED,
     QB_UTP_RATE_NOT_LIMITED, TransferSnapshot,
 };
 use omni_core::{PlaybackSessionTracker, SpeedLimit};
@@ -43,6 +43,8 @@ const DIAG_UTP_OR_OVERHEAD_BYPASS: &str = "utp_or_overhead_bypass_suspected";
 const DIAG_THROUGHPUT_EXCEEDS_LIMIT: &str = "throughput_exceeds_limit";
 /// 诊断码：下载器读取/写入失败。
 const DIAG_CHECK_FAILED: &str = "check_failed";
+/// 诊断码：下载器登录被拒绝（账号密码错误或来源 IP 被封禁）。
+const DIAG_LOGIN_REJECTED: &str = "login_rejected";
 /// 诊断码：用户在下载器里关掉了限速，等他重新打开。
 const DIAG_LIMIT_DISABLED: &str = "limit_disabled";
 
@@ -55,6 +57,9 @@ pub enum PlaybackThrottleError {
     /// 下载器不存在。
     #[error("not found: {0}")]
     NotFound(String),
+    /// 下载器登录被拒绝。
+    #[error("downloader login rejected: {0}")]
+    AuthRejected(String),
     /// 内部错误。
     #[error("internal error: {0}")]
     Internal(String),
@@ -122,7 +127,7 @@ pub struct PlaybackThrottlePreflightEntry {
     pub kind: &'static str,
     /// 预检是否成功。
     pub ok: bool,
-    /// 失败时的安全错误码（`preflight_failed`）。
+    /// 失败时的安全错误码（`preflight_failed` / `login_rejected`）。
     pub error: Option<&'static str>,
     /// 绕过风险码列表。
     pub bypass_risks: Vec<String>,
@@ -327,10 +332,10 @@ struct DirectionRuntime {
 }
 
 impl DirectionRuntime {
-    fn fail(&mut self) {
+    fn fail(&mut self, diagnostic: &str) {
         self.observed_bps = None;
         self.verification_ok = None;
-        self.diagnostic = Some(DIAG_CHECK_FAILED.to_owned());
+        self.diagnostic = Some(diagnostic.to_owned());
     }
 }
 
@@ -465,6 +470,7 @@ impl PlaybackThrottleService {
             let mut runtime = self.inner.runtime_lock();
             runtime.manual_release = has_sessions;
         }
+        self.inner.http.downloader_controls().clear_rejected();
         self.inner.reset_schedule();
         self.inner.evaluate_locked().await
     }
@@ -478,8 +484,10 @@ impl PlaybackThrottleService {
         self.inner
             .release_downloader_best_effort(downloader_id, "delete")
             .await;
-        let removed = self.inner.downloaders.delete(downloader_id).await?;
-        self.inner.forget_downloader(downloader_id);
+        let result = self.inner.downloaders.delete(downloader_id).await;
+        self.inner.clear_runtime(downloader_id);
+        let removed = result?;
+        self.inner.http.evict_downloader(downloader_id);
         if let Err(error) = self.inner.refresh_has_states().await {
             tracing::warn!(
                 downloader_id,
@@ -521,12 +529,14 @@ impl PlaybackThrottleService {
                 .await;
             clear_throttle_state = endpoint_conflict || released;
         }
-        let updated = self
+        let result = self
             .inner
             .downloaders
             .update_clearing_throttle_state(downloader_id, patch, clear_throttle_state)
-            .await?;
-        self.inner.forget_downloader(downloader_id);
+            .await;
+        self.inner.clear_runtime(downloader_id);
+        let updated = result?;
+        self.inner.http.evict_downloader(downloader_id);
         Ok(updated)
     }
 
@@ -589,6 +599,13 @@ impl PlaybackThrottleService {
     }
 }
 
+fn map_downloader_error(error: ClientError) -> PlaybackThrottleError {
+    match error {
+        ClientError::AuthRejected(message) => PlaybackThrottleError::AuthRejected(message),
+        other => PlaybackThrottleError::Internal(other.to_string()),
+    }
+}
+
 impl Inner {
     fn runtime_lock(&self) -> MutexGuard<'_, Runtime> {
         self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
@@ -607,9 +624,8 @@ impl Inner {
         Ok(runtime.config.get_or_insert(config).clone())
     }
 
-    /// 丢弃单个下载器的熔断、登录会话与运行态。
-    fn forget_downloader(&self, downloader_id: i64) {
-        self.http.evict_downloader(downloader_id);
+    /// 只清运行态（保留登录会话与熔断），用于数据库操作失败后立即重新对账。
+    fn clear_runtime(&self, downloader_id: i64) {
         self.runtime_lock().downloaders.remove(&downloader_id);
     }
 
@@ -671,8 +687,13 @@ impl Inner {
                 downloader.failure_streak = downloader.failure_streak.saturating_add(1);
                 downloader.next_check_at =
                     Some(finished + self.backoff_delay(downloader.failure_streak));
-                downloader.upload.fail();
-                downloader.download.fail();
+                let diagnostic = if matches!(error, PlaybackThrottleError::AuthRejected(_)) {
+                    DIAG_LOGIN_REJECTED
+                } else {
+                    DIAG_CHECK_FAILED
+                };
+                downloader.upload.fail(diagnostic);
+                downloader.download.fail(diagnostic);
                 if downloader.failure_streak == 1 {
                     tracing::warn!(
                         downloader_id,
@@ -829,11 +850,11 @@ impl Inner {
         target: Target,
     ) -> Result<(), PlaybackThrottleError> {
         let driver = DownloaderDriver::from_record_without_breaker(self.http.clone(), record)
-            .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+            .map_err(map_downloader_error)?;
         let snapshot = driver
             .transfer_snapshot()
             .await
-            .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+            .map_err(map_downloader_error)?;
         let up_desired = target.upload.map(|value| driver.quantize_limit(value));
         let dl_desired = target.download.map(|value| driver.quantize_limit(value));
         let current = [
@@ -859,7 +880,7 @@ impl Inner {
         driver
             .set_global_transfer_limits(writes)
             .await
-            .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
+            .map_err(map_downloader_error)?;
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(record.id).or_default();
         downloader.alt_speed_enabled = snapshot.alt_speed_enabled;
@@ -945,8 +966,12 @@ impl Inner {
                 entry.utp_rate_limited = snapshot.utp_rate_limited;
                 entry.tcp_overhead_limited = snapshot.tcp_overhead_limited;
             }
-            Err(_) => {
-                entry.error = Some("preflight_failed");
+            Err(error) => {
+                entry.error = Some(if matches!(error, ClientError::AuthRejected(_)) {
+                    DIAG_LOGIN_REJECTED
+                } else {
+                    "preflight_failed"
+                });
             }
         }
         entry

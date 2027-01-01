@@ -211,6 +211,7 @@ impl SessionSlot {
 struct DownloaderSessions {
     qb_cookie: Option<SessionSlot>,
     tr_session_id: Option<SessionSlot>,
+    credentials_rejected: bool,
 }
 
 /// 单个下载器的控制状态：熔断器、并发信号量与有界会话缓存。
@@ -283,6 +284,23 @@ impl DownloaderControlState {
             value: Zeroizing::new(cookie),
             expires_at: Instant::now() + DOWNLOADER_SESSION_TTL,
         });
+        sessions.credentials_rejected = false;
+    }
+
+    /// 这份账号密码是否刚被下载器拒绝（后台路径据此不再自动登录）。
+    #[must_use]
+    pub fn credentials_rejected(&self) -> bool {
+        self.lock_sessions().credentials_rejected
+    }
+
+    /// 记住这份账号密码刚被拒绝。
+    pub fn mark_credentials_rejected(&self) {
+        self.lock_sessions().credentials_rejected = true;
+    }
+
+    /// 清除“账号密码被拒绝”标记（登录成功或管理员手动操作后）。
+    pub fn clear_credentials_rejected(&self) {
+        self.lock_sessions().credentials_rejected = false;
     }
 
     /// 清除 qBittorrent Cookie（403/401 或配置变更时）。
@@ -353,6 +371,13 @@ impl DownloaderControlRegistry {
     /// 淘汰单个下载器的控制状态（含会话缓存与熔断状态）。
     pub fn evict(&self, downloader_id: i64) {
         self.cache.invalidate(&downloader_id);
+    }
+
+    /// 清除所有下载器的“账号密码被拒绝”标记（管理员手动操作后允许重新登录）。
+    pub fn clear_rejected(&self) {
+        for (_, state) in self.cache.iter() {
+            state.clear_credentials_rejected();
+        }
     }
 
     /// 当前缓存条目数（仅测试用于验证容量上限）。

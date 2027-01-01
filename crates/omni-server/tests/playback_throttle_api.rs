@@ -592,6 +592,25 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
     .expect("record json");
     assert_eq!(payload["episode_offset"], -12);
 
+    let duplicate = mcp_create_subscription(
+        &app,
+        &raw_key,
+        json!({
+            "title": "MCP Show",
+            "media_type": "tv",
+            "media_source": "tmdb",
+            "media_id": "1000",
+            "season": 1
+        }),
+    )
+    .await;
+    assert_eq!(duplicate.status, StatusCode::OK, "{}", duplicate.text());
+    let duplicate_body = duplicate.json();
+    assert_eq!(
+        duplicate_body["error"]["code"], -32602,
+        "duplicate subscription must be invalid params: {duplicate_body}"
+    );
+
     for offset in [2_001_i64, -2_001] {
         let response = mcp_create_subscription(
             &app,

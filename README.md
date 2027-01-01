@@ -20,7 +20,7 @@
 
 ### 2. 下载器联动与自动化入库整理
 - **原生下载器集成**：支持 qBittorrent WebUI v2 与 Transmission JSON-RPC，完整解析 BEP 52 v2-only / hybrid 种子；实时速度曲线、限速、批量暂停/恢复与历史记录。
-- **播放时自动限速（可选，默认关闭）**：有人通过内置媒体服务在外网播放时，自动压低 qBittorrent / Transmission 的上传（局域网播放时可压低下载；Transmission 里单独设为不受全局限制的任务除外），多台下载器平分总额，播放结束后恢复原来的限速；期间你在下载器里自己改了或关掉了限速，就以你的为准；异常退出后，下次启动会自动恢复。目前通过超管接口 `/api/v1/system/playback-throttle` 配置。
+- **播放时自动限速（可选，默认关闭）**：有人通过内置媒体服务在外网播放时，自动压低 qBittorrent / Transmission 的上传（局域网播放时可压低下载；Transmission 里单独设为不受全局限制的任务除外），多台下载器平分总额，播放结束后恢复原来的限速；期间你在下载器里自己改了或关掉了限速，就以你的为准（qBittorrent 原本不限速时改回 0 分不出来，会再次限速，请改为调用下述接口的 `/restore` 手动解除）；异常退出后，下次启动会自动恢复。目前通过超管接口 `/api/v1/system/playback-throttle` 配置。
 - **目录监控与安全转移**：支持硬链接、符号链接、复制与移动（跨盘原子落盘），自动模板重命名、写入 NFO 与封面、刷新外部 Emby / Jellyfin / Plex 媒体库，并支持一键回滚（硬链接回滚不影响做种源文件）。
 - **独立原地影视刮削**：不移动文件即可对已整理影片或已入库媒体库补刮 NFO / 海报 / 背景图，支持手动指定 TMDB ID 纠偏与自动触发内置 Emby 增量扫描；可通过超管 REST API 或 MCP 工具调用。
 - **音乐标签与整理**：内置纯 Rust 音频标签解析与封面提取、本地音乐库扫描及 MusicBrainz 匹配写回。
@@ -130,7 +130,7 @@ curl -s -X POST http://127.0.0.1:3001/api/v1/auth/login \
 
 ### 部署安全提示
 
-- **反向代理**：配置 `OMNIPILOT_TRUSTED_PROXIES`（仅列入实际代理 IP/CIDR）并在代理层设置 `X-Forwarded-For` 与 `X-Forwarded-Proto`，客户端 IP 限流、播放时自动限速与资源 Cookie 的 `Secure` 属性才能准确生效（缺少 `X-Forwarded-For` 时分不清播放来自外网还是局域网，不会限速）；未受信来源的 `X-Forwarded-*` 会被忽略。单层代理使用 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header X-Forwarded-Proto $scheme;` 即可；多层可信代理链（如 CDN → Nginx → OmniPilot）须保留外层面向客户端的协议，或让每个可信跳一致地追加协议，避免内层代理用 `$scheme` 覆盖外层 `https`（多 token 链短于可信跳数时按不安全来源 fail-closed 处理）。
+- **反向代理**：配置 `OMNIPILOT_TRUSTED_PROXIES`（仅列入实际代理 IP/CIDR）并在代理层设置 `X-Forwarded-For` 与 `X-Forwarded-Proto`，客户端 IP 限流、播放时自动限速与资源 Cookie 的 `Secure` 属性才能准确生效（没有配置可信代理时，经代理的播放都按代理自己的地址判断；配置了但缺少 `X-Forwarded-For` 时不会限速。用公网 IPv6 地址访问算外网，内网 IPv6 地址算局域网）；未受信来源的 `X-Forwarded-*` 会被忽略。单层代理使用 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header X-Forwarded-Proto $scheme;` 即可；多层可信代理链（如 CDN → Nginx → OmniPilot）须保留外层面向客户端的协议，或让每个可信跳一致地追加协议，避免内层代理用 `$scheme` 覆盖外层 `https`（多 token 链短于可信跳数时按不安全来源 fail-closed 处理）。
 - **访问日志**：反向代理访问日志应脱敏 Emby 请求的 `?api_key=` 查询串，或优先让客户端使用 `X-Emby-Token` 请求头，避免密钥落入日志。
 - **内置媒体服务**：`OMNIPILOT_EMBY_*`、`OMNIPILOT_SUBSONIC_*`、`OMNIPILOT_ABS_*` 默认全部关闭；如需开启且绑定 `0.0.0.0`，应通过防火墙 / 反向代理限制来源，避免直接暴露到公网。
 

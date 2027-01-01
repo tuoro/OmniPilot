@@ -1567,6 +1567,7 @@ fn map_client_error(error: &ClientError, code: &'static str, label: &str) -> Dow
         ClientError::CircuitOpen(_) => format!("{label}熔断中"),
         ClientError::Status { status, .. } => format!("{label}返回 HTTP {status}"),
         ClientError::NotFound(_) => format!("{label}中不存在该资源"),
+        ClientError::AuthRejected(_) => format!("{label}登录被拒绝"),
         _ => format!("{label}请求失败"),
     };
     DownloadError::Upstream(code, message)
@@ -1587,6 +1588,7 @@ fn client_error_code(error: &ClientError) -> String {
         ClientError::CircuitOpen(_) => "circuit_open",
         ClientError::Status { .. } => "downloader_error",
         ClientError::NotFound(_) => "not_found",
+        ClientError::AuthRejected(_) => "login_rejected",
         ClientError::Busy(_) => "busy",
         _ => "downloader_error",
     }
@@ -1599,6 +1601,7 @@ fn client_error_message(error: &ClientError) -> String {
         ClientError::CircuitOpen(_) => "下载器熔断中".to_owned(),
         ClientError::Status { status, .. } => format!("下载器返回 HTTP {status}"),
         ClientError::NotFound(_) => "下载器中不存在该资源".to_owned(),
+        ClientError::AuthRejected(_) => "下载器登录被拒绝".to_owned(),
         ClientError::Busy(_) => "下载器繁忙".to_owned(),
         _ => "下载器请求失败".to_owned(),
     }

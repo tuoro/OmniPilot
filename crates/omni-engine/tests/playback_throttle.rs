@@ -62,6 +62,12 @@ struct QbState {
     delay_transfer_ms: u64,
     cookie: String,
     cookies: Vec<Option<String>>,
+    password: String,
+    failed_logins: u32,
+    banned_until: Option<Instant>,
+    ban_duration: Duration,
+    login_requests: usize,
+    fail_login_status: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -78,6 +84,8 @@ impl QbMock {
                 limit_utp_rate: true,
                 limit_tcp_overhead: true,
                 cookie: "throttle-sid".to_owned(),
+                password: "{{SECRET_8n4pe5mg}}".to_owned(),
+                ban_duration: Duration::from_secs(3600),
                 ..QbState::default()
             })),
         }
@@ -95,6 +103,7 @@ impl QbMock {
 async fn spawn_qb_mock(mock: QbMock) -> SocketAddr {
     let router = Router::new()
         .route("/api/v2/auth/login", post(qb_login))
+        .route("/api/v2/app/version", get(qb_version))
         .route("/api/v2/app/preferences", get(qb_preferences))
         .route("/api/v2/app/setPreferences", post(qb_set_preferences))
         .route("/api/v2/transfer/info", get(qb_transfer_info))
@@ -107,8 +116,40 @@ async fn spawn_qb_mock(mock: QbMock) -> SocketAddr {
     spawn_router(router).await
 }
 
-async fn qb_login(State(mock): State<QbMock>) -> Response {
-    let cookie = format!("SID={}; HttpOnly; Path=/", mock.state().cookie);
+async fn qb_login(State(mock): State<QbMock>, body: Bytes) -> Response {
+    let mut state = mock.state();
+    state.login_requests += 1;
+    if let Some(status) = state.fail_login_status {
+        return (
+            StatusCode::from_u16(status).expect("login status"),
+            "login failed",
+        )
+            .into_response();
+    }
+    let now = Instant::now();
+    if let Some(until) = state.banned_until {
+        if now < until {
+            return (
+                StatusCode::FORBIDDEN,
+                "Your IP address has been banned after too many failed authentication attempts.",
+            )
+                .into_response();
+        }
+        state.banned_until = None;
+        state.failed_logins = 0;
+    }
+    let form = form_map(&body);
+    let ok = form.get("username").map(String::as_str) == Some("admin")
+        && form.get("password").map(String::as_str) == Some(state.password.as_str());
+    if !ok {
+        state.failed_logins += 1;
+        if state.failed_logins >= 5 {
+            state.banned_until = Some(now + state.ban_duration);
+        }
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    state.failed_logins = 0;
+    let cookie = format!("SID={}; HttpOnly; Path=/", state.cookie);
     (
         StatusCode::OK,
         [(
@@ -118,6 +159,19 @@ async fn qb_login(State(mock): State<QbMock>) -> Response {
         "Ok.",
     )
         .into_response()
+}
+
+fn qb_authenticated(headers: &HeaderMap, state: &QbState) -> bool {
+    let expected = format!("SID={}", state.cookie);
+    headers.get("cookie").and_then(|value| value.to_str().ok()) == Some(expected.as_str())
+}
+
+async fn qb_version(State(mock): State<QbMock>, headers: HeaderMap) -> Response {
+    let state = mock.state();
+    if !qb_authenticated(&headers, &state) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    (StatusCode::OK, "v5.0.0").into_response()
 }
 
 async fn qb_preferences(State(mock): State<QbMock>, headers: HeaderMap) -> Response {
@@ -131,6 +185,9 @@ async fn qb_preferences(State(mock): State<QbMock>, headers: HeaderMap) -> Respo
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned),
     );
+    if !qb_authenticated(&headers, &state) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
     if state.fail_preferences {
         return (StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
     }
@@ -148,13 +205,16 @@ async fn qb_preferences(State(mock): State<QbMock>, headers: HeaderMap) -> Respo
         .into_response()
 }
 
-async fn qb_transfer_info(State(mock): State<QbMock>) -> Response {
+async fn qb_transfer_info(State(mock): State<QbMock>, headers: HeaderMap) -> Response {
     let delay = mock.state().delay_transfer_ms;
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     let mut state = mock.state();
     state.requests.push("GET /api/v2/transfer/info".to_owned());
+    if !qb_authenticated(&headers, &state) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
     if state.fail_transfer_info {
         return (StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
     }
@@ -175,12 +235,19 @@ async fn qb_transfer_info(State(mock): State<QbMock>) -> Response {
         .into_response()
 }
 
-async fn qb_speed_limits_mode(State(mock): State<QbMock>) -> Response {
-    let alt = mock.state().alt_speed;
-    (StatusCode::OK, if alt { "1" } else { "0" }).into_response()
+async fn qb_speed_limits_mode(State(mock): State<QbMock>, headers: HeaderMap) -> Response {
+    let state = mock.state();
+    if !qb_authenticated(&headers, &state) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    (StatusCode::OK, if state.alt_speed { "1" } else { "0" }).into_response()
 }
 
-async fn qb_set_preferences(State(mock): State<QbMock>, body: Bytes) -> Response {
+async fn qb_set_preferences(
+    State(mock): State<QbMock>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let form = form_map(&body);
     let payload: Value = form
         .get("json")
@@ -190,6 +257,9 @@ async fn qb_set_preferences(State(mock): State<QbMock>, body: Bytes) -> Response
     state
         .requests
         .push("POST /api/v2/app/setPreferences".to_owned());
+    if !qb_authenticated(&headers, &state) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
     state.set_preferences.push(payload.clone());
     if state.fail_set_preferences {
         return (StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
@@ -3973,6 +4043,7 @@ async fn rename_does_not_wait_for_throttle_operation_lock() {
 async fn password_update_clears_stale_failure_backoff() {
     let fixture = setup().await;
     fail_into_backoff(&fixture).await;
+    fixture.mock.state().password = "new-password".to_owned();
     assert_update_clears_backoff(
         &fixture,
         DownloaderPatch {
@@ -4333,4 +4404,419 @@ async fn alt_mode_status_keeps_alt_baseline_across_ticks() {
         second.downloaders[0].upload.baseline_limit_enabled,
         Some(true)
     );
+}
+
+#[tokio::test]
+async fn failed_update_reapplies_limit_on_next_tick() {
+    let fixture = setup_with_interval("failed-update", Duration::from_secs(30), 0, 0).await;
+    let (_other_id, _other_addr) =
+        add_qb_downloader(&fixture.harness, QbMock::new(0, 0), "taken").await;
+    let new_mock = QbMock::new(0, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    let mut config = enabled_config(10_000, 256);
+    config.downloader_ids = Some(vec![fixture.downloader_id]);
+    fixture.service.update_config(config).await.expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+
+    let error = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                name: Some("taken".to_owned()),
+                base_url: Some(format!("http://{new_addr}")),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect_err("duplicate name must fail");
+    assert!(
+        matches!(error, omni_engine::PlaybackThrottleError::Storage(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "release must have written the old baseline before the database rejected the update"
+    );
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("next tick must reapply immediately");
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        TARGET_UP,
+        "failed update must not leave the throttle released until the stale check time"
+    );
+}
+
+#[tokio::test]
+async fn failed_delete_reapplies_limit_on_next_tick() {
+    let fixture = setup_with_interval("failed-delete", Duration::from_secs(30), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    sqlx::query(
+        "CREATE TRIGGER fail_downloader_delete BEFORE DELETE ON downloaders \
+         BEGIN SELECT RAISE(ABORT, 'delete rejected'); END",
+    )
+    .execute(fixture.harness.db.pool())
+    .await
+    .expect("install failing delete trigger");
+
+    let result = fixture
+        .service
+        .delete_downloader(fixture.downloader_id)
+        .await;
+    assert!(result.is_err(), "database delete must fail: {result:?}");
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "release must have written the old baseline before the database rejected the delete"
+    );
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("next tick must reapply immediately");
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        TARGET_UP,
+        "failed delete must not leave the throttle released until the stale check time"
+    );
+}
+
+#[tokio::test]
+async fn wrong_password_background_stops_after_first_rejection() {
+    let fixture = setup_with_interval("wrong-password", Duration::from_millis(5), 0, 0).await;
+    fixture.mock.state().password = "wrong-password".to_owned();
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("first tick fails login");
+    assert_eq!(fixture.mock.state().login_requests, 1);
+    assert_eq!(fixture.mock.state().failed_logins, 1);
+    assert!(fixture.mock.state().banned_until.is_none());
+    let status = fixture.service.status().await.expect("status");
+    let entry = status
+        .downloaders
+        .iter()
+        .find(|entry| entry.downloader_id == fixture.downloader_id)
+        .expect("downloader status");
+    assert_eq!(
+        entry.upload.diagnostic.as_deref(),
+        Some("login_rejected"),
+        "status must expose the rejected login"
+    );
+
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        fixture.service.tick().await.expect("tick");
+    }
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        1,
+        "background must not retry rejected credentials"
+    );
+    assert_eq!(fixture.mock.state().failed_logins, 1);
+    assert!(fixture.mock.state().banned_until.is_none());
+
+    fixture.tracker.clear();
+    fixture.service.tick().await.expect("stop");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("start again");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        1,
+        "target changes must not bypass the rejected credentials marker"
+    );
+
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fixture.service.tick().await.expect("tick");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        1,
+        "fixing qBittorrent alone must not make background retry"
+    );
+
+    let result = fixture
+        .harness
+        .downloads
+        .test_downloader(fixture.downloader_id)
+        .await
+        .expect("test connection");
+    assert!(
+        result.ok,
+        "test connection must recover: {}",
+        result.message
+    );
+    assert_eq!(fixture.mock.state().login_requests, 2);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fixture.service.tick().await.expect("background resumes");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().login_requests, 2);
+}
+
+#[tokio::test]
+async fn wrong_password_update_recovers_next_tick() {
+    let fixture =
+        setup_with_interval("wrong-password-update", Duration::from_millis(5), 0, 0).await;
+    fixture.mock.state().password = "wrong-password".to_owned();
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("first tick fails login");
+    assert_eq!(fixture.mock.state().login_requests, 1);
+
+    let updated = fixture
+        .service
+        .update_downloader(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                password: Some(Some("wrong-password".to_owned())),
+                ..DownloaderPatch::default()
+            },
+        )
+        .await
+        .expect("update")
+        .expect("downloader exists");
+    assert_eq!(updated.id, fixture.downloader_id);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fixture.service.tick().await.expect("tick");
+    assert_eq!(fixture.mock.state().login_requests, 2);
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+}
+
+#[tokio::test]
+async fn manual_restore_recovers_from_rejected_login() {
+    let fixture =
+        setup_with_interval("rejected-manual-restore", Duration::from_millis(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().login_requests, 1);
+
+    {
+        let mut state = fixture.mock.state();
+        state.password = "changed-in-qb".to_owned();
+        state.cookie = "rotated-session".to_owned();
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fixture.service.tick().await.expect("rejected relogin");
+    assert_eq!(fixture.mock.state().login_requests, 2);
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("login_rejected")
+    );
+
+    fixture.mock.state().password = "{{SECRET_8n4pe5mg}}".to_owned();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    fixture.service.tick().await.expect("background skips");
+    assert_eq!(fixture.mock.state().login_requests, 2);
+
+    fixture
+        .service
+        .restore_all()
+        .await
+        .expect("manual restore must bypass rejected marker");
+    assert_eq!(fixture.mock.state().login_requests, 3);
+    assert_eq!(fixture.mock.state().regular_up, 0);
+}
+
+#[tokio::test]
+async fn login_5xx_keeps_retrying_without_rejection() {
+    let fixture = setup_with_interval("login-5xx", Duration::from_millis(5), 0, 0).await;
+    fixture.mock.state().password = "wrong-password".to_owned();
+    fixture.mock.state().fail_login_status = Some(503);
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("first tick");
+    assert_eq!(fixture.mock.state().login_requests, 1);
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("check_failed"),
+        "5xx is a transport failure, not a rejected login"
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fixture.service.tick().await.expect("second tick");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        2,
+        "5xx must still retry on the normal backoff"
+    );
+    fixture.mock.state().fail_login_status = None;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    fixture.service.tick().await.expect("third tick");
+    assert_eq!(fixture.mock.state().login_requests, 3);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    fixture.service.tick().await.expect("fourth tick");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "after the real 401 the marker must stop further background logins"
+    );
+}
+
+#[tokio::test]
+async fn cookie_rotation_relogins_once_and_keeps_throttling() {
+    let fixture = setup_with_interval("cookie-rotation", Duration::from_millis(5), 0, 0).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    assert_eq!(fixture.mock.state().login_requests, 1);
+
+    fixture.mock.state().cookie = "restarted-session".to_owned();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("relogin after rotation");
+    assert_eq!(fixture.mock.state().login_requests, 2);
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let status = fixture.service.status().await.expect("status");
+    assert_ne!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("login_rejected")
+    );
+}
+
+#[tokio::test]
+async fn banned_login_403_is_rejected_and_recovers_after_expiry() {
+    let fixture = setup_with_interval("banned-login", Duration::from_millis(5), 0, 0).await;
+    {
+        let mut state = fixture.mock.state();
+        state.failed_logins = 5;
+        state.banned_until = Some(Instant::now() + Duration::from_millis(80));
+        state.ban_duration = Duration::from_millis(80);
+    }
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("banned login fails");
+    assert_eq!(fixture.mock.state().login_requests, 1);
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("login_rejected")
+    );
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        fixture.service.tick().await.expect("tick");
+    }
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        1,
+        "403 banned must not be retried by background"
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let result = fixture
+        .harness
+        .downloads
+        .test_downloader(fixture.downloader_id)
+        .await
+        .expect("test connection");
+    assert!(
+        result.ok,
+        "ban expiry must allow recovery: {}",
+        result.message
+    );
+    assert_eq!(fixture.mock.state().login_requests, 2);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fixture.service.tick().await.expect("background resumes");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+}
+
+#[test]
+fn rejected_login_is_visible_in_logs_and_test_result() {
+    let logs = install_global_logs();
+    let thread = std::thread::current().id();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let fixture = setup_with_interval("rejected-log", Duration::from_millis(5), 0, 0).await;
+        fixture.mock.state().password = "wrong-password".to_owned();
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        wan_session(&fixture, 8_000_000);
+        fixture.service.tick().await.expect("first failure");
+        let result = fixture
+            .harness
+            .downloads
+            .test_downloader(fixture.downloader_id)
+            .await
+            .expect("test connection");
+        assert!(!result.ok);
+        assert_eq!(result.message, "下载器登录被拒绝");
+        let preflight = fixture
+            .service
+            .preflight(Some(vec![fixture.downloader_id]))
+            .await
+            .expect("preflight");
+        assert_eq!(
+            preflight[0].error,
+            Some("login_rejected"),
+            "preflight status must expose the rejected login"
+        );
+        let warned =
+            logs.lock()
+                .expect("logs lock")
+                .iter()
+                .any(|(event_thread, level, message)| {
+                    *event_thread == thread
+                        && *level == tracing::Level::WARN
+                        && message.contains("playback throttle downloader failed")
+                        && message.contains("downloader login rejected")
+                });
+        assert!(warned, "background failure log must say login rejected");
+    });
 }

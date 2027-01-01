@@ -130,7 +130,13 @@ impl TransmissionClient {
         .map_err(|error| ClientError::Serialization(error.to_string()))?;
         let mut attempts = 0_u8;
         loop {
-            let session_id = self.controls.state(self.downloader_id).tr_session_id();
+            let state = self.controls.state(self.downloader_id);
+            if self.bypass_breaker && state.credentials_rejected() {
+                return Err(ClientError::AuthRejected(
+                    "Transmission authentication rejected".to_owned(),
+                ));
+            }
+            let session_id = state.tr_session_id();
             let mut headers: Vec<(&str, &str)> = Vec::new();
             headers.push(("Content-Type", "application/json"));
             if let Some(authorization) = self.authorization.as_deref() {
@@ -155,6 +161,14 @@ impl TransmissionClient {
                 })
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
+            if response.status == 401 || response.status == 403 {
+                state.mark_credentials_rejected();
+                return Err(ClientError::AuthRejected(format!(
+                    "Transmission authentication rejected (HTTP {})",
+                    response.status
+                )));
+            }
+            state.clear_credentials_rejected();
             if response.status == 409 {
                 let next_session = response
                     .header("x-transmission-session-id")
@@ -168,9 +182,7 @@ impl TransmissionClient {
                 if attempts == 0 {
                     if let Some(next_session) = next_session {
                         attempts = attempts.saturating_add(1);
-                        self.controls
-                            .state(self.downloader_id)
-                            .set_tr_session_id(next_session);
+                        state.set_tr_session_id(next_session);
                         continue;
                     }
                 }
@@ -180,12 +192,6 @@ impl TransmissionClient {
                     &secrets,
                     "Transmission session handshake",
                 ));
-            }
-            if response.status == 401 || response.status == 403 {
-                return Err(ClientError::Status {
-                    status: response.status,
-                    message: "Transmission authentication failed".to_owned(),
-                });
             }
             if !is_success(&response) {
                 return Err(status_error(

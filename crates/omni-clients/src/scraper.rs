@@ -920,7 +920,7 @@ impl MediaScraper {
 
         let repo = self.inner.repo.clone();
         let inner = Arc::clone(&self.inner);
-        let flight_key = cache_key.to_owned();
+        let flight_key = format!("{generation}:{cache_key}");
         let loader_key = cache_key.to_owned();
         let provider_name = provider.to_owned();
         let payload = self
@@ -1682,6 +1682,55 @@ mod tests {
             current_l1.get("stale-key").await.is_none(),
             "an in-flight empty result from before invalidate_all must not enter current L1"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn invalidate_all_does_not_join_stale_inflight_flight() {
+        use crate::model::{MediaInfo, SearchPage};
+
+        let (scraper, dir) = test_scraper(ScraperConfig::default()).await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let first = {
+            let scraper = scraper.clone();
+            tokio::spawn(async move {
+                scraper
+                    .cached::<SearchPage, _, _>("flight-key", "tmdb", || async move {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.await;
+                        Ok(SearchPage {
+                            results: vec![MediaInfo {
+                                title: "old".to_owned(),
+                                ..MediaInfo::default()
+                            }],
+                            ..SearchPage::default()
+                        })
+                    })
+                    .await
+            })
+        };
+        started_rx.await.expect("old loader started");
+        scraper.invalidate_all();
+        let fresh = tokio::time::timeout(
+            Duration::from_millis(200),
+            scraper.cached::<SearchPage, _, _>("flight-key", "tmdb", || async {
+                Ok(SearchPage {
+                    results: vec![MediaInfo {
+                        title: "new".to_owned(),
+                        ..MediaInfo::default()
+                    }],
+                    ..SearchPage::default()
+                })
+            }),
+        )
+        .await
+        .expect("new generation must not join the stale flight")
+        .expect("fresh result");
+        assert_eq!(fresh.results[0].title, "new");
+        release_tx.send(()).expect("release old loader");
+        let old = first.await.expect("join old task").expect("old result");
+        assert_eq!(old.results[0].title, "old");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -522,7 +522,8 @@ async fn plex_episode_lookup_reads_only_target_season() {
             200,
             json!({ "MediaContainer": { "Metadata": [
                 {"type": "season", "index": 1, "ratingKey": "421"},
-                {"type": "season", "index": 2, "ratingKey": "422"}
+                {"type": "season", "index": 2, "ratingKey": "422"},
+                {"type": "season", "title": "All episodes", "ratingKey": "42"}
             ] } }),
         ),
         "/library/metadata/422/children" => MockResponse::json(
@@ -552,13 +553,23 @@ async fn plex_episode_lookup_reads_only_target_season() {
         vec![1, 3]
     );
     let requests = server.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/library/metadata/42/children")
+            .count(),
+        1,
+        "the unnumbered All episodes pseudo-season must not be read as a season"
+    );
     let season_list = requests
         .iter()
         .find(|request| request.path == "/library/metadata/42/children")
         .expect("show children request");
-    assert_eq!(
-        query_param(season_list, "excludeAllLeaves").as_deref(),
-        Some("1")
+    assert!(
+        requests
+            .iter()
+            .all(|request| query_param(request, "excludeAllLeaves").is_none()),
+        "Plex children requests must not send excludeAllLeaves"
     );
     assert_eq!(
         query_param(season_list, "X-Plex-Container-Start").as_deref(),

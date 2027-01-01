@@ -608,7 +608,6 @@ impl MediaServerClient {
     async fn plex_children(&self, rating_key: &str) -> Result<Vec<Value>, ClientError> {
         let mut url = self.endpoint(&format!("/library/metadata/{rating_key}/children"))?;
         url.query_pairs_mut()
-            .append_pair("excludeAllLeaves", "1")
             .append_pair("X-Plex-Container-Start", "0")
             .append_pair(
                 "X-Plex-Container-Size",

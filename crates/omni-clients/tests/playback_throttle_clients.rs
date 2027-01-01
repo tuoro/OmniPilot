@@ -535,3 +535,282 @@ async fn transmission_3_00_real_session_stats_speeds_parse() {
     assert_eq!(snapshot.upload.speed_bps, 12345);
     assert_eq!(snapshot.download.speed_bps, 67890);
 }
+
+#[derive(Default)]
+struct QbAuthState {
+    /// 5.x 之前密码错误返回 `200 Fails.`，之后返回 `401`。
+    legacy: bool,
+    password: String,
+    cookie: String,
+    failed_logins: u32,
+    banned_until: Option<std::time::Instant>,
+    ban_duration: std::time::Duration,
+    login_requests: usize,
+}
+
+fn qb_auth_handler(
+    state: &std::sync::Arc<std::sync::Mutex<QbAuthState>>,
+    request: &MockRequest,
+) -> MockResponse {
+    let mut guard = state.lock().expect("qb auth lock");
+    if request.path == "/api/v2/auth/login" {
+        guard.login_requests += 1;
+        let now = std::time::Instant::now();
+        if let Some(until) = guard.banned_until {
+            if now < until {
+                return MockResponse::text(403, "banned");
+            }
+            guard.banned_until = None;
+            guard.failed_logins = 0;
+        }
+        let form = form_map(&request.body);
+        let ok = form.get("username").map(String::as_str) == Some("admin")
+            && form.get("password").map(String::as_str) == Some(guard.password.as_str());
+        if !ok {
+            guard.failed_logins += 1;
+            if guard.failed_logins >= 5 {
+                guard.banned_until = Some(now + guard.ban_duration);
+            }
+            return if guard.legacy {
+                MockResponse::text(200, "Fails.")
+            } else {
+                MockResponse::text(401, "Unauthorized")
+            };
+        }
+        guard.failed_logins = 0;
+        return MockResponse::text(200, "Ok.").header(
+            "Set-Cookie",
+            &format!("SID={}; HttpOnly; Path=/", guard.cookie),
+        );
+    }
+    let expected = format!("SID={}", guard.cookie);
+    if request.headers.get("cookie").map(String::as_str) != Some(expected.as_str()) {
+        return MockResponse::text(403, "Forbidden");
+    }
+    match request.path.as_str() {
+        "/api/v2/app/version" => MockResponse::text(200, "v5.3.2"),
+        "/api/v2/transfer/info" => MockResponse::json(
+            200,
+            json!({
+                "up_info_speed": 111,
+                "dl_info_speed": 222,
+                "up_rate_limit": 4096,
+                "dl_rate_limit": 0
+            }),
+        ),
+        "/api/v2/app/preferences" => MockResponse::json(
+            200,
+            json!({
+                "limit_utp_rate": true,
+                "limit_tcp_overhead": true,
+                "dl_limit": 0,
+                "up_limit": 4096,
+                "alt_dl_limit": 0,
+                "alt_up_limit": 0
+            }),
+        ),
+        "/api/v2/transfer/speedLimitsMode" => MockResponse::text(200, "0"),
+        "/api/v2/app/setPreferences" => MockResponse::text(200, ""),
+        _ => MockResponse::text(404, "Not Found"),
+    }
+}
+
+#[tokio::test]
+async fn qb_background_stops_rejected_login_and_user_path_recovers() {
+    for legacy in [false, true] {
+        check_qb_rejected_login(legacy).await;
+    }
+}
+
+async fn check_qb_rejected_login(legacy: bool) {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(QbAuthState {
+        legacy,
+        password: "wrong".to_owned(),
+        cookie: "sid-1".to_owned(),
+        ban_duration: std::time::Duration::from_secs(3600),
+        ..QbAuthState::default()
+    }));
+    let handler_state = std::sync::Arc::clone(&state);
+    let server = MockServer::start(move |request| qb_auth_handler(&handler_state, request)).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let record = record(DownloaderKind::Qbittorrent, &server.base_url());
+    let background =
+        DownloaderDriver::from_record_without_breaker(http.clone(), &record).expect("driver");
+    let user = DownloaderDriver::from_record(http, &record).expect("driver");
+
+    let error = background
+        .transfer_snapshot()
+        .await
+        .expect_err("wrong password must fail");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert_eq!(state.lock().expect("lock").login_requests, 1);
+
+    let error = background
+        .transfer_snapshot()
+        .await
+        .expect_err("background must not retry");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert_eq!(
+        state.lock().expect("lock").login_requests,
+        1,
+        "background must not send another login"
+    );
+
+    let error = user
+        .test_connection()
+        .await
+        .expect_err("user path must still attempt login");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert_eq!(state.lock().expect("lock").login_requests, 2);
+
+    state.lock().expect("lock").password = "throttle-secret".to_owned();
+    let version = user.test_connection().await.expect("user path recovers");
+    assert_eq!(version, "v5.3.2");
+    assert_eq!(state.lock().expect("lock").login_requests, 3);
+
+    let snapshot = background
+        .transfer_snapshot()
+        .await
+        .expect("background resumes with the fresh cookie");
+    assert_eq!(snapshot.upload.regular.bytes, 4096);
+    assert_eq!(state.lock().expect("lock").login_requests, 3);
+
+    state.lock().expect("lock").cookie = "sid-2".to_owned();
+    background
+        .transfer_snapshot()
+        .await
+        .expect("a successful login lets background log in again after the session expires");
+    assert_eq!(state.lock().expect("lock").login_requests, 4);
+}
+
+#[tokio::test]
+async fn qb_banned_login_403_maps_to_auth_rejected_until_expiry() {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(QbAuthState {
+        password: "wrong".to_owned(),
+        cookie: "sid-1".to_owned(),
+        failed_logins: 4,
+        ban_duration: std::time::Duration::from_secs(3600),
+        ..QbAuthState::default()
+    }));
+    let handler_state = std::sync::Arc::clone(&state);
+    let server = MockServer::start(move |request| qb_auth_handler(&handler_state, request)).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let user = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url()),
+    )
+    .expect("driver");
+
+    let error = user.test_connection().await.expect_err("fifth failure");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert!(state.lock().expect("lock").banned_until.is_some());
+
+    let error = user.test_connection().await.expect_err("banned");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("HTTP 403"),
+        "banned login must be visible: {error}"
+    );
+
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.banned_until = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        guard.password = "throttle-secret".to_owned();
+    }
+    let version = user.test_connection().await.expect("ban expiry recovers");
+    assert_eq!(version, "v5.3.2");
+}
+
+#[derive(Default)]
+struct TrAuthState {
+    password: String,
+    failed_auth: usize,
+    banned: bool,
+}
+
+fn tr_auth_handler(
+    state: &std::sync::Arc<std::sync::Mutex<TrAuthState>>,
+    request: &MockRequest,
+) -> MockResponse {
+    use base64::Engine as _;
+    let guard = state.lock().expect("tr auth lock");
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("admin:{}", guard.password))
+    );
+    if request.headers.get("authorization").map(String::as_str) != Some(expected.as_str()) {
+        let banned = guard.banned;
+        drop(guard);
+        state.lock().expect("tr auth lock").failed_auth += 1;
+        return MockResponse::text(if banned { 403 } else { 401 }, "Unauthorized");
+    }
+    if request
+        .headers
+        .get("x-transmission-session-id")
+        .map(String::as_str)
+        != Some("tr-session")
+    {
+        return MockResponse::text(409, "Conflict")
+            .header("X-Transmission-Session-Id", "tr-session");
+    }
+    let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+    let method = payload["method"].as_str().unwrap_or_default();
+    match method {
+        "session-get" => MockResponse::json(
+            200,
+            json!({"result": "success", "arguments": {"version": "4.0.6"}}),
+        ),
+        "session-stats" => MockResponse::json(
+            200,
+            json!({"result": "success", "arguments": {"uploadSpeed": 111, "downloadSpeed": 222}}),
+        ),
+        "session-set" => MockResponse::json(200, json!({"result": "success", "arguments": {}})),
+        _ => MockResponse::json(200, json!({"result": "success", "arguments": {}})),
+    }
+}
+
+#[tokio::test]
+async fn transmission_background_stops_rejected_auth_and_user_path_recovers() {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(TrAuthState {
+        password: "wrong".to_owned(),
+        ..TrAuthState::default()
+    }));
+    let handler_state = std::sync::Arc::clone(&state);
+    let server = MockServer::start(move |request| tr_auth_handler(&handler_state, request)).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let record = record(DownloaderKind::Transmission, &server.base_url());
+    let background =
+        DownloaderDriver::from_record_without_breaker(http.clone(), &record).expect("driver");
+    let user = DownloaderDriver::from_record(http, &record).expect("driver");
+
+    let error = background
+        .transfer_snapshot()
+        .await
+        .expect_err("wrong password must fail");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert_eq!(state.lock().expect("lock").failed_auth, 1);
+
+    let error = background
+        .transfer_snapshot()
+        .await
+        .expect_err("background must not retry");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert_eq!(state.lock().expect("lock").failed_auth, 1);
+
+    let error = user
+        .test_connection()
+        .await
+        .expect_err("user path must still attempt auth");
+    assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
+    assert_eq!(state.lock().expect("lock").failed_auth, 2);
+
+    state.lock().expect("lock").password = "throttle-secret".to_owned();
+    let version = user.test_connection().await.expect("user path recovers");
+    assert_eq!(version, "4.0.6");
+    let snapshot = background
+        .transfer_snapshot()
+        .await
+        .expect("background resumes");
+    assert_eq!(snapshot.upload.speed_bps, 111);
+    assert_eq!(state.lock().expect("lock").failed_auth, 2);
+}

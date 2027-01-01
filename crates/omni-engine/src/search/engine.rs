@@ -117,9 +117,10 @@ fn client_error_code(error: &ClientError) -> String {
         ClientError::NotFound(_) => "not_found".to_owned(),
         ClientError::Status { status, .. } => format!("{}{}", "http_", status),
         ClientError::Busy(_) => "busy".to_owned(),
-        ClientError::ProvidersFailed(_) | ClientError::Recognition(_) | ClientError::Cache(_) => {
-            "unknown_error".to_owned()
-        }
+        ClientError::ProvidersFailed(_)
+        | ClientError::Recognition(_)
+        | ClientError::Cache(_)
+        | ClientError::AuthRejected(_) => "unknown_error".to_owned(),
     }
 }
 

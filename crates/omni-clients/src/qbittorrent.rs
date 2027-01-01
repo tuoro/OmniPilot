@@ -137,6 +137,15 @@ impl QBittorrentClient {
             })
             .await
             .map_err(|error| error.redact_secrets(&secrets))?;
+        if matches!(response.status, 401 | 403) {
+            self.controls
+                .state(self.downloader_id)
+                .mark_credentials_rejected();
+            return Err(ClientError::AuthRejected(format!(
+                "qBittorrent login rejected (HTTP {})",
+                response.status
+            )));
+        }
         if !is_success(&response) {
             return Err(status_error(
                 response.status,
@@ -148,8 +157,11 @@ impl QBittorrentClient {
         let body = String::from_utf8_lossy(&response.body);
         let trimmed = body.trim();
         if trimmed.eq_ignore_ascii_case("Fails.") || trimmed.starts_with("Fails") {
-            return Err(ClientError::InvalidResponse(
-                "qBittorrent login failed".to_owned(),
+            self.controls
+                .state(self.downloader_id)
+                .mark_credentials_rejected();
+            return Err(ClientError::AuthRejected(
+                "qBittorrent login rejected: invalid credentials".to_owned(),
             ));
         }
         let mut sid: Option<String> = None;
@@ -185,6 +197,11 @@ impl QBittorrentClient {
     async fn ensure_login(&self, failed_cookie: Option<&str>) -> Result<(), ClientError> {
         let state = self.controls.state(self.downloader_id);
         let _guard = state.lock_qb_login().await;
+        if self.bypass_breaker && state.credentials_rejected() {
+            return Err(ClientError::AuthRejected(
+                "qBittorrent login rejected".to_owned(),
+            ));
+        }
         let current = state.qb_cookie();
         match failed_cookie {
             Some(failed) => {

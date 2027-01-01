@@ -680,7 +680,7 @@ async fn tv_subscription_requires_season() {
 }
 
 #[tokio::test]
-async fn completed_legacy_tv_without_season_can_be_renamed() {
+async fn legacy_tv_without_season_can_be_renamed_and_paused_but_not_resumed() {
     let (db, vault, _dir) = test_db("completed-legacy-season").await;
     let alice = create_user(&db, &vault, "alice").await;
     for (media_id, status) in [
@@ -740,7 +740,7 @@ async fn completed_legacy_tv_without_season_can_be_renamed() {
             .fetch_one(db.pool())
             .await
             .expect("paused id");
-    let error = repo
+    let renamed = repo
         .update(
             paused_id,
             Some(alice.id),
@@ -750,7 +750,26 @@ async fn completed_legacy_tv_without_season_can_be_renamed() {
             },
         )
         .await
-        .expect_err("paused legacy still requires season");
+        .expect("paused legacy rename")
+        .expect("paused exists");
+    assert_eq!(renamed.title, "Renamed Show");
+    assert_eq!(renamed.season, None);
+    assert_eq!(renamed.status, SubscriptionStatus::Paused);
+    repo.pause(paused_id, Some(alice.id))
+        .await
+        .expect("paused legacy pause again");
+
+    let error = repo
+        .update(
+            paused_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                status: Some(SubscriptionStatus::Active),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("becoming active still requires season");
     match error {
         StorageError::InvalidData(message) => {
             assert!(message.starts_with("season: "), "{message}");
@@ -758,6 +777,62 @@ async fn completed_legacy_tv_without_season_can_be_renamed() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
+
+    let set_error = || async {
+        sqlx::query("UPDATE subscriptions SET last_error = '请填写季号后恢复订阅' WHERE id = ?")
+            .bind(paused_id)
+            .execute(db.pool())
+            .await
+            .expect("seed last_error");
+    };
+    set_error().await;
+    let activated = repo
+        .update(
+            paused_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(1)),
+                status: Some(SubscriptionStatus::Active),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("fill season and activate")
+        .expect("paused exists");
+    assert_eq!(activated.status, SubscriptionStatus::Active);
+    assert_eq!(activated.season, Some(1));
+    assert_eq!(
+        activated.last_error, None,
+        "activation must clear last_error"
+    );
+
+    repo.pause(paused_id, Some(alice.id))
+        .await
+        .expect("pause before resume");
+    set_error().await;
+    let resumed = repo
+        .resume(paused_id, Some(alice.id))
+        .await
+        .expect("resume")
+        .expect("paused exists");
+    assert_eq!(resumed.status, SubscriptionStatus::Active);
+    assert_eq!(resumed.last_error, None, "resume must clear last_error");
+
+    let kept_season = repo
+        .update(
+            paused_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                media_type: Some(MediaType::Movie),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("a movie cannot keep the season");
+    assert!(
+        kept_season.to_string().contains("电影订阅不能指定季号"),
+        "{kept_season}"
+    );
 }
 
 #[tokio::test]

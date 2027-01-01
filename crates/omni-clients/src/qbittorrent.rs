@@ -717,11 +717,7 @@ impl QBittorrentClient {
             name: sanitize_output(&item.name, secrets, 512),
             state,
             progress,
-            total_size_bytes: if item.total_size > 0 {
-                qb_non_negative(item.total_size)
-            } else {
-                item.size
-            },
+            total_size_bytes: qb_total_size(item.total_size, item.size),
             ratio: if item.ratio.is_finite() {
                 item.ratio.max(0.0)
             } else {
@@ -883,11 +879,7 @@ impl QBittorrentClient {
                 0.0
             };
             let status = map_state(&item.state, progress);
-            let size_bytes = if item.total_size > 0 {
-                qb_non_negative(item.total_size)
-            } else {
-                item.size
-            };
+            let size_bytes = qb_total_size(item.total_size, item.size);
             let downloaded_bytes = ((size_bytes as f64) * progress).round() as u64;
             let name = sanitize_output(&item.name, &secrets, 512);
             let save_path = sanitize_output(&item.save_path, &secrets, 1024);
@@ -1305,6 +1297,13 @@ fn qb_non_negative(value: i64) -> u64 {
     value.max(0).unsigned_abs()
 }
 
+fn qb_total_size(total_size: i64, size: u64) -> u64 {
+    match qb_non_negative(total_size) {
+        0 => size,
+        total => total,
+    }
+}
+
 fn map_state(state: &str, progress: f64) -> DownloadStatus {
     match state {
         "error" | "missingFiles" => DownloadStatus::Failed,
@@ -1518,6 +1517,13 @@ struct QbFileRaw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torrent_size_falls_back_when_total_is_not_positive() {
+        assert_eq!(qb_total_size(1024, 4096), 1024);
+        assert_eq!(qb_total_size(0, 4096), 4096);
+        assert_eq!(qb_total_size(-1, 4096), 4096);
+    }
 
     #[test]
     fn probe_matches_exact_fields_and_only_v2_prefix() {

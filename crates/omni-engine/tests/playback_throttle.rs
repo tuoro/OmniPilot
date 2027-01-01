@@ -4,6 +4,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,7 @@ struct QbState {
     fail_transfer_info: bool,
     fail_preferences: bool,
     fail_set_preferences: bool,
+    lose_set_response: bool,
     delay_transfer_ms: u64,
     cookie: String,
     cookies: Vec<Option<String>>,
@@ -204,6 +206,9 @@ async fn qb_set_preferences(State(mock): State<QbMock>, body: Bytes) -> Response
     if let Some(value) = payload.get("alt_dl_limit").and_then(Value::as_u64) {
         state.alt_dl = value;
     }
+    if state.lose_set_response {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "response lost").into_response();
+    }
     (StatusCode::OK, "").into_response()
 }
 
@@ -330,6 +335,16 @@ async fn repo_state(fixture: &Fixture) -> Option<PlaybackThrottleState> {
 
 async fn wait_check() {
     tokio::time::sleep(Duration::from_millis(60)).await;
+}
+
+async fn confirm_restore(fixture: &Fixture) {
+    wait_check().await;
+    fixture.service.tick().await.expect("confirm restore");
+}
+
+async fn confirm_restore_service(service: &PlaybackThrottleService) {
+    wait_check().await;
+    service.tick().await.expect("confirm restore");
 }
 
 fn restart_service(fixture: &Fixture) -> PlaybackThrottleService {
@@ -708,6 +723,9 @@ async fn wan_applies_reserved_upload_target_and_restores_after_cooldown() {
         .await
         .expect("restore after cooldown");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore(&fixture).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -738,6 +756,9 @@ async fn external_change_during_playback_is_reapplied_and_restored_as_new_baseli
     fixture.tracker.clear();
     fixture.service.restore_all().await.expect("restore");
     assert_eq!(fixture.mock.state().regular_up, 20_000 * 1024);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore(&fixture).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -764,6 +785,16 @@ async fn release_leaves_external_value_untouched_when_changed_before_restore() {
         assert!(payload.get("up_limit").is_none());
         assert_eq!(payload["alt_up_limit"], json!(0));
     }
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(
+        !pending.ledgers[0].is_occupied(),
+        "external upload is released"
+    );
+    assert!(
+        pending.ledgers[2].is_occupied(),
+        "owned alt waits for readback"
+    );
+    confirm_restore(&fixture).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -846,6 +877,9 @@ async fn crash_after_set_before_applied_record_restores_baseline() {
     let restarted = restart_service(&fixture);
     restarted.tick().await.expect("recovery");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore_service(&restarted).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -876,11 +910,14 @@ async fn crash_release_before_restore_write_retries_on_restart() {
     let restarted = restart_service(&fixture);
     restarted.tick().await.expect("recovery");
     assert_four(&fixture, 0, 0, 0, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore_service(&restarted).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
 #[tokio::test]
-async fn crash_release_after_restore_write_clears_state_on_restart() {
+async fn crash_after_restore_write_keeps_ledger_and_retries_until_confirmed() {
     let fixture = setup().await;
     fixture
         .service
@@ -889,13 +926,6 @@ async fn crash_release_after_restore_write_clears_state_on_restart() {
         .expect("enable");
     wan_session(&fixture, 8_000_000);
     fixture.service.tick().await.expect("apply");
-    sqlx::query(
-        "CREATE TRIGGER fail_clear_applied BEFORE DELETE ON playback_throttle_state \
-         BEGIN SELECT RAISE(ABORT, 'crash before state delete'); END",
-    )
-    .execute(fixture.harness.db.pool())
-    .await
-    .expect("trigger");
     fixture.tracker.clear();
     fixture
         .service
@@ -907,13 +937,18 @@ async fn crash_release_after_restore_write_clears_state_on_restart() {
     let stored = repo_state(&fixture).await.expect("state row");
     assert_eq!(stored.ledgers[0].written, vec![TARGET_UP]);
     assert_eq!(stored.ledgers[2].written, vec![TARGET_UP]);
+    assert!(stored.ledgers[0].is_occupied());
+    assert!(stored.ledgers[2].is_occupied());
 
-    sqlx::query("DROP TRIGGER fail_clear_applied")
-        .execute(fixture.harness.db.pool())
-        .await
-        .expect("drop trigger");
+    // 下载器没来得及把还原值落盘就重启：读回旧限速，必须再写一次原值。
+    fixture.mock.state().regular_up = TARGET_UP;
+    fixture.mock.state().alt_up = TARGET_UP;
     let restarted = restart_service(&fixture);
-    restarted.tick().await.expect("recovery");
+    restarted.tick().await.expect("retry restore");
+    assert_eq_original(&fixture);
+    let pending = repo_state(&fixture).await.expect("retry ledger kept");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore_service(&restarted).await;
     assert_eq_original(&fixture);
     assert!(repo_state(&fixture).await.is_none());
 }
@@ -1035,8 +1070,14 @@ async fn restore_all_and_disable_release_immediately_after_circuit_opens() {
             "{label}: release must work without clearing the user circuit"
         );
         assert!(
+            all_states(&fixture.harness).await.len() == 1,
+            "{label}: restore waits for readback"
+        );
+        wait_check().await;
+        fixture.service.tick().await.expect("confirm release");
+        assert!(
             all_states(&fixture.harness).await.is_empty(),
-            "{label}: ledger must be cleared"
+            "{label}: ledger must be cleared after readback"
         );
     }
 }
@@ -1230,6 +1271,8 @@ struct TrMock {
 struct TrState {
     session: Value,
     set_arguments: Vec<Value>,
+    fail_set: bool,
+    lose_set_response: bool,
 }
 
 impl TrMock {
@@ -1238,6 +1281,8 @@ impl TrMock {
             inner: Arc::new(Mutex::new(TrState {
                 session,
                 set_arguments: Vec::new(),
+                fail_set: false,
+                lose_set_response: false,
             })),
         }
     }
@@ -1266,12 +1311,18 @@ async fn tr_rpc(State(mock): State<TrMock>, Json(payload): Json<Value>) -> Respo
             .into_response(),
         "session-set" => {
             state.set_arguments.push(arguments.clone());
+            if state.fail_set {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
+            }
             if let (Some(session), Some(object)) =
                 (state.session.as_object_mut(), arguments.as_object())
             {
                 for (key, value) in object {
                     session.insert(key.clone(), value.clone());
                 }
+            }
+            if state.lose_set_response {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "response lost").into_response();
             }
             (
                 StatusCode::OK,
@@ -1343,6 +1394,351 @@ async fn setup_transmission(
     )
     .with_check_interval(Duration::from_millis(40));
     (harness, mock, downloader_id, tracker, service)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MatrixKind {
+    Qbittorrent,
+    Transmission,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WriteOutcome {
+    Ok,
+    Fail,
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Readback {
+    Original,
+    Old,
+    UserNew,
+}
+
+enum MatrixMock {
+    Qb(QbMock),
+    Tr(TrMock),
+}
+
+impl MatrixMock {
+    fn set_upload(&self, bytes: u64, enabled: bool) {
+        match self {
+            Self::Qb(mock) => mock.state().regular_up = if enabled { bytes } else { 0 },
+            Self::Tr(mock) => {
+                let mut state = mock.state();
+                state.session["speed-limit-up"] = json!(bytes / 1_000);
+                state.session["speed-limit-up-enabled"] = json!(enabled);
+            }
+        }
+    }
+
+    fn upload(&self) -> SpeedLimit {
+        match self {
+            Self::Qb(mock) => {
+                let bytes = mock.state().regular_up;
+                SpeedLimit {
+                    bytes,
+                    enabled: bytes > 0,
+                }
+            }
+            Self::Tr(mock) => {
+                let state = mock.state();
+                SpeedLimit {
+                    bytes: state.session["speed-limit-up"].as_u64().unwrap_or(0) * 1_000,
+                    enabled: state.session["speed-limit-up-enabled"].as_bool() == Some(true),
+                }
+            }
+        }
+    }
+
+    fn set_write_outcome(&self, outcome: WriteOutcome) {
+        let fail = matches!(outcome, WriteOutcome::Fail);
+        let lose = matches!(outcome, WriteOutcome::Lost);
+        match self {
+            Self::Qb(mock) => {
+                let mut state = mock.state();
+                state.fail_set_preferences = fail;
+                state.lose_set_response = lose;
+            }
+            Self::Tr(mock) => {
+                let mut state = mock.state();
+                state.fail_set = fail;
+                state.lose_set_response = lose;
+            }
+        }
+    }
+
+    fn writes(&self) -> usize {
+        match self {
+            Self::Qb(mock) => mock.state().set_preferences.len(),
+            Self::Tr(mock) => mock.state().set_arguments.len(),
+        }
+    }
+}
+
+struct MatrixFixture {
+    harness: Harness,
+    downloader_id: i64,
+    tracker: PlaybackSessionTracker,
+    service: PlaybackThrottleService,
+    mock: MatrixMock,
+}
+
+impl MatrixFixture {
+    fn restart(&self) -> PlaybackThrottleService {
+        PlaybackThrottleService::new(
+            PlaybackThrottleRepo::new(self.harness.db.pool().clone()),
+            self.harness.downloaders.clone(),
+            self.harness.http.clone(),
+            self.tracker.clone(),
+        )
+        .with_check_interval(Duration::from_millis(40))
+    }
+
+    async fn state(&self) -> Option<PlaybackThrottleState> {
+        repo_state_raw(&self.harness, self.downloader_id).await
+    }
+}
+
+async fn repo_state_raw(harness: &Harness, downloader_id: i64) -> Option<PlaybackThrottleState> {
+    PlaybackThrottleRepo::new(harness.db.pool().clone())
+        .get_state(downloader_id)
+        .await
+        .expect("state")
+}
+
+async fn setup_matrix(kind: MatrixKind, baseline: SpeedLimit, target: u64) -> MatrixFixture {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let label = format!(
+        "throttle-matrix-{kind:?}-{}",
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    );
+    let harness = Harness::new(&label, ScraperConfig::default()).await;
+    let (mock, addr) = match kind {
+        MatrixKind::Qbittorrent => {
+            let mock = QbMock::new(0, 0);
+            let addr = spawn_qb_mock(mock.clone()).await;
+            (MatrixMock::Qb(mock), addr)
+        }
+        MatrixKind::Transmission => {
+            let mock = TrMock::new(json!({
+                "version": "4.0.6",
+                "speed-limit-up": 0,
+                "speed-limit-up-enabled": false,
+                "speed-limit-down": 0,
+                "speed-limit-down-enabled": false,
+                "alt-speed-up": 0,
+                "alt-speed-down": 0,
+                "alt-speed-enabled": false,
+                "utp-enabled": true
+            }));
+            let addr = spawn_transmission_mock(mock.clone()).await;
+            (MatrixMock::Tr(mock), addr)
+        }
+    };
+    let downloader_kind = match kind {
+        MatrixKind::Qbittorrent => DownloaderKind::Qbittorrent,
+        MatrixKind::Transmission => DownloaderKind::Transmission,
+    };
+    let downloader_id = harness
+        .downloaders
+        .create(&NewDownloader {
+            name: format!("{label}-downloader"),
+            kind: downloader_kind,
+            base_url: format!("http://{addr}"),
+            username: Some("admin".to_owned()),
+            password: Some("{{SECRET_8n4pe5mg}}".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: true,
+            is_active: true,
+            timeout_secs: 5,
+        })
+        .await
+        .expect("matrix downloader")
+        .id;
+    let tracker = PlaybackSessionTracker::new();
+    let service = PlaybackThrottleService::new(
+        PlaybackThrottleRepo::new(harness.db.pool().clone()),
+        harness.downloaders.clone(),
+        harness.http.clone(),
+        tracker.clone(),
+    )
+    .with_check_interval(Duration::from_millis(40));
+    mock.set_upload(target, true);
+    let mut state = PlaybackThrottleState::new(downloader_id);
+    state.ledgers[0] = ThrottleLedger {
+        baseline: Some(baseline),
+        written: vec![target],
+    };
+    PlaybackThrottleRepo::new(harness.db.pool().clone())
+        .save_state(&state)
+        .await
+        .expect("matrix state");
+    MatrixFixture {
+        harness,
+        downloader_id,
+        tracker,
+        service,
+        mock,
+    }
+}
+
+#[tokio::test]
+async fn restore_confirmation_matrix() {
+    const QB_TARGET: u64 = TARGET_UP;
+    const TR_TARGET: u64 = 8_739_000;
+    const USER_NEW: SpeedLimit = SpeedLimit {
+        bytes: 2_000_000,
+        enabled: true,
+    };
+    let variants = [
+        (
+            "qb-unlimited",
+            MatrixKind::Qbittorrent,
+            SpeedLimit {
+                bytes: 0,
+                enabled: false,
+            },
+            QB_TARGET,
+        ),
+        (
+            "qb-limited",
+            MatrixKind::Qbittorrent,
+            SpeedLimit {
+                bytes: 500_736,
+                enabled: true,
+            },
+            QB_TARGET,
+        ),
+        (
+            "tr-switch-off",
+            MatrixKind::Transmission,
+            SpeedLimit {
+                bytes: 500_000,
+                enabled: false,
+            },
+            TR_TARGET,
+        ),
+        (
+            "tr-switch-on",
+            MatrixKind::Transmission,
+            SpeedLimit {
+                bytes: 500_000,
+                enabled: true,
+            },
+            TR_TARGET,
+        ),
+    ];
+    for (variant, kind, baseline, target) in variants {
+        for outcome in [WriteOutcome::Ok, WriteOutcome::Fail, WriteOutcome::Lost] {
+            for readback in [Readback::Original, Readback::Old, Readback::UserNew] {
+                let label = format!("{variant}/{outcome:?}/{readback:?}");
+                let fixture = setup_matrix(kind, baseline, target).await;
+                fixture.mock.set_write_outcome(outcome);
+                fixture
+                    .service
+                    .restore_all()
+                    .await
+                    .expect("restore request");
+                let after_write = fixture.mock.upload();
+                let expected_after_write = match outcome {
+                    WriteOutcome::Ok | WriteOutcome::Lost => baseline,
+                    WriteOutcome::Fail => SpeedLimit {
+                        bytes: target,
+                        enabled: true,
+                    },
+                };
+                assert_eq!(
+                    after_write, expected_after_write,
+                    "{label}: restore write outcome"
+                );
+                assert!(
+                    fixture.state().await.is_some(),
+                    "{label}: ledger must survive the restore request"
+                );
+                if matches!(outcome, WriteOutcome::Ok) {
+                    let status = fixture.service.status().await.expect("status");
+                    let downloader = status
+                        .downloaders
+                        .iter()
+                        .find(|entry| entry.downloader_id == fixture.downloader_id)
+                        .expect("downloader status");
+                    assert_eq!(
+                        downloader.upload.applied_limit_bytes, None,
+                        "{label}: restored has no applied limit"
+                    );
+                }
+                let (bytes, enabled) = match readback {
+                    Readback::Original => (baseline.bytes, baseline.enabled),
+                    Readback::Old => (target, true),
+                    Readback::UserNew => (USER_NEW.bytes, USER_NEW.enabled),
+                };
+                fixture.mock.set_upload(bytes, enabled);
+                fixture.mock.set_write_outcome(WriteOutcome::Ok);
+                let writes_before = fixture.mock.writes();
+                let restarted = fixture.restart();
+                restarted.tick().await.expect("next check");
+                let writes_after = fixture.mock.writes();
+                match readback {
+                    Readback::Original => {
+                        assert_eq!(
+                            fixture.mock.upload(),
+                            baseline,
+                            "{label}: original readback stays"
+                        );
+                        assert_eq!(
+                            writes_after, writes_before,
+                            "{label}: confirmed restore must not write"
+                        );
+                        assert!(
+                            fixture.state().await.is_none(),
+                            "{label}: confirmed restore clears the ledger"
+                        );
+                    }
+                    Readback::Old => {
+                        assert_eq!(
+                            fixture.mock.upload(),
+                            baseline,
+                            "{label}: stale old limit is restored again"
+                        );
+                        assert_eq!(
+                            writes_after,
+                            writes_before + 1,
+                            "{label}: stale readback rewrites the baseline"
+                        );
+                        let stored = fixture.state().await.expect("retry ledger kept");
+                        assert!(
+                            stored.ledgers[0].is_occupied(),
+                            "{label}: retry ledger remains occupied"
+                        );
+                        assert!(
+                            stored.ledgers[0].is_occupied(),
+                            "{label}: retry waits for readback"
+                        );
+                    }
+                    Readback::UserNew => {
+                        assert_eq!(
+                            fixture.mock.upload(),
+                            USER_NEW,
+                            "{label}: user value is left untouched"
+                        );
+                        assert_eq!(
+                            writes_after, writes_before,
+                            "{label}: user change must not be overwritten"
+                        );
+                        assert!(
+                            fixture.state().await.is_none(),
+                            "{label}: user change releases the ledger"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1545,6 +1941,14 @@ async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
                 .all(|arguments| !arguments.to_string().contains("alt-speed-enabled"))
         );
     }
+    let stored = PlaybackThrottleRepo::new(harness.db.pool().clone())
+        .get_state(downloader_id)
+        .await
+        .expect("state")
+        .expect("restore pending");
+    assert!(stored.ledgers[0].is_occupied());
+    wait_check().await;
+    service.tick().await.expect("confirm restore");
     assert!(
         PlaybackThrottleRepo::new(harness.db.pool().clone())
             .get_state(downloader_id)
@@ -1552,6 +1956,7 @@ async fn transmission_disabled_presets_survive_wan_apply_and_restore() {
             .expect("state")
             .is_none()
     );
+    assert_eq!(mock.state().set_arguments.len(), 2);
 }
 
 #[tokio::test]
@@ -2135,6 +2540,9 @@ async fn power_loss_after_target_clear_keeps_ownership_and_restores() {
     let restarted = restart_service(&fixture);
     restarted.tick().await.expect("recovery");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore_service(&restarted).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -2285,6 +2693,9 @@ async fn startup_recovery_failure_gets_second_chance_on_tick() {
     wait_check().await;
     restarted.tick().await.expect("second recovery attempt");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore_service(&restarted).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -2670,6 +3081,9 @@ async fn status_before_tick_still_releases_residual_limit() {
     assert!(repo_state(&fixture).await.is_some());
     restarted.tick().await.expect("tick releases residual");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore_service(&restarted).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -2690,6 +3104,9 @@ async fn update_config_before_tick_still_releases_residual_limit() {
         .await
         .expect("update config releases");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore_service(&restarted).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -2806,6 +3223,13 @@ async fn duplicate_address_has_single_owner_and_restores_cleanly() {
         .expect("disable owner");
     fixture.service.tick().await.expect("owner releases");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+    wait_check().await;
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("owner confirms release");
     assert!(all_states(&fixture.harness).await.is_empty());
     fixture.service.tick().await.expect("second takes over");
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
@@ -2821,6 +3245,10 @@ async fn duplicate_address_has_single_owner_and_restores_cleanly() {
         .await
         .expect("restore after disable");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = all_states(&fixture.harness).await;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].ledgers[0].is_occupied());
+    confirm_restore(&fixture).await;
     assert!(all_states(&fixture.harness).await.is_empty());
 
     // 历史版本可能给同一地址留下两条账本行：每轮只处理优先的一条，最终都清掉。
@@ -2844,8 +3272,14 @@ async fn duplicate_address_has_single_owner_and_restores_cleanly() {
         .restore_all()
         .await
         .expect("release first historical ledger");
-    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+    assert_eq!(all_states(&fixture.harness).await.len(), 2);
     assert_eq!(fixture.mock.state().regular_up, 0);
+    wait_check().await;
+    restarted
+        .tick()
+        .await
+        .expect("confirm first historical ledger");
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
     restarted
         .tick()
         .await
@@ -2890,6 +3324,10 @@ async fn duplicate_address_has_single_owner_and_restores_cleanly() {
     fixture.tracker.clear();
     fixture.service.restore_all().await.expect("final restore");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = all_states(&fixture.harness).await;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].ledgers[0].is_occupied());
+    confirm_restore(&fixture).await;
     assert!(all_states(&fixture.harness).await.is_empty());
 }
 
@@ -2925,6 +3363,8 @@ async fn update_address_online_restores_old_and_limits_new() {
     fixture.service.restore_all().await.expect("restore new");
     assert_eq!(new_mock.state().regular_up, 0);
     assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+    confirm_restore(&fixture).await;
     assert!(all_states(&fixture.harness).await.is_empty());
 
     // kind 变化同样触发按旧记录放手。
@@ -2955,6 +3395,45 @@ async fn update_address_online_restores_old_and_limits_new() {
         0,
         "kind change must release the old record"
     );
+    assert!(all_states(&fixture.harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn update_address_after_restore_write_does_not_carry_old_ledger_to_new_machine() {
+    let fixture = setup().await;
+    let new_mock = QbMock::new(TARGET_UP, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("old applies");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+
+    let updated = update_downloader_address(&fixture, format!("http://{new_addr}")).await;
+    assert!(updated.is_some());
+    assert_eq!(
+        new_mock.state().regular_up,
+        TARGET_UP,
+        "new machine's current limit must stay its own baseline"
+    );
+
+    fixture.tracker.clear();
+    fixture
+        .service
+        .restore_all()
+        .await
+        .expect("restore new machine");
+    assert_eq!(
+        new_mock.state().regular_up,
+        TARGET_UP,
+        "old machine's baseline must never be written to the new machine"
+    );
+    assert_eq!(new_mock.state().alt_up, 0);
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+    confirm_restore(&fixture).await;
     assert!(all_states(&fixture.harness).await.is_empty());
 }
 
@@ -2999,6 +3478,8 @@ async fn update_address_offline_same_machine_restores_true_baseline() {
         0,
         "kept ledger must restore the true original value"
     );
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+    confirm_restore(&fixture).await;
     assert!(all_states(&fixture.harness).await.is_empty());
 }
 
@@ -3040,6 +3521,9 @@ async fn update_address_offline_other_machine_keeps_its_own_limit() {
         2_000_000,
         "other machine's own limit must not be changed"
     );
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+    assert_eq!(new_mock.state().alt_up, 0);
+    confirm_restore(&fixture).await;
     assert!(all_states(&fixture.harness).await.is_empty());
 }
 
@@ -3304,6 +3788,8 @@ async fn update_address_colliding_with_another_downloader_keeps_its_baseline() {
             other_baseline,
             "the machine at the new endpoint must return to its own baseline"
         );
+        assert_eq!(all_states(&fixture.harness).await.len(), 1);
+        confirm_restore(&fixture).await;
         assert!(all_states(&fixture.harness).await.is_empty());
     }
 }
@@ -3365,6 +3851,8 @@ async fn update_name_or_category_does_not_release_or_clear_ledger() {
     fixture.tracker.clear();
     fixture.service.restore_all().await.expect("restore");
     assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_eq!(all_states(&fixture.harness).await.len(), 1);
+    confirm_restore(&fixture).await;
     assert!(all_states(&fixture.harness).await.is_empty());
 }
 
@@ -3686,6 +4174,9 @@ async fn target_change_stale_readback_rewrites_then_release_restores_baseline() 
     fixture.service.restore_all().await.expect("restore");
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert_eq!(fixture.mock.state().alt_up, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore(&fixture).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 
@@ -3727,6 +4218,9 @@ async fn failed_release_after_stale_readback_retries_after_restart() {
     restarted.tick().await.expect("recovery");
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert_eq!(fixture.mock.state().alt_up, 0);
+    let pending = repo_state(&fixture).await.expect("restore pending");
+    assert!(pending.ledgers[0].is_occupied());
+    confirm_restore_service(&restarted).await;
     assert!(repo_state(&fixture).await.is_none());
 }
 

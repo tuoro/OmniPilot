@@ -506,7 +506,7 @@ async fn emby_and_jellyfin_episode_lookup_filters_virtual_and_expands_ranges() {
 }
 
 #[tokio::test]
-async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
+async fn plex_episode_lookup_reads_only_target_season() {
     let server = MockServer::start(|request| match request.path.as_str() {
         "/library/all" => MockResponse::json(
             200,
@@ -518,7 +518,14 @@ async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
                 "guid": "plex://show/xyz"
             }] } }),
         ),
-        "/library/metadata/42/allLeaves" => MockResponse::json(
+        "/library/metadata/42/children" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "Metadata": [
+                {"type": "season", "index": 1, "ratingKey": "421"},
+                {"type": "season", "index": 2, "ratingKey": "422"}
+            ] } }),
+        ),
+        "/library/metadata/422/children" => MockResponse::json(
             200,
             json!({ "MediaContainer": { "Metadata": [
                 {"type": "episode", "parentIndex": 2, "index": 1, "Media": [{"id": 1}]},
@@ -527,6 +534,12 @@ async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
                 {"type": "episode", "parentIndex": 2, "index": 3},
                 {"type": "episode", "parentIndex": 2, "index": 0},
                 {"type": "episode", "index": 7, "Media": [{"id": 3}]}
+            ] } }),
+        ),
+        "/library/metadata/421/children" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "Metadata": [
+                {"type": "episode", "parentIndex": 1, "index": 9, "Media": [{"id": 2}]}
             ] } }),
         ),
         _ => MockResponse::new(404),
@@ -538,13 +551,37 @@ async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
         media.library_episodes(&season, 2).await.expect("episodes"),
         vec![1, 3]
     );
-    let request = server
-        .requests()
-        .into_iter()
-        .rev()
-        .find(|request| request.path == "/library/metadata/42/allLeaves")
-        .expect("allLeaves request");
-    assert_eq!(query_param(&request, "limit").as_deref(), Some("1000"));
+    let requests = server.requests();
+    let season_list = requests
+        .iter()
+        .find(|request| request.path == "/library/metadata/42/children")
+        .expect("show children request");
+    assert_eq!(
+        query_param(season_list, "excludeAllLeaves").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        query_param(season_list, "X-Plex-Container-Start").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        query_param(season_list, "X-Plex-Container-Size").as_deref(),
+        Some("1000")
+    );
+    let season_children = requests
+        .iter()
+        .find(|request| request.path == "/library/metadata/422/children")
+        .expect("season children request");
+    assert_eq!(
+        query_param(season_children, "X-Plex-Container-Size").as_deref(),
+        Some("1000")
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.path.ends_with("/allLeaves")),
+        "long shows must not be read through allLeaves"
+    );
     assert_eq!(
         media
             .library_episodes(&season, 1)
@@ -566,7 +603,13 @@ async fn plex_episode_lookup_uses_all_leaves_and_filters_season() {
                 "guid": "plex://show/xyz"
             }] }] } }),
         ),
-        "/library/metadata/42/allLeaves" => MockResponse::json(
+        "/library/metadata/42/children" => MockResponse::json(
+            200,
+            json!({ "MediaContainer": { "Metadata": [
+                {"type": "season", "index": 2, "ratingKey": "422"}
+            ] } }),
+        ),
+        "/library/metadata/422/children" => MockResponse::json(
             200,
             json!({ "MediaContainer": { "Metadata": [
                 {"type": "episode", "parentIndex": 2, "index": 4}

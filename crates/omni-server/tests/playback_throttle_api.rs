@@ -195,6 +195,7 @@ async fn playback_throttle_endpoints_require_superuser_and_reject_unknown_fields
         json!({"total_upload_kib": -1}),
         json!({"downloader_ids": [999_999]}),
         json!({"enabled": true, "total_upload_kib": 1_000, "min_upload_floor_kib": 2_000}),
+        json!({"enabled": false, "total_upload_kib": 1_000, "min_upload_floor_kib": 2_000}),
     ] {
         let response = app
             .request(
@@ -654,9 +655,19 @@ mod startup_recovery {
 
     use super::common::{TempDir, spawn_router};
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct Mock {
         requests: Arc<Mutex<Vec<String>>>,
+        up_limit: Arc<Mutex<u64>>,
+    }
+
+    impl Default for Mock {
+        fn default() -> Self {
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                up_limit: Arc::new(Mutex::new(307_200)),
+            }
+        }
     }
 
     async fn spawn_mock() -> (SocketAddr, Mock) {
@@ -704,12 +715,13 @@ mod startup_recovery {
             .lock()
             .expect("mock lock")
             .push("GET /api/v2/app/preferences".to_owned());
+        let up_limit = *mock.up_limit.lock().expect("mock lock");
         (
             StatusCode::OK,
             axum::Json(serde_json::json!({
                 "limit_utp_rate": true,
                 "limit_tcp_overhead": true,
-                "up_limit": 307_200,
+                "up_limit": up_limit,
                 "dl_limit": 1_024_000,
                 "alt_up_limit": 0,
                 "alt_dl_limit": 0
@@ -723,6 +735,9 @@ mod startup_recovery {
             "POST /api/v2/app/setPreferences {}",
             String::from_utf8_lossy(&body)
         ));
+        if String::from_utf8_lossy(&body).contains("512000") {
+            *mock.up_limit.lock().expect("mock lock") = 512_000;
+        }
         (StatusCode::OK, "").into_response()
     }
 
@@ -783,6 +798,11 @@ mod startup_recovery {
             .tick()
             .await
             .expect("first tick releases residual state");
+        recovered_state
+            .playback_throttle
+            .restore_all()
+            .await
+            .expect("next check confirms restore");
         let requests = mock.requests.lock().expect("mock lock").clone();
         assert!(
             requests.iter().any(|request| {

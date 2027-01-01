@@ -447,6 +447,22 @@ async fn playback_throttle_config_defaults_validation_and_state_lifecycle() {
         "{too_many:?}"
     );
 
+    let disabled_floor = repo
+        .update_config(&PlaybackThrottleConfigPatch {
+            enabled: Some(false),
+            total_upload_kib: Some(1_000),
+            min_upload_floor_kib: Some(2_000),
+            ..PlaybackThrottleConfigPatch::default()
+        })
+        .await
+        .expect_err("floor above total rejected even while disabled");
+    assert!(
+        disabled_floor
+            .to_string()
+            .contains("min_upload_floor_kib 必须不大于 total_upload_kib"),
+        "{disabled_floor}"
+    );
+
     let updated = repo
         .update_config(&PlaybackThrottleConfigPatch {
             enabled: Some(true),

@@ -580,28 +580,20 @@ impl MediaServerClient {
         let Some(show) = self.find_item_plex(query).await? else {
             return Ok(Vec::new());
         };
-        let Some(rating_key) = show.get("ratingKey").and_then(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| value.as_i64().map(|id| id.to_string()))
-        }) else {
+        let Some(show_key) = plex_rating_key(&show) else {
             return Ok(Vec::new());
         };
-        let mut url = self.endpoint(&format!("/library/metadata/{rating_key}/allLeaves"))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("limit", &MAX_DOWNLOADED_EPISODES.to_string());
-        }
-        let value = self.get_json(&url).await?;
-        let Some(items) = plex_container(&value)
-            .and_then(|container| container.get("Metadata"))
-            .and_then(Value::as_array)
+        let seasons = self.plex_children(&show_key).await?;
+        let Some(season_key) = seasons
+            .iter()
+            .find(|item| item.get("index").and_then(Value::as_i64) == Some(season))
+            .and_then(plex_rating_key)
         else {
             return Ok(Vec::new());
         };
+        let items = self.plex_children(&season_key).await?;
         Ok(episode_numbers(
-            items,
+            &items,
             season,
             "parentIndex",
             "index",
@@ -612,6 +604,34 @@ impl MediaServerClient {
             },
         ))
     }
+
+    async fn plex_children(&self, rating_key: &str) -> Result<Vec<Value>, ClientError> {
+        let mut url = self.endpoint(&format!("/library/metadata/{rating_key}/children"))?;
+        url.query_pairs_mut()
+            .append_pair("excludeAllLeaves", "1")
+            .append_pair("X-Plex-Container-Start", "0")
+            .append_pair(
+                "X-Plex-Container-Size",
+                &MAX_DOWNLOADED_EPISODES.to_string(),
+            );
+        let mut value = self.get_json(&url).await?;
+        match value
+            .pointer_mut("/MediaContainer/Metadata")
+            .map(Value::take)
+        {
+            Some(Value::Array(items)) => Ok(items),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+fn plex_rating_key(item: &Value) -> Option<String> {
+    item.get("ratingKey").and_then(|value| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| value.as_i64().map(|id| id.to_string()))
+    })
 }
 
 fn plex_fallback_allowed(error: &ClientError) -> bool {
@@ -779,7 +799,41 @@ fn episode_numbers(
         let end = number(item, "IndexNumberEnd")
             .unwrap_or(start)
             .min(MAX_EPISODE_NUMBER);
-        episodes.extend((start..=end).filter_map(|episode| u32::try_from(episode).ok()));
+        episodes.extend(
+            (start..=end)
+                .take(MAX_DOWNLOADED_EPISODES.saturating_sub(episodes.len()))
+                .filter_map(|episode| u32::try_from(episode).ok()),
+        );
     }
-    episodes.into_iter().take(MAX_DOWNLOADED_EPISODES).collect()
+    episodes.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_episode_file_expansion_is_bounded() {
+        let items: Vec<Value> = (0..5_000)
+            .map(|_| {
+                serde_json::json!({
+                    "parentIndex": 1,
+                    "index": 1,
+                    "IndexNumberEnd": 10_000,
+                    "Media": [{"id": 1}]
+                })
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let episodes = episode_numbers(&items, 1, "parentIndex", "index", |_| false);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            episodes,
+            (1..=MAX_DOWNLOADED_EPISODES as u32).collect::<Vec<u32>>()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expansion must stop at {MAX_DOWNLOADED_EPISODES}, took {elapsed:?}"
+        );
+    }
 }

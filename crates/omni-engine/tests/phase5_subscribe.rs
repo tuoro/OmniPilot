@@ -468,7 +468,7 @@ async fn spawn_plex_mock(
     };
     let router = Router::new()
         .route("/library/all", get(plex_library))
-        .route("/library/metadata/{id}/allLeaves", get(plex_leaves))
+        .route("/library/metadata/{id}/children", get(plex_children))
         .with_state(mock.clone());
     let addr = spawn_router(router).await;
     (addr, mock)
@@ -482,18 +482,24 @@ async fn plex_library(State(mock): State<PlexMock>) -> Response {
     Json(json!({ "MediaContainer": { "Metadata": library } })).into_response()
 }
 
-async fn plex_leaves(State(mock): State<PlexMock>, Path(id): Path<String>) -> Response {
+async fn plex_children(State(mock): State<PlexMock>, Path(id): Path<String>) -> Response {
     if mock.fail.load(Ordering::SeqCst) {
         return (StatusCode::INTERNAL_SERVER_ERROR, "offline").into_response();
     }
-    let leaves = mock
-        .leaves
-        .lock()
-        .expect("plex leaves lock")
-        .get(&id)
-        .cloned()
-        .unwrap_or_default();
-    Json(json!({ "MediaContainer": { "Metadata": leaves } })).into_response()
+    let metadata = if id == "42" {
+        vec![
+            json!({"type": "season", "index": 1, "ratingKey": "4201"}),
+            json!({"type": "season", "index": 2, "ratingKey": "4202"}),
+        ]
+    } else {
+        mock.leaves
+            .lock()
+            .expect("plex leaves lock")
+            .get("42")
+            .cloned()
+            .unwrap_or_default()
+    };
+    Json(json!({ "MediaContainer": { "Metadata": metadata } })).into_response()
 }
 
 fn emby_episode(season: i64, index: i64) -> Value {

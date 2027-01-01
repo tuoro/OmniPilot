@@ -319,10 +319,7 @@ fn validate_year(year: Option<i64>) -> Result<Option<i64>, StorageError> {
     }
 }
 
-fn validate_season(
-    media_type: MediaType,
-    season: Option<i64>,
-) -> Result<Option<i64>, StorageError> {
+fn validate_season(media_type: MediaType, season: Option<i64>) -> Result<(), StorageError> {
     match (media_type, season) {
         (MediaType::Movie, Some(_)) => Err(StorageError::InvalidData(
             "season: 电影订阅不能指定季号".to_owned(),
@@ -333,7 +330,7 @@ fn validate_season(
         (MediaType::Tv, Some(value)) if !(0..=10_000).contains(&value) => Err(
             StorageError::InvalidData("season: 季号必须在 0 到 10000 之间".to_owned()),
         ),
-        (_, value) => Ok(value),
+        _ => Ok(()),
     }
 }
 
@@ -552,7 +549,8 @@ impl SubscriptionRepo {
         let media_source = validate_media_source(&subscription.media_source)?;
         let media_id = validate_media_id(&subscription.media_id)?;
         let year = validate_year(subscription.year)?;
-        let season = validate_season(media_type, subscription.season)?;
+        let season = subscription.season;
+        validate_season(media_type, season)?;
         let episode_offset = validate_episode_offset(subscription.episode_offset)?;
         let total_episodes = validate_total_episodes(subscription.total_episodes, episode_offset)?;
         let downloaded_episodes = validate_episodes(&subscription.downloaded_episodes)?;
@@ -965,8 +963,8 @@ impl SubscriptionRepo {
         let now = unix_now();
         let next_updated = now.max(existing.updated_at.saturating_add(1));
         let result = sqlx::query(
-            "UPDATE subscriptions SET status = 'active', next_check_at = ?, updated_at = ? \
-             WHERE id = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'",
+            "UPDATE subscriptions SET status = 'active', next_check_at = ?, last_error = NULL, \
+             updated_at = ? WHERE id = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'",
         )
         .bind(now)
         .bind(next_updated)
@@ -1032,12 +1030,14 @@ fn merge_patch(
         Some(value) => validate_year(value)?,
         None => existing.year,
     };
-    let season = match patch.season {
-        Some(value) => validate_season(media_type, value)?,
-        // 已完结的旧剧集订阅可能没有季号，又不允许再补，改标题等字段时不能拦。
-        None if existing.status == SubscriptionStatus::Completed => existing.season,
-        None => validate_season(media_type, existing.season)?,
-    };
+    let status = patch.status.unwrap_or(existing.status);
+    let resuming =
+        status == SubscriptionStatus::Active && existing.status == SubscriptionStatus::Paused;
+    let season = patch.season.unwrap_or(existing.season);
+    // 已暂停或已完结的旧剧集订阅可能没有季号，改标题、再次暂停时不能拦。
+    if media_type != existing.media_type || season != existing.season || resuming {
+        validate_season(media_type, season)?;
+    }
     let episode_offset = match patch.episode_offset {
         Some(value) => validate_episode_offset(value)?,
         None => existing.episode_offset,
@@ -1047,7 +1047,6 @@ fn merge_patch(
         || media_id != existing.media_id
         || season != existing.season;
     let identity_changed = media_changed || episode_offset != existing.episode_offset;
-    let status = patch.status.unwrap_or(existing.status);
     if existing.status == SubscriptionStatus::Completed {
         if status != SubscriptionStatus::Completed {
             return Err(StorageError::Conflict(
@@ -1125,6 +1124,7 @@ fn merge_patch(
     };
     let last_error = match &patch.last_error {
         Some(value) => sanitize_error(value.as_deref()),
+        None if resuming => None,
         None => existing.last_error,
     };
     Ok(SubscriptionRecord {

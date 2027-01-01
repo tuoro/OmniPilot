@@ -1171,6 +1171,47 @@ async fn download_task_upsert_is_idempotent_and_keeps_first_owner_and_created_at
 }
 
 #[tokio::test]
+async fn has_tv_submission_matches_lowercase_normalized_media_id() {
+    let (database, _dir, _db_path) = test_database("task-tv-submission").await;
+    let alice = insert_user(&database, "alice").await;
+    let downloaders = DownloaderRepo::new(database.pool().clone(), test_vault(0x62));
+    let downloader = downloaders
+        .create(&new_downloader("Submission"))
+        .await
+        .expect("downloader");
+    let tasks = DownloadTaskRepo::new(database.pool().clone());
+    let mut task = new_task(downloader.id, alice, &info_hash('e'));
+    task.media_type = MediaType::Tv;
+    task.media_source = Some("tmdb".to_owned());
+    task.media_id = Some("abc-123".to_owned());
+    task.season = Some(2);
+    tasks.upsert(&task).await.expect("task insert");
+
+    assert!(
+        tasks
+            .has_tv_submission(alice, "tmdb", "ABC-123", 2)
+            .await
+            .expect("lookup"),
+        "subscription media_id may keep uppercase while tasks store lowercase"
+    );
+    assert!(
+        !tasks
+            .has_tv_submission(alice, "tmdb", "ABC-123", 1)
+            .await
+            .expect("lookup"),
+        "different season must not match"
+    );
+    assert!(
+        !tasks
+            .has_tv_submission(alice, "douban", "ABC-123", 2)
+            .await
+            .expect("lookup"),
+        "different source must not match"
+    );
+    database.close().await;
+}
+
+#[tokio::test]
 async fn concurrent_foreign_upsert_keeps_only_winner_and_never_overwrites_metadata() {
     let (database, _dir, _db_path) = test_database("task-upsert-race").await;
     let alice = insert_user(&database, "alice").await;

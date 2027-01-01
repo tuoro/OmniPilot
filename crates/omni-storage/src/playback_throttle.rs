@@ -92,6 +92,7 @@ pub struct PlaybackThrottleConfigPatch {
 ///
 /// `written` 按时间顺序保存，最后一项是当前目标；写入前先追加并落库，
 /// 因此没写成、响应丢失、写完断电和下载器读回任意旧值都能认出来。
+/// 还原写成功后账本仍留着，直到下一次检查读到的不再是写过的值。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ThrottleLedger {
     /// 用户基线（原始值，可为禁用但非零）。
@@ -252,10 +253,7 @@ impl PlaybackThrottleRepo {
             downloader_ids,
             updated_at: existing.updated_at,
         };
-        if merged.enabled
-            && merged.total_upload_kib > 0
-            && merged.min_upload_floor_kib > merged.total_upload_kib
-        {
+        if merged.total_upload_kib > 0 && merged.min_upload_floor_kib > merged.total_upload_kib {
             transaction.rollback().await?;
             return Err(StorageError::InvalidData(
                 "min_upload_floor_kib 必须不大于 total_upload_kib".to_owned(),

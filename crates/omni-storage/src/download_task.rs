@@ -379,8 +379,8 @@ impl DownloadTaskRepo {
              WHERE user_id = ? AND media_source = ? AND media_id = ? AND season = ?)",
         )
         .bind(user_id)
-        .bind(media_source)
-        .bind(media_id)
+        .bind(media_source.trim().to_ascii_lowercase())
+        .bind(media_id.trim().to_ascii_lowercase())
         .bind(season)
         .fetch_one(self.pools.read())
         .await?;

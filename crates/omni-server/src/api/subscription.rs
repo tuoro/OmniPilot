@@ -8,8 +8,8 @@ use axum::response::{IntoResponse, Response};
 use omni_core::{MediaType, Page};
 use omni_engine::SubscribeError;
 use omni_storage::{
-    MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER, MAX_TOTAL_EPISODES, NewSubscription, StorageError,
-    SubscriptionPatch, SubscriptionStatus, unix_now,
+    MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER, NewSubscription, StorageError, SubscriptionPatch,
+    SubscriptionStatus, unix_now,
 };
 use serde::Deserialize;
 
@@ -164,33 +164,6 @@ fn validate_year(year: Option<i64>) -> Result<Option<i64>, ApiError> {
         None => Ok(None),
         Some(value) if (1888..=2200).contains(&value) => Ok(Some(value)),
         Some(_) => Err(field_error("body", "year", "year 必须在 1888 到 2200 之间")),
-    }
-}
-
-fn validate_season(media_type: MediaType, season: Option<i64>) -> Result<Option<i64>, ApiError> {
-    match (media_type, season) {
-        (MediaType::Movie, Some(_)) => {
-            Err(field_error("body", "season", "电影订阅不能指定 season"))
-        }
-        (MediaType::Tv, None) => Err(field_error("body", "season", "剧集订阅必须指定季号")),
-        (MediaType::Tv, Some(value)) if !(0..=10_000).contains(&value) => Err(field_error(
-            "body",
-            "season",
-            "season 必须在 0 到 10000 之间",
-        )),
-        (_, value) => Ok(value),
-    }
-}
-
-fn validate_total(total: Option<i64>) -> Result<Option<i64>, ApiError> {
-    match total {
-        None => Ok(None),
-        Some(value) if (1..=MAX_TOTAL_EPISODES).contains(&value) => Ok(Some(value)),
-        Some(_) => Err(field_error(
-            "body",
-            "total_episodes",
-            format!("total_episodes 必须在 1 到 {MAX_TOTAL_EPISODES} 之间"),
-        )),
     }
 }
 
@@ -387,8 +360,6 @@ pub(crate) async fn create_subscription(
     let media_source = validate_source(&request.media_source)?;
     let media_id = validate_media_id(&request.media_id)?;
     let year = validate_year(request.year)?;
-    let season = validate_season(media_type, request.season)?;
-    let total_episodes = validate_total(request.total_episodes)?;
     let quality_filter = validate_filter(request.quality_filter.as_deref(), "quality_filter")?;
     let resolution_filter =
         validate_filter(request.resolution_filter.as_deref(), "resolution_filter")?;
@@ -430,9 +401,9 @@ pub(crate) async fn create_subscription(
                 media_source,
                 media_id,
                 year,
-                season,
+                season: request.season,
                 episode_offset: request.episode_offset.unwrap_or(0),
-                total_episodes,
+                total_episodes: request.total_episodes,
                 downloaded_episodes: Vec::new(),
                 quality_filter,
                 resolution_filter,
@@ -502,19 +473,9 @@ pub(crate) async fn patch_subscription(
             None => None,
             Some(value) => Some(validate_year(value)?),
         },
-        season: match request.season {
-            None => None,
-            Some(value) => {
-                // 媒体类型可能在同一补丁中变更，最终一致性由存储层合并后校验。
-                let media_type = request.media_type.unwrap_or(MediaType::Tv);
-                Some(validate_season(media_type, value)?)
-            }
-        },
+        season: request.season,
         episode_offset: request.episode_offset,
-        total_episodes: match request.total_episodes {
-            None => None,
-            Some(value) => Some(validate_total(value)?),
-        },
+        total_episodes: request.total_episodes,
         downloaded_episodes: request
             .downloaded_episodes
             .as_deref()
@@ -642,20 +603,10 @@ pub(crate) async fn check_subscription(
 
 #[cfg(test)]
 mod tests {
-    use omni_core::MediaType;
     use omni_engine::SubscribeError;
     use omni_storage::StorageError;
 
-    use super::{map_subscribe_error, validate_season};
-
-    #[test]
-    fn tv_subscription_requires_season() {
-        let error = validate_season(MediaType::Tv, None).expect_err("tv must specify season");
-        let debug = format!("{error:?}");
-        assert!(debug.contains("剧集订阅必须指定季号"), "{debug}");
-        assert!(validate_season(MediaType::Tv, Some(0)).is_ok());
-        assert!(validate_season(MediaType::Movie, Some(1)).is_err());
-    }
+    use super::map_subscribe_error;
 
     #[test]
     fn storage_field_errors_keep_their_field() {

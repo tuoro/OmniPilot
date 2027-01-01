@@ -86,7 +86,7 @@ pub struct PlaybackThrottleDownloaderStatus {
     pub name: String,
     /// 下载器类型（`qbittorrent` / `transmission`）。
     pub kind: &'static str,
-    /// 是否仍占用该下载器（账本行存在）。
+    /// 账本还在：正在限速，或刚写完原值、等下一次检查确认。是否在限速看 `applied_limit_bytes`。
     pub active: bool,
     /// 上传方向状态。
     pub upload: PlaybackThrottleDirectionStatus,
@@ -237,19 +237,19 @@ fn plan_direction(
 ) -> DirectionPlan {
     let ours = ledger.written.contains(&current.bytes);
     let Some(desired) = desired else {
-        let Some(baseline) = ledger.baseline.filter(|_| ours) else {
-            return DirectionPlan {
-                ledger: ThrottleLedger::default(),
-                write: None,
-            };
-        };
-        let next = SpeedLimit {
-            bytes: baseline.bytes,
-            enabled: baseline.enabled && current.enabled,
-        };
+        let write = ledger
+            .baseline
+            .filter(|_| ours)
+            .map(|baseline| SpeedLimit {
+                bytes: baseline.bytes,
+                enabled: baseline.enabled && current.enabled,
+            })
+            .filter(|next| *next != current);
+        // 写成功不算还原完：下载器可能还没落盘就重启，读回旧限速。账本留到下一次
+        // 检查不再需要写为止。
         return DirectionPlan {
-            ledger: ThrottleLedger::default(),
-            write: (next != current).then_some(next),
+            ledger: write.map_or_else(ThrottleLedger::default, |_| ledger),
+            write,
         };
     };
     // 我们写入时开关一定是开的，现在关着且不是基线，就是用户关的：放手。
@@ -259,7 +259,8 @@ fn plan_direction(
             write: None,
         };
     }
-    let (baseline, mut written) = if ours {
+    // 读到原值也要留着写过的数值：还原还没确认就又开始播放时，下载器仍可能读回旧限速。
+    let (baseline, mut written) = if ours || ledger.baseline == Some(current) {
         (ledger.baseline.unwrap_or(current), ledger.written)
     } else {
         (current, Vec::new())
@@ -489,9 +490,9 @@ impl PlaybackThrottleService {
     }
 
     /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新。放手失败只记
-    /// warn（日志带原值）；类型变了或另一条记录已在新地址，更新时就在同一个事务里删掉账本
-    /// （放手成功时本就已删），免得旧机器的原值按新类型恢复或写进那一台。其他字段不必
-    /// 等锁；任何更新都清运行态，丢弃旧退避。
+    /// warn（日志带原值）；放手成功、类型变了或另一条记录已在新地址，更新时就在同一个
+    /// 事务里删掉账本，免得旧机器的原值按新类型恢复或写进那一台。其他字段不必等锁；
+    /// 任何更新都清运行态，丢弃旧退避。
     pub async fn update_downloader(
         &self,
         downloader_id: i64,
@@ -510,13 +511,15 @@ impl PlaybackThrottleService {
         let mut clear_throttle_state = false;
         if endpoint_changed {
             let records = self.inner.downloaders.list_all().await?;
-            clear_throttle_state = next_endpoint.0 != old.kind
+            let endpoint_conflict = next_endpoint.0 != old.kind
                 || records.iter().any(|record| {
                     record.id != downloader_id && endpoint_key(record) == next_endpoint
                 });
-            self.inner
+            let released = self
+                .inner
                 .release_downloader_best_effort(downloader_id, "update")
                 .await;
+            clear_throttle_state = endpoint_conflict || released;
         }
         let updated = self
             .inner
@@ -686,7 +689,7 @@ impl Inner {
         }
     }
 
-    async fn release_downloader_best_effort(&self, downloader_id: i64, action: &str) {
+    async fn release_downloader_best_effort(&self, downloader_id: i64, action: &str) -> bool {
         let mut baselines = None;
         let result: Result<(), PlaybackThrottleError> = async {
             let record = self.downloaders.get_by_id(downloader_id).await?;
@@ -699,16 +702,17 @@ impl Inner {
                 .await
         }
         .await;
-        if let Err(error) = result {
+        if let Err(error) = &result {
             tracing::warn!(
                 downloader_id,
                 ?baselines,
                 "playback throttle release before downloader {action} failed: {error}"
             );
         }
+        result.is_ok()
     }
 
-    /// 账本和已存的不同才写库，四个方向都放手后删掉这一行。
+    /// 账本和已存的不同才写库；四个方向都放手后删掉这一行。
     async fn persist_state(
         &self,
         stored: Option<&PlaybackThrottleState>,
@@ -839,37 +843,28 @@ impl Inner {
             snapshot.download.alt,
         ];
         let desired = [up_desired, dl_desired, up_desired, dl_desired];
-        let mut before = state
+        let mut next = state
             .cloned()
             .unwrap_or_else(|| PlaybackThrottleState::new(record.id));
-        let mut after = PlaybackThrottleState::new(record.id);
         let mut writes = [None; 4];
         for (index, (current, desired)) in current.into_iter().zip(desired).enumerate() {
-            let plan = plan_direction(before.ledgers[index].clone(), current, desired);
-            // 新目标先记账再写；还原要等写成功才能忘掉旧账本，否则失败后就没法再还原。
-            if desired.is_some() {
-                before.ledgers[index] = plan.ledger.clone();
-            }
-            after.ledgers[index] = plan.ledger;
+            let plan = plan_direction(next.ledgers[index].clone(), current, desired);
+            next.ledgers[index] = plan.ledger;
             writes[index] = plan.write;
         }
         let wrote_upload = writes[0].is_some() || writes[2].is_some();
         let wrote_download = writes[1].is_some() || writes[3].is_some();
-        let mut stored = state;
-        if wrote_upload || wrote_download {
-            self.persist_state(stored, &before).await?;
-            driver
-                .set_global_transfer_limits(writes)
-                .await
-                .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
-            stored = Some(&before);
-        }
-        self.persist_state(stored, &after).await?;
+        // 先记账再写：没写成、响应丢失或断电，下一次检查都认得出来。
+        self.persist_state(state, &next).await?;
+        driver
+            .set_global_transfer_limits(writes)
+            .await
+            .map_err(|error| PlaybackThrottleError::Internal(error.to_string()))?;
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(record.id).or_default();
         downloader.alt_speed_enabled = snapshot.alt_speed_enabled;
         let settle = self.check_interval * SETTLE_CHECKS;
-        let [upload, download] = active_ledgers(&after, snapshot.alt_speed_enabled);
+        let [upload, download] = active_ledgers(&next, snapshot.alt_speed_enabled);
         update_direction_runtime(
             &mut downloader.upload,
             &snapshot.upload,
@@ -1043,7 +1038,7 @@ fn update_direction_runtime(
         *runtime = DirectionRuntime {
             observed_bps: desired.map(|_| observed_bps),
             settles_at: wrote.then(|| now + settle),
-            applied_limit: applied,
+            applied_limit: desired.and(applied),
             ..DirectionRuntime::default()
         };
         return;
@@ -1179,8 +1174,8 @@ mod tests {
                 ledger(Some(limit(0, false)), &[T]),
                 limit(T, true),
                 None,
-                None,
-                vec![],
+                Some(limit(0, false)),
+                vec![T],
                 Some(limit(0, false)),
             ),
             (
@@ -1188,8 +1183,8 @@ mod tests {
                 ledger(Some(limit(500_000, false)), &[300_000]),
                 limit(300_000, true),
                 None,
-                None,
-                vec![],
+                Some(limit(500_000, false)),
+                vec![300_000],
                 Some(limit(500_000, false)),
             ),
             (
@@ -1215,8 +1210,8 @@ mod tests {
                 ledger(Some(limit(0, false)), &[T]),
                 limit(T, true),
                 None,
-                None,
-                vec![],
+                Some(limit(0, false)),
+                vec![T],
                 Some(limit(0, false)),
             ),
             (
@@ -1323,8 +1318,8 @@ mod tests {
                 ledger(Some(limit(0, false)), &[T]),
                 limit(T, false),
                 None,
-                None,
-                vec![],
+                Some(limit(0, false)),
+                vec![T],
                 Some(limit(0, false)),
             ),
             (
@@ -1368,8 +1363,8 @@ mod tests {
                 ledger(Some(limit(100_000, true)), &[T]),
                 limit(T, false),
                 None,
-                None,
-                vec![],
+                Some(limit(100_000, true)),
+                vec![T],
                 Some(limit(100_000, false)),
             ),
             (
@@ -1380,6 +1375,33 @@ mod tests {
                 None,
                 vec![],
                 None,
+            ),
+            (
+                "playback resumes before the restore is confirmed",
+                ledger(Some(limit(0, false)), &[T]),
+                limit(0, false),
+                Some(T2),
+                Some(limit(0, false)),
+                vec![T, T2],
+                Some(limit(T2, true)),
+            ),
+            (
+                "release while switch off restores disabled baseline",
+                ledger(Some(limit(500_000, false)), &[T]),
+                limit(T, false),
+                None,
+                Some(limit(500_000, false)),
+                vec![T],
+                Some(limit(500_000, false)),
+            ),
+            (
+                "user switches on at written baseline is treated as stale",
+                ledger(Some(limit(100_000, false)), &[100_000]),
+                limit(100_000, true),
+                None,
+                Some(limit(100_000, false)),
+                vec![100_000],
+                Some(limit(100_000, false)),
             ),
             (
                 "release after pending write with switch off writes nothing",
@@ -1404,8 +1426,8 @@ mod tests {
                 ledger(Some(limit(0, false)), &[T, T2]),
                 limit(T, true),
                 None,
-                None,
-                vec![],
+                Some(limit(0, false)),
+                vec![T, T2],
                 Some(limit(0, false)),
             ),
         ];

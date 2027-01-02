@@ -22,6 +22,7 @@ use omni_storage::{
 use serde::Serialize;
 use thiserror::Error;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 /// 单路未知码率 WAN 会话的兜底码率（12 Mbps）。
 const DEFAULT_WAN_BITRATE_BPS: u64 = 12_000_000;
@@ -58,6 +59,9 @@ pub enum PlaybackThrottleError {
     /// 下载器不存在。
     #[error("not found: {0}")]
     NotFound(String),
+    /// 服务正在停止，操作被中断。
+    #[error("service is shutting down")]
+    ShuttingDown,
 }
 
 /// 一台下载器对账失败：只影响它自己的诊断和退避，不往外传。
@@ -341,6 +345,54 @@ struct DownloaderRuntime {
     download: DirectionRuntime,
 }
 
+impl DownloaderRuntime {
+    /// 记下一次对账的结果，定下一次检查的时间：成功按间隔，连续失败逐步拉长。
+    fn record_result(
+        &mut self,
+        downloader_id: i64,
+        check_interval: Duration,
+        result: &Result<(), ReconcileError>,
+        now: Instant,
+    ) {
+        let Err(error) = result else {
+            self.next_check_at = Some(now + check_interval);
+            self.failure_streak = 0;
+            return;
+        };
+        self.failure_streak = self.failure_streak.saturating_add(1);
+        let multiplier = match self.failure_streak {
+            0 | 1 => 1,
+            2 => 2,
+            3 => 4,
+            4 => 8,
+            _ => 12,
+        };
+        self.next_check_at = Some(now + check_interval.saturating_mul(multiplier));
+        let diagnostic = if matches!(
+            error,
+            ReconcileError::Downloader(ClientError::AuthRejected(_))
+        ) {
+            DIAG_LOGIN_REJECTED
+        } else {
+            DIAG_CHECK_FAILED
+        };
+        self.upload.fail(diagnostic);
+        self.download.fail(diagnostic);
+        if self.failure_streak == 1 {
+            tracing::warn!(
+                downloader_id,
+                "playback throttle downloader failed: {error}"
+            );
+        } else {
+            tracing::debug!(
+                downloader_id,
+                failure_streak = self.failure_streak,
+                "playback throttle downloader still failing: {error}"
+            );
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Runtime {
     config: Option<PlaybackThrottleConfig>,
@@ -358,6 +410,7 @@ struct Inner {
     http: HttpClient,
     sessions: PlaybackSessionTracker,
     operation_lock: tokio::sync::Mutex<()>,
+    shutdown: CancellationToken,
     runtime: Mutex<Runtime>,
     check_interval: Duration,
     tick_interval: Duration,
@@ -400,6 +453,7 @@ impl PlaybackThrottleService {
                 http,
                 sessions,
                 operation_lock: tokio::sync::Mutex::new(()),
+                shutdown: CancellationToken::new(),
                 runtime: Mutex::new(Runtime {
                     has_states: true,
                     ..Runtime::default()
@@ -441,8 +495,10 @@ impl PlaybackThrottleService {
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
-                if let Err(error) = inner.tick().await {
-                    tracing::debug!("playback throttle tick failed: {error}");
+                match inner.tick().await {
+                    Ok(()) => {}
+                    Err(PlaybackThrottleError::ShuttingDown) => break,
+                    Err(error) => tracing::debug!("playback throttle tick failed: {error}"),
                 }
             }
         });
@@ -454,14 +510,16 @@ impl PlaybackThrottleService {
         self.inner.tick().await
     }
 
-    /// 正常停机：停止后台检查并尽力还原限速；写不成或超时保留账本，下次启动再还原。
+    /// 正常停机：尽力还原限速；写不成或超时保留账本，下次启动再还原。
     pub async fn shutdown(&self) {
-        // 先停检查：它可能正卡在一台离线的下载器上，占着锁，其他下载器也还原不了。
-        let ticker = self.inner.runtime_lock().ticker.take();
-        if let Some(ticker) = ticker {
-            ticker.abort();
-        }
-        match tokio::time::timeout(SHUTDOWN_RESTORE_TIMEOUT, self.restore_all()).await {
+        // 先打断其他操作：它们可能正占着锁等一台离线的下载器，也可能在还原之后再限一次。
+        self.inner.shutdown.cancel();
+        match tokio::time::timeout(SHUTDOWN_RESTORE_TIMEOUT, async {
+            let _guard = self.inner.operation_lock.lock().await;
+            self.inner.restore_locked().await
+        })
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!("playback throttle restore on shutdown failed: {error}");
@@ -472,15 +530,7 @@ impl PlaybackThrottleService {
 
     /// 管理员手动一键解除全部限速；播放尚未结束时锁存到本轮播放全部结束。
     pub async fn restore_all(&self) -> Result<(), PlaybackThrottleError> {
-        let _guard = self.inner.operation_lock.lock().await;
-        let has_sessions = !self.inner.sessions.is_empty();
-        {
-            let mut runtime = self.inner.runtime_lock();
-            runtime.manual_release = has_sessions;
-        }
-        self.inner.http.downloader_controls().clear_rejected();
-        self.inner.reset_schedule();
-        self.inner.evaluate_locked().await
+        self.inner.with_lock(self.inner.restore_locked()).await
     }
 
     /// 删除下载器：同一把锁内先尽力释放再删除；失败只记 warn，不阻止删除。
@@ -488,24 +538,27 @@ impl PlaybackThrottleService {
         &self,
         downloader_id: i64,
     ) -> Result<bool, PlaybackThrottleError> {
-        let _guard = self.inner.operation_lock.lock().await;
-        let old = self.inner.downloaders.get_by_id(downloader_id).await?;
         self.inner
-            .release_downloader_best_effort(downloader_id, "delete")
-            .await;
-        let result = self.inner.downloaders.delete(downloader_id).await;
-        self.inner.clear_runtime(downloader_id);
-        let removed = result?;
-        if let Some(old) = &old {
-            self.inner.http.downloader_controls().evict(old);
-        }
-        if let Err(error) = self.inner.refresh_has_states().await {
-            tracing::warn!(
-                downloader_id,
-                "playback throttle state refresh after downloader delete failed: {error}"
-            );
-        }
-        Ok(removed)
+            .with_lock(async {
+                let old = self.inner.downloaders.get_by_id(downloader_id).await?;
+                self.inner
+                    .release_downloader_best_effort(downloader_id, "delete")
+                    .await;
+                let result = self.inner.downloaders.delete(downloader_id).await;
+                self.inner.clear_runtime(downloader_id);
+                let removed = result?;
+                if let Some(old) = &old {
+                    self.inner.http.downloader_controls().evict(old);
+                }
+                if let Err(error) = self.inner.refresh_has_states().await {
+                    tracing::warn!(
+                        downloader_id,
+                        "playback throttle state refresh after downloader delete failed: {error}"
+                    );
+                }
+                Ok(removed)
+            })
+            .await
     }
 
     /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新。放手失败只记
@@ -522,38 +575,40 @@ impl PlaybackThrottleService {
         };
         let next_endpoint = updated_endpoint(&old, patch);
         let endpoint_changed = next_endpoint != endpoint_key(&old);
-        let _guard = if endpoint_changed {
-            Some(self.inner.operation_lock.lock().await)
-        } else {
-            None
-        };
-        let mut clear_throttle_state = false;
-        if endpoint_changed {
-            let records = self.inner.downloaders.list_all().await?;
-            let endpoint_conflict = next_endpoint.0 != old.kind
-                || records.iter().any(|record| {
-                    record.id != downloader_id && endpoint_key(record) == next_endpoint
-                });
-            let released = self
+        let update = async {
+            let mut clear_throttle_state = false;
+            if endpoint_changed {
+                let records = self.inner.downloaders.list_all().await?;
+                let endpoint_conflict = next_endpoint.0 != old.kind
+                    || records.iter().any(|record| {
+                        record.id != downloader_id && endpoint_key(record) == next_endpoint
+                    });
+                let released = self
+                    .inner
+                    .release_downloader_best_effort(downloader_id, "update")
+                    .await;
+                clear_throttle_state = endpoint_conflict || released;
+            }
+            let result = self
                 .inner
-                .release_downloader_best_effort(downloader_id, "update")
+                .downloaders
+                .update(downloader_id, patch, clear_throttle_state)
                 .await;
-            clear_throttle_state = endpoint_conflict || released;
+            self.inner.clear_runtime(downloader_id);
+            let updated = result?;
+            if let Some(updated) = &updated {
+                // 新的也清：改回用过的地址时，那里可能还留着旧请求晚到的“被拒绝”。
+                let controls = self.inner.http.downloader_controls();
+                controls.evict(&old);
+                controls.evict(updated);
+            }
+            Ok(updated)
+        };
+        if endpoint_changed {
+            self.inner.with_lock(update).await
+        } else {
+            update.await
         }
-        let result = self
-            .inner
-            .downloaders
-            .update(downloader_id, patch, clear_throttle_state)
-            .await;
-        self.inner.clear_runtime(downloader_id);
-        let updated = result?;
-        if let Some(updated) = &updated {
-            // 新的也清：改回用过的地址时，那里可能还留着旧请求晚到的“被拒绝”。
-            let controls = self.inner.http.downloader_controls();
-            controls.evict(&old);
-            controls.evict(updated);
-        }
-        Ok(updated)
     }
 
     /// 读取总览状态（不触发下载器网络调用）。
@@ -591,15 +646,18 @@ impl PlaybackThrottleService {
         &self,
         patch: PlaybackThrottleConfigPatch,
     ) -> Result<PlaybackThrottleStatus, PlaybackThrottleError> {
-        let _guard = self.inner.operation_lock.lock().await;
-        let updated = self.inner.repo.update_config(&patch).await?;
-        self.inner.runtime_lock().config = Some(updated.clone());
-        self.inner.http.downloader_controls().clear_rejected();
-        self.inner.reset_schedule();
-        if let Err(error) = self.inner.evaluate_locked().await {
-            tracing::debug!("playback throttle immediate evaluate failed: {error}");
-        }
-        drop(_guard);
+        self.inner
+            .with_lock(async {
+                let updated = self.inner.repo.update_config(&patch).await?;
+                self.inner.runtime_lock().config = Some(updated.clone());
+                self.inner.http.downloader_controls().clear_rejected();
+                self.inner.reset_schedule();
+                if let Err(error) = self.inner.evaluate_locked().await {
+                    tracing::debug!("playback throttle immediate evaluate failed: {error}");
+                }
+                Ok(())
+            })
+            .await?;
         self.status().await
     }
 
@@ -619,6 +677,27 @@ impl PlaybackThrottleService {
 impl Inner {
     fn runtime_lock(&self) -> MutexGuard<'_, Runtime> {
         self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 拿到锁再执行；停机时不管在等锁还是执行到哪一步都立即放弃，把锁让给还原。
+    async fn with_lock<T>(
+        &self,
+        operation: impl Future<Output = Result<T, PlaybackThrottleError>>,
+    ) -> Result<T, PlaybackThrottleError> {
+        self.shutdown
+            .run_until_cancelled(async {
+                let _guard = self.operation_lock.lock().await;
+                operation.await
+            })
+            .await
+            .unwrap_or(Err(PlaybackThrottleError::ShuttingDown))
+    }
+
+    async fn restore_locked(&self) -> Result<(), PlaybackThrottleError> {
+        self.runtime_lock().manual_release = !self.sessions.is_empty();
+        self.http.downloader_controls().clear_rejected();
+        self.reset_schedule();
+        self.evaluate_locked().await
     }
 
     async fn config(&self) -> Result<PlaybackThrottleConfig, PlaybackThrottleError> {
@@ -648,19 +727,7 @@ impl Inner {
     }
 
     async fn tick(&self) -> Result<(), PlaybackThrottleError> {
-        let _guard = self.operation_lock.lock().await;
-        self.evaluate_locked().await
-    }
-
-    fn backoff_delay(&self, streak: u32) -> Duration {
-        let multiplier = match streak {
-            0 | 1 => 1,
-            2 => 2,
-            3 => 4,
-            4 => 8,
-            _ => 12,
-        };
-        self.check_interval.saturating_mul(multiplier)
+        self.with_lock(self.evaluate_locked()).await
     }
 
     fn should_reconcile(&self, downloader_id: i64, target: Target, now: Instant) -> bool {
@@ -676,49 +743,6 @@ impl Inner {
             _ => {
                 downloader.next_check_at = None;
                 true
-            }
-        }
-    }
-
-    fn mark_reconcile_result(
-        &self,
-        downloader_id: i64,
-        finished: Instant,
-        result: &Result<(), ReconcileError>,
-    ) {
-        let mut runtime = self.runtime_lock();
-        let downloader = runtime.downloaders.entry(downloader_id).or_default();
-        match result {
-            Ok(()) => {
-                downloader.next_check_at = Some(finished + self.check_interval);
-                downloader.failure_streak = 0;
-            }
-            Err(error) => {
-                downloader.failure_streak = downloader.failure_streak.saturating_add(1);
-                downloader.next_check_at =
-                    Some(finished + self.backoff_delay(downloader.failure_streak));
-                let diagnostic = if matches!(
-                    error,
-                    ReconcileError::Downloader(ClientError::AuthRejected(_))
-                ) {
-                    DIAG_LOGIN_REJECTED
-                } else {
-                    DIAG_CHECK_FAILED
-                };
-                downloader.upload.fail(diagnostic);
-                downloader.download.fail(diagnostic);
-                if downloader.failure_streak == 1 {
-                    tracing::warn!(
-                        downloader_id,
-                        "playback throttle downloader failed: {error}"
-                    );
-                } else {
-                    tracing::debug!(
-                        downloader_id,
-                        failure_streak = downloader.failure_streak,
-                        "playback throttle downloader still failing: {error}"
-                    );
-                }
             }
         }
     }
@@ -796,6 +820,10 @@ impl Inner {
                 jobs.push((record, state, limited));
             }
         }
+        // 这一轮不检查的不留旧诊断。
+        self.runtime_lock()
+            .downloaders
+            .retain(|id, _| jobs.iter().any(|(record, ..)| record.id == *id));
         let share = total.split(jobs.iter().filter(|(_, _, limited)| *limited).count());
         let futures = jobs.into_iter().filter_map(|(record, state, limited)| {
             let target = if limited { share } else { Target::default() };
@@ -804,8 +832,11 @@ impl Inner {
                     let result = self
                         .reconcile_downloader(&record, state.as_ref(), target)
                         .await;
-                    let finished = Instant::now();
-                    self.mark_reconcile_result(record.id, finished, &result);
+                    self.runtime_lock()
+                        .downloaders
+                        .entry(record.id)
+                        .or_default()
+                        .record_result(record.id, self.check_interval, &result, Instant::now());
                 })
         });
         join_all(futures).await;
@@ -1569,5 +1600,26 @@ mod tests {
         tracker.report("b", "10.0.0.1".parse().expect("ip"), None);
         tracker.report("c", "8.8.4.4".parse().expect("ip"), Some(5_000_000));
         assert_eq!(tracker.summary(DEFAULT_WAN_BITRATE_BPS), (2, 1, 17_000_000));
+    }
+
+    #[test]
+    fn check_backoff_grows_and_resets_after_success() {
+        let interval = Duration::from_secs(5);
+        let now = Instant::now();
+        let failed = || Err(ClientError::Timeout("test".to_owned()).into());
+        let mut runtime = DownloaderRuntime::default();
+        let mut next_check = |result: Result<(), ReconcileError>| {
+            runtime.record_result(1, interval, &result, now);
+            runtime
+                .next_check_at
+                .expect("next check")
+                .duration_since(now)
+                .as_secs()
+        };
+        for seconds in [5, 10, 20, 40, 60, 60] {
+            assert_eq!(next_check(failed()), seconds);
+        }
+        assert_eq!(next_check(Ok(())), 5);
+        assert_eq!(next_check(failed()), 5, "success must reset the backoff");
     }
 }

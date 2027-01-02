@@ -93,9 +93,12 @@ fn parse_optional_body<T: Default + for<'de> Deserialize<'de>>(
         .map_err(|_| field_error("body", "request", "请求体不是合法 JSON 或包含未知字段"))
 }
 
-fn map_error(error: PlaybackThrottleError) -> ApiError {
+pub(crate) fn map_error(error: PlaybackThrottleError) -> ApiError {
     match error {
         PlaybackThrottleError::NotFound(message) => ApiError::not_found(message),
+        PlaybackThrottleError::ShuttingDown => {
+            ApiError::service_unavailable("shutting_down", "服务正在停止")
+        }
         PlaybackThrottleError::Storage(StorageError::InvalidData(message)) => {
             let field = ["downloader_ids", "min_upload_floor_kib"]
                 .into_iter()

@@ -1561,13 +1561,15 @@ fn map_torrent_fetch_error(error: &ClientError) -> DownloadError {
     }
 }
 
+const LOGIN_REJECTED_HINT: &str = "登录被拒绝：账号密码错误，或输错次数太多，被下载器暂时封禁";
+
 fn map_client_error(error: &ClientError, code: &'static str, label: &str) -> DownloadError {
     let message = match error {
         ClientError::Timeout(_) => format!("{label}请求超时"),
         ClientError::CircuitOpen(_) => format!("{label}熔断中"),
         ClientError::Status { status, .. } => format!("{label}返回 HTTP {status}"),
         ClientError::NotFound(_) => format!("{label}中不存在该资源"),
-        ClientError::AuthRejected(_) => format!("{label}登录被拒绝"),
+        ClientError::AuthRejected(_) => format!("{label}{LOGIN_REJECTED_HINT}"),
         _ => format!("{label}请求失败"),
     };
     DownloadError::Upstream(code, message)
@@ -1601,7 +1603,7 @@ fn client_error_message(error: &ClientError) -> String {
         ClientError::CircuitOpen(_) => "下载器熔断中".to_owned(),
         ClientError::Status { status, .. } => format!("下载器返回 HTTP {status}"),
         ClientError::NotFound(_) => "下载器中不存在该资源".to_owned(),
-        ClientError::AuthRejected(_) => "下载器登录被拒绝".to_owned(),
+        ClientError::AuthRejected(_) => format!("下载器{LOGIN_REJECTED_HINT}"),
         ClientError::Busy(_) => "下载器繁忙".to_owned(),
         _ => "下载器请求失败".to_owned(),
     }
@@ -1609,7 +1611,7 @@ fn client_error_message(error: &ClientError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadError, map_torrent_fetch_error};
+    use super::{DownloadError, map_client_error, map_torrent_fetch_error};
     use omni_clients::ClientError;
 
     #[test]
@@ -1649,5 +1651,18 @@ mod tests {
         assert_eq!(mapped.message(), "种子文件拉取失败");
         assert_eq!(mapped.code(), "torrent_fetch_failed");
         assert!(!format!("{mapped:?}").contains("LEAK"));
+    }
+
+    #[test]
+    fn login_rejected_message_names_both_causes_without_raw_response() {
+        let error = ClientError::AuthRejected(
+            "qBittorrent login returned HTTP 403: Your IP address has been banned".to_owned(),
+        );
+        let mapped = map_client_error(&error, "downloader_error", "下载器");
+        assert_eq!(
+            mapped.message(),
+            "下载器登录被拒绝：账号密码错误，或输错次数太多，被下载器暂时封禁"
+        );
+        assert!(!mapped.message().contains("banned"));
     }
 }

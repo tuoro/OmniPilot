@@ -13,6 +13,7 @@ use omni_storage::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::playback_throttle;
 use crate::api::validation::{
     EmptyQuery, PageQuery, body_rejection, deserialize_double_option, field_error,
     parse_pagination, path_rejection, query_rejection,
@@ -420,7 +421,7 @@ pub(crate) async fn patch_downloader(
             omni_engine::PlaybackThrottleError::Storage(error) => {
                 map_downloader_storage_error(error)
             }
-            omni_engine::PlaybackThrottleError::NotFound(message) => ApiError::not_found(message),
+            other => playback_throttle::map_error(other),
         })?
         .ok_or_else(|| ApiError::not_found("下载器不存在"))?;
     Ok(Json(updated))
@@ -439,7 +440,7 @@ pub(crate) async fn delete_downloader(
         .playback_throttle
         .delete_downloader(downloader_id)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(playback_throttle::map_error)?;
     if !removed {
         return Err(ApiError::not_found("下载器不存在"));
     }

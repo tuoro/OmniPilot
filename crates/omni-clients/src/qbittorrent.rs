@@ -175,7 +175,7 @@ impl QBittorrentClient {
                 continue;
             }
             // 新版名字优先：旧名 `SID` 太常见，可能是反向代理自己的 Cookie。
-            if name.to_ascii_uppercase().starts_with("QBT_SID") {
+            if name.to_ascii_uppercase().starts_with("QBT_SID_") {
                 sid = Some(pair.to_owned());
                 break;
             }

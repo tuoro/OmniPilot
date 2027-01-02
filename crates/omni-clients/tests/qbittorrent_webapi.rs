@@ -216,12 +216,14 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                 };
             }
             state.logged_in = true;
-            state.cookie = if state.modern {
-                "QBT_SID_8080=sid-new".to_owned()
-            } else {
-                "SID=sid-old".to_owned()
-            };
-            if state.modern {
+            if state.cookie.is_empty() {
+                state.cookie = if state.modern {
+                    "QBT_SID_8080=sid-new".to_owned()
+                } else {
+                    "SID=sid-old".to_owned()
+                };
+            }
+            if state.modern && state.legacy_cookies.is_empty() {
                 // 反向代理可能附带自己的 `SID`，不能当成 qBittorrent 的会话。
                 return MockResponse::new(204)
                     .header("Set-Cookie", "SID=proxy; Path=/")
@@ -232,17 +234,17 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
             } else {
                 state.legacy_cookies.clone()
             };
-            let mut response = MockResponse::text(200, "Ok.");
+            let mut response = if state.modern {
+                MockResponse::new(204)
+            } else {
+                MockResponse::text(200, "Ok.")
+            };
             for cookie in cookies {
                 response = response.header("Set-Cookie", &format!("{cookie}; HttpOnly; Path=/"));
             }
             return response;
         }
-        let expected_cookie = if state.modern {
-            "QBT_SID_8080=sid-new"
-        } else {
-            "SID=sid-old"
-        };
+        let expected_cookie = state.cookie.as_str();
         if request.headers.get("cookie").map(String::as_str) != Some(expected_cookie) {
             return MockResponse::text(403, "Forbidden");
         }
@@ -428,6 +430,24 @@ async fn qb_legacy_login_keeps_first_sid_cookie() {
         .await
         .expect("first SID must win over a later proxy SID");
     assert_eq!(version, "v4.6.7");
+}
+
+#[tokio::test]
+async fn qb_modern_cookie_requires_official_prefix() {
+    let (_server, state, client) = setup(true).await;
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.cookie = "SID=sid-fallback".to_owned();
+        guard.legacy_cookies = vec![
+            "QBT_SIDPROXY=proxy".to_owned(),
+            "SID=sid-fallback".to_owned(),
+        ];
+    }
+    let version = client
+        .test_connection()
+        .await
+        .expect("a cookie that merely starts with QBT_SID must not shadow the session");
+    assert_eq!(version, "v5.3.2");
 }
 
 #[tokio::test]

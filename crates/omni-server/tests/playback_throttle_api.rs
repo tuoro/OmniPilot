@@ -386,6 +386,56 @@ async fn creating_downloader_clears_shared_rejected_marker() {
 }
 
 #[tokio::test]
+async fn throttle_changes_during_shutdown_return_service_unavailable() {
+    let app = TestApp::new("prc-pt-stopping").await;
+    let (admin, _api_key) = app.bootstrap_admin("prc-stopping").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/downloaders",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "stopping",
+                "kind": "qbittorrent",
+                "base_url": "http://127.0.0.1:9"
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let downloader = format!("/api/v1/downloaders/{}", created.json()["id"]);
+    app.state.playback_throttle.shutdown().await;
+    for (method, path, body) in [
+        (
+            Method::PATCH,
+            "/api/v1/system/playback-throttle",
+            Some(json!({"enabled": true})),
+        ),
+        (
+            Method::PATCH,
+            downloader.as_str(),
+            Some(json!({"base_url": "http://127.0.0.1:10"})),
+        ),
+        (Method::DELETE, downloader.as_str(), None),
+    ] {
+        let response = app
+            .request(
+                method.clone(),
+                path,
+                Auth::Bearer(&admin.access_token),
+                body.as_ref(),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {path}: {}",
+            response.text()
+        );
+        assert_eq!(response.json()["code"], "shutting_down");
+    }
+}
+
+#[tokio::test]
 async fn corrupt_throttle_config_returns_internal_error() {
     let mut app = TestApp::new("prc-corrupt-config").await;
     let (admin, _api_key) = app.bootstrap_admin("prc-corrupt").await;

@@ -3290,6 +3290,167 @@ async fn shutdown_restores_others_while_a_check_hangs() {
 }
 
 #[tokio::test]
+async fn shutdown_restores_healthy_downloader_while_update_config_hangs() {
+    let fixture = setup().await;
+    let offline = QbMock::new(0, 0);
+    add_qb_downloader(&fixture.harness, offline.clone(), "offline").await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_ne!(fixture.mock.state().regular_up, 0);
+    offline.gate.hold.store(true, Ordering::SeqCst);
+    let service = fixture.service.clone();
+    let update =
+        tokio::spawn(async move { service.update_config(enabled_config(12_000, 256)).await });
+    tokio::time::timeout(Duration::from_secs(5), offline.gate.started.notified())
+        .await
+        .expect("update_config must hang on the offline downloader");
+    tokio::time::timeout(Duration::from_secs(7), fixture.service.shutdown())
+        .await
+        .expect("shutdown restore must be bounded");
+    offline.gate.release.notify_one();
+    let result = update.await.expect("update task");
+    assert!(
+        result.is_err(),
+        "interrupted update must not report success: {result:?}"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "the healthy downloader must be restored while update_config is stuck"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_rejects_update_config_queued_behind_restore() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    fixture.tracker.clear();
+    fixture.mock.gate.hold.store(true, Ordering::SeqCst);
+    let shutdown = tokio::spawn({
+        let service = fixture.service.clone();
+        async move {
+            service.shutdown().await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), fixture.mock.gate.started.notified())
+        .await
+        .expect("shutdown restore must reach the downloader");
+    let update = tokio::spawn({
+        let service = fixture.service.clone();
+        async move { service.update_config(enabled_config(12_000, 256)).await }
+    });
+    wan_session(&fixture, 8_000_000);
+    fixture.mock.gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(7), shutdown)
+        .await
+        .expect("shutdown must be bounded")
+        .expect("shutdown join");
+    let result = update.await.expect("update task");
+    assert!(
+        result.is_err(),
+        "an update queued behind shutdown must be rejected: {result:?}"
+    );
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "an update queued behind shutdown must not limit again after restore"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_delete_and_address_change_without_losing_ledger() {
+    let fixture = setup().await;
+    let other = QbMock::new(0, 0);
+    let (other_id, other_addr) = add_qb_downloader(&fixture.harness, other.clone(), "other").await;
+    let new_mock = QbMock::new(0, 0);
+    let new_addr = spawn_qb_mock(new_mock.clone()).await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_ne!(fixture.mock.state().regular_up, 0);
+    assert_ne!(other.state().regular_up, 0);
+    fixture.mock.gate.hold.store(true, Ordering::SeqCst);
+    let downloader_id = fixture.downloader_id;
+    let service = fixture.service.clone();
+    let delete = tokio::spawn(async move { service.delete_downloader(downloader_id).await });
+    tokio::time::timeout(Duration::from_secs(5), fixture.mock.gate.started.notified())
+        .await
+        .expect("delete must hang while releasing the downloader");
+    let service = fixture.service.clone();
+    let update = tokio::spawn(async move {
+        service
+            .update_downloader(
+                other_id,
+                &DownloaderPatch {
+                    base_url: Some(format!("http://{new_addr}")),
+                    ..DownloaderPatch::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(7), fixture.service.shutdown())
+        .await
+        .expect("shutdown must be bounded");
+    fixture.mock.gate.release.notify_one();
+    let deleted = delete.await.expect("delete task");
+    assert!(
+        deleted.is_err(),
+        "interrupted delete must not report success: {deleted:?}"
+    );
+    let updated = update.await.expect("update task");
+    assert!(
+        updated.is_err(),
+        "interrupted address change must not report success: {updated:?}"
+    );
+    assert!(
+        fixture
+            .harness
+            .downloaders
+            .get_by_id(fixture.downloader_id)
+            .await
+            .expect("get deleted")
+            .is_some(),
+        "interrupted delete must keep the record"
+    );
+    let record = fixture
+        .harness
+        .downloaders
+        .get_by_id(other_id)
+        .await
+        .expect("get updated")
+        .expect("other exists");
+    assert_eq!(
+        record.base_url,
+        format!("http://{other_addr}"),
+        "interrupted address change must keep the old address"
+    );
+    assert_eq!(
+        all_states(&fixture.harness).await.len(),
+        2,
+        "interrupted delete and address change must keep both ledgers"
+    );
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    assert_eq!(other.state().regular_up, 0);
+    assert_eq!(new_mock.state().regular_up, 0);
+}
+
+#[tokio::test]
 async fn shutdown_without_throttle_sends_no_requests() {
     let fixture = setup().await;
     let started = Instant::now();
@@ -5713,7 +5874,10 @@ fn rejected_login_is_visible_in_logs_and_test_result() {
             .await
             .expect("test connection");
         assert!(!result.ok);
-        assert_eq!(result.message, "下载器登录被拒绝");
+        assert_eq!(
+            result.message,
+            "下载器登录被拒绝：账号密码错误，或输错次数太多，被下载器暂时封禁"
+        );
         let preflight = fixture
             .service
             .preflight(Some(vec![fixture.downloader_id]))
@@ -5915,6 +6079,8 @@ async fn restart_failure_reports_ledger_target() {
 #[tokio::test]
 async fn ended_playback_without_ledger_clears_stale_diagnostic() {
     let fixture = setup().await;
+    let other = QbMock::new(0, 0);
+    add_qb_downloader(&fixture.harness, other.clone(), "other").await;
     fixture
         .service
         .update_config(enabled_config(10_000, 256))
@@ -5924,19 +6090,36 @@ async fn ended_playback_without_ledger_clears_stale_diagnostic() {
     fixture.mock.state().fail_transfer_info = true;
     fixture.service.tick().await.expect("failed check");
     assert!(repo_state(&fixture).await.is_none());
-    let status = fixture.service.status().await.expect("status");
-    assert_eq!(
-        status.downloaders[0].upload.diagnostic.as_deref(),
-        Some("check_failed")
+    assert!(
+        other.state().regular_up > 0,
+        "the other downloader must hold a ledger"
     );
+    let status = fixture.service.status().await.expect("status");
+    let first = status
+        .downloaders
+        .iter()
+        .find(|downloader| downloader.downloader_id == fixture.downloader_id)
+        .expect("first downloader");
+    assert_eq!(first.upload.diagnostic.as_deref(), Some("check_failed"));
+    other.state().fail_set_preferences = true;
     fixture.tracker.clear();
     fixture.service.tick().await.expect("cooldown starts");
     // 等 5 秒冷却自然到期，下一次 tick 才会把目标切成释放并清掉旧诊断。
     tokio::time::sleep(Duration::from_millis(5_200)).await;
     fixture.service.tick().await.expect("playback ends");
-    let status = fixture.service.status().await.expect("status");
     assert_eq!(
-        status.downloaders[0].upload.diagnostic, None,
-        "ended playback must drop the stale failure diagnostic"
+        all_states(&fixture.harness).await.len(),
+        1,
+        "the other downloader must keep its ledger"
+    );
+    let status = fixture.service.status().await.expect("status");
+    let first = status
+        .downloaders
+        .iter()
+        .find(|downloader| downloader.downloader_id == fixture.downloader_id)
+        .expect("first downloader");
+    assert_eq!(
+        first.upload.diagnostic, None,
+        "ended playback must drop the stale failure diagnostic even while another downloader keeps a ledger"
     );
 }

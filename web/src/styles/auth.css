@@ -25,7 +25,7 @@
   width: min(360px, 100%);
   margin-block: auto;
   padding: 30px 28px 28px;
-  border-radius: 30px;
+  border-radius: var(--r28);
 }
 
 .auth-brand {
@@ -67,7 +67,7 @@
 
 .auth-link {
   padding: 4px 8px;
-  border-radius: 9px;
+  border-radius: var(--r8);
   color: var(--t2);
   font-size: var(--fs14);
   transition: color var(--f), background var(--f);
@@ -98,7 +98,7 @@
   align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
-  border-radius: 13px;
+  border-radius: var(--r12);
   background: color-mix(in srgb, var(--bad) 13%, transparent);
   color: var(--bad);
   font-size: var(--fs14);
@@ -157,7 +157,6 @@
 @media (max-width: 400px) {
   .auth-card {
     padding: 26px 22px 24px;
-    border-radius: 26px;
   }
 }
 

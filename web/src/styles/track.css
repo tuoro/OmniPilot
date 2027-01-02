@@ -113,7 +113,7 @@
   width: 100%;
   aspect-ratio: 16 / 10;
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: var(--r12);
   margin-bottom: 8px;
   background: var(--fill);
 }
@@ -188,7 +188,7 @@
   width: 100%;
   aspect-ratio: 16 / 9;
   overflow: hidden;
-  border-radius: 14px;
+  border-radius: var(--r12);
   background: var(--fill);
   grid-area: thumb;
 }
@@ -372,7 +372,6 @@
 
   .track-page .track-thumb {
     grid-area: thumb;
-    border-radius: 12px;
   }
 
   .track-page .track-content {
@@ -405,7 +404,6 @@
   .track-page .track-actions .btn {
     flex: 1 1 0;
     height: 36px;
-    border-radius: 18px;
   }
 
   .track-page .track-section-title {

@@ -103,7 +103,7 @@
   top: 0;
   z-index: 2;
   padding: 5px 9px;
-  border-radius: 9px;
+  border-radius: var(--r8);
   background: var(--solid);
   color: var(--inv);
   font-size: var(--fs14);
@@ -151,7 +151,7 @@
   width: 100%;
   aspect-ratio: 16 / 9;
   overflow: hidden;
-  border-radius: 11px;
+  border-radius: var(--r12);
   background: var(--fill);
 }
 
@@ -407,7 +407,7 @@
   width: 44px;
   height: 66px;
   overflow: hidden;
-  border-radius: 7px;
+  border-radius: var(--r8);
   background: var(--fill);
 }
 
@@ -623,7 +623,6 @@
 
   .transfer-page .dl-thumb {
     grid-area: thumb;
-    border-radius: 11px;
   }
 
   .transfer-page .dl-main {

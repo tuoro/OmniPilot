@@ -29,7 +29,7 @@
   gap: 8px;
   height: 44px;
   padding: 0 20px;
-  border-radius: 22px;
+  border-radius: var(--round);
   font-weight: var(--w3);
   font-size: var(--fs17);
   white-space: nowrap;
@@ -85,7 +85,6 @@
   height: 32px;
   padding: 0 14px;
   font-size: var(--fs14);
-  border-radius: 16px;
   gap: 6px;
 }
 
@@ -93,20 +92,17 @@
   height: 28px;
   padding: 0 12px;
   font-size: var(--fs14);
-  border-radius: 14px;
   gap: 5px;
 }
 
 .btn.hero {
   height: 48px;
-  border-radius: 24px;
   padding: 0 24px;
   font-size: var(--fs17);
 }
 
 .btn.header {
   height: 36px;
-  border-radius: 18px;
   padding: 0 14px;
   font-size: var(--fs14);
 }
@@ -167,7 +163,7 @@
   position: relative;
   display: inline-flex;
   max-width: 100%;
-  border-radius: 99px;
+  border-radius: var(--round);
   background: var(--fill);
   padding: 3px;
   isolation: isolate;
@@ -176,7 +172,7 @@
 .seg button {
   height: 30px;
   padding: 0 15px;
-  border-radius: 99px;
+  border-radius: var(--round);
   font-size: var(--fs14);
   font-weight: var(--w2);
   color: var(--t2);
@@ -195,7 +191,7 @@
   bottom: 3px;
   left: 0;
   width: 0;
-  border-radius: 99px;
+  border-radius: var(--round);
   background: var(--lensfill);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
   transition: translate var(--f) var(--spring), width var(--f) var(--spring);
@@ -210,7 +206,7 @@
   position: relative;
   width: 46px;
   height: 28px;
-  border-radius: 14px;
+  border-radius: var(--round);
   background: var(--fill2);
   transition: background var(--f);
   flex: none;
@@ -223,7 +219,7 @@
   left: 2px;
   width: 24px;
   height: 24px;
-  border-radius: 12px;
+  border-radius: 50%;
   background: #fff;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   transition: transform var(--f) var(--spring), width var(--f) var(--spring);
@@ -257,7 +253,7 @@
   gap: 5px;
   height: 32px;
   padding: 0 13px;
-  border-radius: 16px;
+  border-radius: var(--round);
   background: var(--fill);
   color: color-mix(in srgb, var(--t1) 80%, transparent);
   font-size: var(--fs14);
@@ -312,7 +308,7 @@
   display: inline-flex;
   align-items: center;
   height: 32px;
-  border-radius: 16px;
+  border-radius: var(--round);
   background: var(--fill);
   flex: none;
 }
@@ -369,7 +365,7 @@
   align-items: center;
   gap: 10px;
   height: 44px;
-  border-radius: 13px;
+  border-radius: var(--r12);
   background: var(--fill);
   padding: 0 14px;
   transition: box-shadow var(--f);
@@ -401,7 +397,7 @@
 
 .field-compact .fld {
   height: 36px;
-  border-radius: 11px;
+  border-radius: var(--r12);
   padding: 0 12px;
   font-size: var(--fs14);
 }
@@ -409,7 +405,7 @@
 .field-number .fld {
   width: 72px;
   height: 32px;
-  border-radius: 10px;
+  border-radius: var(--r8);
   padding: 0 10px;
   font-size: var(--fs14);
 }
@@ -457,7 +453,7 @@
   font: var(--w3) var(--fs11) / 1 var(--sans);
   letter-spacing: 0.055em;
   padding: 4px 5.5px 3.5px;
-  border-radius: 4px;
+  border-radius: var(--r4);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 42%, transparent);
   color: color-mix(in srgb, var(--t1) 88%, transparent);
   white-space: nowrap;
@@ -478,7 +474,7 @@
   letter-spacing: 0.03em;
   display: inline-block;
   padding: 5px 7px;
-  border-radius: 5px;
+  border-radius: var(--r4);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 40%, transparent);
   white-space: nowrap;
 }
@@ -501,7 +497,7 @@
 /* ---------- progress ---------- */
 .bar {
   height: 3px;
-  border-radius: 2px;
+  border-radius: var(--round);
   background: var(--fill2);
   overflow: hidden;
 }
@@ -510,7 +506,7 @@
   display: block;
   height: 100%;
   background: var(--t1);
-  border-radius: 2px;
+  border-radius: var(--round);
   transform-origin: 0 50%;
   transform: scaleX(var(--p, 0));
   transition: transform 1s linear;
@@ -547,7 +543,7 @@
   display: block;
   position: relative;
   aspect-ratio: 2 / 3;
-  border-radius: 13px;
+  border-radius: var(--r12);
   overflow: hidden;
   background: var(--fill);
   transform: perspective(900px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) scale(var(--sc, 1));
@@ -622,7 +618,7 @@
 
 .po.square .pi {
   aspect-ratio: 1;
-  border-radius: 12px;
+  border-radius: var(--r12);
 }
 
 .po.square:hover .pi {
@@ -649,7 +645,7 @@
   display: block;
   position: relative;
   aspect-ratio: 16 / 9;
-  border-radius: 16px;
+  border-radius: var(--r16);
   overflow: hidden;
   background: var(--fill);
   box-shadow: 0 14px 36px -12px rgba(0, 0, 0, 0.55);
@@ -746,7 +742,7 @@
 .wide-card .eps i {
   flex: 1;
   height: 4px;
-  border-radius: 2px;
+  border-radius: var(--round);
   background: rgba(255, 255, 255, 0.28);
   overflow: hidden;
   position: relative;
@@ -778,7 +774,7 @@
   display: block;
   width: 30px;
   height: 26px;
-  border-radius: 7px;
+  border-radius: var(--r8);
   overflow: hidden;
   font: var(--w2) var(--fs14) / 26px var(--sans);
   font-style: normal;
@@ -870,7 +866,7 @@
   display: block;
   height: 3px;
   width: 58px;
-  border-radius: 2px;
+  border-radius: var(--round);
   background: var(--fill2);
   overflow: hidden;
 }
@@ -903,18 +899,18 @@
 }
 
 .bk .bkb i:first-child {
-  border-radius: 4px 0 0 4px;
+  border-radius: var(--r4) 0 0 var(--r4);
 }
 
 .bk .bkb i.l {
-  border-radius: 0 4px 4px 0;
+  border-radius: 0 var(--r4) var(--r4) 0;
 }
 
 .bk .bkb i.z {
   background: var(--fill2);
   opacity: 1;
   flex: 1;
-  border-radius: 4px;
+  border-radius: var(--r4);
 }
 
 .bk .bkb i.neg {
@@ -970,7 +966,7 @@
 .pop {
   position: fixed;
   z-index: 26;
-  border-radius: 22px;
+  border-radius: var(--r20);
   padding: 8px;
   min-width: 188px;
   max-width: calc(100% - 24px);
@@ -1002,7 +998,7 @@
   justify-content: space-between;
   gap: 18px;
   padding: 9px 12px;
-  border-radius: 13px;
+  border-radius: var(--r12);
   font-size: var(--fs14);
   text-align: left;
   white-space: nowrap;
@@ -1075,7 +1071,7 @@
   display: none;
   width: 38px;
   height: 5px;
-  border-radius: 3px;
+  border-radius: var(--round);
   background: var(--fill2);
   margin: 8px auto 0;
 }
@@ -1085,11 +1081,11 @@
   position: absolute;
   left: 50%;
   top: 50%;
-  width: min(520px, calc(100% - 32px));
+  width: min(var(--sheet-w, 520px), calc(100% - 32px)); /* 各弹层只改 --sheet-w，手机上统一占满 */
   max-height: calc(100% - 80px);
   transform: translate(-50%, -46%) scale(0.96);
   opacity: 0;
-  border-radius: 32px;
+  border-radius: var(--r28);
   transition: transform var(--b) var(--spring), opacity 180ms;
   display: flex;
   flex-direction: column;
@@ -1149,7 +1145,7 @@
   right: 12px;
   bottom: 12px;
   width: min(560px, calc(100% - 24px));
-  border-radius: 34px;
+  border-radius: var(--r28);
   overflow: hidden;
   transform: translateX(calc(100% + 30px));
   transition: transform var(--s) var(--spring);
@@ -1180,7 +1176,6 @@
 
   .chip {
     height: 36px;
-    border-radius: 18px;
   }
 
   .seg {
@@ -1255,7 +1250,7 @@
     width: auto;
     transform: translateY(105%);
     opacity: 1;
-    border-radius: 42px;
+    border-radius: var(--r40);
     max-height: 86%;
   }
 
@@ -1291,7 +1286,7 @@
     bottom: 0;
     width: auto;
     height: 92%;
-    border-radius: 38px 38px 0 0;
+    border-radius: var(--r40) var(--r40) 0 0;
     transform: translateY(105%);
   }
 

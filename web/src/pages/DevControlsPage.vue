@@ -945,7 +945,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   padding: 18px;
   border: 1px solid var(--line);
-  border-radius: 24px;
+  border-radius: var(--r20);
   background: var(--fill);
 }
 
@@ -983,7 +983,7 @@ onBeforeUnmount(() => {
   align-items: center;
   height: 26px;
   padding: 0 9px;
-  border-radius: 13px;
+  border-radius: var(--r12);
   color: var(--t2);
   box-shadow: inset 0 0 0 1px var(--line);
   font-size: var(--fs11);
@@ -1085,7 +1085,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 10px;
-  border-radius: 20px;
+  border-radius: var(--r20);
   background: linear-gradient(
     135deg,
     color-mix(in srgb, var(--t1) 18%, transparent),
@@ -1124,7 +1124,7 @@ onBeforeUnmount(() => {
 .fold-demo {
   margin-top: 12px;
   padding: 14px 16px;
-  border-radius: 16px;
+  border-radius: var(--r16);
   background: var(--fill);
   color: var(--t2);
   font-size: var(--fs14);
@@ -1201,7 +1201,7 @@ onBeforeUnmount(() => {
 .dev-code {
   display: block;
   padding: 14px 16px;
-  border-radius: 16px;
+  border-radius: var(--r16);
   background: var(--fill);
   color: var(--t1);
   font-family: var(--mono);
@@ -1226,7 +1226,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   min-width: 0;
   padding: 14px 6px 12px;
-  border-radius: 16px;
+  border-radius: var(--r16);
   background: var(--fill);
   color: var(--t1);
   font-size: var(--fs22);
@@ -1316,7 +1316,7 @@ onBeforeUnmount(() => {
   place-items: center;
   width: 104px;
   aspect-ratio: 2 / 3;
-  border-radius: 14px;
+  border-radius: var(--r12);
   background: var(--fill);
   color: var(--t3);
   font-size: var(--fs22);
@@ -1396,7 +1396,6 @@ onBeforeUnmount(() => {
 
   .dev-toolbar {
     padding: 16px;
-    border-radius: 22px;
   }
 
   .toolbar-row--stack {

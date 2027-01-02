@@ -770,8 +770,13 @@ impl Inner {
                 return Ok(());
             };
             baselines = Some(state.ledgers.clone().map(|ledger| ledger.baseline));
-            self.reconcile_downloader(&record, Some(&state), Target::default(), false)
-                .await
+            let released = self
+                .reconcile_downloader(&record, Some(&state), Target::default(), false)
+                .await;
+            if released.is_err() {
+                self.hand_over_ledger(&record, state).await?;
+            }
+            released
         }
         .await;
         if let Err(error) = &result {
@@ -782,6 +787,29 @@ impl Inner {
             );
         }
         result.is_ok()
+    }
+
+    /// 没能放手的记录要删掉或改走：同一台还有别的记录时，账本抄一份给它接着还原；
+    /// 那里已经有账本就以它为准。
+    async fn hand_over_ledger(
+        &self,
+        old: &DownloaderRecord,
+        mut state: PlaybackThrottleState,
+    ) -> Result<(), StorageError> {
+        let mut heir = None;
+        for record in self.downloaders.list_all().await? {
+            if record.id != old.id && endpoint_key(&record) == endpoint_key(old) {
+                if self.repo.has_state(record.id).await? {
+                    return Ok(());
+                }
+                heir.get_or_insert(record.id);
+            }
+        }
+        if let Some(heir) = heir {
+            state.downloader_id = heir;
+            self.repo.save_state(&state).await?;
+        }
+        Ok(())
     }
 
     /// 账本和已存的不同才写库；四个方向都放手后删掉这一行。

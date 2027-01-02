@@ -109,6 +109,9 @@ fn scopes_parse_render_and_tool_specs_are_complete() {
     let total_episodes_limits = &create_schema["properties"]["total_episodes"];
     assert_eq!(total_episodes_limits["minimum"], 1);
     assert_eq!(total_episodes_limits["maximum"], json!(10_000));
+    let season_limits = &create_schema["properties"]["season"];
+    assert_eq!(season_limits["minimum"], 0);
+    assert_eq!(season_limits["maximum"], json!(10_000));
     assert_eq!(
         create_schema["properties"]["episode_offset"],
         json!({

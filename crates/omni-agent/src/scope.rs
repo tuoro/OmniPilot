@@ -330,7 +330,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "media_source": {"type": "string"},
                 "media_id": {"type": "string"},
                 "year": {"type": "integer"},
-                "season": {"type": "integer", "description": "剧集必填季号（0-10000）；电影不填"},
+                "season": {"type": "integer", "minimum": 0, "maximum": 10_000, "description": "剧集必填季号（0-10000）；电影不填"},
                 "episode_offset": {
                     "type": "integer",
                     "minimum": -MAX_EPISODE_OFFSET,

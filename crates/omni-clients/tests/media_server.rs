@@ -1152,6 +1152,7 @@ async fn emby_library_matching_prefers_tmdb_id_and_rejects_other_ids() {
     let target_4k = json!({"Id": "target-4k", "Name": "Show", "Type": "Series", "ProductionYear": 2020, "ProviderIds": {"Tmdb": "323"}});
     let same_title = json!({"Id": "same-title", "Name": "Show", "Type": "Series", "ProductionYear": 2020, "ProviderIds": {}});
     let other = json!({"Id": "other", "Name": "Show", "Type": "Series", "ProductionYear": 2020, "ProviderIds": {"Tmdb": "999"}});
+    let blank_tmdb = json!({"Id": "blank-tmdb", "Name": "Show", "Type": "Series", "ProductionYear": 2020, "ProviderIds": {"Tmdb": "", "tmdb": "   "}});
     let cases = [
         Case {
             name: "provider query mixes id and title matches",
@@ -1195,6 +1196,13 @@ async fn emby_library_matching_prefers_tmdb_id_and_rejects_other_ids() {
             title: vec![other.clone()],
             episodes: &[9],
         },
+        Case {
+            name: "blank tmdb ids match by title",
+            source: "tmdb",
+            provider: vec![],
+            title: vec![blank_tmdb.clone()],
+            episodes: &[7],
+        },
     ];
     for case in cases {
         let provider = case.provider.clone();
@@ -1223,6 +1231,10 @@ async fn emby_library_matching_prefers_tmdb_id_and_rejects_other_ids() {
             "/Shows/other/Episodes" => emby_first_page_rows(
                 request,
                 json!([{"Type": "Episode", "ParentIndexNumber": 2, "IndexNumber": 9}]),
+            ),
+            "/Shows/blank-tmdb/Episodes" => emby_first_page_rows(
+                request,
+                json!([{"Type": "Episode", "ParentIndexNumber": 2, "IndexNumber": 7}]),
             ),
             _ => MockResponse::new(404),
         })
@@ -1363,6 +1375,7 @@ async fn plex_library_matching_prefers_tmdb_id_and_rejects_other_ids() {
     let target_4k = json!({"type": "show", "title": "Show", "year": 2020, "ratingKey": "target-4k", "guid": "plex://show/target-4k", "Guid": [{"id": "tmdb://323"}]});
     let same_title = json!({"type": "show", "title": "Show", "year": 2020, "ratingKey": "same-title", "guid": "plex://show/same-title"});
     let other = json!({"type": "show", "title": "Show", "year": 2020, "ratingKey": "other", "guid": "plex://show/other", "Guid": [{"id": "tmdb://999"}]});
+    let blank_tmdb = json!({"type": "show", "title": "Show", "year": 2020, "ratingKey": "blank-tmdb", "guid": "tmdb://", "Guid": [{"id": "tmdb://   "}]});
     let cases = [
         Case {
             name: "library search mixes id and title matches",
@@ -1399,6 +1412,13 @@ async fn plex_library_matching_prefers_tmdb_id_and_rejects_other_ids() {
             episodes: &[1, 2],
             hub_calls: 0,
         },
+        Case {
+            name: "blank tmdb ids match by title",
+            library: vec![blank_tmdb.clone()],
+            hub: vec![],
+            episodes: &[7],
+            hub_calls: 0,
+        },
     ];
     for case in cases {
         let library = case.library.clone();
@@ -1427,6 +1447,7 @@ async fn plex_library_matching_prefers_tmdb_id_and_rejects_other_ids() {
                         "target-4k" => 2,
                         "same-title" => 8,
                         "other" => 9,
+                        "blank-tmdb" => 7,
                         _ => 0,
                     };
                     return plex_first_page_rows(

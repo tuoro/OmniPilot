@@ -737,7 +737,7 @@ fn select_matches(
     for candidate in candidates {
         if target.is_some_and(|target| candidate.tmdb_ids.contains(&target)) {
             by_id.push(candidate.id);
-        } else if (target.is_none() || candidate.tmdb_ids.is_empty())
+        } else if (target.is_none() || candidate.tmdb_ids.iter().all(|id| id.trim().is_empty()))
             && candidate.title.map(normalize_title).as_ref() == Some(&title)
             && query.year.is_none_or(|year| candidate.year == Some(year))
         {

@@ -4864,6 +4864,82 @@ async fn update_address_only_clears_ledger_when_another_record_has_one() {
 }
 
 #[tokio::test]
+async fn failed_release_leaves_the_ledger_to_another_record_of_the_machine() {
+    for (name, moved, other_active, own_baseline) in [
+        ("delete", false, true, None),
+        ("move", true, false, None),
+        ("delete-own-ledger", false, true, Some(9_999_360)),
+        ("move-own-ledger", true, true, Some(9_999_360)),
+    ] {
+        let fixture =
+            setup_with_interval(&format!("handover-{name}"), Duration::from_millis(40), 0, 0).await;
+        let downloaders = &fixture.harness.downloaders;
+        let other_id =
+            add_qb_downloader_at(&fixture.harness, &fixture.record.base_url, "other").await;
+        let activity = DownloaderPatch {
+            is_active: Some(other_active),
+            ..DownloaderPatch::default()
+        };
+        downloaders
+            .update(other_id, &activity, false)
+            .await
+            .expect("other record");
+        let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
+        for (id, baseline) in [(fixture.downloader_id, Some(0)), (other_id, own_baseline)] {
+            let Some(bytes) = baseline else { continue };
+            let mut state = PlaybackThrottleState::new(id);
+            state.ledgers[0] = ThrottleLedger {
+                baseline: Some(SpeedLimit {
+                    bytes,
+                    enabled: bytes > 0,
+                }),
+                written: vec![TARGET_UP],
+            };
+            repo.save_state(&state).await.expect("seed ledger");
+        }
+        repo.update_config(&enabled_config(10_000, 256))
+            .await
+            .expect("enable config");
+        fixture.mock.state().regular_up = TARGET_UP;
+        let wrong_password = DownloaderPatch {
+            password: Some(Some("wrong".to_owned())),
+            ..DownloaderPatch::default()
+        };
+        downloaders
+            .update(fixture.downloader_id, &wrong_password, false)
+            .await
+            .expect("stale password");
+
+        wan_session(&fixture, 8_000_000);
+        if moved {
+            update_downloader_address(&fixture, "http://127.0.0.1:9".to_owned()).await;
+        } else {
+            fixture
+                .service
+                .delete_downloader(fixture.downloader_id)
+                .await
+                .expect("delete");
+        }
+        fixture.service.tick().await.expect("other takes over");
+        fixture.tracker.clear();
+        let _ = fixture.service.restore_all().await;
+        assert_eq!(
+            fixture.mock.state().regular_up,
+            own_baseline.unwrap_or(0),
+            "{name}: the remaining record restores the user's limit"
+        );
+        confirm_restore(&fixture).await;
+        assert!(
+            all_states(&fixture.harness)
+                .await
+                .iter()
+                .all(|state| state.downloader_id != other_id),
+            "{name}: ledger clears after readback"
+        );
+    }
+}
+
+#[tokio::test]
 async fn update_address_colliding_with_another_downloader_keeps_its_baseline() {
     for (old_baseline, other_baseline) in [(9_999_360u64, 0u64), (0, 9_999_360)] {
         let fixture = setup_with_interval(

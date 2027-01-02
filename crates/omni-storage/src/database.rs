@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use sqlx::Row as _;
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous, SqliteTransactionManager,
 };
 
 use crate::error::StorageError;
@@ -16,6 +17,48 @@ use crate::vault::CredentialVault;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const READ_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
+const RESIDUAL_TX_WARN_INTERVAL_SECS: i64 = 60;
+
+static LAST_RESIDUAL_TX_WARN_UNIX: AtomicI64 = AtomicI64::new(0);
+
+/// sqlx 不会在 SQLite 自回滚（`SQLITE_FULL`/`IOERR`/`NOMEM`/`BUSY` 等）后归零
+/// `transaction_depth`；深度非零的连接继续使用会永久报 `InvalidSavePointStatement`。
+/// 返回 `true` 时调用方应让连接池关闭并丢弃该连接。
+fn connection_has_residual_transaction(conn: &SqliteConnection) -> bool {
+    let depth = <SqliteTransactionManager as sqlx::TransactionManager>::get_transaction_depth(conn);
+    if depth == 0 {
+        return false;
+    }
+    let now = crate::clock::unix_now();
+    let last = LAST_RESIDUAL_TX_WARN_UNIX.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= RESIDUAL_TX_WARN_INTERVAL_SECS
+        && LAST_RESIDUAL_TX_WARN_UNIX
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(
+            transaction_depth = depth,
+            "discarding SQLite connection with residual transaction depth"
+        );
+    } else {
+        tracing::debug!(
+            transaction_depth = depth,
+            "discarding SQLite connection with residual transaction depth"
+        );
+    }
+    true
+}
+
+fn sqlite_connect_options(database_url: &str) -> Result<SqliteConnectOptions, StorageError> {
+    Ok(SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(BUSY_TIMEOUT)
+        .pragma("secure_delete", "ON")
+        .pragma("temp_store", "MEMORY"))
+}
 
 /// SQLite 读/写连接池对。
 ///
@@ -26,13 +69,38 @@ const WRITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct DbPools {
     write: SqlitePool,
     read: SqlitePool,
+    memory_anchor: Option<SqlitePool>,
 }
 
 impl DbPools {
     /// 由写池与读池构造。
     #[must_use]
     pub fn new(write: SqlitePool, read: SqlitePool) -> Self {
-        Self { write, read }
+        Self {
+            write,
+            read,
+            memory_anchor: None,
+        }
+    }
+
+    fn with_memory_anchor(
+        write: SqlitePool,
+        read: SqlitePool,
+        memory_anchor: Option<SqlitePool>,
+    ) -> Self {
+        Self {
+            write,
+            read,
+            memory_anchor,
+        }
+    }
+
+    async fn close(&self) {
+        self.write.close().await;
+        self.read.close().await;
+        if let Some(anchor) = &self.memory_anchor {
+            anchor.close().await;
+        }
     }
 
     /// 返回写连接池（单连接 FIFO）。
@@ -70,24 +138,24 @@ impl Database {
     /// 连接自动设置 WAL、`synchronous = NORMAL`、外键约束、5 秒 `busy_timeout`、
     /// `secure_delete = ON` 与 `temp_store = MEMORY`。文件型数据库的读池以
     /// `read_only(true)` + `query_only = ON` 延迟建连，不执行任何写 PRAGMA；内存库
-    /// 读池复用写池（独立只读连接会打开另一个空库）。Unix 下将数据库及其
+    /// 读池复用写池（独立只读连接会打开另一个空库），并额外持有 1 个保活连接；
+    /// 显式 `cache=private` 的内存 URL 会被拒绝。Unix 下将数据库及其
     /// `-wal`、`-shm` 文件权限收紧为 `0600`。`file:` URI 路径（原始或百分号
     /// 解码后）在打开数据库前直接返回 [`StorageError::InvalidData`]，仅支持
     /// `sqlite://<path>`、`sqlite::memory:` 与精确的 `mode=memory`；打开写池后
     /// 还会用 `PRAGMA database_list` 核对内存/文件判定，判定不一致同样拒绝启动。
     pub async fn init(database_url: &str, max_read_connections: u32) -> Result<Self, StorageError> {
-        let options = SqliteConnectOptions::from_str(database_url)?
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .foreign_keys(true)
-            .busy_timeout(BUSY_TIMEOUT)
-            .pragma("secure_delete", "ON")
-            .pragma("temp_store", "MEMORY");
+        reject_private_memory_cache(database_url)?;
+        let mut options = sqlite_connect_options(database_url)?;
         let filename = options.get_filename().to_path_buf();
         // 内存/临时库没有磁盘路径，读池复用写池；其余仅接受真实本地文件路径，
         // 后续的符号链接拒绝、0600 权限收紧与凭据迁移 pending 标记都针对该路径。
         let location = resolve_database_location(database_url, &filename)?;
+        if matches!(location, DatabaseLocation::Memory) {
+            // 统一归一化为共享缓存、进程内唯一命名的内存库；写池与保活锚点共用
+            // 同一份选项（同一个 file:sqlx-in-memory-<seq>），彼此隔离。
+            options = sqlite_connect_options("sqlite::memory:")?;
+        }
         let database_path = match &location {
             DatabaseLocation::Memory => None,
             DatabaseLocation::File(path) => Some(path.clone()),
@@ -96,28 +164,51 @@ impl Database {
             reject_sqlite_symlinks(path)?;
         }
 
+        let memory_anchor = if database_path.is_none() {
+            Some(
+                SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .min_connections(1)
+                    .max_lifetime(None)
+                    .idle_timeout(None)
+                    .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
+                    .connect_with(options.clone())
+                    .await?,
+            )
+        } else {
+            None
+        };
         let write_pool = SqlitePoolOptions::new()
             .max_connections(1)
             .min_connections(0)
             .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
             // 播放限速记账时会临时提到 FULL；归还时恢复，免得后面的普通写跟着变慢。
+            // 该 PRAGMA 同时是 worker 队列屏障：Transaction::drop 异步入队的
+            // Rollback 先被结算，再读取深度，避免误丢正常回滚后的健康连接。
             .after_release(|conn, _| {
                 Box::pin(async move {
                     sqlx::query("PRAGMA synchronous = NORMAL")
-                        .execute(conn)
+                        .execute(&mut *conn)
                         .await?;
-                    Ok(true)
+                    Ok(!connection_has_residual_transaction(conn))
                 })
             })
             .connect_with(options)
             .await?;
         if let Err(error) = verify_sqlite_database_location(&write_pool, &location).await {
             write_pool.close().await;
+            if let Some(anchor) = &memory_anchor {
+                anchor.close().await;
+            }
             return Err(error);
         }
 
         let mut database = Self {
-            pools: DbPools::new(write_pool.clone(), write_pool.clone()),
+            pools: DbPools::with_memory_anchor(
+                write_pool.clone(),
+                write_pool.clone(),
+                memory_anchor,
+            ),
             database_path,
             credential_backfill_allowance: Arc::new(AtomicBool::new(false)),
         };
@@ -145,6 +236,10 @@ impl Database {
                 .max_connections(max_read_connections.max(1))
                 .min_connections(0)
                 .acquire_timeout(READ_ACQUIRE_TIMEOUT)
+                .test_before_acquire(true)
+                .before_acquire(|conn, _| {
+                    Box::pin(async move { Ok(!connection_has_residual_transaction(conn)) })
+                })
                 .connect_lazy_with(read_options);
             database.pools = DbPools::new(write_pool, read_pool);
         }
@@ -152,18 +247,20 @@ impl Database {
     }
 
     /// 返回写连接池，供仓储实现与集成测试使用（向后兼容旧 `pool()`）。
+    ///
+    /// 内存库若需在 `Database` 释放后继续保活，应使用 [`Self::pools`] 返回的 [`DbPools`]。
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
         self.pools.write()
     }
 
-    /// 返回写连接池（单连接 FIFO）。
+    /// 返回写连接池（单连接 FIFO）；内存库跨生命周期保活请优先使用 [`Self::pools`]。
     #[must_use]
     pub fn write_pool(&self) -> &SqlitePool {
         self.pools.write()
     }
 
-    /// 返回读连接池（只读多连接；内存库与写池相同）。
+    /// 返回读连接池（只读多连接；内存库与写池相同）；内存库跨生命周期保活请优先使用 [`Self::pools`]。
     #[must_use]
     pub fn read_pool(&self) -> &SqlitePool {
         self.pools.read()
@@ -196,8 +293,7 @@ impl Database {
 
     /// 关闭连接池并等待所有连接释放。
     pub async fn close(&self) {
-        self.pools.write().close().await;
-        self.pools.read().close().await;
+        self.pools.close().await;
     }
 
     /// 0011 → 0012 升级后回填 `library_items` 的五个 Rust 归一化列。
@@ -406,6 +502,50 @@ fn url_requests_memory_mode(query: Option<&str>) -> bool {
         url::form_urlencoded::parse(query.as_bytes())
             .any(|(key, value)| key == "mode" && value.eq_ignore_ascii_case("memory"))
     })
+}
+
+/// 按 SQLx 覆盖语义取最后一个 `cache` 查询参数，判断其是否为 `private`（大小写不敏感）。
+fn url_requests_private_cache(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| key.eq_ignore_ascii_case("cache"))
+            .last()
+            .is_some_and(|(_, value)| value.eq_ignore_ascii_case("private"))
+    })
+}
+
+/// 按 SQLx 覆盖语义取最后一个 `mode` 查询参数，判断其是否为 `ro`（只读，大小写不敏感）。
+fn url_requests_read_only_mode(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| key.eq_ignore_ascii_case("mode"))
+            .last()
+            .is_some_and(|(_, value)| value.eq_ignore_ascii_case("ro"))
+    })
+}
+
+/// 私有缓存或只读模式的内存库无法在丢弃连接或迁移时正常工作，直接拒绝。
+fn reject_private_memory_cache(database_url: &str) -> Result<(), StorageError> {
+    let (raw_path, query) = split_sqlite_url(database_url);
+    let decoded_path = percent_decode_sqlite_path(raw_path);
+    let is_memory = raw_path == ":memory:"
+        || decoded_path.as_slice() == b":memory:"
+        || raw_path.is_empty()
+        || url_requests_memory_mode(query);
+    if !is_memory {
+        return Ok(());
+    }
+    if url_requests_private_cache(query) {
+        return Err(StorageError::InvalidData(
+            "SQLite in-memory database with cache=private is not supported".to_owned(),
+        ));
+    }
+    if url_requests_read_only_mode(query) {
+        return Err(StorageError::InvalidData(
+            "SQLite in-memory database with mode=ro is not supported".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// 按 SQLite URI 规则解码路径中的 `%XX`：仅当两位都是十六进制时解码，其余

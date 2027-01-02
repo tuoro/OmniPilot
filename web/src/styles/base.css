@@ -71,7 +71,7 @@ svg.i .fl {
 :focus-visible {
   outline: 2px solid color-mix(in srgb, var(--t1) 80%, transparent);
   outline-offset: 3px;
-  border-radius: 8px;
+  border-radius: var(--r8);
 }
 
 .num {

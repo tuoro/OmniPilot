@@ -324,7 +324,7 @@ function behind(): GlassSource[] {
         y: rect.top,
         w: rect.width,
         h: rect.height,
-        r: 14,
+        r: 12,
         o: 1,
         f: 0.5,
         z: 1,
@@ -344,7 +344,7 @@ function behind(): GlassSource[] {
         y: rect.top,
         w: rect.width,
         h: rect.height,
-        r: element.closest('.hm') ? 0 : 14,
+        r: element.closest('.hm') ? 0 : 12,
         o: 1,
         f: 0.5,
         z: 1,
@@ -365,7 +365,7 @@ function behind(): GlassSource[] {
         y: rect.top,
         w: rect.width,
         h: rect.height,
-        r: 14,
+        r: 12,
         o: 1,
         f: 0.5,
         z: 1,
@@ -588,7 +588,7 @@ function add(el: HTMLElement | null, bez: number, amt: number, bare?: boolean): 
   })
   els.set(el, { bez, amt, bare, c: canvas, g: context, key: '', observer })
   el.append(canvas)
-  el.classList.add('wet')
+  el.dataset.wet = '' // 不用 class：组件更新 class 时会把它冲掉
   observer.observe(el, { childList: true })
   poke()
 }
@@ -600,7 +600,7 @@ function remove(el: HTMLElement | null): void {
   entry.observer.disconnect()
   els.delete(el)
   entry.c.remove()
-  el.classList.remove('wet')
+  delete el.dataset.wet
   poke()
 }
 

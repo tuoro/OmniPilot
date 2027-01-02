@@ -41,7 +41,7 @@
   position: absolute;
   inset: 0 0 auto;
   height: 60px;
-  border-radius: 20px;
+  border-radius: var(--r20);
   background: var(--fill2);
   transform: translateY(calc(var(--i) * 64px));
   transition: transform var(--b) var(--spring);
@@ -60,7 +60,7 @@
   column-gap: 14px;
   height: 60px;
   padding: 0 14px;
-  border-radius: 20px;
+  border-radius: var(--r20);
   color: var(--t2);
   transition: color var(--f);
 }
@@ -216,7 +216,7 @@
   margin: 0;
   background: #0c0c10;
   color: #c8cdd8;
-  border-radius: 20px;
+  border-radius: var(--r20);
   padding: 18px 20px;
   font-family: var(--mono);
   font-size: var(--fs14);
@@ -448,7 +448,7 @@
 .control-page .profile-gist span {
   font-size: var(--fs14);
   padding: 3px 9px;
-  border-radius: 8px;
+  border-radius: var(--r8);
   background: var(--fill2);
   color: var(--t1);
   max-width: 100%;
@@ -586,7 +586,7 @@
   color: var(--t2);
   padding: 6px 8px;
   margin: -6px -8px;
-  border-radius: 8px;
+  border-radius: var(--r8);
   white-space: nowrap;
 }
 
@@ -672,7 +672,7 @@
 .control-page .webhook-event {
   font-size: var(--fs14);
   padding: 3px 9px;
-  border-radius: 8px;
+  border-radius: var(--r8);
   background: var(--fill2);
 }
 
@@ -757,7 +757,7 @@
   gap: 8px;
   min-width: 0;
   padding: 9px 10px;
-  border-radius: 12px;
+  border-radius: var(--r12);
   background: var(--fill);
   text-align: left;
   transition: background var(--f);
@@ -812,7 +812,7 @@
 /* ---------- 弹层：签发密钥 ---------- */
 
 .sheet.key-sheet {
-  width: min(560px, calc(100% - 32px));
+  --sheet-w: 560px;
 }
 
 .sheet.key-sheet .field + .field {
@@ -830,7 +830,7 @@
 .sheet.key-sheet .key-raw {
   margin: 0 0 18px;
   padding: 14px 16px;
-  border-radius: 14px;
+  border-radius: var(--r12);
   background: #0c0c10;
   color: #ffd58a;
   font-size: var(--fs14);
@@ -863,9 +863,8 @@
 /* ---------- 弹层：优先级方案编辑器 ---------- */
 
 .sheet.priority-editor {
-  width: min(760px, calc(100% - 32px));
+  --sheet-w: 760px;
   height: min(720px, calc(100% - 80px));
-  max-height: calc(100% - 80px);
 }
 
 .sheet.priority-editor .in0 {
@@ -904,7 +903,7 @@
 .sheet.priority-editor .wgroup {
   min-width: 0;
   background: var(--fill);
-  border-radius: 18px;
+  border-radius: var(--r16);
   padding: 12px 14px 10px;
 }
 
@@ -951,7 +950,7 @@
   width: 100%;
   height: 40px;
   min-width: 0;
-  border-radius: 12px;
+  border-radius: var(--r12);
   background: var(--fill);
   padding: 0 12px;
   font-size: var(--fs14);
@@ -968,14 +967,14 @@
   gap: 2px;
   height: 40px;
   padding: 3px;
-  border-radius: 99px;
+  border-radius: var(--round);
   background: var(--fill);
 }
 
 .sheet.priority-editor .crw-sign-btn {
   width: 32px;
   height: 34px;
-  border-radius: 99px;
+  border-radius: var(--round);
   font-size: var(--fs17);
   font-weight: var(--w3);
   color: var(--t2);
@@ -1000,7 +999,7 @@
 .sheet.priority-editor .crw-amount-input {
   width: 64px;
   height: 40px;
-  border-radius: 12px;
+  border-radius: var(--r12);
   background: var(--fill);
   text-align: center;
   font-size: var(--fs14);
@@ -1021,13 +1020,13 @@
 /* ---------- 弹层：通知渠道 ---------- */
 
 .sheet.notification-sheet {
-  width: min(620px, calc(100% - 32px));
+  --sheet-w: 620px;
 }
 
 /* ---------- 弹层：编辑 Webhook ---------- */
 
 .sheet.webhook-sheet {
-  width: min(640px, calc(100% - 32px));
+  --sheet-w: 640px;
 }
 
 .sheet.webhook-sheet .webhook-form-grid {
@@ -1138,7 +1137,6 @@
 
   .control-page .mcp-code {
     padding: 14px 16px;
-    border-radius: 18px;
   }
 
   .control-page .mcp-key-row {
@@ -1210,29 +1208,12 @@
 
   .sheet.key-sheet,
   .sheet.notification-sheet,
-  .sheet.webhook-sheet {
-    width: auto;
-  }
-
   .sheet.webhook-sheet .webhook-form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .sheet.priority-editor {
-    top: auto;
-    left: 8px;
-    right: 8px;
-    bottom: 8px;
-    width: auto;
     height: 86%;
-    max-height: 86%;
-    border-radius: 42px;
-    transform: translateY(105%);
-    opacity: 1;
-  }
-
-  .ov.on .sheet.priority-editor {
-    transform: none;
   }
 
   .sheet.priority-editor .in0 {

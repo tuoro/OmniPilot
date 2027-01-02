@@ -82,11 +82,11 @@
   pointer-events: none;
 }
 
-.wet:not(.ex)::before {
+[data-wet]:not(.ex)::before {
   display: none;
 }
 
-.wet:not(.ex) {
+[data-wet]:not(.ex) {
   box-shadow: var(--g-sh);
 }
 
@@ -171,7 +171,7 @@
 .nav {
   display: flex;
   padding: 4px;
-  border-radius: 26px;
+  border-radius: var(--round);
 }
 
 .nav .nav-item {
@@ -181,7 +181,7 @@
   align-items: center;
   height: 40px;
   padding: 0 18px;
-  border-radius: 20px;
+  border-radius: var(--round);
   color: color-mix(in srgb, var(--t1) 78%, transparent);
   font-size: var(--fs14);
   font-weight: var(--w2);
@@ -200,7 +200,7 @@
   top: 4px;
   bottom: 4px;
   left: 0;
-  border-radius: 20px;
+  border-radius: var(--round);
   background: var(--pill);
   box-shadow: var(--pill-sh);
   transition: translate var(--b) var(--spring), width var(--b) var(--spring);
@@ -230,7 +230,7 @@
   gap: 9px;
   height: 44px;
   padding: 0 14px 0 13px;
-  border-radius: 22px;
+  border-radius: var(--round);
   color: var(--t2);
   font-size: var(--fs14);
 }
@@ -256,7 +256,7 @@
   place-items: center;
   width: 44px;
   height: 44px;
-  border-radius: 22px;
+  border-radius: var(--round);
   font-size: var(--fs14);
   font-weight: var(--w3);
 }
@@ -308,7 +308,7 @@
   right: var(--px);
   bottom: 24px;
   width: 328px;
-  border-radius: 30px;
+  border-radius: var(--r28);
   transition:
     transform var(--s) var(--spring),
     opacity var(--b),
@@ -332,8 +332,9 @@
   align-items: center;
   gap: 12px;
   width: 100%;
-  height: 60px;
+  height: 56px;
   padding: 0 12px 0 10px;
+  border-radius: var(--r28);
   text-align: left;
 }
 
@@ -341,14 +342,13 @@
 .live-all:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--t1) 58%, transparent);
   outline-offset: -2px;
-  border-radius: 24px;
 }
 
 .live .th {
   flex: none;
   width: 40px;
   height: 40px;
-  border-radius: 12px;
+  border-radius: var(--r12);
   object-fit: cover;
 }
 
@@ -464,7 +464,7 @@
   width: 100%;
   height: 38px;
   margin-top: 6px;
-  border-radius: 14px;
+  border-radius: var(--r12);
   background: var(--fill);
   color: var(--t1);
   font-size: var(--fs14);
@@ -490,7 +490,7 @@
   width: min(720px, calc(100% - 32px));
   max-height: 74%;
   overflow: hidden;
-  border-radius: 30px;
+  border-radius: var(--r28);
   outline: none;
   pointer-events: auto;
   opacity: 0;
@@ -524,7 +524,7 @@
   flex: 1;
   height: 100%;
   min-width: 0;
-  border-radius: 10px;
+  border-radius: var(--r8);
   color: var(--t1);
   font-size: var(--fs17);
   font-weight: var(--w2);
@@ -543,7 +543,7 @@
   flex: none;
   padding: 3px 6px;
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: var(--r8);
   color: var(--t3);
   font: var(--w2) var(--fs11) var(--sans);
 }
@@ -583,7 +583,7 @@
   gap: 10px;
   width: 100%;
   padding: 10px 12px;
-  border-radius: 13px;
+  border-radius: var(--r12);
   background: var(--fill);
   color: var(--t2);
   font-size: var(--fs14);
@@ -626,7 +626,7 @@
   width: 100%;
   min-height: 44px;
   padding: 9px 12px;
-  border-radius: 13px;
+  border-radius: var(--r12);
   color: var(--t1);
   text-align: left;
   transition: background var(--f);
@@ -651,7 +651,7 @@
   flex: none;
   width: 28px;
   height: 40px;
-  border-radius: 7px;
+  border-radius: var(--r8);
   object-fit: cover;
 }
 
@@ -710,7 +710,7 @@
 .cmdk-poster {
   width: 84px;
   aspect-ratio: 2 / 3;
-  border-radius: 12px;
+  border-radius: var(--r12);
   object-fit: cover;
 }
 
@@ -743,7 +743,7 @@
   display: inline-block;
   margin: 0 1px;
   padding: 2px 4px;
-  border-radius: 5px;
+  border-radius: var(--r4);
   background: var(--fill2);
   color: var(--t1);
   animation: cmdk-seg-in 320ms var(--spring) both;
@@ -805,7 +805,7 @@
   margin-right: 3px;
   padding: 2px 5px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--r4);
   color: var(--t2);
   font: var(--w2) var(--fs11) var(--sans);
 }
@@ -849,7 +849,7 @@
 .eng-check {
   flex: none;
   padding: 5px 8px;
-  border-radius: 9px;
+  border-radius: var(--r8);
   color: var(--t3);
   font-size: var(--fs14);
   white-space: nowrap;
@@ -893,7 +893,7 @@
   gap: 2px;
   min-width: 0;
   padding: 8px 9px;
-  border-radius: 11px;
+  border-radius: var(--r12);
   background: var(--fill);
 }
 
@@ -943,7 +943,7 @@
   place-items: center;
   width: 34px;
   height: 34px;
-  border-radius: 17px;
+  border-radius: 50%;
   background: var(--fill2);
   font-size: var(--fs14);
   font-weight: var(--w3);
@@ -1117,7 +1117,7 @@
   position: relative;
   height: clamp(240px, 32cqw, 360px);
   overflow: hidden;
-  border-radius: 26px;
+  border-radius: var(--r28);
   background: #0b0d16;
   box-shadow: 0 16px 40px -18px rgba(0, 0, 0, 0.4);
 }
@@ -1147,7 +1147,7 @@
   align-self: flex-start;
   gap: 6px;
   padding: 5px 10px;
-  border-radius: 999px;
+  border-radius: var(--round);
   background: rgba(255, 255, 255, 0.12);
   color: #fff;
   font-size: var(--fs14);
@@ -1190,7 +1190,7 @@
 .op-poster-img {
   width: 100%;
   aspect-ratio: 2 / 3;
-  border-radius: 14px;
+  border-radius: var(--r12);
   background: var(--fill);
   object-fit: cover;
   transition: transform var(--b) var(--spring);
@@ -1237,7 +1237,7 @@
   min-width: 0;
   padding: 24px;
   border: 1px solid var(--line);
-  border-radius: 22px;
+  border-radius: var(--r20);
   background: var(--fill);
 }
 
@@ -1298,7 +1298,7 @@
 
 .op-raw {
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius: var(--r12);
   background: var(--fill);
   color: var(--t2);
   font-family: var(--mono);
@@ -1331,7 +1331,7 @@
 .op-track-row img {
   width: 40px;
   height: 56px;
-  border-radius: 8px;
+  border-radius: var(--r8);
   object-fit: cover;
 }
 
@@ -1361,7 +1361,7 @@
 .op-track-status {
   flex: none;
   padding: 4px 9px;
-  border-radius: 999px;
+  border-radius: var(--round);
   background: var(--fill2);
   color: var(--t2);
   font-size: var(--fs14);
@@ -1384,7 +1384,7 @@
 .op-download-row img {
   width: 112px;
   aspect-ratio: 16 / 9;
-  border-radius: 10px;
+  border-radius: var(--r8);
   object-fit: cover;
 }
 
@@ -1421,7 +1421,7 @@
 .op-album {
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 20px;
+  border-radius: var(--r20);
   background: var(--fill);
 }
 
@@ -1452,7 +1452,7 @@
   margin-top: 18px;
   padding: 20px 22px;
   overflow-x: auto;
-  border-radius: 20px;
+  border-radius: var(--r20);
   background: #0c0c10;
   color: #d7dbea;
   font-family: var(--mono);
@@ -1536,7 +1536,11 @@
     height: 62px;
     padding: 4px;
     overflow: hidden;
-    border-radius: 31px;
+    touch-action: pan-y; /* 左右拖归选中块，见 TabBar.vue */
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    border-radius: var(--round);
     transition: width var(--s) var(--spring), var(--ink);
   }
 
@@ -1550,7 +1554,7 @@
     justify-content: center;
     gap: 1px;
     min-width: 0;
-    border-radius: 27px;
+    border-radius: var(--round);
     color: color-mix(in srgb, var(--t1) 82%, transparent);
     font-size: var(--fs11);
     font-weight: var(--w3);
@@ -1578,11 +1582,20 @@
     top: 4px;
     bottom: 4px;
     left: 0;
-    border-radius: 27px;
+    border-radius: var(--round);
     background: var(--pill);
     box-shadow: var(--pill-sh);
-    transition: translate var(--b) var(--spring), width var(--b) var(--spring);
+    transition: translate var(--b) var(--spring), width var(--b) var(--spring),
+      scale var(--b) var(--spring), opacity var(--f);
     pointer-events: none;
+  }
+
+  .tabs > i.drag {
+    transition: scale 120ms;
+  }
+
+  .tabs > i.off {
+    opacity: 0; /* 搜源在旁边的圆钮里，这一排没有选中的 */
   }
 
   .orb {
@@ -1593,7 +1606,7 @@
     place-items: center;
     width: 62px;
     height: 62px;
-    border-radius: 31px;
+    border-radius: var(--round);
     color: var(--t1);
     font-size: var(--ic26);
     text-decoration: none;
@@ -1605,7 +1618,6 @@
     left: 20px;
     width: auto;
     margin: 0;
-    border-radius: 28px;
   }
 
   .live.off {
@@ -1619,7 +1631,6 @@
   .live .th {
     width: 36px;
     height: 36px;
-    border-radius: 10px;
   }
 
   .app.min .tabs {
@@ -1692,7 +1703,7 @@
 
   .op-media-panel {
     height: 260px;
-    border-radius: 24px;
+    border-radius: var(--r20);
   }
 
   .op-media-copy {
@@ -1717,7 +1728,6 @@
 
   .op-card {
     padding: 20px;
-    border-radius: 22px;
   }
 
   .op-track-row {
@@ -1765,7 +1775,6 @@
   .cmdk-panel {
     top: calc(var(--sat) + 8px);
     max-height: 70%;
-    border-radius: 30px;
   }
 
   .cmdk-input-row {
@@ -1863,11 +1872,11 @@
   display: none !important;
 }
 
-.noblur .glass.wet:not(.ex)::before {
+.noblur .glass[data-wet]:not(.ex)::before {
   display: block;
 }
 
-.noblur .glass.wet:not(.ex) {
+.noblur .glass[data-wet]:not(.ex) {
   box-shadow: var(--g-in), var(--g-sh);
 }
 

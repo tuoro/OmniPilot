@@ -605,6 +605,9 @@ pub struct DownloaderAddOutcome {
     pub info_hash_v1: Option<String>,
     /// 远端 qBittorrent 提供的 v2 info hash（若可得）。
     pub info_hash_v2: Option<String>,
+    /// 远端种子是否已加载真实元数据（非 `metaDL` 且总大小 > 0）；未加载元数据前
+    /// 磁力链的双向 hash 尚未被内容校验，不可作为跨侧别名信任。
+    pub has_metadata: bool,
 }
 
 /// qBittorrent 风险码：`limit_utp_rate == false`，uTP 流量不受限速约束。

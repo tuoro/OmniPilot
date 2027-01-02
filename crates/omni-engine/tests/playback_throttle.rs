@@ -6186,7 +6186,7 @@ async fn user_open_downloads_page_recovers_after_rejected_login() {
         2,
         "background must keep respecting the rejected marker"
     );
-    fixture
+    let forbidden = fixture
         .harness
         .downloads
         .list_live_downloads(
@@ -6199,12 +6199,36 @@ async fn user_open_downloads_page_recovers_after_rejected_login() {
                 retry_auth: true,
             },
         )
+        .await;
+    assert!(
+        matches!(forbidden, Err(omni_engine::DownloadError::Forbidden(_))),
+        "non-superuser must not be allowed to force retry_auth: {forbidden:?}"
+    );
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        2,
+        "rejected non-superuser retry_auth must not attempt login"
+    );
+    let admin = fixture.harness.admin().await;
+    fixture
+        .harness
+        .downloads
+        .list_live_downloads(
+            &admin,
+            &LiveDownloadQuery {
+                downloader_id: Some(fixture.downloader_id),
+                status: None,
+                page: 1,
+                page_size: 20,
+                retry_auth: true,
+            },
+        )
         .await
-        .expect("explicit retry page");
+        .expect("superuser explicit retry page");
     assert_eq!(
         fixture.mock.state().login_requests,
         3,
-        "retry_auth=true must clear the marker and attempt one login"
+        "superuser retry_auth=true must clear the marker and attempt one login"
     );
     fixture
         .service

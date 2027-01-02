@@ -601,6 +601,49 @@ impl DownloadTaskRepo {
         Ok(updated)
     }
 
+    /// 按任务主键更新状态并刷新 `updated_at`（不受并发 `info_hash` 迁移影响），返回最新记录。
+    pub async fn update_status_by_id(
+        &self,
+        downloader_id: i64,
+        task_id: i64,
+        user_id: i64,
+        status: DownloadStatus,
+    ) -> Result<Option<DownloadTaskRecord>, StorageError> {
+        let now = unix_now();
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE download_tasks SET status = ?, updated_at = ? \
+             WHERE id = ? AND downloader_id = ? AND user_id = ?",
+        )
+        .bind(status.as_str())
+        .bind(now)
+        .bind(task_id)
+        .bind(downloader_id)
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM download_tasks \
+             WHERE id = ? AND downloader_id = ? AND user_id = ?"
+        );
+        let row = sqlx::query(&sql)
+            .bind(task_id)
+            .bind(downloader_id)
+            .bind(user_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => task_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
     /// 原子地部分更新任务字段并刷新 `updated_at`；任务不存在、归属不同或标识不匹配返回 `Ok(None)`。
     pub async fn update_fields(
         &self,
@@ -772,6 +815,25 @@ impl DownloadTaskRepo {
             _ if !hashes_same_side(old_hash, new_hash) => Some(old_hash.to_owned()),
             _ => None,
         };
+        if let Some(alt) = next_alternate.as_deref() {
+            let occupied: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM download_tasks \
+                 WHERE downloader_id = ? AND id != ? \
+                 AND (info_hash = ? OR alternate_hash = ?) LIMIT 1",
+            )
+            .bind(downloader_id)
+            .bind(task_id)
+            .bind(alt)
+            .bind(alt)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if occupied.is_some() {
+                transaction.rollback().await?;
+                return Err(StorageError::Conflict(
+                    "download task alternate_hash is already occupied".to_owned(),
+                ));
+            }
+        }
         let result = sqlx::query(
             "UPDATE download_tasks SET info_hash = ?, alternate_hash = ?, \
              updated_at = ? WHERE id = ? AND downloader_id = ? AND info_hash = ? AND user_id = ?",

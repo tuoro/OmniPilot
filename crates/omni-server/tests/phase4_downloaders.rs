@@ -5207,15 +5207,32 @@ async fn qb_hybrid_submit_persists_alternate_hash_and_live_list_fills_missing_al
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
     let qb_id = created.json()["id"].as_i64().expect("qb id");
     let admin_id = admin.user["id"].as_i64().expect("admin id");
-    let v1 = "11".repeat(20);
-    let v2 = "22".repeat(32);
-    let magnet = format!("magnet:?xt=urn:btih:{v1}&xt=urn:btmh:1220{v2}&dn=Hybrid");
+    let hybrid_bytes = hybrid_torrent_bytes("Hybrid.Persist");
+    let meta = omni_clients::parse_torrent(&hybrid_bytes).expect("parse hybrid");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2");
+    let hybrid_router = Router::new().route(
+        "/hybrid.torrent",
+        get({
+            let bytes = hybrid_bytes.clone();
+            move || {
+                let bytes = bytes.clone();
+                async move { bytes }
+            }
+        }),
+    );
+    let site_addr = spawn_router(hybrid_router).await;
+    let site_id = create_site(&app, &admin.access_token, "HybridPT", site_addr, None, true).await;
     let submitted = app
         .request(
             Method::POST,
             "/api/v1/downloads",
             Auth::Bearer(&admin.access_token),
-            Some(&json!({"enclosure": magnet, "title": "Hybrid.Persist"})),
+            Some(&json!({
+                "enclosure": format!("http://{site_addr}/hybrid.torrent"),
+                "site_id": site_id,
+                "title": "Hybrid.Persist"
+            })),
         )
         .await;
     assert_eq!(
@@ -5560,4 +5577,224 @@ async fn hybrid_task_swaps_existing_alias_on_pause_and_deletes_via_alternate_has
         .expect("deleted lookup")
         .expect("task still tracked as deleted");
     assert_eq!(deleted.status, omni_storage::DownloadStatus::Deleted);
+}
+
+#[tokio::test]
+async fn forged_btmh_magnet_cannot_delete_other_users_torrent_or_squat_alias() {
+    let app = TestApp::new("p4-redteam-2a-3f").await;
+    let (admin, _) = app.bootstrap_admin("p4-redteam-2a-3f").await;
+    let _alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let _bob_id = create_user(&app, &admin.access_token, "bob", BOB_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let bob = app.login("bob", BOB_PASSWORD).await;
+
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "SharedQb46",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+
+    // Red-Team 2.A: Alice 提交伪造 btmh（前 40 位等于 Bob 的真实 v1 种子）
+    let attacker_v1 = "11".repeat(20);
+    let victim_v1 = "22".repeat(20);
+    let forged_v2 = format!("{victim_v1}{}", "3".repeat(24));
+    let alice_sub = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{attacker_v1}&xt=urn:btmh:1220{forged_v2}"),
+                "title": "Alice.Forged"
+            })),
+        )
+        .await;
+    assert_eq!(
+        alice_sub.status,
+        StatusCode::CREATED,
+        "{}",
+        alice_sub.text()
+    );
+    let alice_row = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &attacker_v1)
+        .await
+        .expect("alice row")
+        .expect("exists");
+    assert!(
+        alice_row.alternate_hash.is_none(),
+        "unverified magnet xt must never be stored in alternate_hash"
+    );
+
+    // Bob 正常提交自己的 v1 种子（不应被 Alice 的伪造 btmh 占坑阻断）
+    let bob_sub = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&bob.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{victim_v1}"),
+                "title": "Bob.Legit"
+            })),
+        )
+        .await;
+    assert_eq!(bob_sub.status, StatusCode::CREATED, "{}", bob_sub.text());
+    assert_eq!(qb.torrents().len(), 2);
+
+    // Alice 删除自己并勾选删文件：绝不能把 Bob 的种子一起删掉
+    let del = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/downloads/{qb_id}/{attacker_v1}?delete_files=true"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT, "{}", del.text());
+    assert_eq!(
+        qb.torrents().len(),
+        1,
+        "victim torrent must survive attacker's delete"
+    );
+    assert_eq!(qb.torrents()[0]["hash"], victim_v1);
+}
+
+#[tokio::test]
+async fn legacy_comma_default_tags_work_while_explicit_comma_tags_remain_rejected() {
+    let app = TestApp::new("p4-redteam-2b-legacy-tags").await;
+    let (admin, _) = app.bootstrap_admin("p4-redteam-2b-legacy-tags").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "LegacyTagsQb",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+
+    // 模拟升级前数据库已存的含逗号 default_tags
+    let patch = omni_storage::DownloaderPatch {
+        default_tags: Some(vec!["hd, zh".to_owned(), "zh".to_owned()]),
+        ..Default::default()
+    };
+    app.state
+        .downloaders
+        .update(qb_id, &patch, false)
+        .await
+        .expect("update legacy tags")
+        .expect("exists");
+
+    // 不传 tags 时兼容旧 default_tags 并拆分成干净标签集合
+    let hash_ok = "cc".repeat(20);
+    let ok = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{hash_ok}"),
+                "title": "Legacy.Default.Tags"
+            })),
+        )
+        .await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
+    assert_eq!(ok.json()["tags"], json!(["hd", "zh"]));
+
+    // 显式提交含逗号的新标签仍必须拒绝（422）
+    let hash_bad = "dd".repeat(20);
+    let bad = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{hash_bad}"),
+                "tags": ["hd,zh"]
+            })),
+        )
+        .await;
+    assert_eq!(
+        bad.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad.text()
+    );
+}
+
+#[tokio::test]
+async fn non_superuser_cannot_trigger_retry_auth_on_live_downloads() {
+    let app = TestApp::new("p4-redteam-41-retry-auth").await;
+    let (admin, _) = app.bootstrap_admin("p4-redteam-41-retry-auth").await;
+    let _alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "AuthGuardQb",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        "wrong-password",
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+
+    // 先触发一次默认查询让密码被拒绝，随后把远端密码改回以检验是否尝试重登
+    let first = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let first_json = first.json();
+    assert_eq!(first_json["warnings"][0]["code"], "login_rejected");
+    qb.inner.lock().expect("qb lock").password = "wrong-password".to_owned();
+
+    // 普通用户尝试带 retry_auth=true 必须被 403 拒绝且不能触发登录
+    let denied = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?retry_auth=true",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    assert_eq!(qb.logins(), 0, "non-superuser must not trigger extra login");
+
+    // 管理员带 retry_auth=true 才能清标记并登录恢复
+    let recovered = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?retry_auth=true",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.text());
+    assert_eq!(qb.logins(), 1, "superuser retry_auth=true must recover");
 }

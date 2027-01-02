@@ -332,6 +332,9 @@ struct ResolvedSource {
     source: TorrentSource,
     info_hash: String,
     candidate_hashes: Vec<String>,
+    /// 仅来自本地 Bencode `.torrent` 解析出的双向哈希（同一 `info` 字典的 SHA-1/SHA-256），
+    /// 磁力链始终为空，避免未验证的磁力链 `xt` 参数被写入 `alternate_hash`。
+    trusted_bencode_hashes: Vec<String>,
     title_hint: Option<String>,
     size_bytes: u64,
     site_id: Option<i64>,
@@ -428,6 +431,7 @@ impl DownloadService {
             source,
             info_hash,
             candidate_hashes,
+            trusted_bencode_hashes,
             title_hint,
             size_bytes,
             site_id,
@@ -441,7 +445,7 @@ impl DownloadService {
             input.seeding_time_limit,
         )?;
         let downloader = self.resolve_downloader(input.downloader_id).await?;
-        if retry_auth {
+        if retry_auth && actor.is_superuser {
             self.http
                 .downloader_controls()
                 .state(&downloader)
@@ -531,12 +535,10 @@ impl DownloadService {
             .or_else(|| non_empty(downloader.default_save_path.as_deref()));
         let category = non_empty(input.category.as_deref())
             .or_else(|| non_empty(downloader.default_category.as_deref()));
-        let tags = validate_task_tags(
-            input
-                .tags
-                .clone()
-                .unwrap_or_else(|| downloader.default_tags.clone()),
-        )?;
+        let tags = match input.tags.clone() {
+            Some(tags) => validate_task_tags(tags)?,
+            None => validate_task_tags(normalize_legacy_default_tags(&downloader.default_tags))?,
+        };
         let paused = input.paused;
 
         let driver = DownloaderDriver::from_record(self.http.clone(), &downloader)
@@ -624,7 +626,7 @@ impl DownloadService {
                 ));
             }
         }
-        let alternate_hash = alternate_hash_for(&canonical_hash, &outcome, &candidate_hashes);
+        let alternate_hash = alternate_hash_for(&canonical_hash, &outcome, &trusted_bencode_hashes);
         let new_task = NewDownloadTask {
             downloader_id: downloader.id,
             user_id: actor.id,
@@ -827,6 +829,7 @@ impl DownloadService {
                 source: TorrentSource::Link(enclosure.to_owned()),
                 info_hash,
                 candidate_hashes,
+                trusted_bencode_hashes: Vec::new(),
                 title_hint,
                 size_bytes: cache.as_ref().and_then(|item| item.size).unwrap_or(0),
                 site_id,
@@ -860,14 +863,18 @@ impl DownloadService {
                 &meta.info_hash[..12.min(meta.info_hash.len())]
             );
             let mut candidate_hashes = Vec::new();
+            let mut trusted_bencode_hashes = Vec::new();
             expand_hash_candidate(&mut candidate_hashes, &meta.info_hash);
+            push_hash_candidate(&mut trusted_bencode_hashes, &meta.info_hash);
             if let Some(v2) = meta.info_hash_v2.as_deref() {
                 expand_hash_candidate(&mut candidate_hashes, v2);
+                push_hash_candidate(&mut trusted_bencode_hashes, v2);
             }
             return Ok(ResolvedSource {
                 source: TorrentSource::Torrent { bytes, filename },
                 info_hash: meta.info_hash,
                 candidate_hashes,
+                trusted_bencode_hashes,
                 title_hint: Some(meta.name),
                 size_bytes: meta.size_bytes,
                 site_id,
@@ -981,6 +988,11 @@ impl DownloadService {
                 .map_err(DownloadError::Storage)?
         };
         if query.retry_auth {
+            if !actor.is_superuser {
+                return Err(DownloadError::Forbidden(
+                    "仅管理员可重试下载器认证".to_owned(),
+                ));
+            }
             let controls = self.http.downloader_controls();
             for record in &downloaders {
                 controls.state(record).clear_credentials_rejected();
@@ -1070,6 +1082,7 @@ impl DownloadService {
                             }
                         }
                         let mut clear_task = false;
+                        let mut migrated_record: Option<DownloadTaskRecord> = None;
                         if let Some(record) = task {
                             if record.info_hash != torrent.info_hash {
                                 match self
@@ -1083,7 +1096,9 @@ impl DownloadService {
                                     )
                                     .await
                                 {
-                                    Ok(Some(_)) => {}
+                                    Ok(Some(migrated)) => {
+                                        migrated_record = Some(migrated);
+                                    }
                                     Ok(None) => {
                                         tracing::warn!(
                                             downloader_id,
@@ -1116,15 +1131,20 @@ impl DownloadService {
                         }
                         if clear_task {
                             task = None;
+                        } else if let Some(migrated) = migrated_record.as_ref() {
+                            task = Some(migrated);
                         }
                         if let Some(record) = task {
-                            if record.info_hash == torrent.info_hash
+                            // 仅在远端已加载真实元数据（size_bytes > 0）时补齐另一侧 hash，
+                            // 防止未校验元数据的伪造双 xt 磁力链抢占他人别名。
+                            if torrent.size_bytes > 0
+                                && record.info_hash == torrent.info_hash
                                 && record.alternate_hash.is_none()
                             {
                                 if let Some(alternate) =
                                     alternate_for_torrent(&record.info_hash, &torrent)
                                 {
-                                    if let Err(error) = self
+                                    match self
                                         .tasks
                                         .fill_alternate_hash(
                                             downloader_id,
@@ -1135,11 +1155,21 @@ impl DownloadService {
                                         )
                                         .await
                                     {
-                                        tracing::warn!(
-                                            downloader_id,
-                                            error = %error,
-                                            "download task alternate hash fill failed"
-                                        );
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            tracing::debug!(
+                                                downloader_id,
+                                                task_id = record.id,
+                                                "download task alternate hash skipped (already set or occupied)"
+                                            );
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                downloader_id,
+                                                error = %error,
+                                                "download task alternate hash fill failed"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1364,10 +1394,12 @@ impl DownloadService {
             .load_task_for_actor(actor, downloader_id, &info_hash)
             .await?;
         let record = self.active_downloader(downloader_id).await?;
-        self.http
-            .downloader_controls()
-            .state(&record)
-            .clear_credentials_rejected();
+        if actor.is_superuser {
+            self.http
+                .downloader_controls()
+                .state(&record)
+                .clear_credentials_rejected();
+        }
         let driver = self.driver(&record)?;
         let torrent_ref = TorrentRef::new(task.info_hash.clone(), task.alternate_hash.clone());
         let current_hash = driver
@@ -1410,10 +1442,12 @@ impl DownloadService {
             .load_task_for_actor(actor, downloader_id, &info_hash)
             .await?;
         let record = self.active_downloader(downloader_id).await?;
-        self.http
-            .downloader_controls()
-            .state(&record)
-            .clear_credentials_rejected();
+        if actor.is_superuser {
+            self.http
+                .downloader_controls()
+                .state(&record)
+                .clear_credentials_rejected();
+        }
         let driver = self.driver(&record)?;
         let torrent_ref = TorrentRef::new(task.info_hash.clone(), task.alternate_hash.clone());
         let current_hash = driver
@@ -1466,10 +1500,12 @@ impl DownloadService {
             None => None,
         };
         let record = self.active_downloader(downloader_id).await?;
-        self.http
-            .downloader_controls()
-            .state(&record)
-            .clear_credentials_rejected();
+        if actor.is_superuser {
+            self.http
+                .downloader_controls()
+                .state(&record)
+                .clear_credentials_rejected();
+        }
         let driver = self.driver(&record)?;
         let update = DownloaderTaskUpdate {
             download_limit: input.download_limit,
@@ -1534,10 +1570,12 @@ impl DownloadService {
             .await
             .map_err(DownloadError::Storage)?;
         if let Some(record) = record.as_ref().filter(|record| record.is_active) {
-            self.http
-                .downloader_controls()
-                .state(record)
-                .clear_credentials_rejected();
+            if actor.is_superuser {
+                self.http
+                    .downloader_controls()
+                    .state(record)
+                    .clear_credentials_rejected();
+            }
             let driver = self.driver(record)?;
             let torrent_ref = TorrentRef::new(task.info_hash.clone(), task.alternate_hash.clone());
             match driver.delete(&torrent_ref, delete_files).await {
@@ -1545,12 +1583,12 @@ impl DownloadService {
                 Err(error) => return Err(map_control_error(&error, "删除")),
             }
         }
-        self.tasks
-            .update_status(
+        let deleted = self
+            .tasks
+            .update_status_by_id(
                 downloader_id,
-                &task.info_hash,
-                task.user_id,
                 task.id,
+                task.user_id,
                 DownloadStatus::Deleted,
             )
             .await
@@ -1558,7 +1596,7 @@ impl DownloadService {
             .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
         let _ = self.events.publish(Event::download_deleted(
             downloader_id,
-            task.info_hash,
+            deleted.info_hash,
             task.user_id,
             delete_files,
         ));
@@ -1648,29 +1686,36 @@ fn hashes_same_side(left: &str, right: &str) -> bool {
         || (right.len() == 40 && left.len() == 64 && left.starts_with(right))
 }
 
+/// 仅从可信来源推导另一侧 hash：
+/// 1. 远端下载器在**已加载真实元数据**（`outcome.has_metadata`）时同时返回 `infohash_v1` 与 `infohash_v2`；
+/// 2. 本地解析 `.torrent` 文件从同一 `info` 字典算出的双向哈希（`trusted_bencode_hashes`）。
+///
+/// 绝不从用户提交的裸磁力链 `xt` 候选直接推导，防止跨用户伪造 `btmh` 越权操作或占坑。
 fn alternate_hash_for(
     canonical: &str,
     outcome: &DownloaderAddOutcome,
-    candidates: &[String],
+    trusted_bencode_hashes: &[String],
 ) -> Option<String> {
     let canonical = normalize_info_hash(canonical)?;
-    let v1 = outcome
-        .info_hash_v1
-        .as_deref()
-        .and_then(normalize_info_hash);
-    let v2 = outcome
-        .info_hash_v2
-        .as_deref()
-        .and_then(normalize_info_hash);
-    if let (Some(v1), Some(v2)) = (v1.as_deref(), v2.as_deref()) {
-        if hashes_same_side(&canonical, v1) {
-            return Some(v2.to_owned());
-        }
-        if hashes_same_side(&canonical, v2) {
-            return Some(v1.to_owned());
+    if outcome.has_metadata {
+        let v1 = outcome
+            .info_hash_v1
+            .as_deref()
+            .and_then(normalize_info_hash);
+        let v2 = outcome
+            .info_hash_v2
+            .as_deref()
+            .and_then(normalize_info_hash);
+        if let (Some(v1), Some(v2)) = (v1.as_deref(), v2.as_deref()) {
+            if hashes_same_side(&canonical, v1) {
+                return Some(v2.to_owned());
+            }
+            if hashes_same_side(&canonical, v2) {
+                return Some(v1.to_owned());
+            }
         }
     }
-    let mut others: Vec<String> = candidates
+    let mut others: Vec<String> = trusted_bencode_hashes
         .iter()
         .filter_map(|hash| normalize_info_hash(hash))
         .filter(|hash| !hashes_same_side(&canonical, hash))
@@ -1678,6 +1723,20 @@ fn alternate_hash_for(
     others.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     others.dedup();
     others.into_iter().next()
+}
+
+/// 兼容旧版本数据库中可能存在的含逗号 `default_tags`：按 qB 历史行为拆分、去空、去重。
+fn normalize_legacy_default_tags(tags: &[String]) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(tags.len());
+    for entry in tags {
+        for part in entry.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !normalized.iter().any(|existing| existing == trimmed) {
+                normalized.push(trimmed.to_owned());
+            }
+        }
+    }
+    normalized
 }
 
 fn validate_task_limits(
@@ -1952,31 +2011,42 @@ mod tests {
             name: None,
             info_hash_v1: Some(v1.clone()),
             info_hash_v2: Some(v2.clone()),
+            has_metadata: true,
         };
         assert_eq!(alternate_hash_for(&v1, &hybrid, &[]), Some(v2.clone()));
         assert_eq!(alternate_hash_for(&prefix, &hybrid, &[]), Some(v1.clone()));
+        // 未加载元数据时，远端仅回显磁力链双 xt 不可写入 alternate_hash。
+        let unverified_magnet = DownloaderAddOutcome {
+            has_metadata: false,
+            ..hybrid.clone()
+        };
+        assert_eq!(alternate_hash_for(&v1, &unverified_magnet, &[]), None);
         let v2_only = DownloaderAddOutcome {
             info_hash: Some(v2.clone()),
             duplicate: false,
             name: None,
             info_hash_v1: None,
             info_hash_v2: Some(v2.clone()),
+            has_metadata: true,
         };
         assert_eq!(
             alternate_hash_for(&v2, &v2_only, &[v2.clone(), prefix]),
             None
         );
-        let magnet_only = DownloaderAddOutcome {
+        // 来自 .torrent bencode 的双向哈希在远端未返回字段时也可信。
+        let bencode_only = DownloaderAddOutcome {
             info_hash: Some(v1.clone()),
             duplicate: false,
             name: None,
             info_hash_v1: None,
             info_hash_v2: None,
+            has_metadata: false,
         };
         assert_eq!(
-            alternate_hash_for(&v1, &magnet_only, &[v1.clone(), v2.clone()]),
+            alternate_hash_for(&v1, &bencode_only, &[v1.clone(), v2.clone()]),
             Some(v2)
         );
+        assert_eq!(alternate_hash_for(&v1, &bencode_only, &[]), None);
     }
 
     #[test]

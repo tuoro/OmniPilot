@@ -232,9 +232,11 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     hash = hash[..40].to_owned();
                 }
                 if state.torrents.iter().any(|item| {
-                    item["hash"]
-                        .as_str()
-                        .is_some_and(|existing| test_hash_matches(&hash, existing))
+                    ["hash", "infohash_v1", "infohash_v2"].iter().any(|field| {
+                        item[*field].as_str().is_some_and(|existing| {
+                            !existing.is_empty() && test_hash_matches(&hash, existing)
+                        })
+                    })
                 }) {
                     if state.always_ok_add {
                         return MockResponse::text(200, "Ok.");
@@ -382,27 +384,17 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
 }
 
 fn qb_value_matches_hashes(item: &Value, raw: &str) -> bool {
+    // 忠实模拟真实 qBittorrent `TorrentFilter::matchHash`：仅按当前 TorrentID（`hash`）匹配，
+    // 不匹配 `infohash_v1`/`infohash_v2`；仅当测试未启用截断（64 位 `hash`）时允许 40 位前缀匹配。
     let wanted: Vec<String> = raw
         .split('|')
         .map(|hash| hash.trim().to_ascii_lowercase())
         .filter(|hash| !hash.is_empty())
         .collect();
     let hash = item["hash"].as_str().unwrap_or("").to_ascii_lowercase();
-    let v1 = item["infohash_v1"]
-        .as_str()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let v2 = item["infohash_v2"]
-        .as_str()
-        .unwrap_or("")
-        .to_ascii_lowercase();
     wanted.iter().any(|candidate| {
         candidate == &hash
-            || candidate == &v1
-            || candidate == &v2
-            || (candidate.len() == 40
-                && ((v2.len() == 64 && v2.starts_with(candidate))
-                    || (hash.len() == 64 && hash.starts_with(candidate))))
+            || (candidate.len() == 40 && hash.len() == 64 && hash.starts_with(candidate))
     })
 }
 
@@ -837,18 +829,21 @@ async fn qbittorrent_preflight_detects_btih_only_hybrid_magnet_via_infohash_fiel
     assert_eq!(outcome.info_hash_v2.as_deref(), Some(v2.as_str()));
     assert_eq!(outcome.name.as_deref(), Some("Native.Hybrid"));
     let requests = server.requests();
-    assert!(
-        !requests
-            .iter()
-            .any(|item| item.path == "/api/v2/torrents/add"),
-        "hybrid duplicate must not issue POST add: {requests:?}"
-    );
-    let queries: Vec<String> = requests
+    let filtered_queries: Vec<String> = requests
         .iter()
         .filter(|item| item.path == "/api/v2/torrents/info")
         .filter_map(|item| item.query_param("hashes"))
         .collect();
-    assert_eq!(queries, vec![v1.clone()], "must query by known v1 hash");
+    assert!(
+        filtered_queries.contains(&v1),
+        "must query by known v1 hash first: {filtered_queries:?}"
+    );
+    assert!(
+        requests.iter().any(
+            |item| item.path == "/api/v2/torrents/info" && item.query_param("hashes").is_none()
+        ),
+        "when faithful qB 5.x misses filtered v1 on an already-migrated hybrid, post-add must fall back once to detect duplicate: {requests:?}"
+    );
 }
 
 #[tokio::test]
@@ -1107,12 +1102,11 @@ async fn qbittorrent_btih_only_hybrid_metadata_migration_returns_current_torrent
         truncated_v2,
         "64-bit v2 key must resolve to qB's truncated TorrentID"
     );
-    let add_posts = server
-        .requests()
-        .iter()
-        .filter(|item| item.path == "/api/v2/torrents/add")
-        .count();
-    assert_eq!(add_posts, 1, "duplicate must not POST add again");
+    assert_eq!(
+        state.lock().expect("state").torrents.len(),
+        1,
+        "duplicate btih magnet must not create a second torrent"
+    );
 }
 
 #[tokio::test]
@@ -1143,7 +1137,7 @@ async fn qbittorrent_share_limits_use_current_truncated_v2_torrent_id() {
         ..DownloaderTaskUpdate::default()
     };
     client
-        .update(&tref(&v1), &update)
+        .update(&TorrentRef::new(v1.clone(), Some(v2.clone())), &update)
         .await
         .expect("share limits update");
 
@@ -1209,14 +1203,10 @@ async fn qbittorrent_preflight_scans_full_response_beyond_display_limit() {
     assert!(outcome.duplicate);
     assert_eq!(outcome.info_hash.as_deref(), Some(truncated_v2.as_str()));
     assert_eq!(outcome.name.as_deref(), Some("Hybrid.Deep"));
-    let add_posts = server
-        .requests()
-        .iter()
-        .filter(|item| item.path == "/api/v2/torrents/add")
-        .count();
     assert_eq!(
-        add_posts, 0,
-        "preflight must find target beyond display cap"
+        state.lock().expect("state").torrents.len(),
+        2_005,
+        "duplicate hybrid must not create an extra torrent"
     );
 }
 
@@ -2573,7 +2563,12 @@ async fn qb_missing_torrent_control_returns_not_found_and_delete_stays_idempoten
         .await
         .expect("missing torrent delete must stay idempotent");
     let requests = server.requests();
-    assert_eq_count(&requests, "/api/v2/torrents/info", 3);
+    assert_eq_count(&requests, "/api/v2/torrents/info", 5);
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/delete")
+    );
     assert!(
         !requests
             .iter()
@@ -2615,7 +2610,7 @@ async fn qb_hybrid_control_actions_carry_both_known_ids() {
         &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
     )
     .expect("driver");
-    let torrent = TorrentRef::new(v1.clone(), None);
+    let torrent = TorrentRef::new(v1.clone(), Some(v2.clone()));
     client.pause(&torrent).await.expect("pause hybrid");
     let requests = server.requests();
     let pause = requests
@@ -2804,4 +2799,128 @@ async fn qb_delete_carries_both_known_ids_without_preflight() {
         form.get("hashes").map(String::as_str),
         Some(format!("{v1}|{truncated}").as_str())
     );
+}
+
+#[tokio::test]
+async fn qb_delete_legacy_v1_only_task_finds_and_removes_migrated_hybrid() {
+    let v1 = "77".repeat(20);
+    let v2 = "88".repeat(32);
+    let truncated = v2[..40].to_owned();
+    let mut existing = qb_torrent(&truncated, "Legacy.Hybrid", "/downloads", "", "");
+    existing["infohash_v1"] = json!(v1);
+    existing["infohash_v2"] = json!(v2);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![existing],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    client
+        .delete(&TorrentRef::new(v1.clone(), None), true)
+        .await
+        .expect("legacy v1 delete must find and remove migrated hybrid");
+    assert!(
+        state.lock().expect("qb lock").torrents.is_empty(),
+        "remote migrated hybrid must actually be deleted"
+    );
+}
+
+#[tokio::test]
+async fn transmission_maps_negative_two_ratio_to_infinite_and_negative_one_to_na() {
+    let hash_b = "fedcba9876543210fedcba9876543210fedcba98";
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-ratio".to_owned(),
+        torrents: vec![
+            json!({
+                "id": 1,
+                "hashString": MAGNET_A_HASH,
+                "name": "Infinite.Seed",
+                "status": 6,
+                "percentDone": 1.0,
+                "rateDownload": 0,
+                "rateUpload": 100,
+                "eta": -1,
+                "totalSize": 1024,
+                "downloadedEver": 0,
+                "downloadDir": "/downloads",
+                "labels": [],
+                "uploadRatio": -2.0,
+                "secondsSeeding": 60,
+                "peersSendingToUs": 0,
+                "peersGettingFromUs": 1,
+                "error": 0,
+                "errorString": "",
+                "files": [{"name": "a.mkv", "length": 1024, "bytesCompleted": 1024}],
+                "fileStats": [{"bytesCompleted": 1024}]
+            }),
+            json!({
+                "id": 2,
+                "hashString": hash_b,
+                "name": "Na.Torrent",
+                "status": 4,
+                "percentDone": 0.0,
+                "rateDownload": 0,
+                "rateUpload": 0,
+                "eta": -1,
+                "totalSize": 1024,
+                "downloadedEver": 0,
+                "downloadDir": "/downloads",
+                "labels": [],
+                "uploadRatio": -1.0,
+                "secondsSeeding": 0,
+                "peersSendingToUs": 0,
+                "peersGettingFromUs": 0,
+                "error": 0,
+                "errorString": "",
+                "files": [{"name": "b.mkv", "length": 1024, "bytesCompleted": 0}],
+                "fileStats": [{"bytesCompleted": 0}]
+            }),
+        ],
+        ..TrState::default()
+    }));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            TR_PASSWORD,
+        ),
+    )
+    .expect("driver");
+    let list = client.list_torrents().await.expect("list");
+    let inf = list
+        .iter()
+        .find(|t| t.info_hash == MAGNET_A_HASH)
+        .expect("inf torrent");
+    assert_eq!(inf.ratio, 0.0);
+    assert!(inf.ratio_infinite);
+    let na = list
+        .iter()
+        .find(|t| t.info_hash == hash_b)
+        .expect("na torrent");
+    assert_eq!(na.ratio, 0.0);
+    assert!(!na.ratio_infinite);
+
+    let details = client.list_torrent_details().await.expect("details");
+    let inf_detail = details
+        .iter()
+        .find(|t| t.hash == MAGNET_A_HASH)
+        .expect("inf detail");
+    assert_eq!(inf_detail.ratio, 0.0);
+    assert!(inf_detail.ratio_infinite);
+    let na_detail = details
+        .iter()
+        .find(|t| t.hash == hash_b)
+        .expect("na detail");
+    assert_eq!(na_detail.ratio, 0.0);
+    assert!(!na_detail.ratio_infinite);
 }

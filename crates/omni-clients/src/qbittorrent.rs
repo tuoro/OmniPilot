@@ -384,6 +384,7 @@ impl QBittorrentClient {
                     name: Some(existing.name),
                     info_hash_v1: existing.info_hash_v1,
                     info_hash_v2: existing.info_hash_v2,
+                    has_metadata: existing.has_metadata,
                 });
             }
         }
@@ -430,7 +431,25 @@ impl QBittorrentClient {
                         name: Some(added.name),
                         info_hash_v1: added.info_hash_v1,
                         info_hash_v2: added.info_hash_v2,
+                        has_metadata: added.has_metadata,
                     });
+                }
+                // 真实 qB 5.x 的 `hashes` 过滤只匹配 TorrentID：纯 btih 磁力链提交到已存在的
+                // hybrid（TorrentID=截断 v2）时过滤查不到；仅在此回退一次未过滤扫描识别重复。
+                if expected_hashes.iter().any(|hash| hash.len() == 40) {
+                    if let Some(found) = self.find_torrent_unfiltered(&expected_hashes).await? {
+                        let already_migrated = !expected_hashes
+                            .iter()
+                            .any(|expected| expected == &found.info_hash);
+                        return Ok(DownloaderAddOutcome {
+                            info_hash: Some(found.info_hash),
+                            duplicate: already_migrated,
+                            name: Some(found.name),
+                            info_hash_v1: found.info_hash_v1,
+                            info_hash_v2: found.info_hash_v2,
+                            has_metadata: found.has_metadata,
+                        });
+                    }
                 }
             }
             return Ok(DownloaderAddOutcome {
@@ -439,6 +458,7 @@ impl QBittorrentClient {
                 name: None,
                 info_hash_v1: None,
                 info_hash_v2: None,
+                has_metadata: false,
             });
         }
         if matches!(response.status, 401 | 403) {
@@ -457,7 +477,20 @@ impl QBittorrentClient {
                     name: Some(existing.name),
                     info_hash_v1: existing.info_hash_v1,
                     info_hash_v2: existing.info_hash_v2,
+                    has_metadata: existing.has_metadata,
                 });
+            }
+            if expected_hashes.iter().any(|hash| hash.len() == 40) {
+                if let Some(existing) = self.find_torrent_unfiltered(&expected_hashes).await? {
+                    return Ok(DownloaderAddOutcome {
+                        info_hash: Some(existing.info_hash),
+                        duplicate: true,
+                        name: Some(existing.name),
+                        info_hash_v1: existing.info_hash_v1,
+                        info_hash_v2: existing.info_hash_v2,
+                        has_metadata: existing.has_metadata,
+                    });
+                }
             }
         }
         if is_success(&response) {
@@ -494,20 +527,42 @@ impl QBittorrentClient {
         let Some(raw) = self.scan_torrent_at(&path, &normalized).await? else {
             return Ok(None);
         };
-        let Some(info_hash) = normalize_hash(&raw.hash)
-            .or_else(|| normalize_hash(&raw.infohash_v1))
-            .or_else(|| normalize_hash(&raw.infohash_v2))
+        Ok(self.identity_from_raw(&raw))
+    }
+
+    /// 仅在 `add_torrent` 纯 v1 磁力链回查未命中时使用，识别远端已迁移到截断 v2 的重复 hybrid。
+    async fn find_torrent_unfiltered(
+        &self,
+        info_hashes: &[String],
+    ) -> Result<Option<QbTorrentIdentity>, ClientError> {
+        let normalized = normalize_known_hashes(info_hashes)?;
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let Some(raw) = self
+            .scan_torrent_at("/api/v2/torrents/info", &normalized)
+            .await?
         else {
             return Ok(None);
         };
+        Ok(self.identity_from_raw(&raw))
+    }
+
+    fn identity_from_raw(&self, raw: &QbTorrentRaw) -> Option<QbTorrentIdentity> {
+        let info_hash = normalize_hash(&raw.hash)
+            .or_else(|| normalize_hash(&raw.infohash_v1))
+            .or_else(|| normalize_hash(&raw.infohash_v2))?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        Ok(Some(QbTorrentIdentity {
+        let has_metadata = qb_total_size(raw.total_size, raw.size) > 0
+            && !matches!(raw.state.as_str(), "metaDL" | "forcedMetaDL");
+        Some(QbTorrentIdentity {
             info_hash,
             info_hash_v1: normalize_hash(&raw.infohash_v1),
             info_hash_v2: normalize_hash(&raw.infohash_v2),
             name: sanitize_output(&raw.name, &secrets, 512),
-        }))
+            has_metadata,
+        })
     }
 
     /// 解析远端当前 TorrentID；查不到返回 [`ClientError::NotFound`]，绝不静默返回原 hash。
@@ -521,8 +576,7 @@ impl QBittorrentClient {
         }
     }
 
-    /// 流式扫描过滤后的列表响应，只保留唯一匹配项的轻结构；其余元素以 `IgnoredAny` 跳过，
-    /// 内存 O(1) 于响应中的种子数量。
+    /// 按 160 MiB 上限读取列表响应，反序列化阶段只保留唯一匹配项，其余元素以 `IgnoredAny` 跳过。
     async fn scan_torrent_at(
         &self,
         path: &str,
@@ -676,7 +730,7 @@ impl QBittorrentClient {
 
     /// `GET /api/v2/torrents/info?includeFiles=true`：全部种子详情。
     ///
-    /// qB 5.3+ 在 info 响应内联 `files`（`Some`，含空数组）；4.6/5.2 不返回该字段（`None`），
+    /// qB 5.2+/5.3+ 在 info 响应内联 `files`（`Some`，含空数组）；4.6 不返回该字段（`None`），
     /// 自动回退 4 路并发 `/api/v2/torrents/files`。两条路径共用同一 `SnapshotBudget` 与
     /// 单种子文件数上限，超限 fail-closed。
     pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
@@ -1090,13 +1144,33 @@ impl QBittorrentClient {
         .await
     }
 
-    /// 删除种子（动作直接携带全部已知 40 位 ID；远端已不存在时保持幂等成功语义）。
+    /// 删除种子。
+    ///
+    /// 已知双编号时直接携带全部 40 位 ID；若只有单个 40 位 v1 且未记录别名，先查过滤结果，
+    /// 未命中时回退一次全量扫描以识别远端已迁移到截断 v2 的旧任务（确认不存在返回 `NotFound`）。
     pub async fn delete(
         &self,
         torrent: &TorrentRef,
         delete_files: bool,
     ) -> Result<(), ClientError> {
-        let hashes = torrent_hashes_param(torrent)?;
+        let hashes = if torrent.alternate_hash.is_none() && torrent.info_hash.len() == 40 {
+            if let Some(current) = self.fetch_torrent_raw(torrent).await? {
+                action_hashes(torrent, &current)?
+            } else {
+                let normalized = normalize_known_hashes(&torrent.known_hashes())?;
+                if let Some(current) = self
+                    .scan_torrent_at("/api/v2/torrents/info", &normalized)
+                    .await?
+                {
+                    action_hashes(torrent, &current)?
+                } else {
+                    // 确认远端确实不存在（含未命中任何已迁移 hybrid），保持删除幂等成功。
+                    return Ok(());
+                }
+            }
+        } else {
+            torrent_hashes_param(torrent)?
+        };
         let delete_value = if delete_files { "true" } else { "false" };
         let form = [("hashes", hashes.as_str()), ("deleteFiles", delete_value)];
         let response = self
@@ -1386,6 +1460,7 @@ struct QbTorrentIdentity {
     info_hash_v1: Option<String>,
     info_hash_v2: Option<String>,
     name: String,
+    has_metadata: bool,
 }
 
 struct QbTorrentRawScan<'a> {
@@ -1551,20 +1626,22 @@ fn push_cookie_pair(list: &mut Vec<(String, String)>, name: &str, pair: String) 
     }
 }
 
-fn join_cookie_pairs(mut pairs: Vec<(String, String)>) -> Option<String> {
-    pairs.truncate(MAX_LOGIN_COOKIE_PAIRS);
-    let mut joined = String::new();
-    for (_, pair) in pairs {
-        let separator = usize::from(!joined.is_empty()) * 2;
-        if joined.len() + separator + pair.len() > MAX_LOGIN_COOKIE_BYTES {
+fn join_cookie_pairs(pairs: Vec<(String, String)>) -> Option<String> {
+    // 反向代理通常把自己的 Cookie 放在前面，上游 qB 的自定义会话 Cookie 在后面；
+    // 达到条数/总字节上限时优先保留靠后的条目。
+    let start = pairs.len().saturating_sub(MAX_LOGIN_COOKIE_PAIRS);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut total_bytes = 0usize;
+    for (_, pair) in pairs[start..].iter().rev() {
+        let separator = usize::from(!kept.is_empty()) * 2;
+        if total_bytes + separator + pair.len() > MAX_LOGIN_COOKIE_BYTES {
             break;
         }
-        if !joined.is_empty() {
-            joined.push_str("; ");
-        }
-        joined.push_str(&pair);
+        total_bytes += separator + pair.len();
+        kept.push(pair.as_str());
     }
-    (!joined.is_empty()).then_some(joined)
+    kept.reverse();
+    (!kept.is_empty()).then(|| kept.join("; "))
 }
 
 /// 将 qB 文件条目转换为受控相对路径条目；单种子原始条目超限 fail-closed。
@@ -1834,6 +1911,7 @@ mod tests {
         let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let merged = parse_login_cookies(&refs).expect("bounded cookies");
         assert_eq!(merged.split("; ").count(), MAX_LOGIN_COOKIE_PAIRS);
+        assert!(merged.contains("c19=v19"), "must keep trailing cookies");
 
         let big = "x".repeat(MAX_LOGIN_COOKIE_PAIR_BYTES - 3);
         let mut headers = Vec::new();
@@ -1843,7 +1921,7 @@ mod tests {
         let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let merged = parse_login_cookies(&refs).expect("bounded total");
         assert!(merged.len() <= MAX_LOGIN_COOKIE_BYTES);
-        assert!(merged.starts_with("c0="));
+        assert!(merged.contains("c3="), "must keep trailing upstream cookie");
     }
 
     #[test]

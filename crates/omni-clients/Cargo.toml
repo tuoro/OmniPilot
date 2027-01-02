@@ -27,6 +27,7 @@ sha2.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
+tracing = "0.1"
 url = "2"
 
 [dev-dependencies]

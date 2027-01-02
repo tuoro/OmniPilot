@@ -595,6 +595,14 @@ pub struct DownloaderTorrent {
     pub download_limit: Option<u64>,
     /// 上传限速（字节/秒；`None` 表示不限速）。
     pub upload_limit: Option<u64>,
+    /// 下载方向是否被下载器显式停传（Transmission `downloadLimited=true` 且
+    /// `downloadLimit=0` 表示禁止该方向传输，与 `downloadLimited=false` 不限速不同）。
+    #[serde(default)]
+    pub download_limit_blocked: bool,
+    /// 上传方向是否被下载器显式停传（Transmission `uploadLimited=true` 且
+    /// `uploadLimit=0` 表示禁止该方向传输，与 `uploadLimited=false` 不限速不同）。
+    #[serde(default)]
+    pub upload_limit_blocked: bool,
 }
 
 /// 添加种子结果。

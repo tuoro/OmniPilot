@@ -1660,6 +1660,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
  "zeroize",
 ]

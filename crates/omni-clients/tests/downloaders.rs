@@ -3477,7 +3477,7 @@ async fn transmission_add_writes_labels_ratio_and_limits_in_one_torrent_set() {
         .collect();
     assert_eq!(sets.len(), 1, "all optional settings must be merged");
     let arguments = &sets[0].1;
-    assert_eq!(arguments["ids"], json!([1]));
+    assert_eq!(arguments["ids"], json!([MAGNET_A_HASH]));
     assert_eq!(arguments["labels"], json!(["hd", "pt"]));
     assert_eq!(arguments["seedRatioLimit"], json!(1.5));
     assert_eq!(arguments["seedRatioMode"], json!(1));
@@ -3574,7 +3574,7 @@ async fn transmission_add_without_optional_settings_sends_no_torrent_set() {
 }
 
 #[tokio::test]
-async fn transmission_add_falls_back_to_hash_when_remote_id_missing() {
+async fn transmission_add_uses_hash_ids_when_remote_id_missing() {
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let captured = Arc::clone(&calls);
     let handler = move |request: &MockRequest| {
@@ -3679,6 +3679,7 @@ async fn transmission_torrent_set_retries_once_on_503_and_succeeds() {
             })),
             "torrent-set" => {
                 let call = set_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
                 if call == 0 {
                     MockResponse::text(503, "temporarily unavailable")
                 } else {
@@ -3687,7 +3688,7 @@ async fn transmission_torrent_set_retries_once_on_503_and_succeeds() {
             }
             "torrent-get" => {
                 get_h.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(payload["arguments"]["ids"], json!([1]));
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
                 assert_eq!(payload["arguments"]["fields"], json!(["id", "hashString"]));
                 tr_ok(json!({"torrents": [{"id": 1, "hashString": MAGNET_A_HASH}]}))
             }
@@ -3729,6 +3730,7 @@ async fn transmission_torrent_set_timeout_retry_verifies_torrent_still_exists() 
             })),
             "torrent-set" => {
                 let call = set_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
                 if call == 0 {
                     tr_ok(json!({})).delay(Duration::from_millis(1200))
                 } else {
@@ -3737,7 +3739,7 @@ async fn transmission_torrent_set_timeout_retry_verifies_torrent_still_exists() 
             }
             "torrent-get" => {
                 get_h.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(payload["arguments"]["ids"], json!([1]));
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
                 assert_eq!(payload["arguments"]["fields"], json!(["id", "hashString"]));
                 tr_ok(json!({"torrents": [{"id": 1, "hashString": MAGNET_A_HASH}]}))
             }
@@ -3790,6 +3792,8 @@ async fn transmission_torrent_set_timeout_retry_detects_missing_torrent() {
             }
             "torrent-get" => {
                 get_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                assert_eq!(payload["arguments"]["fields"], json!(["id", "hashString"]));
                 tr_ok(json!({"torrents": []}))
             }
             "torrent-remove" => {
@@ -3824,29 +3828,24 @@ async fn transmission_torrent_set_timeout_retry_detects_missing_torrent() {
 }
 
 #[tokio::test]
-async fn transmission_torrent_set_retry_failure_rolls_back_without_deleting_files() {
+async fn transmission_torrent_set_retry_failure_returns_original_error_without_rollback() {
     let set_calls = Arc::new(AtomicUsize::new(0));
     let remove_calls = Arc::new(AtomicUsize::new(0));
-    let remove_args = Arc::new(Mutex::new(Vec::<Value>::new()));
     let set_h = Arc::clone(&set_calls);
     let remove_h = Arc::clone(&remove_calls);
-    let remove_a = Arc::clone(&remove_args);
     let handler = move |request: &MockRequest| {
         let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
         match payload["method"].as_str().unwrap_or("") {
             "torrent-add" => tr_ok(json!({
-                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "Rollback"}
+                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "NoRollback"}
             })),
             "torrent-set" => {
                 set_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
                 MockResponse::text(503, "temporarily unavailable")
             }
             "torrent-remove" => {
                 remove_h.fetch_add(1, Ordering::SeqCst);
-                remove_a
-                    .lock()
-                    .expect("remove args")
-                    .push(payload["arguments"].clone());
                 tr_ok(json!({}))
             }
             _ => tr_ok(json!({})),
@@ -3863,31 +3862,51 @@ async fn transmission_torrent_set_retry_failure_rolls_back_without_deleting_file
     match error {
         ClientError::Status { status, message } => {
             assert_eq!(status, 503);
-            assert!(!message.contains("远端可能残留未配置种子"));
+            assert!(message.contains("temporarily unavailable"), "{message}");
+            assert!(!message.contains("远端可能残留未配置种子"), "{message}");
         }
         other => panic!("unexpected error: {other:?}"),
     }
-    assert_eq!(set_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(remove_calls.load(Ordering::SeqCst), 1);
-    let remove_args = remove_args.lock().expect("remove args").clone();
-    assert_eq!(remove_args[0]["ids"], json!([1]));
-    assert_eq!(remove_args[0]["delete-local-data"], json!(false));
+    assert_eq!(set_calls.load(Ordering::SeqCst), 2, "one retry only");
+    assert_eq!(
+        remove_calls.load(Ordering::SeqCst),
+        0,
+        "retry failure must never roll back the added torrent"
+    );
 }
 
 #[tokio::test]
-async fn transmission_torrent_set_rollback_failure_keeps_original_error_and_hints_residue() {
+async fn transmission_torrent_set_verify_error_propagates_without_rollback() {
+    let set_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
     let remove_calls = Arc::new(AtomicUsize::new(0));
+    let set_h = Arc::clone(&set_calls);
+    let get_h = Arc::clone(&get_calls);
     let remove_h = Arc::clone(&remove_calls);
     let handler = move |request: &MockRequest| {
         let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
         match payload["method"].as_str().unwrap_or("") {
             "torrent-add" => tr_ok(json!({
-                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "Residue"}
+                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "VerifyError"}
             })),
-            "torrent-set" => MockResponse::text(503, "temporarily unavailable"),
+            "torrent-set" => {
+                let call = set_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                if call == 0 {
+                    MockResponse::text(503, "temporarily unavailable")
+                } else {
+                    tr_ok(json!({}))
+                }
+            }
+            "torrent-get" => {
+                get_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                assert_eq!(payload["arguments"]["fields"], json!(["id", "hashString"]));
+                MockResponse::text(500, "verify failed")
+            }
             "torrent-remove" => {
                 remove_h.fetch_add(1, Ordering::SeqCst);
-                MockResponse::text(500, "rollback failed")
+                tr_ok(json!({}))
             }
             _ => tr_ok(json!({})),
         }
@@ -3899,18 +3918,24 @@ async fn transmission_torrent_set_rollback_failure_keeps_original_error_and_hint
         tags: vec!["pt".to_owned()],
         ..AddTorrentRequest::default()
     };
-    let error = client.add_torrent(&request).await.expect_err("set fails");
+    let error = client
+        .add_torrent(&request)
+        .await
+        .expect_err("verify fails");
     match error {
         ClientError::Status { status, message } => {
-            assert_eq!(
-                status, 503,
-                "rollback error must not replace original error"
-            );
-            assert!(message.contains("远端可能残留未配置种子"), "{message}");
+            assert_eq!(status, 500, "verify error must propagate unchanged");
+            assert!(message.contains("verify failed"), "{message}");
         }
         other => panic!("unexpected error: {other:?}"),
     }
-    assert_eq!(remove_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(set_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        remove_calls.load(Ordering::SeqCst),
+        0,
+        "verify failure must never roll back the added torrent"
+    );
 }
 
 #[tokio::test]
@@ -3956,7 +3981,8 @@ async fn transmission_torrent_set_auth_rejection_skips_retry_and_rollback() {
         .expect_err("auth rejected");
     match error {
         ClientError::AuthRejected(message) => {
-            assert!(message.contains("远端可能残留未配置种子"), "{message}");
+            assert!(message.contains("401"), "{message}");
+            assert!(!message.contains("远端可能残留未配置种子"), "{message}");
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -4196,8 +4222,8 @@ async fn transmission_control_and_update_use_targeted_ids_only() {
     for (method, arguments) in &actions {
         assert_eq!(
             arguments.get("ids"),
-            Some(&json!([2])),
-            "{method} must target numeric id: {arguments}"
+            Some(&json!([h2])),
+            "{method} must target normalized hash id: {arguments}"
         );
     }
     assert_eq!(state.lock().expect("state").torrents.len(), 1);
@@ -4338,7 +4364,7 @@ async fn transmission_second_409_redacts_new_session_id_from_body() {
 }
 
 #[tokio::test]
-async fn transmission_resolve_id_rejects_mismatched_hash_and_picks_exact_match() {
+async fn transmission_ensure_torrent_exists_rejects_mismatched_hash_and_uses_hash_ids() {
     let other_hash = "fedcba9876543210fedcba9876543210fedcba98";
     let action_ids: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let mode = Arc::new(AtomicUsize::new(0));
@@ -4401,14 +4427,18 @@ async fn transmission_resolve_id_rejects_mismatched_hash_and_picks_exact_match()
     ));
     assert!(action_ids.lock().expect("ids").is_empty());
 
-    // 2. 多条记录中不匹配项在前时，必须命中精确 hash 对应的 id（42，而不是 99）。
+    // 2. 多条记录中不匹配项在前时，必须命中精确 hash；动作 RPC 仍携带规范 hash，
+    //    而不是响应里的数字 id（42 / 99）。
     mode.store(1, Ordering::SeqCst);
     client.pause(MAGNET_A_HASH).await.expect("exact match");
-    assert_eq!(*action_ids.lock().expect("ids"), vec![json!([42])]);
+    assert_eq!(
+        *action_ids.lock().expect("ids"),
+        vec![json!([MAGNET_A_HASH])]
+    );
 }
 
 #[tokio::test]
-async fn transmission_resolve_id_rejects_non_positive_id() {
+async fn transmission_ensure_torrent_exists_rejects_non_positive_id() {
     let returned_id = Arc::new(Mutex::new(0_i64));
     let action_calls = Arc::new(AtomicUsize::new(0));
     let returned_id_h = Arc::clone(&returned_id);
@@ -4444,4 +4474,311 @@ async fn transmission_resolve_id_rejects_non_positive_id() {
         ));
     }
     assert_eq!(action_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn transmission_nonstandard_error_arguments_do_not_mask_result_or_leak_values() {
+    let bodies = [
+        json!({"result": "invalid argument", "arguments": []}),
+        json!({"result": "invalid argument", "arguments": ["LEAKVALUE"]}),
+        json!({"result": "success", "arguments": ["LEAKVALUE"]}),
+    ];
+    let index = Arc::new(AtomicUsize::new(0));
+    let index_h = Arc::clone(&index);
+    let handler = move |_request: &MockRequest| {
+        let body = bodies[index_h.fetch_add(1, Ordering::SeqCst)].clone();
+        MockResponse::json(200, body)
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+
+    for _ in 0..2 {
+        let error = client
+            .list_torrents()
+            .await
+            .expect_err("non-standard error arguments must not mask RPC result");
+        let rendered = format!("{error} {error:?}");
+        assert!(
+            rendered.contains("Transmission torrent-get failed: invalid argument"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("invalid type"), "{rendered}");
+        assert!(!rendered.contains("LEAKVALUE"), "{rendered}");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "{error:?}"
+        );
+    }
+
+    let error = client
+        .list_torrents()
+        .await
+        .expect_err("malformed success arguments must fail with fixed label");
+    match error {
+        ClientError::InvalidResponse(message) => {
+            assert_eq!(message, "Transmission returned invalid torrent list");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(index.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn transmission_409_selects_last_valid_session_id_from_multi_value_headers() {
+    let overlong = "x".repeat(4097);
+    let cases: Vec<(Vec<String>, &str)> = vec![
+        (vec!["tr-old".to_owned(), "tr-new".to_owned()], "tr-new"),
+        (vec!["tr-old, tr-new-comma".to_owned()], "tr-new-comma"),
+        (
+            vec!["tr-old".to_owned(), "tr-new".to_owned(), overlong],
+            "tr-new",
+        ),
+        (vec!["tr-old, , tr-new".to_owned()], "tr-new"),
+    ];
+    for (headers, expected) in cases {
+        let expected = expected.to_owned();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_h = Arc::clone(&count);
+        let headers_h = headers.clone();
+        let expected_h = expected.clone();
+        let handler = move |request: &MockRequest| {
+            if count_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut response = MockResponse::text(409, "409 Conflict");
+                for value in &headers_h {
+                    response = response.header("X-Transmission-Session-Id", value);
+                }
+                response
+            } else {
+                assert_eq!(
+                    request
+                        .headers
+                        .get("x-transmission-session-id")
+                        .map(String::as_str),
+                    Some(expected_h.as_str())
+                );
+                tr_ok(json!({"version": "4.0.6"}))
+            }
+        };
+        let server = MockServer::start(handler).await;
+        let client = tr_client(&server);
+        assert_eq!(
+            client.test_connection().await.expect("handshake retries"),
+            "4.0.6"
+        );
+        assert_eq!(server.request_count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn transmission_second_409_redacts_all_multi_value_session_ids() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_h = Arc::clone(&count);
+    let handler = move |request: &MockRequest| {
+        let call = count_h.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            MockResponse::text(409, "409 Conflict")
+                .header("X-Transmission-Session-Id", "tr-old-zero")
+                .header("X-Transmission-Session-Id", "tr-new-zero")
+        } else {
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-transmission-session-id")
+                    .map(String::as_str),
+                Some("tr-new-zero")
+            );
+            MockResponse::text(
+                409,
+                "409 Conflict tr-new-zero tr-old-one tr-old-two tr-new-two",
+            )
+            .header("X-Transmission-Session-Id", "tr-old-one")
+            .header("X-Transmission-Session-Id", "tr-old-two, tr-new-two")
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let error = client.test_connection().await.expect_err("persistent 409");
+    let rendered = format!("{error} {error:?}");
+    for secret in ["tr-new-zero", "tr-old-one", "tr-old-two", "tr-new-two"] {
+        assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
+    }
+    assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn transmission_get_detail_redacts_session_id_rotated_by_409() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_h = Arc::clone(&count);
+    let handler = move |request: &MockRequest| {
+        if count_h.fetch_add(1, Ordering::SeqCst) == 0 {
+            return MockResponse::text(409, "409 Conflict")
+                .header("X-Transmission-Session-Id", "tr-detail-new");
+        }
+        assert_eq!(
+            request
+                .headers
+                .get("x-transmission-session-id")
+                .map(String::as_str),
+            Some("tr-detail-new")
+        );
+        tr_ok(json!({
+            "torrents": [{
+                "id": 1,
+                "hashString": MAGNET_A_HASH,
+                "name": "Detail tr-detail-new",
+                "status": 4,
+                "percentDone": 0.5,
+                "totalSize": 100,
+                "uploadRatio": 0.5,
+                "secondsSeeding": 0,
+                "downloadDir": "/downloads/tr-detail-new",
+                "files": [],
+                "fileStats": [],
+                "error": 0
+            }]
+        }))
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let detail = client
+        .get_torrent_detail(MAGNET_A_HASH)
+        .await
+        .expect("detail")
+        .expect("some detail");
+    assert!(!detail.name.contains("tr-detail-new"), "{}", detail.name);
+    assert!(
+        !detail.save_path.contains("tr-detail-new"),
+        "{}",
+        detail.save_path
+    );
+    assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn transmission_control_survives_numeric_id_reorder_between_verify_and_action() {
+    let h1 = "11".repeat(20);
+    let h2 = "22".repeat(20);
+    let entry = |id: i64, hash: &str| {
+        json!({
+            "id": id,
+            "hashString": hash,
+            "name": format!("T{id}"),
+            "status": 4,
+            "percentDone": 0.5,
+            "downloadDir": "/downloads",
+            "labels": [],
+            "uploadRatio": 0.5,
+            "error": 0,
+            "errorString": "",
+            "downloadLimited": false,
+            "downloadLimit": 0,
+            "uploadLimited": false,
+            "uploadLimit": 0
+        })
+    };
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-session-1".to_owned(),
+        next_id: 2,
+        torrents: vec![entry(1, &h1), entry(2, &h2)],
+        ..TrState::default()
+    }));
+    let base = tr_handler(Arc::clone(&state));
+    let swapped = Arc::new(AtomicUsize::new(0));
+    let swapped_h = Arc::clone(&swapped);
+    let state_h = Arc::clone(&state);
+    let h1_h = h1.clone();
+    let h2_h = h2.clone();
+    let handler = move |request: &MockRequest| {
+        let response = base(request);
+        if response.status == 200 {
+            let payload: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            if payload["method"] == json!("torrent-get")
+                && swapped_h.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                // 模拟 Transmission 重启后数字 id 重排：h2 的 id 从 2 变成 1，h1 变成 2。
+                let mut inner = state_h.lock().expect("state");
+                for item in &mut inner.torrents {
+                    if item["hashString"].as_str() == Some(h1_h.as_str()) {
+                        item["id"] = json!(2);
+                    } else if item["hashString"].as_str() == Some(h2_h.as_str()) {
+                        item["id"] = json!(1);
+                    }
+                }
+            }
+        }
+        response
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    client.pause(&h2).await.expect("pause by hash");
+    let torrents = state.lock().expect("state").torrents.clone();
+    let h1_entry = torrents
+        .iter()
+        .find(|item| item["hashString"].as_str() == Some(h1.as_str()))
+        .expect("h1");
+    let h2_entry = torrents
+        .iter()
+        .find(|item| item["hashString"].as_str() == Some(h2.as_str()))
+        .expect("h2");
+    assert_eq!(h1_entry["status"], json!(4), "h1 must stay downloading");
+    assert_eq!(h2_entry["status"], json!(0), "h2 must be paused");
+    assert_eq!(swapped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn downloader_3xx_final_response_stops_at_64k_prefix() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("headers");
+        stream
+            .write_all(&vec![b'E'; 64 * 1024])
+            .await
+            .expect("prefix body");
+        stream.flush().await.expect("flush");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+    let http = HttpClient::new(4, 2).expect("http client");
+    let controls = omni_clients::DownloaderControlRegistry::new();
+    let rec = record(
+        DownloaderKind::Qbittorrent,
+        &format!("http://{addr}"),
+        QB_PASSWORD,
+    );
+    let state = controls.state(&rec);
+    let url = url::Url::parse(&format!("http://{addr}/api/v2/torrents/info")).expect("url");
+    let response = http
+        .downloader_request(omni_clients::DownloaderHttpRequest {
+            downloader_id: 1,
+            control: &state,
+            method: omni_clients::HttpMethod::Get,
+            url: &url,
+            headers: &[],
+            body: None,
+            timeout: Duration::from_secs(2),
+            secrets: &[],
+            bypass_breaker: true,
+            max_response_bytes: Some(MAX_TORRENT_INFO_RESPONSE_BYTES),
+        })
+        .await
+        .expect("3xx must return within the prefix cap");
+    assert_eq!(response.status, 302);
+    assert_eq!(
+        response.body.len(),
+        64 * 1024,
+        "3xx final response must stop at the 64 KiB prefix cap"
+    );
+    server.abort();
 }

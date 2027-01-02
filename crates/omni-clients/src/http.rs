@@ -530,7 +530,7 @@ impl HttpClient {
         let limit = request
             .max_response_bytes
             .unwrap_or(self.inner.max_response_bytes);
-        let body = if status < 400 {
+        let body = if status < 300 {
             if let Some(length) = response.content_length() {
                 if length > limit as u64 {
                     return Err(ClientError::ResponseTooLarge { limit });

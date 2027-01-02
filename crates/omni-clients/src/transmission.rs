@@ -224,10 +224,12 @@ impl TransmissionClient {
             }
             if response.status == 409 {
                 let raw_sessions = response.header_values("x-transmission-session-id");
+                // 反代可能前置旧值、上游可能追加新值：按出现顺序扫描逗号分隔段，取最后一个合法值。
                 let next_session = raw_sessions
                     .iter()
-                    .map(|value| value.trim())
-                    .find(|value| {
+                    .flat_map(|value| value.split(','))
+                    .map(str::trim)
+                    .rfind(|value| {
                         !value.is_empty()
                             && value.len() <= 4096
                             && !value.chars().any(char::is_control)
@@ -240,8 +242,8 @@ impl TransmissionClient {
                         continue;
                     }
                 }
-                // 无论响应头里的 Session-Id 是否合法、是否已在重试后仍失败，都把全部
-                // `X-Transmission-Session-Id` 响应头加入本次脱敏词表，防止 409 响应体回显的新 token 泄露。
+                // 无论响应头里的 Session-Id 是否合法、是否已在重试后仍失败，都把全部原始头值、
+                // 去空白值及逗号拆分出的非空段加入本次脱敏词表，防止 409 响应体回显的新 token 泄露。
                 let mut redact_owned = self.secret_strings(&[]);
                 for raw_session in raw_sessions {
                     if !raw_session.is_empty() {
@@ -250,6 +252,15 @@ impl TransmissionClient {
                     let trimmed = raw_session.trim();
                     if !trimmed.is_empty() && trimmed != raw_session {
                         redact_owned.push(trimmed.to_owned());
+                    }
+                    for segment in raw_session.split(',') {
+                        if !segment.is_empty() {
+                            redact_owned.push(segment.to_owned());
+                        }
+                        let trimmed_segment = segment.trim();
+                        if !trimmed_segment.is_empty() && trimmed_segment != segment {
+                            redact_owned.push(trimmed_segment.to_owned());
+                        }
                     }
                 }
                 let redact: Vec<&str> = redact_owned.iter().map(String::as_str).collect();
@@ -268,10 +279,26 @@ impl TransmissionClient {
                     &format!("Transmission {method}"),
                 ));
             }
-            let parsed: TrRpcResponse<T> =
-                serde_json::from_slice(&response.body).map_err(|error| {
-                    ClientError::InvalidResponse(format!("{invalid_label}: {error}"))
-                })?;
+            let parsed: TrRpcResponse<T> = match serde_json::from_slice(&response.body) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    // 正常路径直接反序列化，零 Value DOM；失败时才轻量读取 result，
+                    // 避免非标准 arguments（如 []）掩盖真实 RPC 错误，也绝不泄露 serde_json
+                    // 错误文本里的任意不可信字段值。
+                    let result = serde_json::from_slice::<TrRpcResultOnly>(&response.body)
+                        .ok()
+                        .and_then(|envelope| envelope.result);
+                    return match result {
+                        Some(result) if result != "success" => {
+                            let safe_result = sanitize_excerpt(result.as_bytes(), &secrets);
+                            Err(ClientError::InvalidResponse(format!(
+                                "Transmission {method} failed: {safe_result}"
+                            )))
+                        }
+                        _ => Err(ClientError::InvalidResponse(invalid_label.to_owned())),
+                    };
+                }
+            };
             let result = parsed.result.as_deref().unwrap_or("unknown");
             if result != "success" {
                 let safe_result = sanitize_excerpt(result.as_bytes(), &secrets);
@@ -365,21 +392,16 @@ impl TransmissionClient {
             .get("name")
             .and_then(Value::as_str)
             .map(|value| sanitize_output(value, &secrets, 512));
-        let remote_id = entry.get("id").and_then(Value::as_i64).filter(|id| *id > 0);
         if !duplicate
             && (!labels.is_empty()
                 || request.ratio_limit.is_some()
                 || request.download_limit.is_some()
                 || request.upload_limit.is_some())
         {
-            // 优先使用 torrent-add 返回的合法正整数 id；缺失时退回规范化 info_hash，
-            // 绝不静默跳过标签/分享率/限速写入。
-            let target = match remote_id {
-                Some(id) => json!(id),
-                None => Value::String(info_hash.clone()),
-            };
+            // 统一用规范 info_hash 作为 ids：Transmission 3.00/4.1.5 原生支持，
+            // 且不受进程重启后数字 id 重排影响；绝不静默跳过标签/分享率/限速写入。
             let mut set_args = Map::new();
-            set_args.insert("ids".to_owned(), json!([target.clone()]));
+            set_args.insert("ids".to_owned(), json!([info_hash.clone()]));
             if !labels.is_empty() {
                 set_args.insert("labels".to_owned(), json!(labels));
             }
@@ -388,7 +410,7 @@ impl TransmissionClient {
                 set_args.insert("seedRatioMode".to_owned(), json!(1));
             }
             apply_limit_args(&mut set_args, request.download_limit, request.upload_limit);
-            self.set_added_torrent(&target, &info_hash, Value::Object(set_args))
+            self.set_added_torrent(&info_hash, Value::Object(set_args))
                 .await?;
         }
         Ok(DownloaderAddOutcome {
@@ -403,13 +425,12 @@ impl TransmissionClient {
 
     /// 对刚由 `torrent-add` 创建的种子写入标签/分享率/限速。
     ///
-    /// 失败时按契约处理：可重试错误当场重试一次；重试成功后用定向 `torrent-get`
-    /// 确认种子仍存在（防首次失败期间种子被外部删除导致重试变成 no-op success）；
-    /// 仍失败时（认证拒绝/熔断除外）best-effort 回滚删除未配置的种子
-    /// （`delete-local-data: false`），并保留原始错误类型与消息。
+    /// `torrent-set` 始终使用规范 info_hash 作为 `ids`。失败时按契约处理：可重试错误
+    /// 当场重试一次（仍用 info_hash）；重试成功后用定向 `torrent-get` 确认种子仍存在
+    /// （防首次失败期间种子被外部删除导致重试变成 no-op success）；仍失败时直接返回
+    /// 原始错误，绝不发 `torrent-remove` 回滚已添加的种子。
     async fn set_added_torrent(
         &self,
-        target: &Value,
         info_hash: &str,
         arguments: Value,
     ) -> Result<(), ClientError> {
@@ -418,61 +439,25 @@ impl TransmissionClient {
             Err(error) => error,
         };
         if !is_retryable_set_error(&first_error) {
-            return Err(self.handle_set_failure(target, first_error).await);
+            return Err(first_error);
         }
         match self.rpc("torrent-set", arguments).await {
-            Ok(_) => match self.verify_torrent_exists(target, info_hash).await {
+            Ok(_) => match self.verify_torrent_exists(info_hash).await {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(ClientError::NotFound(
                     "Transmission torrent not found after torrent-set retry".to_owned(),
                 )),
-                Err(error) => Err(self.handle_set_failure(target, error).await),
+                Err(error) => Err(error),
             },
-            Err(error) => Err(self.handle_set_failure(target, error).await),
+            Err(error) => Err(error),
         }
     }
 
-    async fn verify_torrent_exists(
-        &self,
-        target: &Value,
-        info_hash: &str,
-    ) -> Result<bool, ClientError> {
-        let response: TrTorrentsResponse<TrIdRaw> = self
-            .rpc_typed(
-                "torrent-get",
-                json!({ "ids": [target.clone()], "fields": ["id", "hashString"] }),
-                None,
-                "Transmission returned invalid torrent ids",
-            )
-            .await?;
-        let raw = torrents_from_response(response)?;
-        let expected_id = target.as_i64();
-        Ok(raw.iter().any(|item| {
-            expected_id.is_none_or(|id| item.id == id)
-                && normalize_hash(&item.hash_string).is_some_and(|hash| hash == info_hash)
-        }))
-    }
-
-    async fn handle_set_failure(&self, target: &Value, error: ClientError) -> ClientError {
-        if matches!(
-            error,
-            ClientError::AuthRejected(_) | ClientError::CircuitOpen(_)
-        ) {
-            warn_remote_unconfigured_torrent(self.downloader_id, "skipped_rollback");
-            return append_error_hint(error, REMOTE_RESIDUE_HINT);
-        }
-        match self
-            .rpc(
-                "torrent-remove",
-                json!({ "ids": [target.clone()], "delete-local-data": false }),
-            )
-            .await
-        {
-            Ok(_) => error,
-            Err(_rollback_error) => {
-                warn_remote_unconfigured_torrent(self.downloader_id, "rollback_failed");
-                append_error_hint(error, REMOTE_RESIDUE_HINT)
-            }
+    async fn verify_torrent_exists(&self, info_hash: &str) -> Result<bool, ClientError> {
+        match self.ensure_torrent_exists(info_hash).await {
+            Ok(_) => Ok(true),
+            Err(ClientError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -631,7 +616,7 @@ impl TransmissionClient {
         } else {
             0.0
         };
-        let is_downloading = matches!(raw.status, 1 | 2 | 3 | 4 | 7);
+        let is_downloading = matches!(raw.status, 1..=4);
         let is_complete = progress >= 1.0;
         let state = match raw.status {
             0 if is_complete => "completed",
@@ -640,7 +625,6 @@ impl TransmissionClient {
             3 => "queued",
             4 => "downloading",
             5 | 6 => "seeding",
-            7 => "isolated",
             _ if is_complete => "completed",
             _ => "queued",
         };
@@ -836,8 +820,6 @@ impl TransmissionClient {
         let Some(normalized) = normalize_hash(info_hash) else {
             return Ok(None);
         };
-        let secrets_owned = self.secret_strings(&[]);
-        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
         let response: TrTorrentsResponse<TrDetailRaw> = self
             .rpc_typed(
                 "torrent-get",
@@ -846,11 +828,17 @@ impl TransmissionClient {
                 "Transmission returned invalid torrent details",
             )
             .await?;
+        // 409 轮换后的新 Session-Id 必须在响应返回后读取，才能参与本次 name/downloadDir 脱敏。
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
         let details = Self::parse_details(response, &secrets)?;
         Ok(details.into_iter().find(|detail| detail.hash == normalized))
     }
 
-    async fn resolve_id(&self, info_hash: &str) -> Result<i64, ClientError> {
+    /// O(1) 定向校验目标种子存在，返回规范 info_hash 供标准 RPC 直接作为 `ids` 使用。
+    ///
+    /// 缺失 `torrents` 字段或返回非正 id 一律 fail-closed；非法 hash 返回 Config。
+    async fn ensure_torrent_exists(&self, info_hash: &str) -> Result<String, ClientError> {
         let normalized = normalize_hash(info_hash)
             .ok_or_else(|| ClientError::Config("invalid transmission torrent hash".to_owned()))?;
         let response: TrTorrentsResponse<TrIdRaw> = self
@@ -871,29 +859,30 @@ impl TransmissionClient {
                 "Transmission torrent-get returned an invalid id".to_owned(),
             ));
         }
-        Ok(entry.id)
+        Ok(normalized)
     }
 
     /// `torrent-stop`。
     pub async fn pause(&self, info_hash: &str) -> Result<(), ClientError> {
-        let id = self.resolve_id(info_hash).await?;
-        self.rpc("torrent-stop", json!({ "ids": [id] })).await?;
+        let target = self.ensure_torrent_exists(info_hash).await?;
+        self.rpc("torrent-stop", json!({ "ids": [target] })).await?;
         Ok(())
     }
 
     /// `torrent-start`。
     pub async fn resume(&self, info_hash: &str) -> Result<(), ClientError> {
-        let id = self.resolve_id(info_hash).await?;
-        self.rpc("torrent-start", json!({ "ids": [id] })).await?;
+        let target = self.ensure_torrent_exists(info_hash).await?;
+        self.rpc("torrent-start", json!({ "ids": [target] }))
+            .await?;
         Ok(())
     }
 
     async fn session_get(&self) -> Result<TrSessionRaw, ClientError> {
         let arguments = self.rpc("session-get", json!({})).await?;
-        serde_json::from_value(arguments).map_err(|error| {
-            ClientError::InvalidResponse(format!(
-                "Transmission returned invalid session settings: {error}"
-            ))
+        serde_json::from_value(arguments).map_err(|_| {
+            ClientError::InvalidResponse(
+                "Transmission returned invalid session settings".to_owned(),
+            )
         })
     }
 
@@ -908,10 +897,8 @@ impl TransmissionClient {
     pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
         let stats_value = self.rpc("session-stats", json!({})).await?;
         let raw = self.session_get().await?;
-        let stats: TrSessionStatsRaw = serde_json::from_value(stats_value).map_err(|error| {
-            ClientError::InvalidResponse(format!(
-                "Transmission returned invalid session stats: {error}"
-            ))
+        let stats: TrSessionStatsRaw = serde_json::from_value(stats_value).map_err(|_| {
+            ClientError::InvalidResponse("Transmission returned invalid session stats".to_owned())
         })?;
         let regular = tr_session_limits(&raw);
         Ok(TransferSnapshot {
@@ -967,10 +954,10 @@ impl TransmissionClient {
 
     /// `torrent-remove`（`delete-local-data`）。
     pub async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), ClientError> {
-        let id = self.resolve_id(info_hash).await?;
+        let target = self.ensure_torrent_exists(info_hash).await?;
         self.rpc(
             "torrent-remove",
-            json!({ "ids": [id], "delete-local-data": delete_files }),
+            json!({ "ids": [target], "delete-local-data": delete_files }),
         )
         .await?;
         Ok(())
@@ -992,9 +979,9 @@ impl TransmissionClient {
             Some(tags) => Some(validate_labels(tags)?),
             None => None,
         };
-        let id = self.resolve_id(info_hash).await?;
+        let target = self.ensure_torrent_exists(info_hash).await?;
         let mut arguments = Map::new();
-        arguments.insert("ids".to_owned(), json!([id]));
+        arguments.insert("ids".to_owned(), json!([target.clone()]));
         apply_limit_args(&mut arguments, update.download_limit, update.upload_limit);
         if let Some(tags) = labels {
             arguments.insert("labels".to_owned(), json!(tags));
@@ -1013,7 +1000,7 @@ impl TransmissionClient {
         {
             self.rpc(
                 "torrent-set-location",
-                json!({ "ids": [id], "location": location, "move": true }),
+                json!({ "ids": [target], "location": location, "move": true }),
             )
             .await?;
         }
@@ -1025,13 +1012,14 @@ impl TransmissionClient {
 ///（1 kB/s = 1000 bytes/s，见 Transmission `libtransmission/values.h` 的
 /// `Kilo = 1000U`）；非零值向下取整到 kB/s 并至少保留 1 kB/s，避免超过请求 cap。
 /// 注意：非零且小于 1000 bytes/s 的请求会向上保留最小 1 kB/s，实际限速可能高于
-/// 亚 kB 请求；除法结果再饱和到 `i32::MAX` kB/s，防止直接调用客户端时溢出
-/// Transmission 的整型字段。
+/// 亚 kB 请求；除法结果再饱和到 `u32::MAX / 1000` kB/s（4_294_967），防止
+/// Transmission 3.00 的 `toSpeedBytes` 用 `unsigned int` 计算 `KBps * 1000` 时
+/// 32 位回绕。
 fn bytes_to_kilobytes(bytes: u64) -> u64 {
     if bytes == 0 {
         0
     } else {
-        (bytes / 1000).max(1).min(i32::MAX as u64)
+        (bytes / 1000).max(1).min(u32::MAX as u64 / 1000)
     }
 }
 
@@ -1172,54 +1160,6 @@ fn is_retryable_set_error(error: &ClientError) -> bool {
     )
 }
 
-const REMOTE_RESIDUE_HINT: &str =
-    "; remote may retain an unconfigured torrent (远端可能残留未配置种子)";
-
-fn warn_remote_unconfigured_torrent(downloader_id: i64, reason: &'static str) {
-    tracing::warn!(
-        downloader_id,
-        reason,
-        "Transmission torrent-set failed after torrent-add; remote may retain an unconfigured torrent (远端可能残留未配置种子)"
-    );
-}
-
-/// 保留原始错误类型与消息，仅在文本末尾追加远端残留提示；无文本字段的变体转为
-/// `InvalidResponse`，避免吞掉原始失败语义。
-fn append_error_hint(error: ClientError, hint: &str) -> ClientError {
-    match error {
-        ClientError::Http(message) => ClientError::Http(format!("{message}{hint}")),
-        ClientError::Timeout(message) => ClientError::Timeout(format!("{message}{hint}")),
-        ClientError::Config(message) => ClientError::Config(format!("{message}{hint}")),
-        ClientError::InvalidResponse(message) => {
-            ClientError::InvalidResponse(format!("{message}{hint}"))
-        }
-        ClientError::Status { status, message } => ClientError::Status {
-            status,
-            message: format!("{message}{hint}"),
-        },
-        ClientError::AuthRejected(message) => ClientError::AuthRejected(format!("{message}{hint}")),
-        ClientError::NotFound(message) => ClientError::NotFound(format!("{message}{hint}")),
-        ClientError::CircuitOpen(message) => ClientError::CircuitOpen(format!("{message}{hint}")),
-        ClientError::Busy(message) => ClientError::Busy(format!("{message}{hint}")),
-        ClientError::ProvidersFailed(message) => {
-            ClientError::ProvidersFailed(format!("{message}{hint}"))
-        }
-        ClientError::Recognition(message) => ClientError::Recognition(format!("{message}{hint}")),
-        ClientError::Serialization(message) => {
-            ClientError::Serialization(format!("{message}{hint}"))
-        }
-        ClientError::Cache(message) => ClientError::Cache(format!("{message}{hint}")),
-        ClientError::ResponseTooLarge { limit } => ClientError::InvalidResponse(format!(
-            "response body exceeds the {limit} byte limit{hint}"
-        )),
-        ClientError::SnapshotLimit { limit } => ClientError::InvalidResponse(format!(
-            "downloader snapshot exceeds safety limit: {limit}{hint}"
-        )),
-        ClientError::RateLimited { retry_after_ms } => ClientError::RateLimited { retry_after_ms },
-        ClientError::NoProvider => ClientError::NoProvider,
-    }
-}
-
 fn map_status(status: i64, progress: f64, error: i64) -> DownloadStatus {
     if error != 0 {
         return DownloadStatus::Failed;
@@ -1232,8 +1172,7 @@ fn map_status(status: i64, progress: f64, error: i64) -> DownloadStatus {
                 DownloadStatus::Paused
             }
         }
-        // status 7（TR_STATUS_ISOLATED）与 detail_from_raw 的 is_downloading 保持一致，归为下载中。
-        1..=4 | 7 => DownloadStatus::Downloading,
+        1..=4 => DownloadStatus::Downloading,
         5 | 6 => DownloadStatus::Seeding,
         _ => DownloadStatus::Queued,
     }
@@ -1251,7 +1190,19 @@ fn tr_ratio(raw: f64) -> (f64, bool) {
 }
 
 fn sanitize_output(raw: &str, secrets: &[&str], max_chars: usize) -> String {
-    let redacted = redact_exact_secrets(raw, secrets);
+    // 先截取有界前缀（多留最大 secret 变体长度：URL 编码最多膨胀为 3 倍，
+    // 覆盖跨越 max_chars 边界的完整原始/编码 secret），再做精确脱敏，
+    // 避免恶意大字符串在截断前触发全量扫描。
+    let max_secret_len = secrets
+        .iter()
+        .map(|secret| secret.trim().len().saturating_mul(3))
+        .max()
+        .unwrap_or(0);
+    let prefix: String = raw
+        .chars()
+        .take(max_chars.saturating_add(max_secret_len))
+        .collect();
+    let redacted = redact_exact_secrets(&prefix, secrets);
     redacted
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -1265,6 +1216,11 @@ fn sanitize_output(raw: &str, secrets: &[&str], max_chars: usize) -> String {
 struct TrRpcResponse<T> {
     result: Option<String>,
     arguments: Option<T>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrRpcResultOnly {
+    result: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1450,7 +1406,6 @@ mod tests {
         assert_eq!(map_status(0, 1.0, 0), DownloadStatus::Completed);
         assert_eq!(map_status(4, 0.5, 0), DownloadStatus::Downloading);
         assert_eq!(map_status(6, 1.0, 0), DownloadStatus::Seeding);
-        assert_eq!(map_status(7, 0.5, 0), DownloadStatus::Downloading);
         assert_eq!(map_status(4, 0.5, 2), DownloadStatus::Failed);
         let mut args = Map::new();
         apply_limit_args(&mut args, Some(0), Some(1024));
@@ -1466,7 +1421,24 @@ mod tests {
         assert_eq!(bytes_to_kilobytes(999), 1);
         assert_eq!(bytes_to_kilobytes(1), 1);
         assert_eq!(bytes_to_kilobytes(0), 0);
-        assert_eq!(bytes_to_kilobytes(u64::MAX), i32::MAX as u64);
+        assert_eq!(bytes_to_kilobytes(u64::MAX), 4_294_967);
+        assert_eq!(bytes_to_kilobytes(u64::MAX), u32::MAX as u64 / 1000);
+    }
+
+    #[test]
+    fn sanitize_output_bounds_prefix_before_redaction() {
+        let secret = "topsecretvalue";
+        let raw = format!("aaaa{secret}tail{}", "x".repeat(1_000_000));
+        let sanitized = sanitize_output(&raw, &[secret], 12);
+        assert!(!sanitized.contains("topsecret"), "{sanitized}");
+        assert_eq!(sanitized.chars().count(), 12);
+        let spaced = "a b c d";
+        let encoded = "xxxxxxxa%20b%20c%20d";
+        let sanitized = sanitize_output(encoded, &[spaced], 12);
+        assert!(!sanitized.contains("a%20"), "{sanitized}");
+        assert_eq!(sanitized.chars().count(), 12);
+        let huge = "x".repeat(1_000_000);
+        assert_eq!(sanitize_output(&huge, &[], 512).chars().count(), 512);
     }
 
     #[test]

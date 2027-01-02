@@ -4713,6 +4713,21 @@ async fn superuser_bare_torrent_links_enforce_public_network_boundary() {
     let internal_addr = spawn_router(internal_router).await;
     let port = internal_addr.port();
     let leak = "BARE-PASSKEY-DO-NOT-ECHO";
+    // 先配置默认下载器，确保下面的断言命中 SSRF 公网边界而不是“未配置下载器”。
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
     let cases = [
         (format!("http://{internal_addr}/secret.torrent"), "loopback"),
         ("http://10.0.0.1/secret.torrent".to_owned(), "private"),
@@ -4768,21 +4783,6 @@ async fn superuser_bare_torrent_links_enforce_public_network_boundary() {
         "no bare link may reach loopback/metadata"
     );
 
-    // 显式配置的私网站点仍可通过 site_id 正常工作（管理员显式授权边界）。
-    let qb = QbMock::new(QB_PASSWORD);
-    let qb_addr = spawn_router(qb_router(qb.clone())).await;
-    let created = create_downloader(
-        &app,
-        &admin.access_token,
-        "qb-main",
-        "qbittorrent",
-        &format!("http://{qb_addr}"),
-        QB_PASSWORD,
-        true,
-        true,
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
     let internal_site = create_site(
         &app,
         &admin.access_token,
@@ -6370,8 +6370,8 @@ async fn transmission_server_control_actions_use_targeted_get_and_ids() {
         ) {
             assert_eq!(
                 arguments.get("ids"),
-                Some(&json!([1])),
-                "{method} must use numeric id: {call}"
+                Some(&json!([hash])),
+                "{method} must use normalized hash id: {call}"
             );
         }
     }
@@ -6449,4 +6449,110 @@ async fn qbittorrent_still_accepts_seeding_time_limit_on_create_and_update() {
         .await;
     assert_eq!(update.status, StatusCode::OK, "{}", update.text());
     assert_eq!(update.json()["info_hash"], json!(hash));
+}
+
+#[tokio::test]
+async fn transmission_seeding_limit_rejected_before_http_torrent_fetch() {
+    let app = TestApp::new("p4-tr-seeding-before-fetch").await;
+    let (admin, _) = app.bootstrap_admin("p4-tr-seeding-before-fetch").await;
+    let tr = TrMock::new();
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let tr_id = created.json()["id"].as_i64().expect("tr id");
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_h = Arc::clone(&hits);
+    let payload = torrent_bytes("Must.Not.Fetch");
+    let torrent_addr = spawn_router(Router::new().route(
+        "/x.torrent",
+        get(move || {
+            let hits = Arc::clone(&hits_h);
+            let payload = payload.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/x-bittorrent")],
+                    payload,
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await;
+    let site_id = create_site(
+        &app,
+        &admin.access_token,
+        "FetchPT",
+        torrent_addr,
+        None,
+        true,
+    )
+    .await;
+
+    let response = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "downloader_id": tr_id,
+                "enclosure": format!("http://{torrent_addr}/x.torrent"),
+                "site_id": site_id,
+                "title": "Reject.Before.Fetch",
+                "seeding_time_limit": 60
+            })),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        response.text()
+    );
+    let body = response.json();
+    assert_eq!(
+        body["details"][0]["location"],
+        json!(["body", "seeding_time_limit"]),
+        "{body}"
+    );
+    assert!(
+        body["details"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Transmission 不支持")),
+        "{body}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "rejected request must not fetch .torrent"
+    );
+    assert!(
+        tr.calls().is_empty(),
+        "rejected request must not call downloader RPC"
+    );
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(
+        history["total"], 0,
+        "rejected create must not write task row"
+    );
 }

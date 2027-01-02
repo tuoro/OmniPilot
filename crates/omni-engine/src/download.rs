@@ -431,6 +431,18 @@ impl DownloadService {
                 message: "必须且只能提供 enclosure 或 torrent_cache 之一".to_owned(),
             });
         }
+        validate_task_limits(
+            input.download_limit,
+            input.upload_limit,
+            input.seeding_time_limit,
+        )?;
+        let downloader = self.resolve_downloader(input.downloader_id).await?;
+        if downloader.kind == DownloaderKind::Transmission && input.seeding_time_limit.is_some() {
+            return Err(DownloadError::InvalidInput {
+                field: "seeding_time_limit",
+                message: "Transmission 不支持设置做种时长上限".to_owned(),
+            });
+        }
         let resolved = if !cache_hash.is_empty() {
             self.resolve_cached_source(actor, cache_hash, input.site_id)
                 .await?
@@ -450,18 +462,6 @@ impl DownloadService {
             cache,
         } = resolved;
 
-        validate_task_limits(
-            input.download_limit,
-            input.upload_limit,
-            input.seeding_time_limit,
-        )?;
-        let downloader = self.resolve_downloader(input.downloader_id).await?;
-        if downloader.kind == DownloaderKind::Transmission && input.seeding_time_limit.is_some() {
-            return Err(DownloadError::InvalidInput {
-                field: "seeding_time_limit",
-                message: "Transmission 不支持设置做种时长上限".to_owned(),
-            });
-        }
         let mut existing = None;
         for candidate in &candidate_hashes {
             if let Some(record) = self

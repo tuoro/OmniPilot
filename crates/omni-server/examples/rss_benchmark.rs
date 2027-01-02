@@ -949,12 +949,45 @@ async fn downloader_handler(
     text_response(StatusCode::NOT_FOUND, "text/plain", "Not Found".to_owned())
 }
 
-fn argument_ids(arguments: &Value) -> Vec<u64> {
+fn argument_ids(arguments: &Value) -> Vec<Value> {
     arguments
         .get("ids")
         .and_then(Value::as_array)
-        .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
+        .cloned()
         .unwrap_or_default()
+}
+
+fn tr_item_matches_ids(item: &Value, ids: &[Value]) -> bool {
+    if ids.is_empty() {
+        return true;
+    }
+    let item_id = item.get("id").and_then(Value::as_u64);
+    let item_hash = item.get("hashString").and_then(Value::as_str);
+    ids.iter().any(|id| {
+        id.as_u64().is_some_and(|value| Some(value) == item_id)
+            || id
+                .as_str()
+                .zip(item_hash)
+                .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+    })
+}
+
+fn tr_select_fields(item: &Value, fields: &[Value]) -> Value {
+    if fields.is_empty() {
+        return item.clone();
+    }
+    let Some(object) = item.as_object() else {
+        return item.clone();
+    };
+    let mut selected = serde_json::Map::new();
+    for field in fields {
+        if let Some(name) = field.as_str() {
+            if let Some(value) = object.get(name) {
+                selected.insert(name.to_owned(), value.clone());
+            }
+        }
+    }
+    Value::Object(selected)
 }
 
 fn transmission_rpc(
@@ -1047,11 +1080,8 @@ fn transmission_rpc(
                     .get("download-dir")
                     .and_then(Value::as_str)
                     .unwrap_or("/downloads");
-                let labels = arguments
-                    .get("labels")
-                    .filter(|value| !value.is_null())
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
+                // 真实 Transmission 3.00 的 torrent-add 忽略 labels / seedRatioLimit / seedRatioMode。
+                let labels = json!([]);
                 let entry = json!({
                     "id": id,
                     "hashString": info_hash,
@@ -1082,54 +1112,73 @@ fn transmission_rpc(
             }
         }
         "torrent-get" => {
-            let torrents: Vec<Value> = guard.tr_torrents.values().cloned().collect();
+            let ids = argument_ids(&arguments);
+            let fields = arguments
+                .get("fields")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let torrents: Vec<Value> = guard
+                .tr_torrents
+                .values()
+                .filter(|item| tr_item_matches_ids(item, &ids))
+                .map(|item| tr_select_fields(item, &fields))
+                .collect();
             result_arguments = json!({ "torrents": torrents });
         }
         "torrent-stop" | "torrent-start" => {
+            let ids = argument_ids(&arguments);
             let status = if method_name == "torrent-stop" { 0 } else { 4 };
-            for id in argument_ids(&arguments) {
-                if let Some(torrent) = guard.tr_torrents.get_mut(&id) {
+            for torrent in guard.tr_torrents.values_mut() {
+                if tr_item_matches_ids(torrent, &ids) {
                     torrent["status"] = json!(status);
                 }
             }
         }
         "torrent-remove" => {
-            for id in argument_ids(&arguments) {
-                guard.tr_torrents.remove(&id);
-            }
+            let ids = argument_ids(&arguments);
+            guard
+                .tr_torrents
+                .retain(|_, torrent| !tr_item_matches_ids(torrent, &ids));
         }
         "torrent-set" => {
-            for id in argument_ids(&arguments) {
-                if let Some(torrent) = guard.tr_torrents.get_mut(&id) {
-                    if let Some(value) = arguments.get("downloadLimited").and_then(Value::as_bool) {
-                        torrent["downloadLimited"] = json!(value);
-                    }
-                    if let Some(value) = arguments.get("downloadLimit").and_then(Value::as_i64) {
-                        torrent["downloadLimit"] = json!(value);
-                    }
-                    if let Some(value) = arguments.get("uploadLimited").and_then(Value::as_bool) {
-                        torrent["uploadLimited"] = json!(value);
-                    }
-                    if let Some(value) = arguments.get("uploadLimit").and_then(Value::as_i64) {
-                        torrent["uploadLimit"] = json!(value);
-                    }
-                    if let Some(value) = arguments.get("labels") {
-                        torrent["labels"] = value.clone();
-                    }
-                    if let Some(value) = arguments.get("seedRatioLimit").and_then(Value::as_f64) {
-                        torrent["uploadRatio"] = json!(value);
-                    }
+            let ids = argument_ids(&arguments);
+            for torrent in guard.tr_torrents.values_mut() {
+                if !tr_item_matches_ids(torrent, &ids) {
+                    continue;
+                }
+                if let Some(value) = arguments.get("downloadLimited").and_then(Value::as_bool) {
+                    torrent["downloadLimited"] = json!(value);
+                }
+                if let Some(value) = arguments.get("downloadLimit").and_then(Value::as_i64) {
+                    torrent["downloadLimit"] = json!(value);
+                }
+                if let Some(value) = arguments.get("uploadLimited").and_then(Value::as_bool) {
+                    torrent["uploadLimited"] = json!(value);
+                }
+                if let Some(value) = arguments.get("uploadLimit").and_then(Value::as_i64) {
+                    torrent["uploadLimit"] = json!(value);
+                }
+                if let Some(value) = arguments.get("labels") {
+                    torrent["labels"] = value.clone();
+                }
+                if let Some(value) = arguments.get("seedRatioLimit").and_then(Value::as_f64) {
+                    torrent["seedRatioLimit"] = json!(value);
+                }
+                if let Some(value) = arguments.get("seedRatioMode").and_then(Value::as_i64) {
+                    torrent["seedRatioMode"] = json!(value);
                 }
             }
         }
         "torrent-set-location" => {
+            let ids = argument_ids(&arguments);
             let location = arguments
                 .get("location")
                 .and_then(Value::as_str)
                 .unwrap_or("/downloads")
                 .to_owned();
-            for id in argument_ids(&arguments) {
-                if let Some(torrent) = guard.tr_torrents.get_mut(&id) {
+            for torrent in guard.tr_torrents.values_mut() {
+                if tr_item_matches_ids(torrent, &ids) {
                     torrent["downloadDir"] = json!(location.clone());
                 }
             }

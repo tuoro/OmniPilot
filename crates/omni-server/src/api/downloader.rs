@@ -485,8 +485,10 @@ fn parse_id_path(path: Result<Path<String>, PathRejection>) -> Result<i64, ApiEr
 pub(crate) fn map_download_error(error: omni_engine::DownloadError) -> ApiError {
     use omni_engine::DownloadError;
     match error {
-        DownloadError::InvalidInput { message, .. } => {
-            ApiError::field("body", "request", message, "value_error")
+        DownloadError::InvalidInput { field, message } => {
+            let location = if field == "hash" { "path" } else { "body" };
+            let field = if field.is_empty() { "request" } else { field };
+            ApiError::field(location, field, message, "value_error")
         }
         DownloadError::Forbidden(message) => ApiError::forbidden(message),
         DownloadError::NotFound(message) => ApiError::not_found(message),

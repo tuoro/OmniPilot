@@ -3,14 +3,17 @@
 mod support;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use omni_clients::{
-    AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, MAX_RESPONSE_BYTES,
-    MAX_TORRENT_INFO_RESPONSE_BYTES, TorrentRef, TorrentSource, parse_magnet_infohash,
-    parse_magnet_infohashes, parse_torrent,
+    AddTorrentRequest, ClientError, DownloaderDriver, DownloaderTaskUpdate, HttpClient,
+    MAX_RESPONSE_BYTES, MAX_TORRENT_INFO_RESPONSE_BYTES, MAX_TORRENT_LIST_RESPONSE_BYTES,
+    TorrentRef, TorrentSource, TransmissionClient, parse_magnet_infohash, parse_magnet_infohashes,
+    parse_torrent,
 };
 use omni_storage::{DownloaderKind, DownloaderRecord};
 use serde_json::{Value, json};
@@ -1404,6 +1407,39 @@ struct TrState {
     last_delete_local: Option<bool>,
 }
 
+fn tr_matches_ids(item: &Value, ids: &[Value]) -> bool {
+    if ids.is_empty() {
+        return true;
+    }
+    let item_id = item.get("id").and_then(Value::as_i64);
+    let item_hash = item.get("hashString").and_then(Value::as_str);
+    ids.iter().any(|id| {
+        id.as_i64().is_some_and(|value| Some(value) == item_id)
+            || id
+                .as_str()
+                .zip(item_hash)
+                .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+    })
+}
+
+fn tr_select_fields(item: &Value, fields: &[Value]) -> Value {
+    if fields.is_empty() {
+        return item.clone();
+    }
+    let Some(object) = item.as_object() else {
+        return item.clone();
+    };
+    let mut selected = serde_json::Map::new();
+    for field in fields {
+        if let Some(name) = field.as_str() {
+            if let Some(value) = object.get(name) {
+                selected.insert(name.to_owned(), value.clone());
+            }
+        }
+    }
+    Value::Object(selected)
+}
+
 fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockResponse + Send + Sync {
     move |request| {
         let mut state = state.lock().expect("tr state lock");
@@ -1472,7 +1508,8 @@ fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockRespon
                     "eta": 60,
                     "totalSize": 2000,
                     "downloadDir": arguments.get("download-dir").and_then(Value::as_str).unwrap_or("/downloads"),
-                    "labels": arguments.get("labels").cloned().unwrap_or(json!([])),
+                    // 真实 Transmission 3.00 的 torrent-add 忽略 labels / seedRatioLimit / seedRatioMode。
+                    "labels": [],
                     "uploadRatio": 0.5,
                     "error": 0,
                     "errorString": "",
@@ -1489,7 +1526,25 @@ fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockRespon
                 state.torrents.push(entry.clone());
                 success(json!({"torrent-added": entry}))
             }
-            "torrent-get" => success(json!({"torrents": state.torrents.clone()})),
+            "torrent-get" => {
+                let ids = arguments
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let fields = arguments
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let torrents: Vec<Value> = state
+                    .torrents
+                    .iter()
+                    .filter(|item| tr_matches_ids(item, &ids))
+                    .map(|item| tr_select_fields(item, &fields))
+                    .collect();
+                success(json!({"torrents": torrents}))
+            }
             "torrent-stop" | "torrent-start" => {
                 let ids = arguments
                     .get("ids")
@@ -1498,7 +1553,7 @@ fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockRespon
                     .unwrap_or_default();
                 let status = if method == "torrent-stop" { 0 } else { 4 };
                 for item in &mut state.torrents {
-                    if ids.contains(&item["id"]) {
+                    if tr_matches_ids(item, &ids) {
                         item["status"] = json!(status);
                     }
                 }
@@ -1512,7 +1567,7 @@ fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockRespon
                     .unwrap_or_default();
                 state.last_delete_local =
                     arguments.get("delete-local-data").and_then(Value::as_bool);
-                state.torrents.retain(|item| !ids.contains(&item["id"]));
+                state.torrents.retain(|item| !tr_matches_ids(item, &ids));
                 success(json!({}))
             }
             "torrent-set" => {
@@ -1522,7 +1577,7 @@ fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockRespon
                     .cloned()
                     .unwrap_or_default();
                 for item in &mut state.torrents {
-                    if !ids.contains(&item["id"]) {
+                    if !tr_matches_ids(item, &ids) {
                         continue;
                     }
                     if let Some(limited) = arguments.get("downloadLimited").and_then(Value::as_bool)
@@ -1542,7 +1597,10 @@ fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockRespon
                         item["labels"] = labels;
                     }
                     if let Some(ratio) = arguments.get("seedRatioLimit").and_then(Value::as_f64) {
-                        item["uploadRatio"] = json!(ratio);
+                        item["seedRatioLimit"] = json!(ratio);
+                    }
+                    if let Some(mode) = arguments.get("seedRatioMode").and_then(Value::as_i64) {
+                        item["seedRatioMode"] = json!(mode);
                     }
                 }
                 success(json!({}))
@@ -1555,7 +1613,7 @@ fn tr_handler(state: Arc<Mutex<TrState>>) -> impl Fn(&MockRequest) -> MockRespon
                     .unwrap_or_default();
                 let location = arguments.get("location").cloned().unwrap_or(json!(""));
                 for item in &mut state.torrents {
-                    if ids.contains(&item["id"]) {
+                    if tr_matches_ids(item, &ids) {
                         item["downloadDir"] = location.clone();
                     }
                 }
@@ -1744,7 +1802,25 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
     assert_eq!(show.upload_limit, None);
     assert_eq!(show.tags, vec!["hd".to_owned()]);
     assert_eq!(show.save_path, "/downloads/moved");
-    assert_eq!(show.ratio, 2.0);
+    assert_eq!(show.ratio, 0.5);
+    let raw_after_update = state
+        .lock()
+        .expect("state")
+        .torrents
+        .iter()
+        .find(|item| item["hashString"].as_str() == Some(meta.info_hash.as_str()))
+        .map(|item| {
+            (
+                item["seedRatioLimit"].as_f64(),
+                item["seedRatioMode"].as_i64(),
+            )
+        })
+        .expect("show stored");
+    assert_eq!(
+        raw_after_update,
+        (Some(2.0), Some(1)),
+        "seedRatioLimit/seedRatioMode must be recorded separately from uploadRatio"
+    );
 
     client
         .delete(&tref(&meta.info_hash), true)
@@ -3333,4 +3409,1376 @@ async fn qb_update_creates_missing_category_on_409_and_avoids_partial_writes() {
         before_limits, after_limits,
         "invalid category must fail before mutating download limit"
     );
+}
+
+fn tr_rpc_calls(server: &MockServer) -> Vec<(String, Value)> {
+    server
+        .requests()
+        .into_iter()
+        .filter_map(|request| {
+            let payload: Value = serde_json::from_slice(&request.body).ok()?;
+            let method = payload.get("method")?.as_str()?.to_owned();
+            let arguments = payload.get("arguments").cloned().unwrap_or(Value::Null);
+            Some((method, arguments))
+        })
+        .collect()
+}
+
+fn tr_ok(value: Value) -> MockResponse {
+    MockResponse::json(200, json!({"result": "success", "arguments": value}))
+}
+
+fn tr_client(server: &MockServer) -> TransmissionClient {
+    let http = HttpClient::new(8, 4).expect("http client");
+    TransmissionClient::new(
+        http,
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            TR_PASSWORD,
+        ),
+    )
+    .expect("transmission client")
+}
+
+#[tokio::test]
+async fn transmission_add_writes_labels_ratio_and_limits_in_one_torrent_set() {
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-session-1".to_owned(),
+        ..TrState::default()
+    }));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let client = tr_client(&server);
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec![" hd ".to_owned(), "hd".to_owned(), "pt".to_owned()],
+        ratio_limit: Some(1.5),
+        download_limit: Some(1024),
+        upload_limit: Some(2048),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client.add_torrent(&request).await.expect("add");
+    assert!(!outcome.duplicate);
+
+    let calls = tr_rpc_calls(&server);
+    let adds: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "torrent-add")
+        .collect();
+    assert!(!adds.is_empty());
+    for (_, arguments) in &adds {
+        assert!(arguments.get("labels").is_none(), "{arguments}");
+        assert!(arguments.get("seedRatioLimit").is_none(), "{arguments}");
+        assert!(arguments.get("seedRatioMode").is_none(), "{arguments}");
+    }
+    let sets: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "torrent-set")
+        .collect();
+    assert_eq!(sets.len(), 1, "all optional settings must be merged");
+    let arguments = &sets[0].1;
+    assert_eq!(arguments["ids"], json!([MAGNET_A_HASH]));
+    assert_eq!(arguments["labels"], json!(["hd", "pt"]));
+    assert_eq!(arguments["seedRatioLimit"], json!(1.5));
+    assert_eq!(arguments["seedRatioMode"], json!(1));
+    assert_eq!(arguments["downloadLimited"], json!(true));
+    assert_eq!(arguments["downloadLimit"], json!(1));
+    assert_eq!(arguments["uploadLimited"], json!(true));
+    assert_eq!(arguments["uploadLimit"], json!(2));
+
+    let torrents = client.list_torrents().await.expect("list");
+    let item = &torrents[0];
+    assert_eq!(item.tags, vec!["hd".to_owned(), "pt".to_owned()]);
+    assert_eq!(item.download_limit, Some(1000));
+    assert_eq!(item.upload_limit, Some(2000));
+    assert_eq!(item.ratio, 0.5);
+    assert!(!item.download_limit_blocked);
+    assert!(!item.upload_limit_blocked);
+}
+
+#[tokio::test]
+async fn transmission_add_duplicate_skips_torrent_set_and_preserves_config() {
+    let entry = json!({
+        "id": 7,
+        "hashString": MAGNET_A_HASH,
+        "name": "Existing",
+        "status": 4,
+        "percentDone": 0.25,
+        "downloadDir": "/downloads",
+        "labels": ["keep"],
+        "uploadRatio": 0.5,
+        "seedRatioLimit": 3.0,
+        "seedRatioMode": 1,
+        "downloadLimited": true,
+        "downloadLimit": 5,
+        "uploadLimited": true,
+        "uploadLimit": 7,
+        "error": 0,
+        "errorString": ""
+    });
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-session-1".to_owned(),
+        next_id: 7,
+        torrents: vec![entry],
+        ..TrState::default()
+    }));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let client = tr_client(&server);
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["new".to_owned()],
+        ratio_limit: Some(2.0),
+        download_limit: Some(2048),
+        upload_limit: Some(4096),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client.add_torrent(&request).await.expect("duplicate");
+    assert!(outcome.duplicate);
+    let calls = tr_rpc_calls(&server);
+    assert!(
+        !calls.iter().any(|(method, _)| method == "torrent-set"),
+        "duplicate must not overwrite labels/ratio/limits"
+    );
+    assert!(!calls.iter().any(|(method, _)| method == "torrent-remove"));
+    let torrents = state.lock().expect("state").torrents.clone();
+    let stored = &torrents[0];
+    assert_eq!(stored["labels"], json!(["keep"]));
+    assert_eq!(stored["seedRatioLimit"], json!(3.0));
+    assert_eq!(stored["seedRatioMode"], json!(1));
+    assert_eq!(stored["downloadLimited"], json!(true));
+    assert_eq!(stored["downloadLimit"], json!(5));
+    assert_eq!(stored["uploadLimited"], json!(true));
+    assert_eq!(stored["uploadLimit"], json!(7));
+    assert_eq!(stored["uploadRatio"], json!(0.5));
+}
+
+#[tokio::test]
+async fn transmission_add_without_optional_settings_sends_no_torrent_set() {
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-session-1".to_owned(),
+        ..TrState::default()
+    }));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let client = tr_client(&server);
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        ..AddTorrentRequest::default()
+    };
+    client.add_torrent(&request).await.expect("add");
+    let calls = tr_rpc_calls(&server);
+    assert!(!calls.iter().any(|(method, _)| method == "torrent-set"));
+    assert_eq!(
+        state.lock().expect("state").torrents[0]["labels"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn transmission_add_uses_hash_ids_when_remote_id_missing() {
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = Arc::clone(&calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        captured.lock().expect("calls").push(payload.clone());
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-add" => tr_ok(json!({
+                "torrent-added": {"hashString": MAGNET_A_HASH, "name": "NoId"}
+            })),
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["pt".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    client.add_torrent(&request).await.expect("add without id");
+    let calls = calls.lock().expect("calls").clone();
+    let sets: Vec<_> = calls
+        .iter()
+        .filter(|payload| payload["method"] == json!("torrent-set"))
+        .collect();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0]["arguments"]["ids"], json!([MAGNET_A_HASH]));
+    assert_eq!(sets[0]["arguments"]["labels"], json!(["pt"]));
+}
+
+#[tokio::test]
+async fn transmission_add_rejects_invalid_tags_and_seeding_limit_before_rpc() {
+    let server =
+        MockServer::start(|_request: &MockRequest| MockResponse::text(500, "must not be called"))
+            .await;
+    let client = tr_client(&server);
+    let base = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        ..AddTorrentRequest::default()
+    };
+    for tags in [
+        vec!["bad,tag".to_owned()],
+        vec![" ".to_owned()],
+        vec!["ctrl\u{0007}".to_owned()],
+    ] {
+        let request = AddTorrentRequest {
+            tags,
+            ..base.clone()
+        };
+        let error = client.add_torrent(&request).await.expect_err("invalid tag");
+        assert!(matches!(error, ClientError::Config(_)), "{error:?}");
+    }
+    let request = AddTorrentRequest {
+        seeding_time_limit: Some(0),
+        ..base.clone()
+    };
+    let error = client
+        .add_torrent(&request)
+        .await
+        .expect_err("seeding_time_limit");
+    assert!(matches!(error, ClientError::Config(_)), "{error:?}");
+    assert_eq!(server.request_count(), 0, "validation must precede any RPC");
+
+    let update_error = client
+        .update(
+            MAGNET_A_HASH,
+            &DownloaderTaskUpdate {
+                seeding_time_limit: Some(0),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect_err("update seeding_time_limit");
+    assert!(matches!(update_error, ClientError::Config(_)));
+    let update_error = client
+        .update(
+            MAGNET_A_HASH,
+            &DownloaderTaskUpdate {
+                tags: Some(vec!["bad,tag".to_owned()]),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect_err("update tags");
+    assert!(matches!(update_error, ClientError::Config(_)));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn transmission_torrent_set_retries_once_on_503_and_succeeds() {
+    let set_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let remove_calls = Arc::new(AtomicUsize::new(0));
+    let set_h = Arc::clone(&set_calls);
+    let get_h = Arc::clone(&get_calls);
+    let remove_h = Arc::clone(&remove_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-add" => tr_ok(json!({
+                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "Retry"}
+            })),
+            "torrent-set" => {
+                let call = set_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                if call == 0 {
+                    MockResponse::text(503, "temporarily unavailable")
+                } else {
+                    tr_ok(json!({}))
+                }
+            }
+            "torrent-get" => {
+                get_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                assert_eq!(payload["arguments"]["fields"], json!(["id", "hashString"]));
+                tr_ok(json!({"torrents": [{"id": 1, "hashString": MAGNET_A_HASH}]}))
+            }
+            "torrent-remove" => {
+                remove_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["pt".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    client.add_torrent(&request).await.expect("retry succeeds");
+    assert_eq!(set_calls.load(Ordering::SeqCst), 2, "one retry only");
+    assert_eq!(
+        get_calls.load(Ordering::SeqCst),
+        1,
+        "retry success must verify target still exists"
+    );
+    assert_eq!(remove_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn transmission_torrent_set_timeout_retry_verifies_torrent_still_exists() {
+    let set_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let set_h = Arc::clone(&set_calls);
+    let get_h = Arc::clone(&get_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-add" => tr_ok(json!({
+                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "Timeout"}
+            })),
+            "torrent-set" => {
+                let call = set_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                if call == 0 {
+                    tr_ok(json!({})).delay(Duration::from_millis(1200))
+                } else {
+                    tr_ok(json!({}))
+                }
+            }
+            "torrent-get" => {
+                get_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                assert_eq!(payload["arguments"]["fields"], json!(["id", "hashString"]));
+                tr_ok(json!({"torrents": [{"id": 1, "hashString": MAGNET_A_HASH}]}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let mut rec = record(
+        DownloaderKind::Transmission,
+        &server.base_url(),
+        TR_PASSWORD,
+    );
+    rec.timeout_secs = 1;
+    let client = TransmissionClient::new(http, &rec).expect("client");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["pt".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    client
+        .add_torrent(&request)
+        .await
+        .expect("verified success");
+    assert_eq!(set_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn transmission_torrent_set_timeout_retry_detects_missing_torrent() {
+    let set_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let remove_calls = Arc::new(AtomicUsize::new(0));
+    let set_h = Arc::clone(&set_calls);
+    let get_h = Arc::clone(&get_calls);
+    let remove_h = Arc::clone(&remove_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-add" => tr_ok(json!({
+                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "Ghost"}
+            })),
+            "torrent-set" => {
+                let call = set_h.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    tr_ok(json!({})).delay(Duration::from_millis(1200))
+                } else {
+                    tr_ok(json!({}))
+                }
+            }
+            "torrent-get" => {
+                get_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                assert_eq!(payload["arguments"]["fields"], json!(["id", "hashString"]));
+                tr_ok(json!({"torrents": []}))
+            }
+            "torrent-remove" => {
+                remove_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let mut rec = record(
+        DownloaderKind::Transmission,
+        &server.base_url(),
+        TR_PASSWORD,
+    );
+    rec.timeout_secs = 1;
+    let client = TransmissionClient::new(http, &rec).expect("client");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["pt".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    let error = client
+        .add_torrent(&request)
+        .await
+        .expect_err("ghost torrent must fail");
+    assert!(matches!(error, ClientError::NotFound(_)), "{error:?}");
+    assert_eq!(set_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(remove_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn transmission_torrent_set_retry_failure_returns_original_error_without_rollback() {
+    let set_calls = Arc::new(AtomicUsize::new(0));
+    let remove_calls = Arc::new(AtomicUsize::new(0));
+    let set_h = Arc::clone(&set_calls);
+    let remove_h = Arc::clone(&remove_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-add" => tr_ok(json!({
+                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "NoRollback"}
+            })),
+            "torrent-set" => {
+                set_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                MockResponse::text(503, "temporarily unavailable")
+            }
+            "torrent-remove" => {
+                remove_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["pt".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    let error = client.add_torrent(&request).await.expect_err("set fails");
+    match error {
+        ClientError::Status { status, message } => {
+            assert_eq!(status, 503);
+            assert!(message.contains("temporarily unavailable"), "{message}");
+            assert!(!message.contains("远端可能残留未配置种子"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(set_calls.load(Ordering::SeqCst), 2, "one retry only");
+    assert_eq!(
+        remove_calls.load(Ordering::SeqCst),
+        0,
+        "retry failure must never roll back the added torrent"
+    );
+}
+
+#[tokio::test]
+async fn transmission_torrent_set_verify_error_propagates_without_rollback() {
+    let set_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let remove_calls = Arc::new(AtomicUsize::new(0));
+    let set_h = Arc::clone(&set_calls);
+    let get_h = Arc::clone(&get_calls);
+    let remove_h = Arc::clone(&remove_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-add" => tr_ok(json!({
+                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "VerifyError"}
+            })),
+            "torrent-set" => {
+                let call = set_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                if call == 0 {
+                    MockResponse::text(503, "temporarily unavailable")
+                } else {
+                    tr_ok(json!({}))
+                }
+            }
+            "torrent-get" => {
+                get_h.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(payload["arguments"]["ids"], json!([MAGNET_A_HASH]));
+                assert_eq!(payload["arguments"]["fields"], json!(["id", "hashString"]));
+                MockResponse::text(500, "verify failed")
+            }
+            "torrent-remove" => {
+                remove_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["pt".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    let error = client
+        .add_torrent(&request)
+        .await
+        .expect_err("verify fails");
+    match error {
+        ClientError::Status { status, message } => {
+            assert_eq!(status, 500, "verify error must propagate unchanged");
+            assert!(message.contains("verify failed"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(set_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        remove_calls.load(Ordering::SeqCst),
+        0,
+        "verify failure must never roll back the added torrent"
+    );
+}
+
+#[tokio::test]
+async fn transmission_torrent_set_auth_rejection_skips_retry_and_rollback() {
+    let set_calls = Arc::new(AtomicUsize::new(0));
+    let remove_calls = Arc::new(AtomicUsize::new(0));
+    let set_h = Arc::clone(&set_calls);
+    let remove_h = Arc::clone(&remove_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-add" => tr_ok(json!({
+                "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "Auth"}
+            })),
+            "torrent-set" => {
+                set_h.fetch_add(1, Ordering::SeqCst);
+                MockResponse::text(401, "Unauthorized")
+            }
+            "torrent-remove" => {
+                remove_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let rec = record(
+        DownloaderKind::Transmission,
+        &server.base_url(),
+        TR_PASSWORD,
+    );
+    let controls = http.downloader_controls();
+    let client = TransmissionClient::new(http, &rec).expect("client");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["pt".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    let error = client
+        .add_torrent(&request)
+        .await
+        .expect_err("auth rejected");
+    match error {
+        ClientError::AuthRejected(message) => {
+            assert!(message.contains("401"), "{message}");
+            assert!(!message.contains("远端可能残留未配置种子"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(set_calls.load(Ordering::SeqCst), 1, "no retry on auth");
+    assert_eq!(
+        remove_calls.load(Ordering::SeqCst),
+        0,
+        "no rollback on auth"
+    );
+    assert!(controls.state(&rec).credentials_rejected());
+}
+
+#[tokio::test]
+async fn transmission_torrent_set_circuit_open_skips_retry_and_rollback() {
+    let set_calls = Arc::new(AtomicUsize::new(0));
+    let remove_calls = Arc::new(AtomicUsize::new(0));
+    let state_slot: Arc<Mutex<Option<Arc<omni_clients::DownloaderControlState>>>> =
+        Arc::new(Mutex::new(None));
+    let slot_h = Arc::clone(&state_slot);
+    let set_h = Arc::clone(&set_calls);
+    let remove_h = Arc::clone(&remove_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-add" => {
+                let state = slot_h
+                    .lock()
+                    .expect("state slot")
+                    .clone()
+                    .expect("state installed");
+                for _ in 0..5 {
+                    if let Some(permit) = state.breaker.try_acquire() {
+                        permit.record_failure();
+                    }
+                }
+                tr_ok(json!({
+                    "torrent-added": {"id": 1, "hashString": MAGNET_A_HASH, "name": "Circuit"}
+                }))
+            }
+            "torrent-set" => {
+                set_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            "torrent-remove" => {
+                remove_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let rec = record(
+        DownloaderKind::Transmission,
+        &server.base_url(),
+        TR_PASSWORD,
+    );
+    let state = http.downloader_controls().state(&rec);
+    *state_slot.lock().expect("state slot") = Some(state);
+    let client = TransmissionClient::new(http, &rec).expect("client");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(MAGNET_A.to_owned())),
+        tags: vec!["pt".to_owned()],
+        ..AddTorrentRequest::default()
+    };
+    let error = client
+        .add_torrent(&request)
+        .await
+        .expect_err("circuit open");
+    assert!(matches!(error, ClientError::CircuitOpen(_)), "{error:?}");
+    assert_eq!(set_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(remove_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn transmission_limit_zero_maps_to_blocked_and_write_zero_disables_limit() {
+    let mut state = TrState {
+        session: "tr-session-1".to_owned(),
+        next_id: 4,
+        ..TrState::default()
+    };
+    let entry = |id: i64, hash: &str, dl_limited: bool, dl: i64, ul_limited: bool, ul: i64| {
+        json!({
+            "id": id,
+            "hashString": hash,
+            "name": format!("T{id}"),
+            "status": 4,
+            "percentDone": 0.5,
+            "downloadDir": "/downloads",
+            "labels": [],
+            "uploadRatio": 0.5,
+            "error": 0,
+            "errorString": "",
+            "downloadLimited": dl_limited,
+            "downloadLimit": dl,
+            "uploadLimited": ul_limited,
+            "uploadLimit": ul
+        })
+    };
+    let h1 = "11".repeat(20);
+    let h2 = "22".repeat(20);
+    let h3 = "33".repeat(20);
+    let h4 = "44".repeat(20);
+    state.torrents = vec![
+        entry(1, &h1, true, 0, true, 0),
+        entry(2, &h2, false, 0, false, 0),
+        entry(3, &h3, true, -5, true, -1),
+        entry(4, &h4, true, 512, true, 2048),
+    ];
+    let state = Arc::new(Mutex::new(state));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let client = tr_client(&server);
+    let torrents = client.list_torrents().await.expect("list");
+    let by_hash = |hash: &str| {
+        torrents
+            .iter()
+            .find(|item| item.info_hash == hash)
+            .expect("torrent")
+    };
+    let blocked = by_hash(&h1);
+    assert_eq!(blocked.download_limit, None);
+    assert!(blocked.download_limit_blocked);
+    assert_eq!(blocked.upload_limit, None);
+    assert!(blocked.upload_limit_blocked);
+    let unlimited = by_hash(&h2);
+    assert_eq!(unlimited.download_limit, None);
+    assert!(!unlimited.download_limit_blocked);
+    assert_eq!(unlimited.upload_limit, None);
+    assert!(!unlimited.upload_limit_blocked);
+    let negative = by_hash(&h3);
+    assert_eq!(negative.download_limit, None);
+    assert!(!negative.download_limit_blocked);
+    assert_eq!(negative.upload_limit, None);
+    assert!(!negative.upload_limit_blocked);
+    let limited = by_hash(&h4);
+    assert_eq!(limited.download_limit, Some(512_000));
+    assert!(!limited.download_limit_blocked);
+    assert_eq!(limited.upload_limit, Some(2_048_000));
+    assert!(!limited.upload_limit_blocked);
+
+    client
+        .update(
+            &h4,
+            &DownloaderTaskUpdate {
+                download_limit: Some(0),
+                upload_limit: Some(0),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect("disable limits");
+    let stored = state
+        .lock()
+        .expect("state")
+        .torrents
+        .iter()
+        .find(|item| item["hashString"] == json!(h4))
+        .cloned()
+        .expect("stored");
+    assert_eq!(stored["downloadLimited"], json!(false));
+    assert_eq!(stored["uploadLimited"], json!(false));
+}
+
+#[tokio::test]
+async fn transmission_control_and_update_use_targeted_ids_only() {
+    let h1 = "11".repeat(20);
+    let h2 = "22".repeat(20);
+    let entry = |id: i64, hash: &str| {
+        json!({
+            "id": id,
+            "hashString": hash,
+            "name": format!("T{id}"),
+            "status": 4,
+            "percentDone": 0.5,
+            "downloadDir": "/downloads",
+            "labels": [],
+            "uploadRatio": 0.5,
+            "error": 0,
+            "errorString": "",
+            "downloadLimited": false,
+            "downloadLimit": 0,
+            "uploadLimited": false,
+            "uploadLimit": 0
+        })
+    };
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-session-1".to_owned(),
+        next_id: 2,
+        torrents: vec![entry(1, &h1), entry(2, &h2)],
+        ..TrState::default()
+    }));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let client = tr_client(&server);
+    client.pause(&h2).await.expect("pause");
+    client.resume(&h2).await.expect("resume");
+    client
+        .update(
+            &h2,
+            &DownloaderTaskUpdate {
+                download_limit: Some(2048),
+                tags: Some(vec!["hd".to_owned()]),
+                save_path: Some("/downloads/moved".to_owned()),
+                ratio_limit: Some(2.0),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect("update");
+    client.delete(&h2, false).await.expect("delete");
+    let calls = tr_rpc_calls(&server);
+    let gets: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "torrent-get")
+        .collect();
+    assert!(!gets.is_empty());
+    for (_, arguments) in &gets {
+        assert_eq!(
+            arguments.get("ids"),
+            Some(&json!([h2])),
+            "control/update must resolve with targeted ids: {arguments}"
+        );
+    }
+    let actions: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| {
+            matches!(
+                method.as_str(),
+                "torrent-stop"
+                    | "torrent-start"
+                    | "torrent-set"
+                    | "torrent-set-location"
+                    | "torrent-remove"
+            )
+        })
+        .collect();
+    assert!(!actions.is_empty());
+    for (method, arguments) in &actions {
+        assert_eq!(
+            arguments.get("ids"),
+            Some(&json!([h2])),
+            "{method} must target normalized hash id: {arguments}"
+        );
+    }
+    assert_eq!(state.lock().expect("state").torrents.len(), 1);
+
+    let before = server.request_count();
+    let missing_hash = "99".repeat(20);
+    let error = client.pause(&missing_hash).await.expect_err("missing");
+    assert!(matches!(error, ClientError::NotFound(_)), "{error:?}");
+    let added = &server.requests()[before..];
+    assert!(!added.is_empty());
+    assert!(added.iter().all(|request| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        payload["method"] == json!("torrent-get")
+            && payload["arguments"]["ids"] == json!([missing_hash])
+    }));
+
+    let before_invalid = server.request_count();
+    let error = client.pause("not-a-hash").await.expect_err("invalid hash");
+    assert!(matches!(error, ClientError::Config(_)), "{error:?}");
+    assert_eq!(server.request_count(), before_invalid);
+}
+
+#[tokio::test]
+async fn transmission_get_detail_never_falls_back_and_missing_torrents_is_invalid() {
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let count_h = Arc::clone(&request_count);
+    let handler = move |_request: &MockRequest| {
+        count_h.fetch_add(1, Ordering::SeqCst);
+        tr_ok(json!({}))
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let error = client
+        .get_torrent_detail(MAGNET_A_HASH)
+        .await
+        .expect_err("missing torrents field");
+    assert!(matches!(error, ClientError::InvalidResponse(_)));
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        1,
+        "no full-list fallback"
+    );
+    let error = client
+        .list_torrents()
+        .await
+        .expect_err("missing torrents field");
+    assert!(matches!(error, ClientError::InvalidResponse(_)));
+    let error = client
+        .list_torrent_details()
+        .await
+        .expect_err("missing torrents field");
+    assert!(matches!(error, ClientError::InvalidResponse(_)));
+    let error = client
+        .pause(MAGNET_A_HASH)
+        .await
+        .expect_err("resolve missing torrents field");
+    assert!(matches!(error, ClientError::InvalidResponse(_)));
+
+    let empty_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = Arc::clone(&empty_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        captured.lock().expect("calls").push(payload);
+        tr_ok(json!({"torrents": []}))
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    assert!(
+        client
+            .get_torrent_detail(MAGNET_A_HASH)
+            .await
+            .expect("empty detail")
+            .is_none()
+    );
+    let calls = empty_calls.lock().expect("calls").clone();
+    assert_eq!(calls.len(), 1, "no fallback request after empty detail");
+    assert_eq!(calls[0]["arguments"]["ids"], json!([MAGNET_A_HASH]));
+    assert!(calls[0]["arguments"]["fields"].is_array());
+}
+
+#[tokio::test]
+async fn transmission_list_torrents_accepts_large_response_over_4mib() {
+    let name = "a".repeat(5 * 1024 * 1024);
+    let handler = move |_request: &MockRequest| {
+        tr_ok(json!({
+            "torrents": [{"id": 1, "hashString": MAGNET_A_HASH, "name": name.clone()}]
+        }))
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let torrents = client.list_torrents().await.expect("large list");
+    assert_eq!(torrents.len(), 1);
+    assert_eq!(torrents[0].name.chars().count(), 512);
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn transmission_list_torrents_rejects_response_over_32mib() {
+    let name = "a".repeat(33 * 1024 * 1024);
+    let handler = move |_request: &MockRequest| {
+        tr_ok(json!({
+            "torrents": [{"id": 1, "hashString": MAGNET_A_HASH, "name": name.clone()}]
+        }))
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let error = client.list_torrents().await.expect_err("oversized");
+    match error {
+        ClientError::ResponseTooLarge { limit } => {
+            assert_eq!(limit, MAX_TORRENT_LIST_RESPONSE_BYTES);
+            assert_eq!(limit, 32 * 1024 * 1024);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn transmission_second_409_redacts_new_session_id_from_body() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_h = Arc::clone(&count);
+    let handler = move |_request: &MockRequest| {
+        let call = count_h.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            MockResponse::text(409, "409 Conflict tr-first-secret")
+                .header("X-Transmission-Session-Id", "tr-first-secret")
+        } else {
+            MockResponse::text(409, "409 Conflict tr-second-secret")
+                .header("X-Transmission-Session-Id", "tr-second-secret")
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let error = client.test_connection().await.expect_err("persistent 409");
+    let rendered = format!("{error} {error:?}");
+    assert!(!rendered.contains("tr-first-secret"), "{rendered}");
+    assert!(!rendered.contains("tr-second-secret"), "{rendered}");
+    assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn transmission_ensure_torrent_exists_rejects_mismatched_hash_and_uses_hash_ids() {
+    let other_hash = "fedcba9876543210fedcba9876543210fedcba98";
+    let action_ids: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let action_ids_h = Arc::clone(&action_ids);
+    let mode_h = Arc::clone(&mode);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-get" => {
+                if mode_h.load(Ordering::SeqCst) == 0 {
+                    tr_ok(json!({
+                        "torrents": [{"id": 99, "hashString": other_hash}]
+                    }))
+                } else {
+                    tr_ok(json!({
+                        "torrents": [
+                            {"id": 99, "hashString": other_hash},
+                            {"id": 42, "hashString": MAGNET_A_HASH}
+                        ]
+                    }))
+                }
+            }
+            "torrent-stop" | "torrent-start" | "torrent-set" | "torrent-remove" => {
+                action_ids_h
+                    .lock()
+                    .expect("ids")
+                    .push(payload["arguments"]["ids"].clone());
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+
+    // 1. 仅返回不匹配 hash 时，一律报 NotFound 且不发出任何动作 RPC。
+    assert!(matches!(
+        client.pause(MAGNET_A_HASH).await,
+        Err(ClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        client.resume(MAGNET_A_HASH).await,
+        Err(ClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        client
+            .update(
+                MAGNET_A_HASH,
+                &DownloaderTaskUpdate {
+                    download_limit: Some(1024),
+                    ..DownloaderTaskUpdate::default()
+                }
+            )
+            .await,
+        Err(ClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        client.delete(MAGNET_A_HASH, false).await,
+        Err(ClientError::NotFound(_))
+    ));
+    assert!(action_ids.lock().expect("ids").is_empty());
+
+    // 2. 多条记录中不匹配项在前时，必须命中精确 hash；动作 RPC 仍携带规范 hash，
+    //    而不是响应里的数字 id（42 / 99）。
+    mode.store(1, Ordering::SeqCst);
+    client.pause(MAGNET_A_HASH).await.expect("exact match");
+    assert_eq!(
+        *action_ids.lock().expect("ids"),
+        vec![json!([MAGNET_A_HASH])]
+    );
+}
+
+#[tokio::test]
+async fn transmission_ensure_torrent_exists_rejects_non_positive_id() {
+    let returned_id = Arc::new(Mutex::new(0_i64));
+    let action_calls = Arc::new(AtomicUsize::new(0));
+    let returned_id_h = Arc::clone(&returned_id);
+    let action_calls_h = Arc::clone(&action_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-get" => {
+                let id = *returned_id_h.lock().expect("id");
+                tr_ok(json!({
+                    "torrents": [{"id": id, "hashString": MAGNET_A_HASH}]
+                }))
+            }
+            "torrent-stop" | "torrent-start" | "torrent-set" | "torrent-remove" => {
+                action_calls_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+
+    for bad_id in [0_i64, -1_i64] {
+        *returned_id.lock().expect("id") = bad_id;
+        assert!(matches!(
+            client.pause(MAGNET_A_HASH).await,
+            Err(ClientError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            client.delete(MAGNET_A_HASH, true).await,
+            Err(ClientError::InvalidResponse(_))
+        ));
+    }
+    assert_eq!(action_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn transmission_nonstandard_error_arguments_do_not_mask_result_or_leak_values() {
+    let bodies = [
+        json!({"result": "invalid argument", "arguments": []}),
+        json!({"result": "invalid argument", "arguments": ["LEAKVALUE"]}),
+        json!({"result": "success", "arguments": ["LEAKVALUE"]}),
+    ];
+    let index = Arc::new(AtomicUsize::new(0));
+    let index_h = Arc::clone(&index);
+    let handler = move |_request: &MockRequest| {
+        let body = bodies[index_h.fetch_add(1, Ordering::SeqCst)].clone();
+        MockResponse::json(200, body)
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+
+    for _ in 0..2 {
+        let error = client
+            .list_torrents()
+            .await
+            .expect_err("non-standard error arguments must not mask RPC result");
+        let rendered = format!("{error} {error:?}");
+        assert!(
+            rendered.contains("Transmission torrent-get failed: invalid argument"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("invalid type"), "{rendered}");
+        assert!(!rendered.contains("LEAKVALUE"), "{rendered}");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "{error:?}"
+        );
+    }
+
+    let error = client
+        .list_torrents()
+        .await
+        .expect_err("malformed success arguments must fail with fixed label");
+    match error {
+        ClientError::InvalidResponse(message) => {
+            assert_eq!(message, "Transmission returned invalid torrent list");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(index.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn transmission_409_selects_last_valid_session_id_from_multi_value_headers() {
+    let overlong = "x".repeat(4097);
+    let cases: Vec<(Vec<String>, &str)> = vec![
+        (vec!["tr-old".to_owned(), "tr-new".to_owned()], "tr-new"),
+        (vec!["tr-old, tr-new-comma".to_owned()], "tr-new-comma"),
+        (
+            vec!["tr-old".to_owned(), "tr-new".to_owned(), overlong],
+            "tr-new",
+        ),
+        (vec!["tr-old, , tr-new".to_owned()], "tr-new"),
+    ];
+    for (headers, expected) in cases {
+        let expected = expected.to_owned();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_h = Arc::clone(&count);
+        let headers_h = headers.clone();
+        let expected_h = expected.clone();
+        let handler = move |request: &MockRequest| {
+            if count_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut response = MockResponse::text(409, "409 Conflict");
+                for value in &headers_h {
+                    response = response.header("X-Transmission-Session-Id", value);
+                }
+                response
+            } else {
+                assert_eq!(
+                    request
+                        .headers
+                        .get("x-transmission-session-id")
+                        .map(String::as_str),
+                    Some(expected_h.as_str())
+                );
+                tr_ok(json!({"version": "4.0.6"}))
+            }
+        };
+        let server = MockServer::start(handler).await;
+        let client = tr_client(&server);
+        assert_eq!(
+            client.test_connection().await.expect("handshake retries"),
+            "4.0.6"
+        );
+        assert_eq!(server.request_count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn transmission_second_409_redacts_all_multi_value_session_ids() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_h = Arc::clone(&count);
+    let handler = move |request: &MockRequest| {
+        let call = count_h.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            MockResponse::text(409, "409 Conflict")
+                .header("X-Transmission-Session-Id", "tr-old-zero")
+                .header("X-Transmission-Session-Id", "tr-new-zero")
+        } else {
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-transmission-session-id")
+                    .map(String::as_str),
+                Some("tr-new-zero")
+            );
+            MockResponse::text(
+                409,
+                "409 Conflict tr-new-zero tr-old-one tr-old-two tr-new-two",
+            )
+            .header("X-Transmission-Session-Id", "tr-old-one")
+            .header("X-Transmission-Session-Id", "tr-old-two, tr-new-two")
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let error = client.test_connection().await.expect_err("persistent 409");
+    let rendered = format!("{error} {error:?}");
+    for secret in ["tr-new-zero", "tr-old-one", "tr-old-two", "tr-new-two"] {
+        assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
+    }
+    assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn transmission_get_detail_redacts_session_id_rotated_by_409() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_h = Arc::clone(&count);
+    let handler = move |request: &MockRequest| {
+        if count_h.fetch_add(1, Ordering::SeqCst) == 0 {
+            return MockResponse::text(409, "409 Conflict")
+                .header("X-Transmission-Session-Id", "tr-detail-new");
+        }
+        assert_eq!(
+            request
+                .headers
+                .get("x-transmission-session-id")
+                .map(String::as_str),
+            Some("tr-detail-new")
+        );
+        tr_ok(json!({
+            "torrents": [{
+                "id": 1,
+                "hashString": MAGNET_A_HASH,
+                "name": "Detail tr-detail-new",
+                "status": 4,
+                "percentDone": 0.5,
+                "totalSize": 100,
+                "uploadRatio": 0.5,
+                "secondsSeeding": 0,
+                "downloadDir": "/downloads/tr-detail-new",
+                "files": [],
+                "fileStats": [],
+                "error": 0
+            }]
+        }))
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    let detail = client
+        .get_torrent_detail(MAGNET_A_HASH)
+        .await
+        .expect("detail")
+        .expect("some detail");
+    assert!(!detail.name.contains("tr-detail-new"), "{}", detail.name);
+    assert!(
+        !detail.save_path.contains("tr-detail-new"),
+        "{}",
+        detail.save_path
+    );
+    assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn transmission_control_survives_numeric_id_reorder_between_verify_and_action() {
+    let h1 = "11".repeat(20);
+    let h2 = "22".repeat(20);
+    let entry = |id: i64, hash: &str| {
+        json!({
+            "id": id,
+            "hashString": hash,
+            "name": format!("T{id}"),
+            "status": 4,
+            "percentDone": 0.5,
+            "downloadDir": "/downloads",
+            "labels": [],
+            "uploadRatio": 0.5,
+            "error": 0,
+            "errorString": "",
+            "downloadLimited": false,
+            "downloadLimit": 0,
+            "uploadLimited": false,
+            "uploadLimit": 0
+        })
+    };
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-session-1".to_owned(),
+        next_id: 2,
+        torrents: vec![entry(1, &h1), entry(2, &h2)],
+        ..TrState::default()
+    }));
+    let base = tr_handler(Arc::clone(&state));
+    let swapped = Arc::new(AtomicUsize::new(0));
+    let swapped_h = Arc::clone(&swapped);
+    let state_h = Arc::clone(&state);
+    let h1_h = h1.clone();
+    let h2_h = h2.clone();
+    let handler = move |request: &MockRequest| {
+        let response = base(request);
+        if response.status == 200 {
+            let payload: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            if payload["method"] == json!("torrent-get")
+                && swapped_h.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                // 模拟 Transmission 重启后数字 id 重排：h2 的 id 从 2 变成 1，h1 变成 2。
+                let mut inner = state_h.lock().expect("state");
+                for item in &mut inner.torrents {
+                    if item["hashString"].as_str() == Some(h1_h.as_str()) {
+                        item["id"] = json!(2);
+                    } else if item["hashString"].as_str() == Some(h2_h.as_str()) {
+                        item["id"] = json!(1);
+                    }
+                }
+            }
+        }
+        response
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+    client.pause(&h2).await.expect("pause by hash");
+    let torrents = state.lock().expect("state").torrents.clone();
+    let h1_entry = torrents
+        .iter()
+        .find(|item| item["hashString"].as_str() == Some(h1.as_str()))
+        .expect("h1");
+    let h2_entry = torrents
+        .iter()
+        .find(|item| item["hashString"].as_str() == Some(h2.as_str()))
+        .expect("h2");
+    assert_eq!(h1_entry["status"], json!(4), "h1 must stay downloading");
+    assert_eq!(h2_entry["status"], json!(0), "h2 must be paused");
+    assert_eq!(swapped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn downloader_3xx_final_response_stops_at_64k_prefix() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("headers");
+        stream
+            .write_all(&vec![b'E'; 64 * 1024])
+            .await
+            .expect("prefix body");
+        stream.flush().await.expect("flush");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+    let http = HttpClient::new(4, 2).expect("http client");
+    let controls = omni_clients::DownloaderControlRegistry::new();
+    let rec = record(
+        DownloaderKind::Qbittorrent,
+        &format!("http://{addr}"),
+        QB_PASSWORD,
+    );
+    let state = controls.state(&rec);
+    let url = url::Url::parse(&format!("http://{addr}/api/v2/torrents/info")).expect("url");
+    let response = http
+        .downloader_request(omni_clients::DownloaderHttpRequest {
+            downloader_id: 1,
+            control: &state,
+            method: omni_clients::HttpMethod::Get,
+            url: &url,
+            headers: &[],
+            body: None,
+            timeout: Duration::from_secs(2),
+            secrets: &[],
+            bypass_breaker: true,
+            max_response_bytes: Some(MAX_TORRENT_INFO_RESPONSE_BYTES),
+        })
+        .await
+        .expect("3xx must return within the prefix cap");
+    assert_eq!(response.status, 302);
+    assert_eq!(
+        response.body.len(),
+        64 * 1024,
+        "3xx final response must stop at the 64 KiB prefix cap"
+    );
+    server.abort();
 }

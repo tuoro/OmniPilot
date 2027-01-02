@@ -950,6 +950,8 @@ impl QBittorrentClient {
                 error,
                 download_limit: item.dl_limit.filter(|value| *value > 0).map(|v| v as u64),
                 upload_limit: item.up_limit.filter(|value| *value > 0).map(|v| v as u64),
+                download_limit_blocked: false,
+                upload_limit_blocked: false,
             });
         }
         Ok(torrents)

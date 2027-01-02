@@ -83,4 +83,5 @@ pub use site_indexer::{
     parse_feed_xml, parse_json_torrents, parse_nexusphp_html, parse_size_bytes,
 };
 pub use tmdb::{TmdbClient, TmdbConfig};
+pub use transmission::{MAX_TORRENT_LIST_RESPONSE_BYTES, TransmissionClient};
 pub use url_safety::{resolve_site_url, same_origin_or_standard_upgrade, validate_site_url};

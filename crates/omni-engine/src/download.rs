@@ -215,6 +215,14 @@ pub struct LiveDownload {
     pub download_limit: Option<u64>,
     /// 上传限速。
     pub upload_limit: Option<u64>,
+    /// 下载方向是否被下载器显式停传（Transmission `downloadLimited=true` 且
+    /// `downloadLimit=0` 表示禁止该方向传输，与不限速不同）。
+    #[serde(default)]
+    pub download_limit_blocked: bool,
+    /// 上传方向是否被下载器显式停传（Transmission `uploadLimited=true` 且
+    /// `uploadLimit=0` 表示禁止该方向传输，与不限速不同）。
+    #[serde(default)]
+    pub upload_limit_blocked: bool,
     /// 持久化任务 ID（下载器存在但任务表无记录时为 `None`）。
     pub task_id: Option<i64>,
     /// 提交用户 ID（超级管理员视角可能为 `None`）。
@@ -423,6 +431,18 @@ impl DownloadService {
                 message: "必须且只能提供 enclosure 或 torrent_cache 之一".to_owned(),
             });
         }
+        validate_task_limits(
+            input.download_limit,
+            input.upload_limit,
+            input.seeding_time_limit,
+        )?;
+        let downloader = self.resolve_downloader(input.downloader_id).await?;
+        if downloader.kind == DownloaderKind::Transmission && input.seeding_time_limit.is_some() {
+            return Err(DownloadError::InvalidInput {
+                field: "seeding_time_limit",
+                message: "Transmission 不支持设置做种时长上限".to_owned(),
+            });
+        }
         let resolved = if !cache_hash.is_empty() {
             self.resolve_cached_source(actor, cache_hash, input.site_id)
                 .await?
@@ -442,12 +462,6 @@ impl DownloadService {
             cache,
         } = resolved;
 
-        validate_task_limits(
-            input.download_limit,
-            input.upload_limit,
-            input.seeding_time_limit,
-        )?;
-        let downloader = self.resolve_downloader(input.downloader_id).await?;
         let mut existing = None;
         for candidate in &candidate_hashes {
             if let Some(record) = self
@@ -1275,6 +1289,8 @@ impl DownloadService {
                             error: torrent.error.clone(),
                             download_limit: torrent.download_limit,
                             upload_limit: torrent.upload_limit,
+                            download_limit_blocked: torrent.download_limit_blocked,
+                            upload_limit_blocked: torrent.upload_limit_blocked,
                             task_id,
                             user_id,
                             site_id,
@@ -1496,6 +1512,12 @@ impl DownloadService {
             None => None,
         };
         let record = self.active_downloader(downloader_id).await?;
+        if record.kind == DownloaderKind::Transmission && input.seeding_time_limit.is_some() {
+            return Err(DownloadError::InvalidInput {
+                field: "seeding_time_limit",
+                message: "Transmission 不支持设置做种时长上限".to_owned(),
+            });
+        }
         if actor.is_superuser {
             self.http
                 .downloader_controls()
@@ -1921,6 +1943,8 @@ fn client_error_code(error: &ClientError) -> String {
         ClientError::NotFound(_) => "not_found",
         ClientError::AuthRejected(_) => "login_rejected",
         ClientError::Busy(_) => "busy",
+        ClientError::ResponseTooLarge { .. } => "response_too_large",
+        ClientError::SnapshotLimit { .. } => "snapshot_too_large",
         _ => "downloader_error",
     }
     .to_owned()
@@ -1934,6 +1958,8 @@ fn client_error_message(error: &ClientError) -> String {
         ClientError::NotFound(_) => "下载器中不存在该资源".to_owned(),
         ClientError::AuthRejected(_) => format!("下载器{LOGIN_REJECTED_HINT}"),
         ClientError::Busy(_) => "下载器繁忙".to_owned(),
+        ClientError::ResponseTooLarge { .. } => "下载器响应体超过大小上限".to_owned(),
+        ClientError::SnapshotLimit { .. } => "下载器快照超过安全上限".to_owned(),
         _ => "下载器请求失败".to_owned(),
     }
 }
@@ -1942,8 +1968,8 @@ fn client_error_message(error: &ClientError) -> String {
 mod tests {
     use super::{
         DownloadError, MAX_LIVE_ITEMS, MAX_TASK_MERGE_ROWS, MAX_TASK_SEEDING_LIMIT,
-        MAX_TASK_SPEED_LIMIT, alternate_hash_for, map_client_error, map_torrent_fetch_error,
-        validate_task_limits, validate_task_tags,
+        MAX_TASK_SPEED_LIMIT, alternate_hash_for, client_error_code, client_error_message,
+        map_client_error, map_torrent_fetch_error, validate_task_limits, validate_task_tags,
     };
     use omni_clients::{ClientError, DownloaderAddOutcome};
 
@@ -2072,6 +2098,26 @@ mod tests {
             Some(v2)
         );
         assert_eq!(alternate_hash_for(&v1, &bencode_only, &[]), None);
+    }
+
+    #[test]
+    fn downloader_warning_codes_distinguish_response_and_snapshot_limits() {
+        let response_too_large = ClientError::ResponseTooLarge { limit: 1024 };
+        assert_eq!(client_error_code(&response_too_large), "response_too_large");
+        assert_eq!(
+            client_error_message(&response_too_large),
+            "下载器响应体超过大小上限"
+        );
+        let snapshot_limit = ClientError::SnapshotLimit {
+            limit: "total file count",
+        };
+        assert_eq!(client_error_code(&snapshot_limit), "snapshot_too_large");
+        assert_eq!(
+            client_error_message(&snapshot_limit),
+            "下载器快照超过安全上限"
+        );
+        let other = ClientError::InvalidResponse("boom".to_owned());
+        assert_eq!(client_error_code(&other), "downloader_error");
     }
 
     #[test]

@@ -67,9 +67,9 @@
 
 - `POST /transmission/rpc` + HTTP Basic Auth；409 读取 `X-Transmission-Session-Id` 存入有界会话并自动重试一次；持续 409 不再循环。
 - `session-get`、`torrent-add`（`filename` 磁力链 / base64 `metainfo` `.torrent` 字节，精确区分 `torrent-added` 与 `torrent-duplicate`）、`torrent-get`、`torrent-start/stop/remove`（`delete-local-data`）、`torrent-set`（限速/标签/分享率）、`torrent-set-location`。
-- 控制操作先通过 `torrent-get` 将规范 hash 解析为数字 `id` 再调用标准 RPC（不依赖非标准 hash 参数）。
-- 限速单位：API 统一 bytes/s，Transmission RPC 使用 kB/s（1 kB/s = 1000 bytes/s），**最小粒度为 `1 kB/s`（1000 bytes/s）**；非零亚 kB 值向下取整（至少 1 kB/s，0 表示关闭限速），读取时乘 1000 还原；`torrent-duplicate` 分支不执行 `torrent-set`，避免修改既有任务限速。
-- 说明：Transmission 无分类与做种时长上限概念，`category`/`seeding_time_limit` 在 Transmission 路径忽略；qBittorrent 的标签更新按集合替换（对比远端当前标签算差集调用 `addTags`/`removeTags`）。
+- 控制操作先用定向 `torrent-get(ids: [规范 hash])` 校验存在，再以 `ids: [规范 hash]` 下发标准 RPC（Transmission 3.00/4.1.5 均支持 SHA-1 `hashString` 作为 `ids`）；单种详情直接定向查询，不再回退全量列表；`torrent-set` 失败时仅对可重试错误当场重试一次，仍失败直接返回错误，绝不回滚已添加的种子。
+- 限速单位：API 统一 bytes/s，Transmission RPC 使用 kB/s（1 kB/s = 1000 bytes/s），**最小粒度为 `1 kB/s`（1000 bytes/s）**；非零亚 kB 值向下取整（至少 1 kB/s，0 表示关闭限速），读取时乘 1000 还原；`*Limited=true` 且限速值为 0 表示该方向禁止传输（已停传），映射为 `download_limit_blocked`/`upload_limit_blocked` 而非不限速；`torrent-duplicate` 分支不执行 `torrent-set`，避免修改既有任务限速。
+- 说明：Transmission 无分类概念，`category` 在 Transmission 路径忽略；`seeding_time_limit` 在提交与更新时显式拒绝（REST 422，客户端返回 `ClientError::Config`），不再静默忽略；qBittorrent 的标签更新按集合替换（对比远端当前标签算差集调用 `addTags`/`removeTags`）。
 
 ### 2.5 `.torrent` 安全拉取
 

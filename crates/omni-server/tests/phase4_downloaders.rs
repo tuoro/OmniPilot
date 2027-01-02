@@ -457,6 +457,7 @@ struct TrInner {
     torrents: Vec<Value>,
     last_delete_local: Option<bool>,
     canonical_v2_hash: Option<String>,
+    calls: Vec<Value>,
 }
 
 impl TrMock {
@@ -468,6 +469,7 @@ impl TrMock {
                 torrents: Vec::new(),
                 last_delete_local: None,
                 canonical_v2_hash: None,
+                calls: Vec::new(),
             })),
         }
     }
@@ -479,6 +481,43 @@ impl TrMock {
     fn last_delete_local(&self) -> Option<bool> {
         self.inner.lock().expect("tr lock").last_delete_local
     }
+
+    fn calls(&self) -> Vec<Value> {
+        self.inner.lock().expect("tr lock").calls.clone()
+    }
+}
+
+fn tr_matches_ids(item: &Value, ids: &[Value]) -> bool {
+    if ids.is_empty() {
+        return true;
+    }
+    let item_id = item.get("id").and_then(Value::as_i64);
+    let item_hash = item.get("hashString").and_then(Value::as_str);
+    ids.iter().any(|id| {
+        id.as_i64().is_some_and(|value| Some(value) == item_id)
+            || id
+                .as_str()
+                .zip(item_hash)
+                .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+    })
+}
+
+fn tr_select_fields(item: &Value, fields: &[Value]) -> Value {
+    if fields.is_empty() {
+        return item.clone();
+    }
+    let Some(object) = item.as_object() else {
+        return item.clone();
+    };
+    let mut selected = serde_json::Map::new();
+    for field in fields {
+        if let Some(name) = field.as_str() {
+            if let Some(value) = object.get(name) {
+                selected.insert(name.to_owned(), value.clone());
+            }
+        }
+    }
+    Value::Object(selected)
 }
 
 fn tr_router(mock: TrMock) -> Router {
@@ -512,6 +551,9 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
     let payload: Value = serde_json::from_slice(&body).expect("rpc json");
     let method = payload["method"].as_str().unwrap_or("");
     let arguments = payload.get("arguments").cloned().unwrap_or(Value::Null);
+    inner
+        .calls
+        .push(json!({"method": method, "arguments": arguments.clone()}));
     let success = |value: Value| {
         (
             StatusCode::OK,
@@ -567,7 +609,8 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
                 "eta": 60,
                 "totalSize": 2048,
                 "downloadDir": arguments.get("download-dir").and_then(Value::as_str).unwrap_or("/downloads"),
-                "labels": arguments.get("labels").cloned().unwrap_or(json!([])),
+                // 真实 Transmission 3.00 的 torrent-add 忽略 labels / seedRatioLimit / seedRatioMode。
+                "labels": [],
                 "uploadRatio": 0.5,
                 "error": 0,
                 "errorString": "",
@@ -584,7 +627,25 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
             inner.torrents.push(entry.clone());
             success(json!({"torrent-added": entry}))
         }
-        "torrent-get" => success(json!({"torrents": inner.torrents.clone()})),
+        "torrent-get" => {
+            let ids = arguments
+                .get("ids")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let fields = arguments
+                .get("fields")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let torrents: Vec<Value> = inner
+                .torrents
+                .iter()
+                .filter(|item| tr_matches_ids(item, &ids))
+                .map(|item| tr_select_fields(item, &fields))
+                .collect();
+            success(json!({"torrents": torrents}))
+        }
         "torrent-stop" | "torrent-start" => {
             let ids = arguments
                 .get("ids")
@@ -593,7 +654,7 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
                 .unwrap_or_default();
             let status = if method == "torrent-stop" { 0 } else { 4 };
             for item in &mut inner.torrents {
-                if ids.contains(&item["id"]) {
+                if tr_matches_ids(item, &ids) {
                     item["status"] = json!(status);
                 }
             }
@@ -606,7 +667,7 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
                 .cloned()
                 .unwrap_or_default();
             inner.last_delete_local = arguments.get("delete-local-data").and_then(Value::as_bool);
-            inner.torrents.retain(|item| !ids.contains(&item["id"]));
+            inner.torrents.retain(|item| !tr_matches_ids(item, &ids));
             success(json!({}))
         }
         "torrent-set" => {
@@ -616,7 +677,7 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
                 .cloned()
                 .unwrap_or_default();
             for item in &mut inner.torrents {
-                if !ids.contains(&item["id"]) {
+                if !tr_matches_ids(item, &ids) {
                     continue;
                 }
                 if let Some(limited) = arguments.get("downloadLimited").and_then(Value::as_bool) {
@@ -635,7 +696,10 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
                     item["labels"] = labels;
                 }
                 if let Some(ratio) = arguments.get("seedRatioLimit").and_then(Value::as_f64) {
-                    item["uploadRatio"] = json!(ratio);
+                    item["seedRatioLimit"] = json!(ratio);
+                }
+                if let Some(mode) = arguments.get("seedRatioMode").and_then(Value::as_i64) {
+                    item["seedRatioMode"] = json!(mode);
                 }
             }
             success(json!({}))
@@ -648,7 +712,7 @@ async fn tr_rpc(State(mock): State<TrMock>, headers: HeaderMap, body: Bytes) -> 
                 .unwrap_or_default();
             let location = arguments.get("location").cloned().unwrap_or(json!(""));
             for item in &mut inner.torrents {
-                if ids.contains(&item["id"]) {
+                if tr_matches_ids(item, &ids) {
                     item["downloadDir"] = location.clone();
                 }
             }
@@ -4649,6 +4713,21 @@ async fn superuser_bare_torrent_links_enforce_public_network_boundary() {
     let internal_addr = spawn_router(internal_router).await;
     let port = internal_addr.port();
     let leak = "BARE-PASSKEY-DO-NOT-ECHO";
+    // 先配置默认下载器，确保下面的断言命中 SSRF 公网边界而不是“未配置下载器”。
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
     let cases = [
         (format!("http://{internal_addr}/secret.torrent"), "loopback"),
         ("http://10.0.0.1/secret.torrent".to_owned(), "private"),
@@ -4704,21 +4783,6 @@ async fn superuser_bare_torrent_links_enforce_public_network_boundary() {
         "no bare link may reach loopback/metadata"
     );
 
-    // 显式配置的私网站点仍可通过 site_id 正常工作（管理员显式授权边界）。
-    let qb = QbMock::new(QB_PASSWORD);
-    let qb_addr = spawn_router(qb_router(qb.clone())).await;
-    let created = create_downloader(
-        &app,
-        &admin.access_token,
-        "qb-main",
-        "qbittorrent",
-        &format!("http://{qb_addr}"),
-        QB_PASSWORD,
-        true,
-        true,
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
     let internal_site = create_site(
         &app,
         &admin.access_token,
@@ -5884,5 +5948,611 @@ async fn superuser_invalid_media_pairing_does_not_clear_rejected_credentials() {
             .state(&record)
             .credentials_rejected(),
         "invalid submit must not clear credentials_rejected"
+    );
+}
+
+#[tokio::test]
+async fn transmission_rejects_seeding_time_limit_on_create_and_update_without_remote_calls() {
+    let app = TestApp::new("p4-tr-seeding-reject").await;
+    let (admin, _) = app.bootstrap_admin("p4-tr-seeding-reject").await;
+    let tr = TrMock::new();
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let tr_id = created.json()["id"].as_i64().expect("tr id");
+    let hash = "55".repeat(20);
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let record = app
+        .state
+        .downloaders
+        .get_by_id(tr_id)
+        .await
+        .expect("db read")
+        .expect("record");
+    let controls = app.state.http.downloader_controls();
+
+    for limit in [0_u64, 60] {
+        controls.state(&record).mark_credentials_rejected();
+        let response = app
+            .request(
+                Method::POST,
+                "/api/v1/downloads",
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({
+                    "downloader_id": tr_id,
+                    "enclosure": magnet,
+                    "title": "Reject.Me",
+                    "seeding_time_limit": limit
+                })),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            response.text()
+        );
+        let body = response.json();
+        assert_eq!(
+            body["details"][0]["location"],
+            json!(["body", "seeding_time_limit"]),
+            "{body}"
+        );
+        assert!(
+            body["details"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Transmission 不支持")),
+            "{body}"
+        );
+        assert!(
+            tr.calls().is_empty(),
+            "rejected create must not call remote"
+        );
+        assert!(
+            controls.state(&record).credentials_rejected(),
+            "rejected create must not clear credentials_rejected"
+        );
+        let history = app
+            .request(
+                Method::GET,
+                "/api/v1/downloads/history",
+                Auth::Bearer(&admin.access_token),
+                None,
+            )
+            .await
+            .json();
+        assert_eq!(
+            history["total"], 0,
+            "rejected create must not write task row"
+        );
+    }
+
+    let allowed = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "downloader_id": tr_id,
+                "enclosure": magnet,
+                "title": "Allowed.Task"
+            })),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::CREATED, "{}", allowed.text());
+    let calls_before = tr.calls().len();
+    assert!(calls_before > 0);
+    for limit in [0_u64, 30] {
+        controls.state(&record).mark_credentials_rejected();
+        let response = app
+            .request(
+                Method::PATCH,
+                &format!("/api/v1/downloads/{tr_id}/{hash}"),
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({"seeding_time_limit": limit})),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            response.text()
+        );
+        let body = response.json();
+        assert_eq!(
+            body["details"][0]["location"],
+            json!(["body", "seeding_time_limit"]),
+            "{body}"
+        );
+        assert_eq!(
+            tr.calls().len(),
+            calls_before,
+            "rejected update must not call remote"
+        );
+        assert!(
+            controls.state(&record).credentials_rejected(),
+            "rejected update must not clear credentials_rejected"
+        );
+    }
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(history["total"], 1);
+    assert!(history["items"][0]["seeding_time_limit"].is_null());
+}
+
+#[tokio::test]
+async fn transmission_api_exposes_limit_blocked_fields() {
+    let app = TestApp::new("p4-tr-blocked-json").await;
+    let (admin, _) = app.bootstrap_admin("p4-tr-blocked-json").await;
+    let tr = TrMock::new();
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let h1 = "66".repeat(20);
+    let h2 = "77".repeat(20);
+    {
+        let mut inner = tr.inner.lock().expect("tr lock");
+        inner.torrents.push(json!({
+            "id": 1,
+            "hashString": h1,
+            "name": "Blocked",
+            "status": 4,
+            "percentDone": 0.5,
+            "rateDownload": 0,
+            "rateUpload": 0,
+            "eta": -1,
+            "totalSize": 100,
+            "downloadDir": "/downloads",
+            "labels": [],
+            "uploadRatio": 0.5,
+            "error": 0,
+            "errorString": "",
+            "downloadLimited": true,
+            "downloadLimit": 0,
+            "uploadLimited": true,
+            "uploadLimit": 0
+        }));
+        inner.torrents.push(json!({
+            "id": 2,
+            "hashString": h2,
+            "name": "Unlimited",
+            "status": 4,
+            "percentDone": 0.5,
+            "rateDownload": 0,
+            "rateUpload": 0,
+            "eta": -1,
+            "totalSize": 100,
+            "downloadDir": "/downloads",
+            "labels": [],
+            "uploadRatio": 0.5,
+            "error": 0,
+            "errorString": "",
+            "downloadLimited": false,
+            "downloadLimit": 0,
+            "uploadLimited": false,
+            "uploadLimit": 0
+        }));
+    }
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let tr_id = created.json()["id"].as_i64().expect("tr id");
+    let live = app
+        .request(
+            Method::GET,
+            &format!("/api/v1/downloads?downloader_id={tr_id}"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.text());
+    let live = live.json();
+    assert_eq!(live["total"], 2, "{live}");
+    let items = live["items"].as_array().expect("items");
+    let blocked = items
+        .iter()
+        .find(|item| item["info_hash"] == json!(h1))
+        .expect("blocked item");
+    assert!(blocked["download_limit"].is_null(), "{blocked}");
+    assert_eq!(blocked["download_limit_blocked"], json!(true), "{blocked}");
+    assert!(blocked["upload_limit"].is_null(), "{blocked}");
+    assert_eq!(blocked["upload_limit_blocked"], json!(true), "{blocked}");
+    let unlimited = items
+        .iter()
+        .find(|item| item["info_hash"] == json!(h2))
+        .expect("unlimited item");
+    assert!(unlimited["download_limit"].is_null(), "{unlimited}");
+    assert_eq!(
+        unlimited["download_limit_blocked"],
+        json!(false),
+        "{unlimited}"
+    );
+    assert!(unlimited["upload_limit"].is_null(), "{unlimited}");
+    assert_eq!(
+        unlimited["upload_limit_blocked"],
+        json!(false),
+        "{unlimited}"
+    );
+}
+
+#[tokio::test]
+async fn transmission_live_list_reports_response_too_large_warning_code() {
+    let app = TestApp::new("p4-tr-too-large").await;
+    let (admin, _) = app.bootstrap_admin("p4-tr-too-large").await;
+    async fn oversized_rpc() -> Response {
+        let name = "a".repeat(33 * 1024 * 1024);
+        let body = format!(
+            "{{\"result\":\"success\",\"arguments\":{{\"torrents\":[{{\"id\":1,\"hashString\":\"{}\",\"name\":\"{}\"}}]}}}}",
+            "11".repeat(20),
+            name
+        );
+        (StatusCode::OK, [(CONTENT_TYPE, "application/json")], body).into_response()
+    }
+    let router = Router::new().route("/transmission/rpc", post(oversized_rpc));
+    let tr_addr = spawn_router(router).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-huge",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let tr_id = created.json()["id"].as_i64().expect("tr id");
+    let live = app
+        .request(
+            Method::GET,
+            &format!("/api/v1/downloads?downloader_id={tr_id}"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.text());
+    let live = live.json();
+    assert_eq!(live["total"], 0, "{live}");
+    let warnings = live["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|warning| {
+            warning["downloader_id"] == json!(tr_id)
+                && warning["code"] == json!("response_too_large")
+        }),
+        "warnings: {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn transmission_server_control_actions_use_targeted_get_and_ids() {
+    let app = TestApp::new("p4-tr-targeted").await;
+    let (admin, _) = app.bootstrap_admin("p4-tr-targeted").await;
+    let tr = TrMock::new();
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let tr_id = created.json()["id"].as_i64().expect("tr id");
+    let hash = "88".repeat(20);
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let submitted = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "downloader_id": tr_id,
+                "enclosure": magnet,
+                "title": "Targeted.Task"
+            })),
+        )
+        .await;
+    assert_eq!(
+        submitted.status,
+        StatusCode::CREATED,
+        "{}",
+        submitted.text()
+    );
+
+    let pause = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{tr_id}/{hash}/pause"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(pause.status, StatusCode::NO_CONTENT, "{}", pause.text());
+    let resume = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{tr_id}/{hash}/resume"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(resume.status, StatusCode::NO_CONTENT, "{}", resume.text());
+    let update = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloads/{tr_id}/{hash}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "tags": ["hd"],
+                "download_limit": 2048,
+                "save_path": "/downloads/moved",
+                "ratio_limit": 2.0
+            })),
+        )
+        .await;
+    assert_eq!(update.status, StatusCode::OK, "{}", update.text());
+    let delete = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/downloads/{tr_id}/{hash}"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(delete.status, StatusCode::NO_CONTENT, "{}", delete.text());
+
+    let calls = tr.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["method"] == json!("torrent-stop"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["method"] == json!("torrent-start"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["method"] == json!("torrent-set"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["method"] == json!("torrent-remove"))
+    );
+    for call in &calls {
+        let method = call["method"].as_str().unwrap_or("");
+        let arguments = &call["arguments"];
+        if method == "torrent-get" {
+            assert_eq!(
+                arguments.get("ids"),
+                Some(&json!([hash])),
+                "torrent-get must always be targeted: {call}"
+            );
+        } else if matches!(
+            method,
+            "torrent-stop"
+                | "torrent-start"
+                | "torrent-set"
+                | "torrent-set-location"
+                | "torrent-remove"
+        ) {
+            assert_eq!(
+                arguments.get("ids"),
+                Some(&json!([hash])),
+                "{method} must use normalized hash id: {call}"
+            );
+        }
+    }
+
+    let before = tr.calls().len();
+    let missing = "99".repeat(20);
+    let missing_response = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{tr_id}/{missing}/pause"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        missing_response.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        missing_response.text()
+    );
+    assert_eq!(
+        tr.calls().len(),
+        before,
+        "unknown local task must fail before any remote call"
+    );
+}
+
+#[tokio::test]
+async fn qbittorrent_still_accepts_seeding_time_limit_on_create_and_update() {
+    let app = TestApp::new("p4-qb-seeding-ok").await;
+    let (admin, _) = app.bootstrap_admin("p4-qb-seeding-ok").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let hash = "ab".repeat(20);
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let submitted = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "downloader_id": qb_id,
+                "enclosure": magnet,
+                "title": "QB.Seeding",
+                "seeding_time_limit": 60
+            })),
+        )
+        .await;
+    assert_eq!(
+        submitted.status,
+        StatusCode::CREATED,
+        "{}",
+        submitted.text()
+    );
+    let update = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloads/{qb_id}/{hash}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"seeding_time_limit": 30})),
+        )
+        .await;
+    assert_eq!(update.status, StatusCode::OK, "{}", update.text());
+    assert_eq!(update.json()["info_hash"], json!(hash));
+}
+
+#[tokio::test]
+async fn transmission_seeding_limit_rejected_before_http_torrent_fetch() {
+    let app = TestApp::new("p4-tr-seeding-before-fetch").await;
+    let (admin, _) = app.bootstrap_admin("p4-tr-seeding-before-fetch").await;
+    let tr = TrMock::new();
+    let tr_addr = spawn_router(tr_router(tr.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "tr-main",
+        "transmission",
+        &format!("http://{tr_addr}"),
+        TR_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let tr_id = created.json()["id"].as_i64().expect("tr id");
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_h = Arc::clone(&hits);
+    let payload = torrent_bytes("Must.Not.Fetch");
+    let torrent_addr = spawn_router(Router::new().route(
+        "/x.torrent",
+        get(move || {
+            let hits = Arc::clone(&hits_h);
+            let payload = payload.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/x-bittorrent")],
+                    payload,
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await;
+    let site_id = create_site(
+        &app,
+        &admin.access_token,
+        "FetchPT",
+        torrent_addr,
+        None,
+        true,
+    )
+    .await;
+
+    let response = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "downloader_id": tr_id,
+                "enclosure": format!("http://{torrent_addr}/x.torrent"),
+                "site_id": site_id,
+                "title": "Reject.Before.Fetch",
+                "seeding_time_limit": 60
+            })),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        response.text()
+    );
+    let body = response.json();
+    assert_eq!(
+        body["details"][0]["location"],
+        json!(["body", "seeding_time_limit"]),
+        "{body}"
+    );
+    assert!(
+        body["details"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Transmission 不支持")),
+        "{body}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "rejected request must not fetch .torrent"
+    );
+    assert!(
+        tr.calls().is_empty(),
+        "rejected request must not call downloader RPC"
+    );
+    let history = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads/history",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(
+        history["total"], 0,
+        "rejected create must not write task row"
     );
 }

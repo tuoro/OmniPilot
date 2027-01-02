@@ -879,7 +879,7 @@ impl DownloadTaskRepo {
         Ok(result.rows_affected() > 0)
     }
 
-    /// 仅当 `alternate_hash` 尚未记录时补齐另一侧 hash；别名已被其他任务占用时忽略（不覆盖）。
+    /// 仅当 `alternate_hash` 尚未记录且未被其他任务的 `info_hash`/`alternate_hash` 占用时补齐。
     pub async fn fill_alternate_hash(
         &self,
         downloader_id: i64,
@@ -890,12 +890,17 @@ impl DownloadTaskRepo {
     ) -> Result<bool, StorageError> {
         validate_info_hash(info_hash)?;
         validate_info_hash(alternate_hash)?;
-        if alternate_hash == info_hash {
+        if hashes_same_side(alternate_hash, info_hash) {
             return Ok(false);
         }
         let sql = "UPDATE OR IGNORE download_tasks SET alternate_hash = ?, updated_at = ? \
                    WHERE downloader_id = ? AND info_hash = ? AND user_id = ? AND id = ? \
-                   AND alternate_hash IS NULL";
+                   AND alternate_hash IS NULL \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM download_tasks other \
+                       WHERE other.downloader_id = ? AND other.id != ? \
+                       AND (other.info_hash = ? OR other.alternate_hash = ?) \
+                   )";
         let result = sqlx::query(sql)
             .bind(alternate_hash)
             .bind(unix_now())
@@ -903,6 +908,10 @@ impl DownloadTaskRepo {
             .bind(info_hash)
             .bind(user_id)
             .bind(task_id)
+            .bind(downloader_id)
+            .bind(task_id)
+            .bind(alternate_hash)
+            .bind(alternate_hash)
             .execute(self.pools.write())
             .await?;
         Ok(result.rows_affected() > 0)

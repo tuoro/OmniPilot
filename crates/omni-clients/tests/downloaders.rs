@@ -829,6 +829,12 @@ async fn qbittorrent_preflight_detects_btih_only_hybrid_magnet_via_infohash_fiel
     assert_eq!(outcome.info_hash_v2.as_deref(), Some(v2.as_str()));
     assert_eq!(outcome.name.as_deref(), Some("Native.Hybrid"));
     let requests = server.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/add"),
+        "hybrid duplicate must be caught in preflight before POST add (no merge_trackers side effect): {requests:?}"
+    );
     let filtered_queries: Vec<String> = requests
         .iter()
         .filter(|item| item.path == "/api/v2/torrents/info")
@@ -842,7 +848,7 @@ async fn qbittorrent_preflight_detects_btih_only_hybrid_magnet_via_infohash_fiel
         requests.iter().any(
             |item| item.path == "/api/v2/torrents/info" && item.query_param("hashes").is_none()
         ),
-        "when faithful qB 5.x misses filtered v1 on an already-migrated hybrid, post-add must fall back once to detect duplicate: {requests:?}"
+        "preflight must fall back once to unfiltered scan on faithful qB 5.x: {requests:?}"
     );
 }
 
@@ -2923,4 +2929,65 @@ async fn transmission_maps_negative_two_ratio_to_infinite_and_negative_one_to_na
         .expect("na detail");
     assert_eq!(na_detail.ratio, 0.0);
     assert!(!na_detail.ratio_infinite);
+}
+
+#[tokio::test]
+async fn qb_brand_new_btih_only_hybrid_migrating_before_post_add_lookup_is_not_duplicate() {
+    // Red-Team 2.1: 新建 btih-only hybrid 在 POST /torrents/add 返回后、回查前迅速加载元数据并
+    // 把 TorrentID 迁到截断 v2，必须返回 duplicate=false 和新 canonical hash。
+    let v1 = "aa".repeat(20);
+    let v2 = "bb".repeat(32);
+    let truncated_v2 = v2[..40].to_owned();
+    let added = Arc::new(Mutex::new(false));
+    let v1_h = v1.clone();
+    let v2_h = v2.clone();
+    let trunc_h = truncated_v2.clone();
+    let added_h = Arc::clone(&added);
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=fast-meta; Path=/")
+        }
+        "/api/v2/torrents/add" => {
+            *added_h.lock().expect("added lock") = true;
+            MockResponse::text(200, "Ok.")
+        }
+        "/api/v2/torrents/info" => {
+            if !*added_h.lock().expect("added lock") {
+                return MockResponse::json(200, json!([]));
+            }
+            let mut item = qb_torrent(&trunc_h, "Fast.Meta.Hybrid", "/downloads", "", "");
+            item["infohash_v1"] = json!(v1_h);
+            item["infohash_v2"] = json!(v2_h);
+            item["has_metadata"] = json!(true);
+            let list = match request.query_param("hashes") {
+                Some(raw) if qb_value_matches_hashes(&item, &raw) => vec![item],
+                Some(_) => Vec::new(),
+                None => vec![item],
+            };
+            MockResponse::json(200, Value::Array(list))
+        }
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!(
+            "magnet:?xt=urn:btih:{v1}&dn=FastMeta"
+        ))),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client.add_torrent(&request).await.expect("fast-meta add");
+    assert!(
+        !outcome.duplicate,
+        "brand-new hybrid migrating before post-add lookup must not be flagged duplicate"
+    );
+    assert_eq!(outcome.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    assert_eq!(outcome.info_hash_v1.as_deref(), Some(v1.as_str()));
+    assert_eq!(outcome.info_hash_v2.as_deref(), Some(v2.as_str()));
+    assert!(outcome.has_metadata);
 }

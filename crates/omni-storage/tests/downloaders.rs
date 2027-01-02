@@ -2509,5 +2509,31 @@ async fn migrate_and_upsert_preserve_other_side_alternate_hash() {
     assert_eq!(merged_d.info_hash, v2_40_d);
     assert_eq!(merged_d.alternate_hash.as_deref(), Some(v1_d.as_str()));
 
+    // Case 5 (Red-Team 4.2): fill_alternate_hash must not occupy another task's primary info_hash.
+    let h_owner = info_hash('9');
+    let h_other = info_hash('a');
+    let owner_row = tasks
+        .upsert_owned(&new_task(downloader.id, user_id, &h_owner), false)
+        .await
+        .expect("insert owner");
+    let other_row = tasks
+        .upsert_owned(&new_task(downloader.id, user_id, &h_other), false)
+        .await
+        .expect("insert other");
+    let filled = tasks
+        .fill_alternate_hash(
+            downloader.id,
+            &other_row.info_hash,
+            user_id,
+            other_row.id,
+            &owner_row.info_hash,
+        )
+        .await
+        .expect("fill_alternate_hash");
+    assert!(
+        !filled,
+        "fill_alternate_hash must not write another task's info_hash as alternate_hash"
+    );
+
     database.close().await;
 }

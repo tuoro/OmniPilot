@@ -1725,13 +1725,25 @@ fn alternate_hash_for(
     others.into_iter().next()
 }
 
-/// 兼容旧版本数据库中可能存在的含逗号 `default_tags`：按 qB 历史行为拆分、去空、去重。
+/// 兼容旧版本数据库中可能存在的含逗号 `default_tags`：按 qB 历史行为拆分、去空、去重，
+/// 同时裁剪超长或超过 64 个上限的旧条目，防止升级后阻断提交或订阅。
 fn normalize_legacy_default_tags(tags: &[String]) -> Vec<String> {
-    let mut normalized = Vec::with_capacity(tags.len());
+    const MAX_TAGS: usize = 64;
+    const MAX_TAG_CHARS: usize = 128;
+    let mut normalized = Vec::with_capacity(tags.len().min(MAX_TAGS));
     for entry in tags {
         for part in entry.split(',') {
+            if normalized.len() >= MAX_TAGS {
+                return normalized;
+            }
             let trimmed = part.trim();
-            if !trimmed.is_empty() && !normalized.iter().any(|existing| existing == trimmed) {
+            if trimmed.is_empty()
+                || trimmed.chars().count() > MAX_TAG_CHARS
+                || trimmed.chars().any(char::is_control)
+            {
+                continue;
+            }
+            if !normalized.iter().any(|existing| existing == trimmed) {
                 normalized.push(trimmed.to_owned());
             }
         }

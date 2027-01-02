@@ -377,7 +377,16 @@ impl QBittorrentClient {
         };
         let expected_hash = expected_hashes.first().cloned();
         if !expected_hashes.is_empty() {
-            if let Some(existing) = self.find_torrent_by_hashes(&expected_hashes).await? {
+            let preflight = match self.find_torrent_by_hashes(&expected_hashes).await? {
+                Some(existing) => Some(existing),
+                // 真实 qB 5.x 的 `hashes` 过滤只匹配 TorrentID：含 40 位 v1 的提交在过滤未命中时，
+                // POST 前兜底一次 160 MiB 上限的未过滤预查，防止已迁移 hybrid 重复提交触发 merge_trackers。
+                None if expected_hashes.iter().any(|hash| hash.len() == 40) => {
+                    self.find_torrent_unfiltered(&expected_hashes).await?
+                }
+                None => None,
+            };
+            if let Some(existing) = preflight {
                 return Ok(DownloaderAddOutcome {
                     info_hash: Some(existing.info_hash),
                     duplicate: true,
@@ -424,7 +433,16 @@ impl QBittorrentClient {
         let accepted = is_success(&response) && !trimmed.eq_ignore_ascii_case("Fails.");
         if accepted {
             if !expected_hashes.is_empty() {
-                if let Some(added) = self.find_torrent_by_hashes(&expected_hashes).await? {
+                let added = match self.find_torrent_by_hashes(&expected_hashes).await? {
+                    Some(found) => Some(found),
+                    // 新建 btih-only hybrid 若在回查前就加载完元数据并迁到截断 v2，
+                    // 未过滤回查拿回 canonical TorrentID，duplicate 固定为 false。
+                    None if expected_hashes.iter().any(|hash| hash.len() == 40) => {
+                        self.find_torrent_unfiltered(&expected_hashes).await?
+                    }
+                    None => None,
+                };
+                if let Some(added) = added {
                     return Ok(DownloaderAddOutcome {
                         info_hash: Some(added.info_hash),
                         duplicate: false,
@@ -433,23 +451,6 @@ impl QBittorrentClient {
                         info_hash_v2: added.info_hash_v2,
                         has_metadata: added.has_metadata,
                     });
-                }
-                // 真实 qB 5.x 的 `hashes` 过滤只匹配 TorrentID：纯 btih 磁力链提交到已存在的
-                // hybrid（TorrentID=截断 v2）时过滤查不到；仅在此回退一次未过滤扫描识别重复。
-                if expected_hashes.iter().any(|hash| hash.len() == 40) {
-                    if let Some(found) = self.find_torrent_unfiltered(&expected_hashes).await? {
-                        let already_migrated = !expected_hashes
-                            .iter()
-                            .any(|expected| expected == &found.info_hash);
-                        return Ok(DownloaderAddOutcome {
-                            info_hash: Some(found.info_hash),
-                            duplicate: already_migrated,
-                            name: Some(found.name),
-                            info_hash_v1: found.info_hash_v1,
-                            info_hash_v2: found.info_hash_v2,
-                            has_metadata: found.has_metadata,
-                        });
-                    }
                 }
             }
             return Ok(DownloaderAddOutcome {
@@ -554,8 +555,10 @@ impl QBittorrentClient {
             .or_else(|| normalize_hash(&raw.infohash_v2))?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        let has_metadata = qb_total_size(raw.total_size, raw.size) > 0
-            && !matches!(raw.state.as_str(), "metaDL" | "forcedMetaDL");
+        let has_metadata = raw.has_metadata.unwrap_or_else(|| {
+            qb_total_size(raw.total_size, raw.size) > 0
+                && !matches!(raw.state.as_str(), "metaDL" | "forcedMetaDL")
+        });
         Some(QbTorrentIdentity {
             info_hash,
             info_hash_v1: normalize_hash(&raw.infohash_v1),
@@ -1147,7 +1150,7 @@ impl QBittorrentClient {
     /// 删除种子。
     ///
     /// 已知双编号时直接携带全部 40 位 ID；若只有单个 40 位 v1 且未记录别名，先查过滤结果，
-    /// 未命中时回退一次全量扫描以识别远端已迁移到截断 v2 的旧任务（确认不存在返回 `NotFound`）。
+    /// 未命中时回退一次 160 MiB 扫描以识别远端已迁移到截断 v2 的旧任务（确认不存在时保持幂等返回 `Ok(())`）。
     pub async fn delete(
         &self,
         torrent: &TorrentRef,
@@ -1334,8 +1337,9 @@ impl QBittorrentClient {
     }
 }
 
+/// qBittorrent 无限分享率：5.2+ 返回负有限值（`-1`），4.6/5.0/5.1 返回 `MAX_RATIO = 9999`。
 fn qb_ratio(raw: f64) -> (f64, bool) {
-    if raw.is_finite() && raw < 0.0 {
+    if raw.is_finite() && (raw < 0.0 || raw >= 9999.0) {
         (0.0, true)
     } else if raw.is_finite() {
         (raw, false)
@@ -1619,11 +1623,9 @@ fn parse_login_cookies(headers: &[&str]) -> Option<String> {
 }
 
 fn push_cookie_pair(list: &mut Vec<(String, String)>, name: &str, pair: String) {
-    if let Some(existing) = list.iter_mut().find(|(key, _)| key == name) {
-        existing.1 = pair;
-    } else {
-        list.push((name.to_owned(), pair));
-    }
+    // 同名后者覆盖前者，并移到末尾，确保截断保留尾部上游 Cookie 时不会丢掉后覆盖的会话 Cookie。
+    list.retain(|(key, _)| key != name);
+    list.push((name.to_owned(), pair));
 }
 
 fn join_cookie_pairs(pairs: Vec<(String, String)>) -> Option<String> {
@@ -1711,6 +1713,7 @@ struct QbTorrentRaw {
     inactive_seeding_time_limit: Option<i64>,
     share_limit_action: Option<String>,
     share_limits_mode: Option<String>,
+    has_metadata: Option<bool>,
     files: Option<Vec<QbFileRaw>>,
 }
 
@@ -1901,8 +1904,21 @@ mod tests {
             "noequals",
         ])
         .expect("custom cookies");
-        assert_eq!(custom, "SID=second; theme=dark; QBT_SIDPROXY=proxy");
+        assert_eq!(custom, "theme=dark; SID=second; QBT_SIDPROXY=proxy");
         assert!(parse_login_cookies(&["SID=", "bad", "empty=; Path=/"]).is_none());
+
+        // 反代先设 SID、中间塞满 20 个无关 Cookie、qB 后设 SID：覆盖后移到末尾，不得被截断丢弃。
+        let mut headers = vec!["SID=proxy".to_owned()];
+        for index in 0..20 {
+            headers.push(format!("p{index}=v{index}"));
+        }
+        headers.push("SID=qb-real".to_owned());
+        let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        let merged = parse_login_cookies(&refs).expect("overridden cookie kept");
+        assert!(
+            merged.contains("SID=qb-real"),
+            "trailing override must survive truncation: {merged}"
+        );
     }
 
     #[test]
@@ -1925,8 +1941,9 @@ mod tests {
     }
 
     #[test]
-    fn qb_ratio_maps_negative_finite_to_infinite() {
+    fn qb_ratio_maps_negative_finite_and_legacy_max_ratio_to_infinite() {
         assert_eq!(qb_ratio(-1.0), (0.0, true));
+        assert_eq!(qb_ratio(9999.0), (0.0, true));
         assert_eq!(qb_ratio(0.75), (0.75, false));
         assert_eq!(qb_ratio(0.0), (0.0, false));
         assert_eq!(qb_ratio(f64::INFINITY), (0.0, false));

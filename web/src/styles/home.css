@@ -896,6 +896,21 @@ button.epr:hover {
     text-align: center;
   }
 
+  /* 深色：大图上沿融进页面底色，停在顶部时和状态栏后面连成一片。 */
+  :root:not([data-skin="light"]) .hm {
+    --top: linear-gradient(
+      transparent,
+      rgba(0, 0, 0, 0.16) 20px,
+      rgba(0, 0, 0, 0.5) 52px,
+      rgba(0, 0, 0, 0.84) 84px,
+      #000 116px
+    );
+    -webkit-mask-image: var(--top), var(--hm);
+    mask-image: var(--top), var(--hm);
+    -webkit-mask-composite: source-in;
+    mask-composite: intersect;
+  }
+
   .hc {
     left: 22px;
     right: 22px;

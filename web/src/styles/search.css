@@ -91,8 +91,7 @@
 }
 
 .search-page .hm {
-  -webkit-mask: linear-gradient(#000 74%, transparent 98%);
-  mask: linear-gradient(#000 74%, transparent 98%);
+  --hm: linear-gradient(#000 74%, transparent 98%);
 }
 
 .search-page .hc .btn.pri:disabled {

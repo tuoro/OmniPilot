@@ -53,7 +53,7 @@ pub use downloader::{
     DownloaderControlState, DownloaderDriver, DownloaderTaskUpdate, DownloaderTorrent,
     MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_PATH_BYTES, MAX_SNAPSHOT_TIMEOUT_SECS,
     MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
-    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot,
+    TorrentDetail, TorrentFileEntry, TorrentRef, TorrentSource, TransferSnapshot,
     normalize_downloader_endpoint,
 };
 pub use error::ClientError;
@@ -68,6 +68,7 @@ pub use media_server::{
     MediaServerClient, MediaServerControlRegistry, MediaServerControlState, MediaServerIdentity,
 };
 pub use model::{EpisodeInfo, MediaInfo, RecognizeContext, SearchPage, SeasonInfo};
+pub use qbittorrent::MAX_TORRENT_INFO_RESPONSE_BYTES;
 pub use scraper::{
     DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, MediaScraper, MediaSources,
     PreparedScraperUpdate, ScraperConfig,

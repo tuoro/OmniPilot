@@ -69,7 +69,7 @@
 - `session-get`、`torrent-add`（`filename` 磁力链 / base64 `metainfo` `.torrent` 字节，精确区分 `torrent-added` 与 `torrent-duplicate`）、`torrent-get`、`torrent-start/stop/remove`（`delete-local-data`）、`torrent-set`（限速/标签/分享率）、`torrent-set-location`。
 - 控制操作先通过 `torrent-get` 将规范 hash 解析为数字 `id` 再调用标准 RPC（不依赖非标准 hash 参数）。
 - 限速单位：API 统一 bytes/s，Transmission RPC 使用 kB/s（1 kB/s = 1000 bytes/s），**最小粒度为 `1 kB/s`（1000 bytes/s）**；非零亚 kB 值向下取整（至少 1 kB/s，0 表示关闭限速），读取时乘 1000 还原；`torrent-duplicate` 分支不执行 `torrent-set`，避免修改既有任务限速。
-- 说明：Transmission 无分类与做种时长上限概念，`category`/`seeding_time_limit` 在 Transmission 路径忽略；qBittorrent 的标签更新使用 `addTags` 追加语义。
+- 说明：Transmission 无分类与做种时长上限概念，`category`/`seeding_time_limit` 在 Transmission 路径忽略；qBittorrent 的标签更新按集合替换（对比远端当前标签算差集调用 `addTags`/`removeTags`）。
 
 ### 2.5 `.torrent` 安全拉取
 

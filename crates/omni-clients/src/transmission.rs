@@ -19,14 +19,16 @@ use url::Url;
 
 use crate::downloader::{
     AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlState,
-    DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES,
-    SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url,
-    is_success, normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error,
-    status_message,
+    DownloaderTaskUpdate, DownloaderTorrent, MAX_TORRENT_FILE_ENTRIES, SnapshotBudget,
+    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success,
+    normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error, status_message,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
 use crate::redact::redact_exact_secrets;
+
+/// Transmission 文件列表分批拉取的最大批次数（含二分重试），防止异常响应导致无界增长。
+const MAX_FILE_BATCH_CALLS: usize = 2_000;
 
 /// Transmission JSON-RPC 客户端。
 pub struct TransmissionClient {
@@ -131,7 +133,7 @@ impl TransmissionClient {
         .map_err(|error| ClientError::Serialization(error.to_string()))?;
         let mut attempts = 0_u8;
         loop {
-            if self.bypass_breaker && self.state.credentials_rejected() {
+            if self.state.credentials_rejected() {
                 return Err(ClientError::AuthRejected(
                     "Transmission authentication rejected".to_owned(),
                 ));
@@ -159,6 +161,7 @@ impl TransmissionClient {
                     timeout: self.timeout,
                     secrets: &secrets,
                     bypass_breaker: self.bypass_breaker,
+                    max_response_bytes: None,
                 })
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
@@ -312,6 +315,7 @@ impl TransmissionClient {
             name,
             info_hash_v1: None,
             info_hash_v2: None,
+            has_metadata: false,
         })
     }
 
@@ -356,8 +360,8 @@ impl TransmissionClient {
             .unwrap_or_default();
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        let mut torrents = Vec::with_capacity(raw.len().min(MAX_DOWNLOADER_TORRENTS));
-        for item in raw.into_iter().take(MAX_DOWNLOADER_TORRENTS) {
+        let mut torrents = Vec::with_capacity(raw.len());
+        for item in raw {
             let Some(info_hash) = normalize_hash(&item.hash_string) else {
                 continue;
             };
@@ -395,6 +399,7 @@ impl TransmissionClient {
                 info_hash,
                 info_hash_v1: None,
                 info_hash_v2: None,
+                has_metadata: true,
                 name,
                 status,
                 progress,
@@ -410,11 +415,8 @@ impl TransmissionClient {
                 save_path,
                 category: None,
                 tags,
-                ratio: if item.upload_ratio.is_finite() {
-                    item.upload_ratio.max(0.0)
-                } else {
-                    0.0
-                },
+                ratio: tr_ratio(item.upload_ratio).0,
+                ratio_infinite: tr_ratio(item.upload_ratio).1,
                 seeds: item.peers_sending_to_us.map(|value| value.max(0) as u32),
                 peers: item.peers_getting_from_us.map(|value| value.max(0) as u32),
                 added_on: item.added_date.filter(|value| *value > 0),
@@ -525,11 +527,8 @@ impl TransmissionClient {
             state,
             progress,
             total_size_bytes: raw.total_size,
-            ratio: if raw.upload_ratio.is_finite() {
-                raw.upload_ratio.max(0.0)
-            } else {
-                0.0
-            },
+            ratio: tr_ratio(raw.upload_ratio).0,
+            ratio_infinite: tr_ratio(raw.upload_ratio).1,
             seeding_time_secs: raw.seconds_seeding.max(0).unsigned_abs(),
             save_path: sanitize_output(&raw.download_dir, secrets, 1024),
             is_downloading,
@@ -552,11 +551,6 @@ impl TransmissionClient {
                     "Transmission returned invalid torrent details: {error}"
                 ))
             })?;
-        if raw.len() > MAX_DOWNLOADER_TORRENTS {
-            return Err(ClientError::SnapshotLimit {
-                limit: "torrent count",
-            });
-        }
         if raw
             .iter()
             .any(|item| item.files.len() > MAX_TORRENT_FILE_ENTRIES)
@@ -590,7 +584,7 @@ impl TransmissionClient {
         let mut batch_calls = 0_usize;
         while let Some(batch) = stack.pop() {
             // 二分重试也计入批次上限，防止异常响应导致批次数量无界增长。
-            if batch_calls >= MAX_DOWNLOADER_TORRENTS {
+            if batch_calls >= MAX_FILE_BATCH_CALLS {
                 return Err(ClientError::SnapshotLimit {
                     limit: "file batch count",
                 });
@@ -665,11 +659,6 @@ impl TransmissionClient {
                     "Transmission returned invalid torrent details: {error}"
                 ))
             })?;
-        if base.len() > MAX_DOWNLOADER_TORRENTS {
-            return Err(ClientError::SnapshotLimit {
-                limit: "torrent count",
-            });
-        }
         let ids: Vec<i64> = base
             .iter()
             .map(|item| item.id)
@@ -981,6 +970,17 @@ fn map_status(status: i64, progress: f64, error: i64) -> DownloadStatus {
         1..=4 => DownloadStatus::Downloading,
         5 | 6 => DownloadStatus::Seeding,
         _ => DownloadStatus::Queued,
+    }
+}
+
+/// Transmission `uploadRatio`：`-2` (`TR_RATIO_INF`) 为无限，`-1` (`TR_RATIO_NA`) 为无数据。
+fn tr_ratio(raw: f64) -> (f64, bool) {
+    if raw == -2.0 {
+        (0.0, true)
+    } else if raw.is_finite() && raw >= 0.0 {
+        (raw, false)
+    } else {
+        (0.0, false)
     }
 }
 

@@ -214,6 +214,7 @@ fn qb_router(mock: QbMock) -> Router {
         .route("/api/v2/torrents/setUploadLimit", post(qb_action))
         .route("/api/v2/torrents/setCategory", post(qb_action))
         .route("/api/v2/torrents/addTags", post(qb_action))
+        .route("/api/v2/torrents/removeTags", post(qb_action))
         .route("/api/v2/torrents/setLocation", post(qb_action))
         .route("/api/v2/torrents/setShareLimits", post(qb_action))
         .with_state(mock)
@@ -305,6 +306,31 @@ async fn qb_add(State(mock): State<QbMock>, headers: HeaderMap, body: Bytes) -> 
     (StatusCode::OK, "Ok.").into_response()
 }
 
+fn qb_value_matches_hashes(item: &Value, raw: &str) -> bool {
+    let wanted: Vec<String> = raw
+        .split('|')
+        .map(|hash| hash.trim().to_ascii_lowercase())
+        .filter(|hash| !hash.is_empty())
+        .collect();
+    let hash = item["hash"].as_str().unwrap_or("").to_ascii_lowercase();
+    let v1 = item["infohash_v1"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let v2 = item["infohash_v2"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    wanted.iter().any(|candidate| {
+        candidate == &hash
+            || candidate == &v1
+            || candidate == &v2
+            || (candidate.len() == 40
+                && ((v2.len() == 64 && v2.starts_with(candidate))
+                    || (hash.len() == 64 && hash.starts_with(candidate))))
+    })
+}
+
 async fn qb_info(State(mock): State<QbMock>, headers: HeaderMap, uri: Uri) -> Response {
     if !mock.authorized(&headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
@@ -316,20 +342,10 @@ async fn qb_info(State(mock): State<QbMock>, headers: HeaderMap, uri: Uri) -> Re
             .map(|(_, value)| value.into_owned())
     });
     let torrents = match hashes {
-        Some(raw) => {
-            let wanted: Vec<String> = raw
-                .split('|')
-                .map(|hash| hash.trim().to_ascii_lowercase())
-                .filter(|hash| !hash.is_empty())
-                .collect();
-            torrents
-                .into_iter()
-                .filter(|item| {
-                    let item_hash = item["hash"].as_str().unwrap_or("").to_ascii_lowercase();
-                    wanted.iter().any(|hash| hash == &item_hash)
-                })
-                .collect()
-        }
+        Some(raw) => torrents
+            .into_iter()
+            .filter(|item| qb_value_matches_hashes(item, &raw))
+            .collect(),
         None => torrents,
     };
     (StatusCode::OK, Json(Value::Array(torrents))).into_response()
@@ -345,7 +361,7 @@ async fn qb_action(
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
     let form = form_map(&body);
-    let hash = form.get("hashes").cloned().unwrap_or_default();
+    let hashes = form.get("hashes").cloned().unwrap_or_default();
     let path = uri.path();
     if path.ends_with("/pause") {
         let (started, release) = {
@@ -362,11 +378,11 @@ async fn qb_action(
         inner.last_delete_files = form.get("deleteFiles").cloned();
         inner
             .torrents
-            .retain(|item| item["hash"].as_str() != Some(hash.as_str()));
+            .retain(|item| !qb_value_matches_hashes(item, &hashes));
         return (StatusCode::OK, "").into_response();
     }
     for item in &mut inner.torrents {
-        if item["hash"].as_str() != Some(hash.as_str()) {
+        if !qb_value_matches_hashes(item, &hashes) {
             continue;
         }
         if path.ends_with("/pause") || path.ends_with("/stop") {
@@ -396,6 +412,23 @@ async fn qb_action(
                 format!("{existing},{new_tags}")
             };
             item["tags"] = json!(combined);
+        } else if path.ends_with("/removeTags") {
+            let removed: Vec<String> = form
+                .get("tags")
+                .cloned()
+                .unwrap_or_default()
+                .split(',')
+                .map(|tag| tag.trim().to_owned())
+                .filter(|tag| !tag.is_empty())
+                .collect();
+            let kept: Vec<&str> = item["tags"]
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty() && !removed.iter().any(|r| r == tag))
+                .collect();
+            item["tags"] = json!(kept.join(","));
         } else if path.ends_with("/setLocation") {
             item["save_path"] = json!(form.get("location").cloned().unwrap_or_default());
         } else if path.ends_with("/setShareLimits") {
@@ -1632,7 +1665,7 @@ async fn p0_end_to_end_search_scrape_torrent_push_track_and_control() {
     let mock_torrent = &qb.torrents()[0];
     assert_eq!(mock_torrent["save_path"], "/downloads/moved");
     assert_eq!(mock_torrent["category"], "anime");
-    assert_eq!(mock_torrent["tags"], "pt,4k,hd");
+    assert_eq!(mock_torrent["tags"], "hd");
     assert_eq!(mock_torrent["dl_limit"], 2048);
     assert_eq!(mock_torrent["up_limit"], -1);
     let live = app
@@ -4212,7 +4245,7 @@ async fn qbittorrent_alternate_hash_blocks_claim_after_remote_deletion() {
             None,
         )
         .await;
-    assert_eq!(pause.status, StatusCode::NO_CONTENT, "{}", pause.text());
+    assert_eq!(pause.status, StatusCode::NOT_FOUND, "{}", pause.text());
     let history = app
         .request(
             Method::GET,
@@ -4225,7 +4258,7 @@ async fn qbittorrent_alternate_hash_blocks_claim_after_remote_deletion() {
     assert_eq!(history["total"], 1, "alias migration must keep one row");
     assert_eq!(history["items"][0]["info_hash"], truncated_v2);
     assert_eq!(history["items"][0]["user_id"], alice_id);
-    assert_eq!(history["items"][0]["status"], "paused");
+    assert_eq!(history["items"][0]["status"], "queued");
 }
 
 #[tokio::test]
@@ -4285,6 +4318,7 @@ async fn qbittorrent_live_list_does_not_render_conflicting_alias_task() {
             downloader_id: qb_id,
             user_id: bob_id,
             info_hash: truncated_v2.clone(),
+            alternate_hash: None,
             title: "Bob.Target".to_owned(),
             site_id: None,
             site_name: None,
@@ -4508,17 +4542,17 @@ async fn qbittorrent_prefix_crafted_btmh_cannot_claim_native_v1_task() {
             None,
         )
         .await;
-    assert_eq!(pause.status, StatusCode::NO_CONTENT, "{}", pause.text());
+    assert_eq!(pause.status, StatusCode::NOT_FOUND, "{}", pause.text());
     assert_eq!(qb.torrents()[0]["state"], json!("downloading"));
-    let paused = app
+    let unchanged = app
         .state
         .download_tasks
         .get_by_key(qb_id, &h2)
         .await
-        .expect("Alice task lookup paused")
-        .expect("Alice H2 task paused");
-    assert_eq!(paused.info_hash, h2);
-    assert_eq!(paused.alternate_hash, None);
+        .expect("Alice task lookup unchanged")
+        .expect("Alice H2 task unchanged");
+    assert_eq!(unchanged.info_hash, h2);
+    assert_eq!(unchanged.alternate_hash, None);
     assert!(
         app.state
             .download_tasks
@@ -4976,5 +5010,879 @@ async fn downloader_path_mappings_api_crud_validation_and_persistence() {
         StatusCode::UNPROCESSABLE_ENTITY,
         "{}",
         bad_create.text()
+    );
+}
+
+#[tokio::test]
+async fn download_limits_tags_and_retry_auth_are_validated() {
+    let app = TestApp::new("p4-validation-limits").await;
+    let (admin, _) = app.bootstrap_admin("p4-validation-limits").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let hash = "44".repeat(20);
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let over = i32::MAX as u64;
+    for field in ["download_limit", "upload_limit"] {
+        let response = app
+            .request(
+                Method::POST,
+                "/api/v1/downloads",
+                Auth::Bearer(&admin.access_token),
+                Some(&json!({"enclosure": magnet, field: over})),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}: {}",
+            response.text()
+        );
+        assert!(response.text().contains(field));
+    }
+    let over_seeding = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"enclosure": magnet, "seeding_time_limit": i32::MAX as u64 + 1})),
+        )
+        .await;
+    assert_eq!(
+        over_seeding.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        over_seeding.text()
+    );
+    let bad_tags = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"enclosure": magnet, "tags": ["a,b"]})),
+        )
+        .await;
+    assert_eq!(
+        bad_tags.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_tags.text()
+    );
+    let bad_default_tags = app
+        .request(
+            Method::POST,
+            "/api/v1/downloaders",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "name": "bad-tags",
+                "kind": "qbittorrent",
+                "base_url": format!("http://{qb_addr}"),
+                "default_tags": ["a,b"]
+            })),
+        )
+        .await;
+    assert_eq!(
+        bad_default_tags.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_default_tags.text()
+    );
+    let submitted = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"enclosure": magnet, "title": "Valid"})),
+        )
+        .await;
+    assert_eq!(
+        submitted.status,
+        StatusCode::CREATED,
+        "{}",
+        submitted.text()
+    );
+    let bad_update = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloads/{qb_id}/{hash}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"tags": ["a,b"]})),
+        )
+        .await;
+    assert_eq!(
+        bad_update.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_update.text()
+    );
+    let bad_update_limit = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/downloads/{qb_id}/{hash}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"download_limit": over})),
+        )
+        .await;
+    assert_eq!(
+        bad_update_limit.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_update_limit.text()
+    );
+    let downloader = app
+        .state
+        .downloaders
+        .get_by_id(qb_id)
+        .await
+        .expect("lookup")
+        .expect("downloader");
+    let controls = app.state.http.downloader_controls();
+    controls.state(&downloader).mark_credentials_rejected();
+    let default_poll = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(default_poll.status, StatusCode::OK);
+    assert!(
+        controls.state(&downloader).credentials_rejected(),
+        "default polling must keep the rejected marker"
+    );
+    let pause = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{qb_id}/{hash}/pause"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(pause.status, StatusCode::NO_CONTENT, "{}", pause.text());
+    assert!(
+        !controls.state(&downloader).credentials_rejected(),
+        "manual control must clear the rejected marker"
+    );
+    let bad_retry = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?retry_auth=maybe",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        bad_retry.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_retry.text()
+    );
+    let retry = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?retry_auth=true",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text());
+}
+
+#[tokio::test]
+async fn qb_hybrid_submit_persists_alternate_hash_and_live_list_fills_missing_alias() {
+    let app = TestApp::new("p4-alternate-persist").await;
+    let (admin, _) = app.bootstrap_admin("p4-alternate-persist").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let admin_id = admin.user["id"].as_i64().expect("admin id");
+    let hybrid_bytes = hybrid_torrent_bytes("Hybrid.Persist");
+    let meta = omni_clients::parse_torrent(&hybrid_bytes).expect("parse hybrid");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2");
+    let hybrid_router = Router::new().route(
+        "/hybrid.torrent",
+        get({
+            let bytes = hybrid_bytes.clone();
+            move || {
+                let bytes = bytes.clone();
+                async move { bytes }
+            }
+        }),
+    );
+    let site_addr = spawn_router(hybrid_router).await;
+    let site_id = create_site(&app, &admin.access_token, "HybridPT", site_addr, None, true).await;
+    let submitted = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": format!("http://{site_addr}/hybrid.torrent"),
+                "site_id": site_id,
+                "title": "Hybrid.Persist"
+            })),
+        )
+        .await;
+    assert_eq!(
+        submitted.status,
+        StatusCode::CREATED,
+        "{}",
+        submitted.text()
+    );
+    let stored = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &v1)
+        .await
+        .expect("lookup")
+        .expect("task");
+    assert_eq!(stored.alternate_hash.as_deref(), Some(v2.as_str()));
+
+    let fill_v1 = "33".repeat(20);
+    let fill_v2 = "44".repeat(32);
+    app.state
+        .download_tasks
+        .upsert(&NewDownloadTask {
+            downloader_id: qb_id,
+            user_id: admin_id,
+            info_hash: fill_v1.clone(),
+            alternate_hash: None,
+            title: "Hybrid.Fill".to_owned(),
+            site_id: None,
+            site_name: None,
+            media_type: MediaType::Unknown,
+            media_source: None,
+            media_id: None,
+            season: None,
+            episodes: None,
+            save_path: Some("/downloads".to_owned()),
+            category: None,
+            tags: Vec::new(),
+            size_bytes: 0,
+            status: DownloadStatus::Downloading,
+        })
+        .await
+        .expect("task upsert");
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        let mut hybrid = qb_torrent(&fill_v1, "Hybrid.Fill", "/downloads", "", "", "uploading");
+        hybrid["infohash_v1"] = json!(fill_v1);
+        hybrid["infohash_v2"] = json!(fill_v2);
+        inner.torrents.push(hybrid);
+    }
+    let live = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.text());
+    let filled = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &fill_v1)
+        .await
+        .expect("lookup filled")
+        .expect("filled task");
+    assert_eq!(filled.alternate_hash.as_deref(), Some(fill_v2.as_str()));
+}
+
+fn bulk_torrents(prefix: u32, count: u32) -> Vec<Value> {
+    (0..count)
+        .map(|index| {
+            let hash = format!("{prefix:08x}{index:032x}");
+            qb_torrent(
+                &hash,
+                &format!("Bulk.{prefix}.{index}"),
+                "/downloads",
+                "",
+                "",
+                "uploading",
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn qb_live_list_truncates_only_above_limit_with_warning() {
+    let app = TestApp::new("p4-live-truncation").await;
+    let (admin, _) = app.bootstrap_admin("p4-live-truncation").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "qb-main",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents = bulk_torrents(0x1000_0000, 10_001);
+    }
+    let overflow = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?page_size=1",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(overflow["total"], 10_000);
+    let warnings = overflow["warnings"].as_array().expect("warnings");
+    assert!(warnings.iter().any(|warning| {
+        warning["downloader_id"] == json!(qb_id)
+            && warning["code"] == json!("truncated")
+            && warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("10000"))
+    }));
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents.truncate(10_000);
+    }
+    let exact = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?page_size=1",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(exact["total"], 10_000);
+    assert!(
+        exact["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .all(|warning| warning["code"] != json!("truncated")),
+        "exactly 10000 items must not warn"
+    );
+}
+
+#[tokio::test]
+async fn qb_live_list_warns_when_multiple_downloaders_merge_beyond_limit() {
+    let app = TestApp::new("p4-live-merge-truncation").await;
+    let (admin, _) = app.bootstrap_admin("p4-live-merge-truncation").await;
+    for (name, prefix) in [("qb-a", 0x2000_0000), ("qb-b", 0x3000_0000)] {
+        let qb = QbMock::new(QB_PASSWORD);
+        let qb_addr = spawn_router(qb_router(qb.clone())).await;
+        let created = create_downloader(
+            &app,
+            &admin.access_token,
+            name,
+            "qbittorrent",
+            &format!("http://{qb_addr}"),
+            QB_PASSWORD,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents = bulk_torrents(prefix, 6_000);
+    }
+    let merged = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?page_size=1",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(merged["total"], 10_000);
+    let warnings = merged["warnings"].as_array().expect("warnings");
+    assert!(warnings.iter().any(|warning| {
+        warning["downloader_id"] == json!(0)
+            && warning["code"] == json!("truncated")
+            && warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("10000"))
+    }));
+}
+
+#[tokio::test]
+async fn api_limit_and_tag_validation_happens_before_source_resolution() {
+    let app = TestApp::new("p4-validation-order").await;
+    let (admin, _) = app.bootstrap_admin("p4-validation-order").await;
+    let over = i32::MAX as u64 + 1;
+    let bad_limit = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "torrent_cache": "0123456789abcdef",
+                "download_limit": over
+            })),
+        )
+        .await;
+    assert_eq!(
+        bad_limit.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_limit.text()
+    );
+    let bad_tags = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "torrent_cache": "0123456789abcdef",
+                "tags": ["a,b"]
+            })),
+        )
+        .await;
+    assert_eq!(
+        bad_tags.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_tags.text()
+    );
+}
+
+#[tokio::test]
+async fn hybrid_task_swaps_existing_alias_on_pause_and_deletes_via_alternate_hash() {
+    let app = TestApp::new("p4-hybrid-alias-delete").await;
+    let (admin, _) = app.bootstrap_admin("p4-hybrid-alias-delete").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "HybridAliasQb",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+
+    let v1 = "aa".repeat(20);
+    let v2_64 = format!("{}11223344556677889900aabb", "bb".repeat(20));
+    let v2_40 = v2_64[..40].to_owned();
+    {
+        let mut inner = qb.inner.lock().expect("qb lock");
+        inner.torrents.push(json!({
+            "hash": v2_40,
+            "infohash_v1": v1,
+            "infohash_v2": v2_64,
+            "name": "Hybrid.Show.S01E01",
+            "state": "downloading",
+            "progress": 0.5,
+            "dlspeed": 1024,
+            "upspeed": 0,
+            "eta": 60,
+            "size": 1024,
+            "total_size": 1024,
+            "save_path": "/downloads",
+            "category": "",
+            "tags": "",
+            "ratio": 0.0,
+            "dl_limit": -1,
+            "up_limit": -1
+        }));
+    }
+    app.state
+        .download_tasks
+        .upsert_owned(
+            &omni_storage::NewDownloadTask {
+                downloader_id: qb_id,
+                user_id: admin.user["id"].as_i64().expect("admin id"),
+                info_hash: v1.clone(),
+                alternate_hash: Some(v2_40.clone()),
+                title: "Hybrid Show".to_owned(),
+                site_id: None,
+                site_name: None,
+                media_type: omni_core::MediaType::Tv,
+                media_source: None,
+                media_id: None,
+                season: Some(1),
+                episodes: Some("E01".to_owned()),
+                save_path: Some("/downloads".to_owned()),
+                category: None,
+                tags: Vec::new(),
+                size_bytes: 1024,
+                status: omni_storage::DownloadStatus::Downloading,
+            },
+            false,
+        )
+        .await
+        .expect("seed hybrid task");
+
+    // 暂停时远端已迁到 v2_40，且本地 alternate_hash 恰好就是 v2_40：必须原子互换，不能报 409。
+    let pause = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/downloads/{qb_id}/{v1}/pause"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(pause.status, StatusCode::NO_CONTENT, "{}", pause.text());
+    let stored = app
+        .state
+        .download_tasks
+        .get_by_key_or_alias(qb_id, &v1)
+        .await
+        .expect("stored")
+        .expect("task exists");
+    assert_eq!(stored.info_hash, v2_40);
+    assert_eq!(stored.alternate_hash.as_deref(), Some(v1.as_str()));
+    assert_eq!(stored.status, omni_storage::DownloadStatus::Paused);
+
+    // 此时 DB 主键已是 v2_40、别名为 v1；通过别名 v1 删除必须成功且把 DB 标为 deleted（不能 404）。
+    let delete = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/downloads/{qb_id}/{v1}"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(delete.status, StatusCode::NO_CONTENT, "{}", delete.text());
+    assert!(qb.torrents().is_empty());
+    let deleted = app
+        .state
+        .download_tasks
+        .get_by_key_or_alias(qb_id, &v2_40)
+        .await
+        .expect("deleted lookup")
+        .expect("task still tracked as deleted");
+    assert_eq!(deleted.status, omni_storage::DownloadStatus::Deleted);
+}
+
+#[tokio::test]
+async fn forged_btmh_magnet_cannot_delete_other_users_torrent_or_squat_alias() {
+    let app = TestApp::new("p4-redteam-2a-3f").await;
+    let (admin, _) = app.bootstrap_admin("p4-redteam-2a-3f").await;
+    let _alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let _bob_id = create_user(&app, &admin.access_token, "bob", BOB_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let bob = app.login("bob", BOB_PASSWORD).await;
+
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "SharedQb46",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+
+    // Red-Team 2.A: Alice 提交伪造 btmh（前 40 位等于 Bob 的真实 v1 种子）
+    let attacker_v1 = "11".repeat(20);
+    let victim_v1 = "22".repeat(20);
+    let forged_v2 = format!("{victim_v1}{}", "3".repeat(24));
+    let alice_sub = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&alice.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{attacker_v1}&xt=urn:btmh:1220{forged_v2}"),
+                "title": "Alice.Forged"
+            })),
+        )
+        .await;
+    assert_eq!(
+        alice_sub.status,
+        StatusCode::CREATED,
+        "{}",
+        alice_sub.text()
+    );
+    let alice_row = app
+        .state
+        .download_tasks
+        .get_by_key(qb_id, &attacker_v1)
+        .await
+        .expect("alice row")
+        .expect("exists");
+    assert!(
+        alice_row.alternate_hash.is_none(),
+        "unverified magnet xt must never be stored in alternate_hash"
+    );
+
+    // Bob 正常提交自己的 v1 种子（不应被 Alice 的伪造 btmh 占坑阻断）
+    let bob_sub = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&bob.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{victim_v1}"),
+                "title": "Bob.Legit"
+            })),
+        )
+        .await;
+    assert_eq!(bob_sub.status, StatusCode::CREATED, "{}", bob_sub.text());
+    assert_eq!(qb.torrents().len(), 2);
+
+    // Alice 删除自己并勾选删文件：绝不能把 Bob 的种子一起删掉
+    let del = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/downloads/{qb_id}/{attacker_v1}?delete_files=true"),
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT, "{}", del.text());
+    assert_eq!(
+        qb.torrents().len(),
+        1,
+        "victim torrent must survive attacker's delete"
+    );
+    assert_eq!(qb.torrents()[0]["hash"], victim_v1);
+}
+
+#[tokio::test]
+async fn legacy_comma_default_tags_work_while_explicit_comma_tags_remain_rejected() {
+    let app = TestApp::new("p4-redteam-2b-legacy-tags").await;
+    let (admin, _) = app.bootstrap_admin("p4-redteam-2b-legacy-tags").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "LegacyTagsQb",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        QB_PASSWORD,
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+
+    // 模拟升级前数据库已存的含逗号 default_tags
+    let patch = omni_storage::DownloaderPatch {
+        default_tags: Some(vec!["hd, zh".to_owned(), "zh".to_owned()]),
+        ..Default::default()
+    };
+    app.state
+        .downloaders
+        .update(qb_id, &patch, false)
+        .await
+        .expect("update legacy tags")
+        .expect("exists");
+
+    // 不传 tags 时兼容旧 default_tags 并拆分成干净标签集合
+    let hash_ok = "cc".repeat(20);
+    let ok = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{hash_ok}"),
+                "title": "Legacy.Default.Tags"
+            })),
+        )
+        .await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
+    assert_eq!(ok.json()["tags"], json!(["hd", "zh"]));
+
+    // 显式提交含逗号的新标签仍必须拒绝（422）
+    let hash_bad = "dd".repeat(20);
+    let bad = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{hash_bad}"),
+                "tags": ["hd,zh"]
+            })),
+        )
+        .await;
+    assert_eq!(
+        bad.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad.text()
+    );
+}
+
+#[tokio::test]
+async fn non_superuser_cannot_trigger_retry_auth_on_live_downloads() {
+    let app = TestApp::new("p4-redteam-41-retry-auth").await;
+    let (admin, _) = app.bootstrap_admin("p4-redteam-41-retry-auth").await;
+    let _alice_id = create_user(&app, &admin.access_token, "alice", ALICE_PASSWORD).await;
+    let alice = app.login("alice", ALICE_PASSWORD).await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "AuthGuardQb",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        "wrong-password",
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+
+    // 先触发一次默认查询让密码被拒绝，随后把远端密码改回以检验是否尝试重登
+    let first = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let first_json = first.json();
+    assert_eq!(first_json["warnings"][0]["code"], "login_rejected");
+    qb.inner.lock().expect("qb lock").password = "wrong-password".to_owned();
+
+    // 普通用户尝试带 retry_auth=true 必须被 403 拒绝且不能触发登录
+    let denied = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?retry_auth=true",
+            Auth::Bearer(&alice.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    assert_eq!(qb.logins(), 0, "non-superuser must not trigger extra login");
+
+    // 管理员带 retry_auth=true 才能清标记并登录恢复
+    let recovered = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads?retry_auth=true",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.text());
+    assert_eq!(qb.logins(), 1, "superuser retry_auth=true must recover");
+}
+
+#[tokio::test]
+async fn superuser_invalid_media_pairing_does_not_clear_rejected_credentials() {
+    // Red-Team 3.1: 超管提交非法请求（media_source 未配对 media_id）返回 422 且不得清凭据拒绝标记。
+    let app = TestApp::new("p4-redteam-31-invalid-submit").await;
+    let (admin, _) = app.bootstrap_admin("p4-redteam-31-invalid-submit").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "InvalidSubmitQb",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        "wrong-password",
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let record = app
+        .state
+        .downloaders
+        .get_by_id(qb_id)
+        .await
+        .expect("lookup")
+        .expect("exists");
+
+    // 先触发凭据拒绝
+    let first = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert!(
+        app.state
+            .http
+            .downloader_controls()
+            .state(&record)
+            .credentials_rejected()
+    );
+
+    // 超管提交无效配对参数 → 422，标记必须保持 rejected
+    let invalid = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{}", "ee".repeat(20)),
+                "media_source": "tmdb"
+            })),
+        )
+        .await;
+    assert_eq!(
+        invalid.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        invalid.text()
+    );
+    assert!(
+        app.state
+            .http
+            .downloader_controls()
+            .state(&record)
+            .credentials_rejected(),
+        "invalid submit must not clear credentials_rejected"
     );
 }

@@ -689,7 +689,11 @@ impl SubscriptionService {
             download_limit: None,
             upload_limit: None,
         };
-        match self.downloads.submit_download(&owner, input).await {
+        match self
+            .downloads
+            .submit_download_background(&owner, input)
+            .await
+        {
             Ok(submission) => {
                 let season_pack = record.media_type == MediaType::Tv
                     && record.total_episodes.is_none()

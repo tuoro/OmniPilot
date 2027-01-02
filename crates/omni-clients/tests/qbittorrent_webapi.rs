@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use omni_clients::{
-    AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, TorrentSource,
-    parse_magnet_infohashes_checked, parse_torrent,
+    AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, TorrentRef,
+    TorrentSource, parse_magnet_infohashes_checked, parse_torrent,
 };
 use omni_storage::{DownloaderKind, DownloaderRecord};
 use serde_json::{Value, json};
@@ -245,7 +245,12 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
             return response;
         }
         let expected_cookie = state.cookie.as_str();
-        if request.headers.get("cookie").map(String::as_str) != Some(expected_cookie) {
+        let cookie_ok = request.headers.get("cookie").is_some_and(|header| {
+            header
+                .split("; ")
+                .any(|pair| pair.trim() == expected_cookie)
+        });
+        if !cookie_ok {
             return MockResponse::text(403, "Forbidden");
         }
         match request.path.as_str() {
@@ -329,9 +334,23 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     .torrents
                     .iter()
                     .filter(|item| {
-                        item["hash"]
+                        let hash = item["hash"].as_str().unwrap_or("").to_ascii_lowercase();
+                        let v1 = item["infohash_v1"]
                             .as_str()
-                            .is_some_and(|hash| wanted.contains(&hash.to_ascii_lowercase()))
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let v2 = item["infohash_v2"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        wanted.iter().any(|candidate| {
+                            candidate == &hash
+                                || candidate == &v1
+                                || candidate == &v2
+                                || (candidate.len() == 40
+                                    && ((v2.len() == 64 && v2.starts_with(candidate))
+                                        || (hash.len() == 64 && hash.starts_with(candidate))))
+                        })
                     })
                     .cloned()
                     .collect();
@@ -423,12 +442,15 @@ async fn qb_login_supports_old_and_new_webapi_success_and_failure() {
 #[tokio::test]
 async fn qb_legacy_login_keeps_first_sid_cookie() {
     let (_server, state, client) = setup(false).await;
-    state.lock().expect("lock").legacy_cookies =
-        vec!["SID=sid-old".to_owned(), "SID=proxy".to_owned()];
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.cookie = "SID=sid-old".to_owned();
+        guard.legacy_cookies = vec!["SID=sid-old".to_owned(), "SID=proxy".to_owned()];
+    }
     let version = client
         .test_connection()
         .await
-        .expect("first SID must win over a later proxy SID");
+        .expect("legacy login must keep the first SID cookie against trailing proxy SID");
     assert_eq!(version, "v4.6.7");
 }
 
@@ -545,7 +567,7 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
             ..DownloaderTaskUpdate::default()
         };
         client
-            .update(HASH, &update)
+            .update(&TorrentRef::new(HASH, None), &update)
             .await
             .unwrap_or_else(|error| panic!("modern={modern}: setShareLimits: {error:?}"));
         let forms = state.lock().expect("lock").share_forms.clone();
@@ -611,7 +633,7 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
             ..DownloaderTaskUpdate::default()
         };
         client
-            .update(HASH, &update)
+            .update(&TorrentRef::new(HASH, None), &update)
             .await
             .unwrap_or_else(|error| panic!("modern={modern}: setShareLimits: {error:?}"));
         let forms = state.lock().expect("lock").share_forms.clone();

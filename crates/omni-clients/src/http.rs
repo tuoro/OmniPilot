@@ -284,6 +284,8 @@ pub struct DownloaderHttpRequest<'a> {
     pub secrets: &'a [&'a str],
     /// 后台只读/限速检查绕过共享熔断器（失败由调用方自己的退避处理）。
     pub bypass_breaker: bool,
+    /// 本次请求的响应体上限；`None` 使用共享客户端默认的 4 MiB 上限。
+    pub max_response_bytes: Option<usize>,
 }
 
 impl fmt::Debug for DownloaderHttpRequest<'_> {
@@ -297,6 +299,7 @@ impl fmt::Debug for DownloaderHttpRequest<'_> {
             .field("body_len", &self.body.map_or(0, <[u8]>::len))
             .field("timeout", &self.timeout)
             .field("secret_count", &self.secrets.len())
+            .field("max_response_bytes", &self.max_response_bytes)
             .finish()
     }
 }
@@ -524,7 +527,9 @@ impl HttpClient {
         let response = builder.send().await.map_err(ClientError::from_reqwest)?;
         let status = response.status().as_u16();
         let headers = collect_response_headers(response.headers());
-        let limit = self.inner.max_response_bytes;
+        let limit = request
+            .max_response_bytes
+            .unwrap_or(self.inner.max_response_bytes);
         let body = if status < 400 {
             if let Some(length) = response.content_length() {
                 if length > limit as u64 {
@@ -533,9 +538,8 @@ impl HttpClient {
             }
             read_limited(response, limit, deadline).await?
         } else {
-            read_limited(response, limit, deadline)
-                .await
-                .unwrap_or_default()
+            let error_limit = limit.min(MAX_REDACT_WINDOW_BYTES);
+            read_prefix_limited(response, error_limit, deadline).await
         };
         Ok(DownloaderHttpResponse {
             status,
@@ -1753,6 +1757,32 @@ async fn read_limited(
             "http response body read timed out".to_owned(),
         )),
     }
+}
+
+/// 读取错误响应体前缀：最多保留前 `limit` 字节，超限时截断保留已读前缀而不是清空，
+/// 既防止大错误体放大内存，又保留排障所需的上游错误摘要。
+async fn read_prefix_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+    deadline: Instant,
+) -> Vec<u8> {
+    let read = async {
+        let mut body: Vec<u8> = Vec::new();
+        while body.len() < limit {
+            let Ok(Some(chunk)) = response.chunk().await else {
+                break;
+            };
+            let take = (limit - body.len()).min(chunk.len());
+            body.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                break;
+            }
+        }
+        body
+    };
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_default()
 }
 
 /// 错误响应体摘要：先把进入脱敏的 body 限定在 UTF-8 安全的有界窗口（最多前

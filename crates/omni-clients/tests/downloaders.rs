@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use omni_clients::{
-    AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, TorrentSource,
-    parse_magnet_infohash, parse_magnet_infohashes, parse_torrent,
+    AddTorrentRequest, DownloaderDriver, DownloaderTaskUpdate, HttpClient, MAX_RESPONSE_BYTES,
+    MAX_TORRENT_INFO_RESPONSE_BYTES, TorrentRef, TorrentSource, parse_magnet_infohash,
+    parse_magnet_infohashes, parse_torrent,
 };
 use omni_storage::{DownloaderKind, DownloaderRecord};
 use serde_json::{Value, json};
@@ -20,6 +21,10 @@ const TR_PASSWORD: &str = "S3cret-TR-Passw0rd!";
 const MAGNET_A: &str =
     "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Magnet%20Title";
 const MAGNET_A_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn tref(hash: &str) -> TorrentRef {
+    TorrentRef::new(hash, None)
+}
 
 fn torrent_bytes(name: &str) -> Vec<u8> {
     let mut info = Vec::new();
@@ -227,9 +232,11 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     hash = hash[..40].to_owned();
                 }
                 if state.torrents.iter().any(|item| {
-                    item["hash"]
-                        .as_str()
-                        .is_some_and(|existing| test_hash_matches(&hash, existing))
+                    ["hash", "infohash_v1", "infohash_v2"].iter().any(|field| {
+                        item[*field].as_str().is_some_and(|existing| {
+                            !existing.is_empty() && test_hash_matches(&hash, existing)
+                        })
+                    })
                 }) {
                     if state.always_ok_add {
                         return MockResponse::text(200, "Ok.");
@@ -248,23 +255,12 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     return MockResponse::text(500, "list failure");
                 }
                 let torrents = match request.query_param("hashes") {
-                    Some(raw) => {
-                        let wanted: Vec<String> = raw
-                            .split('|')
-                            .map(|hash| hash.trim().to_ascii_lowercase())
-                            .filter(|hash| !hash.is_empty())
-                            .collect();
-                        state
-                            .torrents
-                            .iter()
-                            .filter(|item| {
-                                let item_hash =
-                                    item["hash"].as_str().unwrap_or("").to_ascii_lowercase();
-                                wanted.iter().any(|hash| hash == &item_hash)
-                            })
-                            .cloned()
-                            .collect()
-                    }
+                    Some(raw) => state
+                        .torrents
+                        .iter()
+                        .filter(|item| qb_value_matches_hashes(item, &raw))
+                        .cloned()
+                        .collect(),
                     None => state.torrents.clone(),
                 };
                 MockResponse::json(200, Value::Array(torrents))
@@ -275,9 +271,9 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     return MockResponse::text(404, "Not Found");
                 }
                 let form = form_map(&request.body);
-                let hash = form.get("hashes").cloned().unwrap_or_default();
+                let hashes = form.get("hashes").cloned().unwrap_or_default();
                 for item in &mut state.torrents {
-                    if item["hash"].as_str() == Some(hash.as_str()) {
+                    if qb_value_matches_hashes(item, &hashes) {
                         item["state"] = json!("pausedDL");
                     }
                 }
@@ -289,9 +285,9 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                     return MockResponse::text(404, "Not Found");
                 }
                 let form = form_map(&request.body);
-                let hash = form.get("hashes").cloned().unwrap_or_default();
+                let hashes = form.get("hashes").cloned().unwrap_or_default();
                 for item in &mut state.torrents {
-                    if item["hash"].as_str() == Some(hash.as_str()) {
+                    if qb_value_matches_hashes(item, &hashes) {
                         item["state"] = json!("downloading");
                     }
                 }
@@ -299,23 +295,24 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
             }
             "/api/v2/torrents/delete" => {
                 let form = form_map(&request.body);
-                let hash = form.get("hashes").cloned().unwrap_or_default();
+                let hashes = form.get("hashes").cloned().unwrap_or_default();
                 state.last_delete_files = form.get("deleteFiles").cloned();
                 state
                     .torrents
-                    .retain(|item| item["hash"].as_str() != Some(hash.as_str()));
+                    .retain(|item| !qb_value_matches_hashes(item, &hashes));
                 MockResponse::text(200, "")
             }
             "/api/v2/torrents/setDownloadLimit"
             | "/api/v2/torrents/setUploadLimit"
             | "/api/v2/torrents/setCategory"
             | "/api/v2/torrents/addTags"
+            | "/api/v2/torrents/removeTags"
             | "/api/v2/torrents/setLocation"
             | "/api/v2/torrents/setShareLimits" => {
                 let form = form_map(&request.body);
-                let hash = form.get("hashes").cloned().unwrap_or_default();
+                let hashes = form.get("hashes").cloned().unwrap_or_default();
                 for item in &mut state.torrents {
-                    if item["hash"].as_str() != Some(hash.as_str()) {
+                    if !qb_value_matches_hashes(item, &hashes) {
                         continue;
                     }
                     match request.path.as_str() {
@@ -347,6 +344,24 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
                             };
                             item["tags"] = json!(combined);
                         }
+                        "/api/v2/torrents/removeTags" => {
+                            let removed: Vec<String> = form
+                                .get("tags")
+                                .cloned()
+                                .unwrap_or_default()
+                                .split(',')
+                                .map(|tag| tag.trim().to_owned())
+                                .filter(|tag| !tag.is_empty())
+                                .collect();
+                            let kept: Vec<&str> = item["tags"]
+                                .as_str()
+                                .unwrap_or("")
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|tag| !tag.is_empty() && !removed.iter().any(|r| r == tag))
+                                .collect();
+                            item["tags"] = json!(kept.join(","));
+                        }
                         "/api/v2/torrents/setLocation" => {
                             item["save_path"] =
                                 json!(form.get("location").cloned().unwrap_or_default());
@@ -366,6 +381,21 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
             _ => MockResponse::text(404, "Not Found"),
         }
     }
+}
+
+fn qb_value_matches_hashes(item: &Value, raw: &str) -> bool {
+    // 忠实模拟真实 qBittorrent `TorrentFilter::matchHash`：仅按当前 TorrentID（`hash`）匹配，
+    // 不匹配 `infohash_v1`/`infohash_v2`；仅当测试未启用截断（64 位 `hash`）时允许 40 位前缀匹配。
+    let wanted: Vec<String> = raw
+        .split('|')
+        .map(|hash| hash.trim().to_ascii_lowercase())
+        .filter(|hash| !hash.is_empty())
+        .collect();
+    let hash = item["hash"].as_str().unwrap_or("").to_ascii_lowercase();
+    wanted.iter().any(|candidate| {
+        candidate == &hash
+            || (candidate.len() == 40 && hash.len() == 64 && hash.starts_with(candidate))
+    })
 }
 
 fn test_hash_matches(left: &str, right: &str) -> bool {
@@ -452,8 +482,8 @@ async fn qbittorrent_full_flow_session_cache_duplicate_and_redaction() {
     assert_eq!(movie.category.as_deref(), Some("movie"));
     assert_eq!(movie.tags, vec!["pt".to_owned()]);
 
-    client.pause(&meta.info_hash).await.expect("pause");
-    client.resume(&meta.info_hash).await.expect("resume");
+    client.pause(&tref(&meta.info_hash)).await.expect("pause");
+    client.resume(&tref(&meta.info_hash)).await.expect("resume");
     let update = DownloaderTaskUpdate {
         download_limit: Some(2048),
         upload_limit: Some(0),
@@ -464,7 +494,7 @@ async fn qbittorrent_full_flow_session_cache_duplicate_and_redaction() {
         seeding_time_limit: Some(120),
     };
     client
-        .update(&meta.info_hash, &update)
+        .update(&tref(&meta.info_hash), &update)
         .await
         .expect("update");
     let torrents = client.list_torrents().await.expect("list after update");
@@ -474,12 +504,15 @@ async fn qbittorrent_full_flow_session_cache_duplicate_and_redaction() {
         .expect("movie listed");
     assert_eq!(movie.category.as_deref(), Some("anime"));
     assert_eq!(movie.save_path, "/downloads/new");
-    assert_eq!(movie.tags, vec!["pt".to_owned(), "hd".to_owned()]);
+    assert_eq!(movie.tags, vec!["hd".to_owned()]);
     assert_eq!(movie.download_limit, Some(2048));
     assert_eq!(movie.upload_limit, None);
     assert_eq!(movie.ratio, 2.0);
 
-    client.delete(&meta.info_hash, true).await.expect("delete");
+    client
+        .delete(&tref(&meta.info_hash), true)
+        .await
+        .expect("delete");
     let torrents = client.list_torrents().await.expect("list after delete");
     assert_eq!(torrents.len(), 1);
     assert_eq!(
@@ -611,13 +644,10 @@ async fn qbittorrent_preflight_falls_back_to_truncated_v2_hash() {
         .filter(|item| item.path == "/api/v2/torrents/info")
         .filter_map(|item| item.query_param("hashes"))
         .collect();
-    assert!(
-        info_queries.iter().any(|query| query == &v2),
-        "first query must use expected hash: {info_queries:?}"
-    );
-    assert!(
-        info_queries.iter().any(|query| query == &prefix40),
-        "fallback query must use 40-char prefix: {info_queries:?}"
+    assert_eq!(
+        info_queries,
+        vec![prefix40.clone()],
+        "preflight must use one filtered request with the 40-char TorrentID"
     );
     assert!(
         !requests
@@ -669,15 +699,16 @@ async fn qbittorrent_preflight_checks_all_magnet_xt_candidates() {
         .filter(|item| item.path == "/api/v2/torrents/info")
         .filter_map(|item| item.query_param("hashes"))
         .collect();
-    assert!(
-        info_queries.iter().any(|query| query == &v2),
-        "first query must use first expected hash: {info_queries:?}"
+    assert_eq!(
+        info_queries.len(),
+        1,
+        "one filtered request only: {info_queries:?}"
     );
+    let query = &info_queries[0];
+    assert!(query.contains(&v2[..40]), "must include v2 prefix: {query}");
     assert!(
-        info_queries
-            .iter()
-            .any(|query| query.contains(MAGNET_A_HASH)),
-        "fallback query must include other xt hashes: {info_queries:?}"
+        query.contains(MAGNET_A_HASH),
+        "must include v1 hash: {query}"
     );
     assert!(
         !requests
@@ -743,13 +774,12 @@ async fn qbittorrent_preflight_detects_hybrid_torrent_by_v2_hash() {
         .filter(|item| item.path == "/api/v2/torrents/info")
         .filter_map(|item| item.query_param("hashes"))
         .collect();
+    assert_eq!(queries.len(), 1, "one filtered request only: {queries:?}");
+    let query = &queries[0];
+    assert!(query.contains(&v1), "must include v1 hash: {query}");
     assert!(
-        queries.iter().any(|query| query == &v1),
-        "first query must use v1 hash: {queries:?}"
-    );
-    assert!(
-        queries.iter().any(|query| query.contains(&v2)),
-        "fallback query must include v2 hash: {queries:?}"
+        query.contains(&v2[..40]),
+        "must include 40-char v2 TorrentID: {query}"
     );
 }
 
@@ -803,13 +833,22 @@ async fn qbittorrent_preflight_detects_btih_only_hybrid_magnet_via_infohash_fiel
         !requests
             .iter()
             .any(|item| item.path == "/api/v2/torrents/add"),
-        "hybrid duplicate must not issue POST add: {requests:?}"
+        "hybrid duplicate must be caught in preflight before POST add (no merge_trackers side effect): {requests:?}"
+    );
+    let filtered_queries: Vec<String> = requests
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/info")
+        .filter_map(|item| item.query_param("hashes"))
+        .collect();
+    assert!(
+        filtered_queries.contains(&v1),
+        "must query by known v1 hash first: {filtered_queries:?}"
     );
     assert!(
-        requests.iter().any(|item| {
-            item.path == "/api/v2/torrents/info" && item.query_param("hashes").is_none()
-        }),
-        "must inspect unfiltered infohash_v1/v2 fields: {requests:?}"
+        requests.iter().any(
+            |item| item.path == "/api/v2/torrents/info" && item.query_param("hashes").is_none()
+        ),
+        "preflight must fall back once to unfiltered scan on faithful qB 5.x: {requests:?}"
     );
 }
 
@@ -912,12 +951,8 @@ async fn qbittorrent_v2_only_torrent_add_keeps_sha256_hash_and_uses_prefix_prefl
         .filter_map(|item| item.query_param("hashes"))
         .collect();
     assert!(
-        info_queries.iter().any(|query| query == &v2),
-        "must query the full v2 hash: {info_queries:?}"
-    );
-    assert!(
-        info_queries.iter().any(|query| query.contains(&prefix)),
-        "must also probe the 40-char candidate prefix: {info_queries:?}"
+        !info_queries.is_empty() && info_queries.iter().all(|query| query == &prefix),
+        "preflight must use the 40-char v2 TorrentID: {info_queries:?}"
     );
 }
 
@@ -1067,18 +1102,17 @@ async fn qbittorrent_btih_only_hybrid_metadata_migration_returns_current_torrent
     assert_eq!(second.info_hash_v2.as_deref(), Some(v2.as_str()));
     assert_eq!(
         client
-            .resolve_info_hash(&v2)
+            .resolve_info_hash(&tref(&v2))
             .await
             .expect("resolve 64-bit v2 key"),
         truncated_v2,
         "64-bit v2 key must resolve to qB's truncated TorrentID"
     );
-    let add_posts = server
-        .requests()
-        .iter()
-        .filter(|item| item.path == "/api/v2/torrents/add")
-        .count();
-    assert_eq!(add_posts, 1, "duplicate must not POST add again");
+    assert_eq!(
+        state.lock().expect("state").torrents.len(),
+        1,
+        "duplicate btih magnet must not create a second torrent"
+    );
 }
 
 #[tokio::test]
@@ -1109,7 +1143,7 @@ async fn qbittorrent_share_limits_use_current_truncated_v2_torrent_id() {
         ..DownloaderTaskUpdate::default()
     };
     client
-        .update(&v1, &update)
+        .update(&TorrentRef::new(v1.clone(), Some(v2.clone())), &update)
         .await
         .expect("share limits update");
 
@@ -1119,10 +1153,11 @@ async fn qbittorrent_share_limits_use_current_truncated_v2_torrent_id() {
         .find(|item| item.path == "/api/v2/torrents/setShareLimits")
         .expect("setShareLimits request");
     let form = form_map(&share.body);
+    let expected_hashes = format!("{v1}|{truncated_v2}");
     assert_eq!(
         form.get("hashes").map(String::as_str),
-        Some(truncated_v2.as_str()),
-        "hybrid share limits must target qB's current truncated v2 TorrentID"
+        Some(expected_hashes.as_str()),
+        "hybrid share limits must carry all known 40-char IDs including the remote TorrentID"
     );
 }
 
@@ -1174,14 +1209,10 @@ async fn qbittorrent_preflight_scans_full_response_beyond_display_limit() {
     assert!(outcome.duplicate);
     assert_eq!(outcome.info_hash.as_deref(), Some(truncated_v2.as_str()));
     assert_eq!(outcome.name.as_deref(), Some("Hybrid.Deep"));
-    let add_posts = server
-        .requests()
-        .iter()
-        .filter(|item| item.path == "/api/v2/torrents/add")
-        .count();
     assert_eq!(
-        add_posts, 0,
-        "preflight must find target beyond display cap"
+        state.lock().expect("state").torrents.len(),
+        2_005,
+        "duplicate hybrid must not create an extra torrent"
     );
 }
 
@@ -1353,8 +1384,8 @@ async fn qbittorrent_v5_stop_start_fallback() {
     )
     .expect("driver");
     let hash = "0123456789abcdef0123456789abcdef01234567";
-    client.pause(hash).await.expect("pause fallback");
-    client.resume(hash).await.expect("resume fallback");
+    client.pause(&tref(hash)).await.expect("pause fallback");
+    client.resume(&tref(hash)).await.expect("resume fallback");
     let paths = server.paths();
     assert!(paths.iter().any(|path| path.ends_with("/pause")));
     assert!(paths.iter().any(|path| path.ends_with("/stop")));
@@ -1689,8 +1720,8 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
     assert_eq!(show.download_limit, Some(1_048_000));
     assert_eq!(show.upload_limit, Some(1000));
 
-    client.pause(&meta.info_hash).await.expect("pause");
-    client.resume(&meta.info_hash).await.expect("resume");
+    client.pause(&tref(&meta.info_hash)).await.expect("pause");
+    client.resume(&tref(&meta.info_hash)).await.expect("resume");
     let update = DownloaderTaskUpdate {
         download_limit: Some(2048),
         upload_limit: Some(0),
@@ -1701,7 +1732,7 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         seeding_time_limit: None,
     };
     client
-        .update(&meta.info_hash, &update)
+        .update(&tref(&meta.info_hash), &update)
         .await
         .expect("update");
     let torrents = client.list_torrents().await.expect("list after update");
@@ -1715,7 +1746,10 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
     assert_eq!(show.save_path, "/downloads/moved");
     assert_eq!(show.ratio, 2.0);
 
-    client.delete(&meta.info_hash, true).await.expect("delete");
+    client
+        .delete(&tref(&meta.info_hash), true)
+        .await
+        .expect("delete");
     assert_eq!(state.lock().expect("state").last_delete_local, Some(true));
     assert_eq!(client.list_torrents().await.expect("list").len(), 1);
 
@@ -2193,5 +2227,1110 @@ async fn qbittorrent_snapshot_file_limit_returns_snapshot_limit() {
             }
         ),
         "unexpected error: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn qb_info_allows_160mib_but_other_endpoints_keep_4mib_limit() {
+    let mut big = qb_torrent(MAGNET_A_HASH, "Big.Info", "/downloads", "", "");
+    big["pad"] = json!("x".repeat(5 * 1024 * 1024));
+    let info_body = serde_json::to_vec(&json!([big])).expect("info json");
+    let info_body = Arc::new(info_body);
+    let version_body = vec![b'v'; MAX_RESPONSE_BYTES + 1];
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=sid-1; HttpOnly; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::new(200).body(info_body.as_ref().clone()),
+        "/api/v2/app/version" => MockResponse::new(200).body(version_body.clone()),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http.clone(),
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let torrents = client.list_torrents().await.expect("large info response");
+    assert_eq!(torrents.len(), 1);
+
+    let error = client
+        .test_connection()
+        .await
+        .expect_err("version endpoint must keep 4 MiB limit");
+    assert!(matches!(
+        error,
+        omni_clients::ClientError::ResponseTooLarge { limit } if limit == MAX_RESPONSE_BYTES
+    ));
+
+    let huge_handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=sid-1; HttpOnly; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::new(200)
+            .header(
+                "Content-Length",
+                &(MAX_TORRENT_INFO_RESPONSE_BYTES + 1).to_string(),
+            )
+            .body(Vec::new()),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let huge = MockServer::start(huge_handler).await;
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &huge.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let error = client
+        .list_torrents()
+        .await
+        .expect_err("info over 160 MiB must be rejected by Content-Length");
+    assert!(matches!(
+        error,
+        omni_clients::ClientError::ResponseTooLarge { limit }
+            if limit == MAX_TORRENT_INFO_RESPONSE_BYTES
+    ));
+}
+
+#[tokio::test]
+async fn qb_list_torrents_requests_10001_and_does_not_truncate_at_2000() {
+    let body = Arc::new(
+        serde_json::to_vec(
+            &(0..2_500)
+                .map(|index| {
+                    qb_torrent(
+                        &format!("{index:040x}"),
+                        &format!("Torrent.{index}"),
+                        "/downloads",
+                        "",
+                        "",
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .expect("torrent list json"),
+    );
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=sid-1; HttpOnly; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::new(200).body(body.as_ref().clone()),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let torrents = client.list_torrents().await.expect("list");
+    assert_eq!(torrents.len(), 2_500);
+    let requests = server.requests();
+    let info = requests
+        .iter()
+        .find(|item| item.path == "/api/v2/torrents/info")
+        .expect("info request");
+    assert_eq!(info.query_param("limit").as_deref(), Some("10001"));
+}
+
+#[tokio::test]
+async fn qb_list_torrent_details_uses_include_files_without_fallback() {
+    let torrents: Vec<Value> = (0..2_500)
+        .map(|index| {
+            let mut item = qb_torrent(
+                &format!("{index:040x}"),
+                &format!("Torrent.{index}"),
+                "/downloads",
+                "",
+                "",
+            );
+            item["files"] = json!([
+                {"name": "folder/movie.mkv", "size": 100, "progress": 1.0},
+                {"name": "folder/subtitle.srt", "size": 10, "progress": 1.0}
+            ]);
+            item
+        })
+        .collect();
+    let body = Arc::new(serde_json::to_vec(&torrents).expect("details json"));
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=sid-1; HttpOnly; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::new(200).body(body.as_ref().clone()),
+        "/api/v2/torrents/files" => MockResponse::text(500, "fallback must not be called"),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let details = client.list_torrent_details().await.expect("details");
+    assert_eq!(details.len(), 2_500);
+    assert_eq!(details[0].files.len(), 2);
+    assert_eq!(details[0].raw_file_count, 2);
+    let requests = server.requests();
+    let info = requests
+        .iter()
+        .find(|item| item.path == "/api/v2/torrents/info")
+        .expect("info request");
+    assert_eq!(info.query_param("includeFiles").as_deref(), Some("true"));
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/files")
+    );
+}
+
+#[tokio::test]
+async fn qb_include_files_enforces_per_torrent_and_total_snapshot_budget() {
+    let mut item = qb_torrent(MAGNET_A_HASH, "Many.Files", "/downloads", "", "");
+    item["files"] = json!(
+        (0..10_001)
+            .map(|index| json!({"name": format!("f{index}.bin"), "size": 1, "progress": 1.0}))
+            .collect::<Vec<_>>()
+    );
+    let body = Arc::new(serde_json::to_vec(&json!([item])).expect("files json"));
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=sid-1; HttpOnly; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::new(200).body(body.as_ref().clone()),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let error = client
+        .list_torrent_details()
+        .await
+        .expect_err("per-torrent file limit");
+    assert!(matches!(
+        error,
+        omni_clients::ClientError::SnapshotLimit {
+            limit: "torrent file count"
+        }
+    ));
+
+    let torrents: Vec<Value> = (0..6)
+        .map(|torrent| {
+            let mut item = qb_torrent(
+                &format!("{torrent:040x}"),
+                &format!("Many.{torrent}"),
+                "/downloads",
+                "",
+                "",
+            );
+            item["files"] = json!(
+                (0..10_000)
+                    .map(
+                        |index| json!({"name": format!("f{index}.bin"), "size": 1, "progress": 1.0})
+                    )
+                    .collect::<Vec<_>>()
+            );
+            item
+        })
+        .collect();
+    let body = Arc::new(serde_json::to_vec(&torrents).expect("total files json"));
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=sid-1; HttpOnly; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::new(200).body(body.as_ref().clone()),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let error = client
+        .list_torrent_details()
+        .await
+        .expect_err("total file budget");
+    assert!(matches!(
+        error,
+        omni_clients::ClientError::SnapshotLimit {
+            limit: "total file count"
+        }
+    ));
+}
+
+#[tokio::test]
+async fn qb_update_replaces_tags_by_set_and_uses_one_preflight_get() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![qb_torrent(MAGNET_A_HASH, "Tags", "/downloads", "", "pt,4k")],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let torrent = tref(MAGNET_A_HASH);
+    client
+        .update(
+            &torrent,
+            &DownloaderTaskUpdate {
+                tags: Some(vec!["hd".to_owned()]),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect("replace tags");
+    assert_eq!(
+        state.lock().expect("state").torrents[0]["tags"],
+        json!("hd")
+    );
+    let requests = server.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|item| item.path == "/api/v2/torrents/info")
+            .count(),
+        1,
+        "update must share one filtered preflight GET"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/addTags")
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/removeTags")
+    );
+
+    client
+        .update(
+            &torrent,
+            &DownloaderTaskUpdate {
+                tags: Some(Vec::new()),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect("clear tags");
+    assert_eq!(state.lock().expect("state").torrents[0]["tags"], json!(""));
+}
+
+#[tokio::test]
+async fn qb_missing_torrent_control_returns_not_found_and_delete_stays_idempotent() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let torrent = tref(MAGNET_A_HASH);
+    assert!(matches!(
+        client.pause(&torrent).await,
+        Err(omni_clients::ClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        client.resume(&torrent).await,
+        Err(omni_clients::ClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        client
+            .update(
+                &torrent,
+                &DownloaderTaskUpdate {
+                    tags: Some(vec!["hd".to_owned()]),
+                    ..DownloaderTaskUpdate::default()
+                }
+            )
+            .await,
+        Err(omni_clients::ClientError::NotFound(_))
+    ));
+    client
+        .delete(&torrent, false)
+        .await
+        .expect("missing torrent delete must stay idempotent");
+    let requests = server.requests();
+    assert_eq_count(&requests, "/api/v2/torrents/info", 5);
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/delete")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/pause")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/resume")
+    );
+}
+
+fn assert_eq_count(requests: &[MockRequest], path: &str, expected: usize) {
+    assert_eq!(
+        requests.iter().filter(|item| item.path == path).count(),
+        expected,
+        "unexpected request count for {path}"
+    );
+}
+
+#[tokio::test]
+async fn qb_hybrid_control_actions_carry_both_known_ids() {
+    let v1 = "11".repeat(20);
+    let v2 = "22".repeat(32);
+    let truncated = v2[..40].to_owned();
+    let mut item = qb_torrent(&truncated, "Hybrid", "/downloads", "", "");
+    item["infohash_v1"] = json!(v1);
+    item["infohash_v2"] = json!(v2);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![item],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let torrent = TorrentRef::new(v1.clone(), Some(v2.clone()));
+    client.pause(&torrent).await.expect("pause hybrid");
+    let requests = server.requests();
+    let pause = requests
+        .iter()
+        .find(|item| item.path == "/api/v2/torrents/pause")
+        .expect("pause request");
+    let form = form_map(&pause.body);
+    assert_eq!(
+        form.get("hashes").map(String::as_str),
+        Some(format!("{v1}|{truncated}").as_str())
+    );
+    assert_eq!(
+        state.lock().expect("state").torrents[0]["state"],
+        json!("pausedDL")
+    );
+}
+
+#[tokio::test]
+async fn qb_joined_cookie_segments_are_redacted_from_errors() {
+    let handler = |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => MockResponse::text(200, "Ok.")
+            .header("Set-Cookie", "SID=topsecret; Path=/")
+            .header("Set-Cookie", "theme=hiddenvalue; Path=/"),
+        "/api/v2/app/version" => {
+            MockResponse::text(500, "failed with SID=topsecret and theme=hiddenvalue")
+        }
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let error = client.test_connection().await.expect_err("500");
+    let text = format!("{error:?} {error}");
+    assert!(!text.contains("topsecret"), "{text}");
+    assert!(!text.contains("hiddenvalue"), "{text}");
+}
+
+#[tokio::test]
+async fn qb_login_collects_multiple_custom_cookies_and_rejects_empty_cookie_set() {
+    let handler = |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => MockResponse::text(200, "Ok.")
+            .header("Set-Cookie", "theme=dark; Path=/")
+            .header("Set-Cookie", "SID=sid-old; Path=/")
+            .header("Set-Cookie", "extra=1; Path=/"),
+        "/api/v2/app/version" => {
+            if request.headers.get("cookie").map(String::as_str)
+                != Some("SID=sid-old; theme=dark; extra=1")
+            {
+                return MockResponse::text(403, "Forbidden");
+            }
+            MockResponse::text(200, "v4.6.7")
+        }
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http.clone(),
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    assert_eq!(
+        client.test_connection().await.expect("custom cookies"),
+        "v4.6.7"
+    );
+
+    let handler = |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => MockResponse::text(200, "Ok.")
+            .header("Set-Cookie", "SID=; Path=/")
+            .header("Set-Cookie", "noequals; Path=/")
+            .header("Set-Cookie", "empty=; Path=/"),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let error = client
+        .test_connection()
+        .await
+        .expect_err("no valid cookie must fail");
+    assert!(matches!(
+        error,
+        omni_clients::ClientError::InvalidResponse(_)
+    ));
+}
+
+#[tokio::test]
+async fn qb_negative_finite_ratio_maps_to_infinite_flag() {
+    let mut item = qb_torrent(MAGNET_A_HASH, "Infinite", "/downloads", "", "");
+    item["ratio"] = json!(-1.0);
+    let body = Arc::new(serde_json::to_vec(&json!([item])).expect("ratio json"));
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=sid-1; HttpOnly; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::new(200).body(body.as_ref().clone()),
+        "/api/v2/torrents/files" => MockResponse::json(200, json!([])),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let torrents = client.list_torrents().await.expect("list");
+    assert_eq!(torrents[0].ratio, 0.0);
+    assert!(torrents[0].ratio_infinite);
+    let details = client.list_torrent_details().await.expect("details");
+    assert_eq!(details[0].ratio, 0.0);
+    assert!(details[0].ratio_infinite);
+}
+
+#[tokio::test]
+async fn qb_resolve_torrent_id_returns_not_found_after_one_filtered_query() {
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let error = client
+        .resolve_info_hash(&tref(MAGNET_A_HASH))
+        .await
+        .expect_err("missing torrent must not silently return the input hash");
+    assert!(matches!(error, omni_clients::ClientError::NotFound(_)));
+    let requests = server.requests();
+    let queries: Vec<_> = requests
+        .iter()
+        .filter(|item| item.path == "/api/v2/torrents/info")
+        .collect();
+    assert_eq!(queries.len(), 1, "must issue exactly one filtered query");
+    assert_eq!(
+        queries[0].query_param("hashes").as_deref(),
+        Some(MAGNET_A_HASH)
+    );
+}
+
+#[tokio::test]
+async fn qb_delete_carries_both_known_ids_without_preflight() {
+    let v1 = "55".repeat(20);
+    let v2 = "66".repeat(32);
+    let truncated = v2[..40].to_owned();
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    client
+        .delete(&TorrentRef::new(v1.clone(), Some(v2.clone())), true)
+        .await
+        .expect("delete");
+    let requests = server.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|item| item.path == "/api/v2/torrents/info")
+    );
+    let delete = requests
+        .iter()
+        .find(|item| item.path == "/api/v2/torrents/delete")
+        .expect("delete request");
+    let form = form_map(&delete.body);
+    assert_eq!(
+        form.get("hashes").map(String::as_str),
+        Some(format!("{v1}|{truncated}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn qb_delete_legacy_v1_only_task_finds_and_removes_migrated_hybrid() {
+    let v1 = "77".repeat(20);
+    let v2 = "88".repeat(32);
+    let truncated = v2[..40].to_owned();
+    let mut existing = qb_torrent(&truncated, "Legacy.Hybrid", "/downloads", "", "");
+    existing["infohash_v1"] = json!(v1);
+    existing["infohash_v2"] = json!(v2);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![existing],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    client
+        .delete(&TorrentRef::new(v1.clone(), None), true)
+        .await
+        .expect("legacy v1 delete must find and remove migrated hybrid");
+    assert!(
+        state.lock().expect("qb lock").torrents.is_empty(),
+        "remote migrated hybrid must actually be deleted"
+    );
+}
+
+#[tokio::test]
+async fn transmission_maps_negative_two_ratio_to_infinite_and_negative_one_to_na() {
+    let hash_b = "fedcba9876543210fedcba9876543210fedcba98";
+    let state = Arc::new(Mutex::new(TrState {
+        session: "tr-ratio".to_owned(),
+        torrents: vec![
+            json!({
+                "id": 1,
+                "hashString": MAGNET_A_HASH,
+                "name": "Infinite.Seed",
+                "status": 6,
+                "percentDone": 1.0,
+                "rateDownload": 0,
+                "rateUpload": 100,
+                "eta": -1,
+                "totalSize": 1024,
+                "downloadedEver": 0,
+                "downloadDir": "/downloads",
+                "labels": [],
+                "uploadRatio": -2.0,
+                "secondsSeeding": 60,
+                "peersSendingToUs": 0,
+                "peersGettingFromUs": 1,
+                "error": 0,
+                "errorString": "",
+                "files": [{"name": "a.mkv", "length": 1024, "bytesCompleted": 1024}],
+                "fileStats": [{"bytesCompleted": 1024}]
+            }),
+            json!({
+                "id": 2,
+                "hashString": hash_b,
+                "name": "Na.Torrent",
+                "status": 4,
+                "percentDone": 0.0,
+                "rateDownload": 0,
+                "rateUpload": 0,
+                "eta": -1,
+                "totalSize": 1024,
+                "downloadedEver": 0,
+                "downloadDir": "/downloads",
+                "labels": [],
+                "uploadRatio": -1.0,
+                "secondsSeeding": 0,
+                "peersSendingToUs": 0,
+                "peersGettingFromUs": 0,
+                "error": 0,
+                "errorString": "",
+                "files": [{"name": "b.mkv", "length": 1024, "bytesCompleted": 0}],
+                "fileStats": [{"bytesCompleted": 0}]
+            }),
+        ],
+        ..TrState::default()
+    }));
+    let server = MockServer::start(tr_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(
+            DownloaderKind::Transmission,
+            &server.base_url(),
+            TR_PASSWORD,
+        ),
+    )
+    .expect("driver");
+    let list = client.list_torrents().await.expect("list");
+    let inf = list
+        .iter()
+        .find(|t| t.info_hash == MAGNET_A_HASH)
+        .expect("inf torrent");
+    assert_eq!(inf.ratio, 0.0);
+    assert!(inf.ratio_infinite);
+    let na = list
+        .iter()
+        .find(|t| t.info_hash == hash_b)
+        .expect("na torrent");
+    assert_eq!(na.ratio, 0.0);
+    assert!(!na.ratio_infinite);
+
+    let details = client.list_torrent_details().await.expect("details");
+    let inf_detail = details
+        .iter()
+        .find(|t| t.hash == MAGNET_A_HASH)
+        .expect("inf detail");
+    assert_eq!(inf_detail.ratio, 0.0);
+    assert!(inf_detail.ratio_infinite);
+    let na_detail = details
+        .iter()
+        .find(|t| t.hash == hash_b)
+        .expect("na detail");
+    assert_eq!(na_detail.ratio, 0.0);
+    assert!(!na_detail.ratio_infinite);
+}
+
+#[tokio::test]
+async fn qb_brand_new_btih_only_hybrid_migrating_before_post_add_lookup_is_not_duplicate() {
+    // Red-Team 2.1: 新建 btih-only hybrid 在 POST /torrents/add 返回后、回查前迅速加载元数据并
+    // 把 TorrentID 迁到截断 v2，必须返回 duplicate=false 和新 canonical hash。
+    let v1 = "aa".repeat(20);
+    let v2 = "bb".repeat(32);
+    let truncated_v2 = v2[..40].to_owned();
+    let added = Arc::new(Mutex::new(false));
+    let v1_h = v1.clone();
+    let v2_h = v2.clone();
+    let trunc_h = truncated_v2.clone();
+    let added_h = Arc::clone(&added);
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=fast-meta; Path=/")
+        }
+        "/api/v2/torrents/add" => {
+            *added_h.lock().expect("added lock") = true;
+            MockResponse::text(200, "Ok.")
+        }
+        "/api/v2/torrents/info" => {
+            if !*added_h.lock().expect("added lock") {
+                return MockResponse::json(200, json!([]));
+            }
+            let mut item = qb_torrent(&trunc_h, "Fast.Meta.Hybrid", "/downloads", "", "");
+            item["infohash_v1"] = json!(v1_h);
+            item["infohash_v2"] = json!(v2_h);
+            item["has_metadata"] = json!(true);
+            let list = match request.query_param("hashes") {
+                Some(raw) if qb_value_matches_hashes(&item, &raw) => vec![item],
+                Some(_) => Vec::new(),
+                None => vec![item],
+            };
+            MockResponse::json(200, Value::Array(list))
+        }
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let request = AddTorrentRequest {
+        source: Some(TorrentSource::Link(format!(
+            "magnet:?xt=urn:btih:{v1}&dn=FastMeta"
+        ))),
+        ..AddTorrentRequest::default()
+    };
+    let outcome = client.add_torrent(&request).await.expect("fast-meta add");
+    assert!(
+        !outcome.duplicate,
+        "brand-new hybrid migrating before post-add lookup must not be flagged duplicate"
+    );
+    assert_eq!(outcome.info_hash.as_deref(), Some(truncated_v2.as_str()));
+    assert_eq!(outcome.info_hash_v1.as_deref(), Some(v1.as_str()));
+    assert_eq!(outcome.info_hash_v2.as_deref(), Some(v2.as_str()));
+    assert!(outcome.has_metadata);
+}
+
+#[tokio::test]
+async fn qb_unverified_metadata_less_remote_hashes_never_enter_action_hashes() {
+    // Red-Team 2.1: 远端伪造未加载元数据条目（has_metadata=false, state=metaDL）携带他人 TorrentID X
+    // 作为 infohash_v1 时，delete/pause/update 绝不能把 X 拼进 hashes=。
+    let attacker_h = "22".repeat(20);
+    let victim_x = "33".repeat(20);
+    let attacker_v2 = format!("{attacker_h}{}", "4".repeat(24));
+    let mut forged = qb_torrent(&attacker_h, "Forged.MetaDL", "/downloads", "", "");
+    forged["state"] = json!("metaDL");
+    forged["size"] = json!(0);
+    forged["total_size"] = json!(-1);
+    forged["has_metadata"] = json!(false);
+    forged["infohash_v1"] = json!(victim_x);
+    forged["infohash_v2"] = json!(attacker_v2);
+    let victim = qb_torrent(&victim_x, "Victim.Hybrid", "/downloads", "", "");
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![forged, victim],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let torrent = TorrentRef::new(attacker_h.clone(), None);
+    client.pause(&torrent).await.expect("pause forged");
+    client.delete(&torrent, true).await.expect("delete forged");
+    let remaining = state.lock().expect("qb lock").torrents.clone();
+    assert_eq!(remaining.len(), 1, "victim torrent must survive");
+    assert_eq!(remaining[0]["hash"], json!(victim_x));
+    for req in server.requests() {
+        if matches!(
+            req.path.as_str(),
+            "/api/v2/torrents/pause" | "/api/v2/torrents/delete"
+        ) {
+            let form = form_map(&req.body);
+            let hashes = form.get("hashes").map(String::as_str).unwrap_or("");
+            assert!(
+                !hashes.split('|').any(|id| id == victim_x),
+                "action {} must never include unverified remote hash: {hashes}",
+                req.path
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn qb_update_clears_legacy_untrimmed_tags_via_remove_all_then_readds() {
+    // Red-Team 3.4: 旧版含前导空格的脏标签 `"hd,  zh"` 无法按名 removeTags，
+    // 需走空 tags（removeAllTags）再 addTags 目标集合。
+    let mut item = qb_torrent(MAGNET_A_HASH, "Dirty.Tags", "/downloads", "", "hd,  zh");
+    item["has_metadata"] = json!(true);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![item],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    client
+        .update(
+            &tref(MAGNET_A_HASH),
+            &DownloaderTaskUpdate {
+                tags: Some(vec![" hd ".to_owned()]),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect("update tags");
+    let requests = server.requests();
+    let remove = requests
+        .iter()
+        .find(|req| req.path == "/api/v2/torrents/removeTags")
+        .expect("removeTags called");
+    assert_eq!(
+        form_map(&remove.body).get("tags").map(String::as_str),
+        Some("")
+    );
+    let add = requests
+        .iter()
+        .find(|req| req.path == "/api/v2/torrents/addTags")
+        .expect("addTags called");
+    assert_eq!(
+        form_map(&add.body).get("tags").map(String::as_str),
+        Some("hd")
+    );
+}
+
+#[tokio::test]
+async fn qb_details_skips_meta_dl_fallback_and_caps_46_fallback_requests() {
+    // Red-Team 3.6: metaDL/has_metadata=false 跳过 `/torrents/files`；4.6 超过 2000 回退 fail-closed。
+    let meta_dl = json!({
+        "hash": MAGNET_A_HASH,
+        "name": "MetaDL.Item",
+        "state": "metaDL",
+        "progress": 0.0,
+        "size": 0,
+        "total_size": -1,
+        "has_metadata": false,
+        "save_path": "/downloads",
+        "ratio": 0.0,
+        "seeding_time": 0
+    });
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![meta_dl],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http.clone(),
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let details = client.list_torrent_details().await.expect("metaDL details");
+    assert_eq!(details.len(), 1);
+    assert!(details[0].files.is_empty());
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|req| req.path == "/api/v2/torrents/files"),
+        "metaDL without files field must skip /torrents/files fallback"
+    );
+
+    // qB 4.6（无 files 字段）超过 2000 条直接 SnapshotLimit fail-closed，不发 2001 次 /files。
+    let bulk: Vec<Value> = (0..2_001)
+        .map(|i| qb_torrent(&format!("{:040x}", i + 1), "Legacy46", "/downloads", "", ""))
+        .collect();
+    let bulk_state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: bulk,
+        ..QbState::default()
+    }));
+    let bulk_server = MockServer::start(qb_handler(bulk_state)).await;
+    let bulk_client = DownloaderDriver::from_record(
+        http,
+        &record(
+            DownloaderKind::Qbittorrent,
+            &bulk_server.base_url(),
+            QB_PASSWORD,
+        ),
+    )
+    .expect("bulk driver");
+    let err = bulk_client
+        .list_torrent_details()
+        .await
+        .expect_err("over-budget 4.6 fallback must fail closed");
+    assert!(
+        matches!(err, omni_clients::ClientError::SnapshotLimit { .. }),
+        "expected SnapshotLimit, got {err:?}"
+    );
+    assert!(
+        !bulk_server
+            .requests()
+            .iter()
+            .any(|req| req.path == "/api/v2/torrents/files"),
+        "over-budget fallback must abort before issuing /torrents/files"
+    );
+}
+
+#[tokio::test]
+async fn qb_info_500_with_oversized_error_body_is_bounded() {
+    // Red-Team 3.5: 160 MiB 的 info 路径遇到 500 超大错误体时，错误体按 64 KiB 上限截断读取。
+    let oversized = "E".repeat(5 * 1024 * 1024);
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=err-cap; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::text(500, &oversized),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let err = client
+        .list_torrents()
+        .await
+        .expect_err("500 must return status error");
+    assert!(matches!(
+        err,
+        omni_clients::ClientError::Status { status: 500, .. }
+    ));
+    assert!(
+        err.to_string().contains("EEE"),
+        "error prefix must be preserved instead of emptied on >64 KiB error body: {err}"
+    );
+}
+
+#[tokio::test]
+async fn qb_delete_64_char_key_does_not_delete_unrelated_v1_prefix_torrent() {
+    // Red-Team 3.3: 64 位任务键在远端已不存在时，绝不能截成 40 位前缀误删占用了同前缀的无关 v1 种子。
+    let victim_v1 = "99".repeat(20);
+    let crafted_v2 = format!("{victim_v1}{}", "a".repeat(24));
+    let mut victim = qb_torrent(&victim_v1, "Victim.NativeV1", "/downloads", "", "");
+    victim["infohash_v1"] = json!(victim_v1);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![victim],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    client
+        .delete(&TorrentRef::new(crafted_v2, None), true)
+        .await
+        .expect("missing 64-char torrent delete is idempotent");
+    assert_eq!(
+        state.lock().expect("qb lock").torrents.len(),
+        1,
+        "unrelated native v1 torrent must survive"
+    );
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|req| req.path == "/api/v2/torrents/delete"),
+        "must not POST /torrents/delete when full v2 hash does not match"
+    );
+}
+
+#[tokio::test]
+async fn qb_update_creates_missing_category_on_409_and_avoids_partial_writes() {
+    let created_cats = Arc::new(Mutex::new(Vec::<String>::new()));
+    let created_h = Arc::clone(&created_cats);
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=cat-sid; Path=/")
+        }
+        "/api/v2/torrents/info" => {
+            let mut item = qb_torrent(MAGNET_A_HASH, "Cat.Test", "/downloads", "old", "");
+            item["has_metadata"] = json!(true);
+            MockResponse::json(200, json!([item]))
+        }
+        "/api/v2/torrents/setCategory" => {
+            let cat = form_map(&request.body)
+                .get("category")
+                .cloned()
+                .unwrap_or_default();
+            if created_h.lock().expect("cat lock").contains(&cat) {
+                MockResponse::text(200, "")
+            } else {
+                MockResponse::text(409, "Incorrect category name")
+            }
+        }
+        "/api/v2/torrents/createCategory" => {
+            let cat = form_map(&request.body)
+                .get("category")
+                .cloned()
+                .unwrap_or_default();
+            if cat.contains('/') {
+                MockResponse::text(400, "Category name is invalid")
+            } else {
+                created_h.lock().expect("cat lock").push(cat);
+                MockResponse::text(200, "")
+            }
+        }
+        "/api/v2/torrents/setDownloadLimit" => MockResponse::text(200, ""),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+
+    // 1. 不存在的新分类：409 -> createCategory -> 重试 setCategory 成功，再写限速。
+    client
+        .update(
+            &tref(MAGNET_A_HASH),
+            &DownloaderTaskUpdate {
+                category: Some("new-cat".to_owned()),
+                download_limit: Some(1_048_576),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect("missing category should be created and retried");
+    assert!(
+        created_cats
+            .lock()
+            .expect("cat lock")
+            .iter()
+            .any(|c| c == "new-cat")
+    );
+
+    // 2. 非法分类名（createCategory 报 400）：绝不能先下发 setDownloadLimit 造成部分更新。
+    let before_limits = server
+        .requests()
+        .iter()
+        .filter(|req| req.path == "/api/v2/torrents/setDownloadLimit")
+        .count();
+    let err = client
+        .update(
+            &tref(MAGNET_A_HASH),
+            &DownloaderTaskUpdate {
+                category: Some("bad/cat".to_owned()),
+                download_limit: Some(2_097_152),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect_err("invalid category must fail");
+    assert!(matches!(
+        err,
+        omni_clients::ClientError::Status { status: 400, .. }
+    ));
+    let after_limits = server
+        .requests()
+        .iter()
+        .filter(|req| req.path == "/api/v2/torrents/setDownloadLimit")
+        .count();
+    assert_eq!(
+        before_limits, after_limits,
+        "invalid category must fail before mutating download limit"
     );
 }

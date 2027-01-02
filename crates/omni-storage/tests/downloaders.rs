@@ -78,6 +78,7 @@ fn new_task(downloader_id: i64, user_id: i64, hash: &str) -> NewDownloadTask {
         downloader_id,
         user_id,
         info_hash: hash.to_owned(),
+        alternate_hash: None,
         title: "Example.Release.2024.1080p".to_owned(),
         site_id: None,
         site_name: Some("Site".to_owned()),
@@ -2428,6 +2429,111 @@ async fn path_mappings_validation_normalization_and_persistence() {
         .await
         .expect("64 mappings are allowed");
     assert_eq!(created_max.path_mappings.len(), 64);
+
+    database.close().await;
+}
+
+#[tokio::test]
+async fn migrate_and_upsert_preserve_other_side_alternate_hash() {
+    let (database, _dir, _db_path) = test_database("hybrid-alternate-migration").await;
+    let downloaders = DownloaderRepo::new(database.pool().clone(), test_vault(1));
+    let tasks = DownloadTaskRepo::new(database.pool().clone());
+    let user_id = insert_user(&database, "hybrid-user").await;
+    let downloader = downloaders
+        .create(&new_downloader("HybridQb"))
+        .await
+        .expect("downloader");
+
+    let v1 = info_hash('1');
+    let v2_64 = format!("{}abcdef0123456789abcdef01", info_hash('2'));
+    let v2_40 = v2_64[..40].to_owned();
+
+    // Case 1: (v1, Some(v2_40)) -> migrate to v2_40 swaps cleanly instead of returning Conflict.
+    let mut t1 = new_task(downloader.id, user_id, &v1);
+    t1.alternate_hash = Some(v2_40.clone());
+    let created = tasks.upsert_owned(&t1, false).await.expect("insert t1");
+    assert_eq!(created.info_hash, v1);
+    assert_eq!(created.alternate_hash.as_deref(), Some(v2_40.as_str()));
+
+    let swapped = tasks
+        .migrate_info_hash(downloader.id, &v1, &v2_40, user_id, created.id)
+        .await
+        .expect("swap must succeed")
+        .expect("task exists");
+    assert_eq!(swapped.info_hash, v2_40);
+    assert_eq!(swapped.alternate_hash.as_deref(), Some(v1.as_str()));
+
+    // Case 2: (v1_b, Some(v2_64_b)) -> migrate to v2_40_b preserves v1_b instead of keeping v2_64_b.
+    let v1_b = info_hash('3');
+    let v2_64_b = format!("{}0123456789abcdef01234567", info_hash('4'));
+    let v2_40_b = v2_64_b[..40].to_owned();
+    let mut t2 = new_task(downloader.id, user_id, &v1_b);
+    t2.alternate_hash = Some(v2_64_b.clone());
+    let created_b = tasks.upsert_owned(&t2, false).await.expect("insert t2");
+    let migrated_b = tasks
+        .migrate_info_hash(downloader.id, &v1_b, &v2_40_b, user_id, created_b.id)
+        .await
+        .expect("migrate b")
+        .expect("task b exists");
+    assert_eq!(migrated_b.info_hash, v2_40_b);
+    assert_eq!(migrated_b.alternate_hash.as_deref(), Some(v1_b.as_str()));
+
+    // Case 3: (v2_64_c, Some(v1_c)) -> migrate to v2_40_c keeps v1_c.
+    let v1_c = info_hash('5');
+    let v2_64_c = format!("{}fedcba9876543210fedcba98", info_hash('6'));
+    let v2_40_c = v2_64_c[..40].to_owned();
+    let mut t3 = new_task(downloader.id, user_id, &v2_64_c);
+    t3.alternate_hash = Some(v1_c.clone());
+    let created_c = tasks.upsert_owned(&t3, false).await.expect("insert t3");
+    let migrated_c = tasks
+        .migrate_info_hash(downloader.id, &v2_64_c, &v2_40_c, user_id, created_c.id)
+        .await
+        .expect("migrate c")
+        .expect("task c exists");
+    assert_eq!(migrated_c.info_hash, v2_40_c);
+    assert_eq!(migrated_c.alternate_hash.as_deref(), Some(v1_c.as_str()));
+
+    // Case 4: upsert matching via alternate_hash never self-aliases alternate_hash == info_hash.
+    let v1_d = info_hash('7');
+    let v2_40_d = info_hash('8');
+    let t4 = new_task(downloader.id, user_id, &v2_40_d);
+    let created_d = tasks.upsert_owned(&t4, false).await.expect("insert t4");
+    assert!(created_d.alternate_hash.is_none());
+    let mut t4_repush = new_task(downloader.id, user_id, &v1_d);
+    t4_repush.alternate_hash = Some(v2_40_d.clone());
+    let merged_d = tasks
+        .upsert_owned(&t4_repush, false)
+        .await
+        .expect("repush t4");
+    assert_eq!(merged_d.id, created_d.id);
+    assert_eq!(merged_d.info_hash, v2_40_d);
+    assert_eq!(merged_d.alternate_hash.as_deref(), Some(v1_d.as_str()));
+
+    // Case 5 (Red-Team 4.2): fill_alternate_hash must not occupy another task's primary info_hash.
+    let h_owner = info_hash('9');
+    let h_other = info_hash('a');
+    let owner_row = tasks
+        .upsert_owned(&new_task(downloader.id, user_id, &h_owner), false)
+        .await
+        .expect("insert owner");
+    let other_row = tasks
+        .upsert_owned(&new_task(downloader.id, user_id, &h_other), false)
+        .await
+        .expect("insert other");
+    let filled = tasks
+        .fill_alternate_hash(
+            downloader.id,
+            &other_row.info_hash,
+            user_id,
+            other_row.id,
+            &owner_row.info_hash,
+        )
+        .await
+        .expect("fill_alternate_hash");
+    assert!(
+        !filled,
+        "fill_alternate_hash must not write another task's info_hash as alternate_hash"
+    );
 
     database.close().await;
 }

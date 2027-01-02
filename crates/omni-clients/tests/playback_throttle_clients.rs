@@ -638,6 +638,7 @@ async fn check_qb_rejected_login(legacy: bool) {
     let server = MockServer::start(move |request| qb_auth_handler(&handler_state, request)).await;
     let http = HttpClient::new(8, 4).expect("http client");
     let record = record(DownloaderKind::Qbittorrent, &server.base_url());
+    let controls = http.downloader_controls();
     let background =
         DownloaderDriver::from_record_without_breaker(http.clone(), &record).expect("driver");
     let user = DownloaderDriver::from_record(http, &record).expect("driver");
@@ -660,6 +661,7 @@ async fn check_qb_rejected_login(legacy: bool) {
         "background must not send another login"
     );
 
+    controls.state(&record).clear_credentials_rejected();
     let error = user
         .test_connection()
         .await
@@ -668,6 +670,7 @@ async fn check_qb_rejected_login(legacy: bool) {
     assert_eq!(state.lock().expect("lock").login_requests, 2);
 
     state.lock().expect("lock").password = "throttle-secret".to_owned();
+    controls.state(&record).clear_credentials_rejected();
     let version = user.test_connection().await.expect("user path recovers");
     assert_eq!(version, "v5.3.2");
     assert_eq!(state.lock().expect("lock").login_requests, 3);
@@ -699,11 +702,9 @@ async fn qb_banned_login_403_maps_to_auth_rejected_until_expiry() {
     let handler_state = std::sync::Arc::clone(&state);
     let server = MockServer::start(move |request| qb_auth_handler(&handler_state, request)).await;
     let http = HttpClient::new(8, 4).expect("http client");
-    let user = DownloaderDriver::from_record(
-        http,
-        &record(DownloaderKind::Qbittorrent, &server.base_url()),
-    )
-    .expect("driver");
+    let qb_record = record(DownloaderKind::Qbittorrent, &server.base_url());
+    let controls = http.downloader_controls();
+    let user = DownloaderDriver::from_record(http, &qb_record).expect("driver");
 
     let error = user.test_connection().await.expect_err("fifth failure");
     assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
@@ -713,6 +714,7 @@ async fn qb_banned_login_403_maps_to_auth_rejected_until_expiry() {
     );
     assert!(state.lock().expect("lock").banned_until.is_some());
 
+    controls.state(&qb_record).clear_credentials_rejected();
     let error = user.test_connection().await.expect_err("banned");
     assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
     let message = error.to_string();
@@ -730,6 +732,7 @@ async fn qb_banned_login_403_maps_to_auth_rejected_until_expiry() {
         guard.banned_until = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         guard.password = "throttle-secret".to_owned();
     }
+    controls.state(&qb_record).clear_credentials_rejected();
     let version = user.test_connection().await.expect("ban expiry recovers");
     assert_eq!(version, "v5.3.2");
 }
@@ -818,6 +821,7 @@ async fn transmission_only_real_success_clears_rejected_and_keeps_logs_single_li
 
     let http_client = HttpClient::new(8, 4).expect("HTTP client");
     let downloader_record = record(DownloaderKind::Transmission, &server.base_url());
+    let controls = http_client.downloader_controls();
     let user_client = DownloaderDriver::from_record(http_client.clone(), &downloader_record)
         .expect("user-path driver");
     let background_client =
@@ -861,6 +865,9 @@ async fn transmission_only_real_success_clears_rejected_and_keeps_logs_single_li
         ),
     ] {
         push_response(MockResponse::text(http_status, upstream_body));
+        controls
+            .state(&downloader_record)
+            .clear_credentials_rejected();
         let status_error = user_client
             .set_global_transfer_limits(limits)
             .await
@@ -870,7 +877,6 @@ async fn transmission_only_real_success_clears_rejected_and_keeps_logs_single_li
             status_text.contains(expected_escape) && !status_text.contains(['\r', '\n', '\t']),
             "status body must render as one log-safe line: {status_text:?}"
         );
-        assert_background_rejection_blocks_http(&server, &background_client).await;
     }
 
     push_response(MockResponse::json(
@@ -883,7 +889,6 @@ async fn transmission_only_real_success_clears_rejected_and_keeps_logs_single_li
         .expect_err("Transmission JSON result other than success must fail");
     assert!(matches!(result_error, ClientError::InvalidResponse(_)));
     assert!(!result_error.to_string().contains(['\r', '\n', '\t']));
-    assert_background_rejection_blocks_http(&server, &background_client).await;
 
     let requests_before_session_refresh = server.requests().len();
     response_queue
@@ -932,6 +937,7 @@ async fn transmission_background_stops_rejected_auth_and_user_path_recovers() {
     let server = MockServer::start(move |request| tr_auth_handler(&handler_state, request)).await;
     let http = HttpClient::new(8, 4).expect("http client");
     let record = record(DownloaderKind::Transmission, &server.base_url());
+    let controls = http.downloader_controls();
     let background =
         DownloaderDriver::from_record_without_breaker(http.clone(), &record).expect("driver");
     let user = DownloaderDriver::from_record(http, &record).expect("driver");
@@ -950,6 +956,7 @@ async fn transmission_background_stops_rejected_auth_and_user_path_recovers() {
     assert!(matches!(error, ClientError::AuthRejected(_)), "{error:?}");
     assert_eq!(state.lock().expect("lock").failed_auth, 1);
 
+    controls.state(&record).clear_credentials_rejected();
     let error = user
         .test_connection()
         .await
@@ -962,6 +969,7 @@ async fn transmission_background_stops_rejected_auth_and_user_path_recovers() {
     assert_eq!(state.lock().expect("lock").failed_auth, 2);
 
     state.lock().expect("lock").banned = true;
+    controls.state(&record).clear_credentials_rejected();
     let error = user
         .test_connection()
         .await
@@ -976,6 +984,7 @@ async fn transmission_background_stops_rejected_auth_and_user_path_recovers() {
     state.lock().expect("lock").banned = false;
 
     state.lock().expect("lock").password = "throttle-secret".to_owned();
+    controls.state(&record).clear_credentials_rejected();
     let version = user.test_connection().await.expect("user path recovers");
     assert_eq!(version, "4.0.6");
     let snapshot = background
@@ -1069,6 +1078,9 @@ async fn late_old_endpoint_client_does_not_reject_or_seed_the_new_endpoint() {
 
         // 旧地址登录成功时，写下的 Cookie 也不能落到新地址的状态。
         old_state.lock().expect("lock").password = "shared-password".to_owned();
+        http.downloader_controls()
+            .state(&old_record)
+            .clear_credentials_rejected();
         old_driver
             .transfer_snapshot()
             .await

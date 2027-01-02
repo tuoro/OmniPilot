@@ -171,6 +171,14 @@ h3 {
     overflow: visible;
   }
 
+  /* --edge 由 AmbientLight.vue 按当前影片写入。 */
+  html,
+  body,
+  .app {
+    background: var(--edge, var(--bg));
+    transition: background var(--s);
+  }
+
   .app {
     min-height: 100svh;
     container: none;

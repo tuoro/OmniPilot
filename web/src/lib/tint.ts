@@ -88,6 +88,9 @@ export const lightTint = cached((data) =>
   ].join(', '),
 )
 
+/** 深色主题的页面底色：很暗，只带一点影片的颜色，见 AmbientLight.vue。 */
+export const darkTint = cached((data) => color(tone(data, 0, SIZE), 0.17, 0.034))
+
 /**
  * 首页大图下缘：先融进影片自己的颜色，再变淡到页面底色。
  * 深色直接淡到白色，中间一定会经过灰。

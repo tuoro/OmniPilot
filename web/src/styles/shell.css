@@ -66,9 +66,17 @@
     height: calc(100dvh + var(--o) * 2dvh);
   }
 
-  /* 工具栏后面只有页面底色，氛围光到窗口底边（90% 处）时要正好融进去。 */
+  /* 状态栏和工具栏后面只有页面底色：氛围光到窗口的上下两边（10% 和 90% 处）正好融进去。 */
+  .amb i {
+    mask-image: linear-gradient(180deg, transparent 10%, #000 24%, #000 73%, transparent 90%);
+  }
+
   .amb::after {
-    background: linear-gradient(180deg, rgba(6, 6, 8, 0.25) 10%, rgba(6, 6, 8, 0.74) 73%, var(--bg) 90%);
+    background: linear-gradient(180deg, transparent 10%, rgba(6, 6, 8, 0.3) 24%, rgba(6, 6, 8, 0.66) 73%, transparent 90%);
+  }
+
+  [data-skin="light"] .amb i {
+    mask-image: linear-gradient(180deg, transparent, #000 14%);
   }
 }
 

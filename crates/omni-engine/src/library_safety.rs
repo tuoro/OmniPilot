@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use omni_clients::{
     ClientError, DownloaderDriver, HttpClient, MAX_SNAPSHOT_TIMEOUT_SECS, SnapshotBudget,
-    TorrentDetail,
+    TorrentDetail, TorrentRef,
 };
 use omni_emby::{
     DownloaderScanState, EmbyError, ScanStats, TorrentScanEntry, TorrentScanFile, artwork_path,
@@ -93,6 +93,8 @@ pub struct TorrentInfo {
     pub total_size_bytes: u64,
     /// 分享率。
     pub ratio: f64,
+    /// 分享率是否为“无限”。
+    pub ratio_infinite: bool,
     /// 已做种秒数。
     pub seeding_time_secs: u64,
     /// 是否多文件/多条目（爆炸半径 > 1）。
@@ -176,6 +178,8 @@ pub struct OrphanUnlinkedTorrent {
     pub size_bytes: u64,
     /// 分享率。
     pub ratio: f64,
+    /// 分享率是否为“无限”。
+    pub ratio_infinite: bool,
     /// 已做种秒数。
     pub seeding_time_secs: u64,
     /// 是否多文件。
@@ -779,6 +783,7 @@ impl LibrarySafetyService {
                 state: safe_display_name(&detail.state),
                 total_size_bytes: detail.total_size_bytes,
                 ratio: detail.ratio,
+                ratio_infinite: detail.ratio_infinite,
                 seeding_time_secs: detail.seeding_time_secs,
                 is_multi_file,
                 file_count: detail.raw_file_count.max(detail.files.len()),
@@ -842,6 +847,7 @@ impl LibrarySafetyService {
                 state: safe_display_name(&refreshed.state),
                 total_size_bytes: refreshed.total_size_bytes,
                 ratio: refreshed.ratio,
+                ratio_infinite: refreshed.ratio_infinite,
                 seeding_time_secs: refreshed.seeding_time_secs,
                 is_multi_file,
                 file_count: refreshed.raw_file_count.max(refreshed.files.len()),
@@ -868,8 +874,11 @@ impl LibrarySafetyService {
                 }
             };
             let timeout = downloader_timeout(&record);
-            let delete_result =
-                tokio::time::timeout(timeout, driver.delete(&refreshed.hash, true)).await;
+            let delete_result = tokio::time::timeout(
+                timeout,
+                driver.delete(&TorrentRef::new(refreshed.hash.clone(), None), true),
+            )
+            .await;
             match delete_result {
                 Ok(Ok(())) => {}
                 Ok(Err(ClientError::Timeout(_))) | Err(_) => {
@@ -1078,6 +1087,7 @@ impl LibrarySafetyService {
                     state: safe_display_name(&detail.state),
                     size_bytes: detail.total_size_bytes,
                     ratio: detail.ratio,
+                    ratio_infinite: detail.ratio_infinite,
                     seeding_time_secs: detail.seeding_time_secs,
                     is_multi_file: detail.raw_file_count > 1
                         || detail.files.len() > 1
@@ -1444,7 +1454,11 @@ impl LibrarySafetyService {
                     }
                 })?;
             let timeout = downloader_timeout(record);
-            match tokio::time::timeout(timeout, driver.delete(&refreshed.hash, delete_files)).await
+            match tokio::time::timeout(
+                timeout,
+                driver.delete(&TorrentRef::new(refreshed.hash.clone(), None), delete_files),
+            )
+            .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(ClientError::Timeout(_))) | Err(_) => {
@@ -1712,7 +1726,10 @@ fn hr_warnings_for_detail(detail: &TorrentDetail) -> Vec<String> {
             detail.progress.clamp(0.0, 1.0) * 100.0
         ));
     }
-    if detail.ratio < PT_MIN_RATIO && detail.seeding_time_secs < PT_MIN_SEEDING_SECS {
+    if !detail.ratio_infinite
+        && detail.ratio < PT_MIN_RATIO
+        && detail.seeding_time_secs < PT_MIN_SEEDING_SECS
+    {
         warnings.push(format!(
             "种子分享率 {:.2} 未达 1.0 且已做种约 {} 小时（不足 72 小时），删除可能触发 PT H&R 规则",
             detail.ratio,
@@ -2037,6 +2054,7 @@ mod tests {
             progress: 1.0,
             total_size_bytes: 100,
             ratio,
+            ratio_infinite: false,
             seeding_time_secs,
             save_path: "/downloads".to_owned(),
             is_downloading,
@@ -2088,6 +2106,17 @@ mod tests {
         assert_eq!(
             sanitize_relative_path("Show: S01E02.mkv").as_deref(),
             Some("Show: S01E02.mkv")
+        );
+    }
+
+    #[test]
+    fn infinite_ratio_skips_hr_ratio_warning() {
+        let mut detail = detail("uploading", 0.0, 3600, false);
+        detail.ratio_infinite = true;
+        let warnings = hr_warnings_for_detail(&detail);
+        assert!(
+            !warnings.iter().any(|warning| warning.contains("分享率")),
+            "{warnings:?}"
         );
     }
 

@@ -1174,7 +1174,7 @@ async fn multi_file_raw_count_guard_covers_dropped_invalid_path() {
 }
 
 #[tokio::test]
-async fn truncated_downloader_list_is_not_online_confirmation_and_fails_closed() {
+async fn over_budget_downloader_snapshot_is_not_online_confirmation_and_fails_closed() {
     let _guard = SCAN_LOCK.lock().await;
     let app = TestApp::new("pt-truncated-list").await;
     let (admin, _api_key) = app.bootstrap_admin("pttrunc").await;
@@ -1217,12 +1217,17 @@ async fn truncated_downloader_list_is_not_online_confirmation_and_fails_closed()
         .expect("bound item");
     assert_eq!(bound.downloader_id, Some(1));
 
-    // 超过单次安全上限：列表不完整，绝不能当作“在线确认不存在”去清理绑定。
-    for index in 1..=2000_u64 {
-        let mut bulk = MockTorrent::movie(&format!("{index:040x}"), "bulk", "/downloads");
-        bulk.id = i64::try_from(index + 1).unwrap_or(i64::MAX);
-        mock.push(bulk);
-    }
+    // 超过单种子文件数安全上限：快照不完整，绝不能当作“在线确认不存在”去清理绑定。
+    let mut bulk = MockTorrent::movie(&"82".repeat(20), "bulk", "/downloads");
+    bulk.id = 2;
+    bulk.files = (0..=10_000)
+        .map(|index| MockFile {
+            name: format!("bulk/file-{index}.bin"),
+            size: 1,
+            completed: 1,
+        })
+        .collect();
+    mock.push(bulk);
     let rescan = scan(&app, &admin.access_token, root_id).await;
     assert_eq!(rescan.status, StatusCode::OK, "{}", rescan.text());
     let bound_after = items_in_root(&app, root_id)

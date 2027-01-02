@@ -15,7 +15,7 @@ use std::time::Duration;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use omni_clients::{
     AddTorrentRequest, ClientError, DownloaderAddOutcome, DownloaderDriver, DownloaderTaskUpdate,
-    HttpClient, SiteHttpRequest, SiteRateLimits, TorrentSource, normalize_info_hash,
+    HttpClient, SiteHttpRequest, SiteRateLimits, TorrentRef, TorrentSource, normalize_info_hash,
     parse_magnet_infohashes_checked, parse_torrent, resolve_site_url, validate_external_url,
 };
 use omni_core::{Event, EventBus, MediaType};
@@ -33,8 +33,10 @@ use crate::search::{TorrentCache, TorrentCacheItem};
 pub const MAX_LIVE_DOWNLOADERS: usize = 64;
 /// 实时进度列表最多合并的种子条目数量。
 pub const MAX_LIVE_ITEMS: usize = 10_000;
-/// 合并任务元信息时最多读取的任务行数。
-const MAX_TASK_MERGE_ROWS: u32 = 5_000;
+/// 合并任务元信息时最多读取的任务行数（与实时列表上限对齐，避免 5000 条后丢失归属）。
+const MAX_TASK_MERGE_ROWS: u32 = MAX_LIVE_ITEMS as u32;
+/// 单任务限速/做种时间上限（qB WebAPI `toInt()` 的 i32 上界）。
+const MAX_TASK_LIMIT: u64 = i32::MAX as u64;
 
 /// 下载服务错误。
 #[derive(Debug, Error)]
@@ -195,6 +197,8 @@ pub struct LiveDownload {
     pub tags: Vec<String>,
     /// 分享率。
     pub ratio: f64,
+    /// 分享率是否为“无限”。
+    pub ratio_infinite: bool,
     /// 做种者数量。
     pub seeds: Option<u32>,
     /// 下载者数量。
@@ -240,6 +244,8 @@ pub struct LiveDownloadQuery {
     pub page: u32,
     /// 每页条数。
     pub page_size: u32,
+    /// 用户显式重试被拒绝的登录（默认 false，自动轮询绝不清除凭据拒绝标记）。
+    pub retry_auth: bool,
 }
 
 /// 实时下载分页结果（附离线下载器警告）。
@@ -374,10 +380,30 @@ impl DownloadService {
     }
 
     /// 提交下载：解析/计算 info hash、安全拉取 `.torrent`、推送下载器并原子 upsert。
+    ///
+    /// 这是用户主动操作：会先清除目标下载器的凭据拒绝标记，允许重新登录一次。
     pub async fn submit_download(
         &self,
         actor: &User,
         input: SubmitDownloadInput,
+    ) -> Result<DownloadSubmission, DownloadError> {
+        self.submit_download_inner(actor, input, true).await
+    }
+
+    /// 后台（订阅等）提交下载：绝不清除凭据拒绝标记。
+    pub(crate) async fn submit_download_background(
+        &self,
+        actor: &User,
+        input: SubmitDownloadInput,
+    ) -> Result<DownloadSubmission, DownloadError> {
+        self.submit_download_inner(actor, input, false).await
+    }
+
+    async fn submit_download_inner(
+        &self,
+        actor: &User,
+        input: SubmitDownloadInput,
+        retry_auth: bool,
     ) -> Result<DownloadSubmission, DownloadError> {
         let enclosure = input.enclosure.as_deref().map(str::trim).unwrap_or("");
         let cache_hash = input
@@ -409,7 +435,18 @@ impl DownloadService {
             cache,
         } = resolved;
 
+        validate_task_limits(
+            input.download_limit,
+            input.upload_limit,
+            input.seeding_time_limit,
+        )?;
         let downloader = self.resolve_downloader(input.downloader_id).await?;
+        if retry_auth {
+            self.http
+                .downloader_controls()
+                .state(&downloader)
+                .clear_credentials_rejected();
+        }
         let mut existing = None;
         for candidate in &candidate_hashes {
             if let Some(record) = self
@@ -494,10 +531,12 @@ impl DownloadService {
             .or_else(|| non_empty(downloader.default_save_path.as_deref()));
         let category = non_empty(input.category.as_deref())
             .or_else(|| non_empty(downloader.default_category.as_deref()));
-        let tags = input
-            .tags
-            .clone()
-            .unwrap_or_else(|| downloader.default_tags.clone());
+        let tags = validate_task_tags(
+            input
+                .tags
+                .clone()
+                .unwrap_or_else(|| downloader.default_tags.clone()),
+        )?;
         let paused = input.paused;
 
         let driver = DownloaderDriver::from_record(self.http.clone(), &downloader)
@@ -585,10 +624,12 @@ impl DownloadService {
                 ));
             }
         }
+        let alternate_hash = alternate_hash_for(&canonical_hash, &outcome, &candidate_hashes);
         let new_task = NewDownloadTask {
             downloader_id: downloader.id,
             user_id: actor.id,
             info_hash: canonical_hash,
+            alternate_hash,
             title,
             site_id,
             site_name,
@@ -939,6 +980,12 @@ impl DownloadService {
                 .await
                 .map_err(DownloadError::Storage)?
         };
+        if query.retry_auth {
+            let controls = self.http.downloader_controls();
+            for record in &downloaders {
+                controls.state(record).clear_credentials_rejected();
+            }
+        }
         let scope = if actor.is_superuser {
             None
         } else {
@@ -990,13 +1037,22 @@ impl DownloadService {
         }
         let mut warnings = Vec::new();
         let mut merged: Vec<LiveDownload> = Vec::new();
+        let mut merge_truncated = false;
         while let Some(result) = futures.next().await {
             match result {
-                Ok((downloader_id, downloader_name, torrents)) => {
+                Ok((downloader_id, downloader_name, mut torrents)) => {
+                    if torrents.len() > MAX_LIVE_ITEMS {
+                        torrents.truncate(MAX_LIVE_ITEMS);
+                        warnings.push(DownloaderWarning {
+                            downloader_id,
+                            downloader_name: downloader_name.clone(),
+                            code: "truncated".to_owned(),
+                            message: format!(
+                                "下载器「{downloader_name}」返回超过 {MAX_LIVE_ITEMS} 个种子，已截断至 {MAX_LIVE_ITEMS} 条"
+                            ),
+                        });
+                    }
                     for torrent in torrents {
-                        if merged.len() >= MAX_LIVE_ITEMS {
-                            break;
-                        }
                         let mut task = task_map.get(&(downloader_id, torrent.info_hash.clone()));
                         if task.is_none() {
                             if let Some(v1) = torrent.info_hash_v1.as_deref() {
@@ -1015,9 +1071,7 @@ impl DownloadService {
                         }
                         let mut clear_task = false;
                         if let Some(record) = task {
-                            let already_aliased = record.alternate_hash.as_deref()
-                                == Some(torrent.info_hash.as_str());
-                            if record.info_hash != torrent.info_hash && !already_aliased {
+                            if record.info_hash != torrent.info_hash {
                                 match self
                                     .tasks
                                     .migrate_info_hash(
@@ -1063,6 +1117,33 @@ impl DownloadService {
                         if clear_task {
                             task = None;
                         }
+                        if let Some(record) = task {
+                            if record.info_hash == torrent.info_hash
+                                && record.alternate_hash.is_none()
+                            {
+                                if let Some(alternate) =
+                                    alternate_for_torrent(&record.info_hash, &torrent)
+                                {
+                                    if let Err(error) = self
+                                        .tasks
+                                        .fill_alternate_hash(
+                                            downloader_id,
+                                            &record.info_hash,
+                                            record.user_id,
+                                            record.id,
+                                            &alternate,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            downloader_id,
+                                            error = %error,
+                                            "download task alternate hash fill failed"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         if !actor.is_superuser
                             && !task.is_some_and(|record| record.user_id == actor.id)
                         {
@@ -1072,6 +1153,20 @@ impl DownloadService {
                             if torrent.status != status {
                                 continue;
                             }
+                        }
+                        if merged.len() >= MAX_LIVE_ITEMS {
+                            if !merge_truncated {
+                                merge_truncated = true;
+                                warnings.push(DownloaderWarning {
+                                    downloader_id: 0,
+                                    downloader_name: "全部下载器".to_owned(),
+                                    code: "truncated".to_owned(),
+                                    message: format!(
+                                        "多个下载器合并的种子超过 {MAX_LIVE_ITEMS} 条，已截断至 {MAX_LIVE_ITEMS} 条"
+                                    ),
+                                });
+                            }
+                            break;
                         }
                         let (
                             title,
@@ -1130,6 +1225,7 @@ impl DownloadService {
                             category: torrent.category.clone(),
                             tags: torrent.tags.clone(),
                             ratio: torrent.ratio,
+                            ratio_infinite: torrent.ratio_infinite,
                             seeds: torrent.seeds,
                             peers: torrent.peers,
                             added_on: torrent.added_on,
@@ -1225,17 +1321,12 @@ impl DownloadService {
             .map_err(|error| map_client_error(&error, "downloader_unavailable", "下载器"))
     }
 
-    /// 控制操作前解析远端当前 TorrentID；若与本地任务键不同则先原子迁移 DB 键。
-    async fn resolve_control_hash(
+    /// 远端当前 TorrentID 与本地任务键不同时，原子迁移 DB 键（旧 hash 存入 alternate_hash）。
+    async fn migrate_control_hash(
         &self,
-        driver: &DownloaderDriver,
         task: &DownloadTaskRecord,
-        label: &str,
+        current_hash: String,
     ) -> Result<String, DownloadError> {
-        let current_hash = driver
-            .resolve_info_hash(&task.info_hash)
-            .await
-            .map_err(|error| map_control_error(&error, label))?;
         if current_hash == task.info_hash {
             return Ok(current_hash);
         }
@@ -1273,12 +1364,17 @@ impl DownloadService {
             .load_task_for_actor(actor, downloader_id, &info_hash)
             .await?;
         let record = self.active_downloader(downloader_id).await?;
+        self.http
+            .downloader_controls()
+            .state(&record)
+            .clear_credentials_rejected();
         let driver = self.driver(&record)?;
-        let info_hash = self.resolve_control_hash(&driver, &task, "暂停").await?;
-        driver
-            .pause(&info_hash)
+        let torrent_ref = TorrentRef::new(task.info_hash.clone(), task.alternate_hash.clone());
+        let current_hash = driver
+            .pause(&torrent_ref)
             .await
             .map_err(|error| map_control_error(&error, "暂停"))?;
+        let info_hash = self.migrate_control_hash(&task, current_hash).await?;
         let updated = self
             .tasks
             .update_status(
@@ -1314,12 +1410,17 @@ impl DownloadService {
             .load_task_for_actor(actor, downloader_id, &info_hash)
             .await?;
         let record = self.active_downloader(downloader_id).await?;
+        self.http
+            .downloader_controls()
+            .state(&record)
+            .clear_credentials_rejected();
         let driver = self.driver(&record)?;
-        let info_hash = self.resolve_control_hash(&driver, &task, "恢复").await?;
-        driver
-            .resume(&info_hash)
+        let torrent_ref = TorrentRef::new(task.info_hash.clone(), task.alternate_hash.clone());
+        let current_hash = driver
+            .resume(&torrent_ref)
             .await
             .map_err(|error| map_control_error(&error, "恢复"))?;
+        let info_hash = self.migrate_control_hash(&task, current_hash).await?;
         let updated = self
             .tasks
             .update_status(
@@ -1355,22 +1456,36 @@ impl DownloadService {
         let task = self
             .load_task_for_actor(actor, downloader_id, &info_hash)
             .await?;
+        validate_task_limits(
+            input.download_limit,
+            input.upload_limit,
+            input.seeding_time_limit,
+        )?;
+        let tags = match input.tags.clone() {
+            Some(tags) => Some(validate_task_tags(tags)?),
+            None => None,
+        };
         let record = self.active_downloader(downloader_id).await?;
+        self.http
+            .downloader_controls()
+            .state(&record)
+            .clear_credentials_rejected();
         let driver = self.driver(&record)?;
         let update = DownloaderTaskUpdate {
             download_limit: input.download_limit,
             upload_limit: input.upload_limit,
             category: input.category.clone(),
-            tags: input.tags.clone(),
+            tags: tags.clone(),
             save_path: input.save_path.clone(),
             ratio_limit: input.ratio_limit,
             seeding_time_limit: input.seeding_time_limit,
         };
-        let info_hash = self.resolve_control_hash(&driver, &task, "更新").await?;
-        driver
-            .update(&info_hash, &update)
+        let torrent_ref = TorrentRef::new(task.info_hash.clone(), task.alternate_hash.clone());
+        let current_hash = driver
+            .update(&torrent_ref, &update)
             .await
             .map_err(|error| map_control_error(&error, "更新"))?;
+        let info_hash = self.migrate_control_hash(&task, current_hash).await?;
         let patch = DownloadTaskPatch {
             title: None,
             site_id: None,
@@ -1382,7 +1497,7 @@ impl DownloadService {
             episodes: None,
             save_path: input.save_path.map(Some),
             category: input.category.map(Some),
-            tags: input.tags,
+            tags,
             size_bytes: None,
             status: None,
         };
@@ -1409,7 +1524,7 @@ impl DownloadService {
         raw_hash: &str,
         delete_files: bool,
     ) -> Result<(), DownloadError> {
-        let mut info_hash = require_hash(raw_hash)?;
+        let info_hash = require_hash(raw_hash)?;
         let task = self
             .load_task_for_actor(actor, downloader_id, &info_hash)
             .await?;
@@ -1419,9 +1534,13 @@ impl DownloadService {
             .await
             .map_err(DownloadError::Storage)?;
         if let Some(record) = record.as_ref().filter(|record| record.is_active) {
+            self.http
+                .downloader_controls()
+                .state(record)
+                .clear_credentials_rejected();
             let driver = self.driver(record)?;
-            info_hash = self.resolve_control_hash(&driver, &task, "删除").await?;
-            match driver.delete(&info_hash, delete_files).await {
+            let torrent_ref = TorrentRef::new(task.info_hash.clone(), task.alternate_hash.clone());
+            match driver.delete(&torrent_ref, delete_files).await {
                 Ok(()) | Err(ClientError::NotFound(_)) => {}
                 Err(error) => return Err(map_control_error(&error, "删除")),
             }
@@ -1429,7 +1548,7 @@ impl DownloadService {
         self.tasks
             .update_status(
                 downloader_id,
-                &info_hash,
+                &task.info_hash,
                 task.user_id,
                 task.id,
                 DownloadStatus::Deleted,
@@ -1439,7 +1558,7 @@ impl DownloadService {
             .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
         let _ = self.events.publish(Event::download_deleted(
             downloader_id,
-            info_hash,
+            task.info_hash,
             task.user_id,
             delete_files,
         ));
@@ -1457,6 +1576,10 @@ impl DownloadService {
             .await
             .map_err(DownloadError::Storage)?
             .ok_or_else(|| DownloadError::NotFound("下载器不存在".to_owned()))?;
+        self.http
+            .downloader_controls()
+            .state(&record)
+            .clear_credentials_rejected();
         let started = tokio::time::Instant::now();
         let result = match DownloaderDriver::from_record(self.http.clone(), &record) {
             Ok(driver) => match driver.test_connection().await {
@@ -1489,6 +1612,129 @@ impl DownloadService {
 
 fn elapsed_ms(started: tokio::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn alternate_for_torrent(
+    record_hash: &str,
+    torrent: &omni_clients::DownloaderTorrent,
+) -> Option<String> {
+    let record_hash = normalize_info_hash(record_hash)?;
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(v1) = torrent
+        .info_hash_v1
+        .as_deref()
+        .and_then(normalize_info_hash)
+    {
+        candidates.push(v1);
+    }
+    if let Some(v2) = torrent
+        .info_hash_v2
+        .as_deref()
+        .and_then(normalize_info_hash)
+    {
+        candidates.push(v2);
+    }
+    if let Some(hash) = normalize_info_hash(&torrent.info_hash) {
+        candidates.push(hash);
+    }
+    candidates
+        .into_iter()
+        .find(|hash| !hashes_same_side(&record_hash, hash))
+}
+
+fn hashes_same_side(left: &str, right: &str) -> bool {
+    left == right
+        || (left.len() == 40 && right.len() == 64 && right.starts_with(left))
+        || (right.len() == 40 && left.len() == 64 && left.starts_with(right))
+}
+
+fn alternate_hash_for(
+    canonical: &str,
+    outcome: &DownloaderAddOutcome,
+    candidates: &[String],
+) -> Option<String> {
+    let canonical = normalize_info_hash(canonical)?;
+    let v1 = outcome
+        .info_hash_v1
+        .as_deref()
+        .and_then(normalize_info_hash);
+    let v2 = outcome
+        .info_hash_v2
+        .as_deref()
+        .and_then(normalize_info_hash);
+    if let (Some(v1), Some(v2)) = (v1.as_deref(), v2.as_deref()) {
+        if hashes_same_side(&canonical, v1) {
+            return Some(v2.to_owned());
+        }
+        if hashes_same_side(&canonical, v2) {
+            return Some(v1.to_owned());
+        }
+    }
+    let mut others: Vec<String> = candidates
+        .iter()
+        .filter_map(|hash| normalize_info_hash(hash))
+        .filter(|hash| !hashes_same_side(&canonical, hash))
+        .collect();
+    others.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    others.dedup();
+    others.into_iter().next()
+}
+
+fn validate_task_limits(
+    download_limit: Option<u64>,
+    upload_limit: Option<u64>,
+    seeding_time_limit: Option<u64>,
+) -> Result<(), DownloadError> {
+    for (value, field) in [
+        (download_limit, "download_limit"),
+        (upload_limit, "upload_limit"),
+        (seeding_time_limit, "seeding_time_limit"),
+    ] {
+        if value.is_some_and(|limit| limit > MAX_TASK_LIMIT) {
+            return Err(DownloadError::InvalidInput {
+                field,
+                message: format!("{field} 不能超过 {MAX_TASK_LIMIT}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_task_tags(tags: Vec<String>) -> Result<Vec<String>, DownloadError> {
+    const MAX_TAGS: usize = 64;
+    const MAX_TAG_CHARS: usize = 128;
+    if tags.len() > MAX_TAGS {
+        return Err(DownloadError::InvalidInput {
+            field: "tags",
+            message: format!("tags 不能超过 {MAX_TAGS} 个"),
+        });
+    }
+    let mut result = Vec::with_capacity(tags.len());
+    for tag in tags {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_TAG_CHARS {
+            return Err(DownloadError::InvalidInput {
+                field: "tags",
+                message: format!("每个标签长度须为 1 至 {MAX_TAG_CHARS} 个字符"),
+            });
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(DownloadError::InvalidInput {
+                field: "tags",
+                message: "标签不能包含控制字符".to_owned(),
+            });
+        }
+        if trimmed.contains(',') {
+            return Err(DownloadError::InvalidInput {
+                field: "tags",
+                message: "标签不能包含逗号".to_owned(),
+            });
+        }
+        if !result.iter().any(|existing: &String| existing == trimmed) {
+            result.push(trimmed.to_owned());
+        }
+    }
+    Ok(result)
 }
 
 fn require_hash(raw: &str) -> Result<String, DownloadError> {
@@ -1612,8 +1858,11 @@ fn client_error_message(error: &ClientError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadError, map_client_error, map_torrent_fetch_error};
-    use omni_clients::ClientError;
+    use super::{
+        DownloadError, MAX_LIVE_ITEMS, MAX_TASK_LIMIT, MAX_TASK_MERGE_ROWS, alternate_hash_for,
+        map_client_error, map_torrent_fetch_error, validate_task_limits, validate_task_tags,
+    };
+    use omni_clients::{ClientError, DownloaderAddOutcome};
 
     #[test]
     fn torrent_fetch_error_maps_security_rejections_to_4xx_and_never_leaks() {
@@ -1652,6 +1901,82 @@ mod tests {
         assert_eq!(mapped.message(), "种子文件拉取失败");
         assert_eq!(mapped.code(), "torrent_fetch_failed");
         assert!(!format!("{mapped:?}").contains("LEAK"));
+    }
+
+    #[test]
+    fn task_merge_rows_aligns_with_live_item_limit() {
+        assert_eq!(MAX_TASK_MERGE_ROWS as usize, MAX_LIVE_ITEMS);
+        assert_eq!(MAX_LIVE_ITEMS, 10_000);
+    }
+
+    #[test]
+    fn task_limit_and_tag_validation_rejects_without_clamping() {
+        assert!(validate_task_limits(Some(MAX_TASK_LIMIT), Some(0), None).is_ok());
+        assert!(matches!(
+            validate_task_limits(Some(MAX_TASK_LIMIT + 1), None, None),
+            Err(DownloadError::InvalidInput {
+                field: "download_limit",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_task_limits(None, Some(MAX_TASK_LIMIT + 1), None),
+            Err(DownloadError::InvalidInput {
+                field: "upload_limit",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_task_limits(None, None, Some(MAX_TASK_LIMIT + 1)),
+            Err(DownloadError::InvalidInput {
+                field: "seeding_time_limit",
+                ..
+            })
+        ));
+        assert!(validate_task_tags(vec!["a,b".to_owned()]).is_err());
+        assert!(validate_task_tags(vec!["bad\u{0007}".to_owned()]).is_err());
+        assert_eq!(
+            validate_task_tags(vec![" hd ".to_owned(), "hd".to_owned()]).expect("dedup"),
+            vec!["hd".to_owned()]
+        );
+    }
+
+    #[test]
+    fn alternate_hash_picks_the_other_hash_side() {
+        let v1 = "11".repeat(20);
+        let v2 = "22".repeat(32);
+        let prefix = v2[..40].to_owned();
+        let hybrid = DownloaderAddOutcome {
+            info_hash: Some(v1.clone()),
+            duplicate: false,
+            name: None,
+            info_hash_v1: Some(v1.clone()),
+            info_hash_v2: Some(v2.clone()),
+        };
+        assert_eq!(alternate_hash_for(&v1, &hybrid, &[]), Some(v2.clone()));
+        assert_eq!(alternate_hash_for(&prefix, &hybrid, &[]), Some(v1.clone()));
+        let v2_only = DownloaderAddOutcome {
+            info_hash: Some(v2.clone()),
+            duplicate: false,
+            name: None,
+            info_hash_v1: None,
+            info_hash_v2: Some(v2.clone()),
+        };
+        assert_eq!(
+            alternate_hash_for(&v2, &v2_only, &[v2.clone(), prefix]),
+            None
+        );
+        let magnet_only = DownloaderAddOutcome {
+            info_hash: Some(v1.clone()),
+            duplicate: false,
+            name: None,
+            info_hash_v1: None,
+            info_hash_v2: None,
+        };
+        assert_eq!(
+            alternate_hash_for(&v1, &magnet_only, &[v1.clone(), v2.clone()]),
+            Some(v2)
+        );
     }
 
     #[test]

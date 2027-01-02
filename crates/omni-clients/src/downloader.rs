@@ -34,8 +34,6 @@ pub const DOWNLOADER_CONTROL_MAX_CAPACITY: u64 = 64;
 pub const DOWNLOADER_PER_CONCURRENCY: usize = 4;
 /// 认证会话缓存 TTL（30 分钟）。
 pub const DOWNLOADER_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
-/// 单次下载器列表返回的最大种子数（响应体本身另受 4 MiB 上限约束）。
-pub(crate) const MAX_DOWNLOADER_TORRENTS: usize = 2_000;
 /// 单个种子最多解析的文件条目数量（响应体同时受 4 MiB 上限约束）。
 pub const MAX_TORRENT_FILE_ENTRIES: usize = 10_000;
 /// 单次下载器快照聚合允许的最大文件条目总数。
@@ -145,6 +143,8 @@ pub struct TorrentDetail {
     pub total_size_bytes: u64,
     /// 分享率。
     pub ratio: f64,
+    /// 分享率是否为“无限”（qBittorrent 以负有限值表示；对外 `ratio` 固定为 0）。
+    pub ratio_infinite: bool,
     /// 已做种秒数。
     pub seeding_time_secs: u64,
     /// 下载器保存目录。
@@ -486,6 +486,41 @@ pub struct AddTorrentRequest {
     pub upload_limit: Option<u64>,
 }
 
+/// 任务在下载器中的身份别名载体：主 info hash 与可选另一侧 hash。
+///
+/// 混合种子的 v1（40 位）与 v2（64 位）可能同时被持久化；驱动在查询/动作前
+/// 会把它们归一化为 qBittorrent 的 40 位 TorrentID 并去重。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentRef {
+    /// 主 info hash（40/64 位小写十六进制）。
+    pub info_hash: String,
+    /// 另一侧 info hash（混合种子 v1/v2 别名）。
+    pub alternate_hash: Option<String>,
+}
+
+impl TorrentRef {
+    /// 构造别名载体。
+    #[must_use]
+    pub fn new(info_hash: impl Into<String>, alternate_hash: Option<String>) -> Self {
+        Self {
+            info_hash: info_hash.into(),
+            alternate_hash,
+        }
+    }
+
+    /// 全部已知 hash（主 hash 在前，去重）。
+    #[must_use]
+    pub fn known_hashes(&self) -> Vec<String> {
+        let mut hashes = vec![self.info_hash.clone()];
+        if let Some(alternate) = self.alternate_hash.as_ref() {
+            if !alternate.is_empty() && !hashes.contains(alternate) {
+                hashes.push(alternate.clone());
+            }
+        }
+        hashes
+    }
+}
+
 /// 任务控制/更新请求。
 #[derive(Debug, Clone, Default)]
 pub struct DownloaderTaskUpdate {
@@ -495,7 +530,8 @@ pub struct DownloaderTaskUpdate {
     pub upload_limit: Option<u64>,
     /// 分类（仅 qBittorrent 支持）。
     pub category: Option<String>,
-    /// 标签（qBittorrent 追加 / Transmission 替换）。
+    /// 标签集合替换（qBittorrent 按与远端当前标签的差集调用 addTags/removeTags；
+    /// Transmission 使用 `labels` 替换）。
     pub tags: Option<Vec<String>>,
     /// 保存路径（Transmission 使用 `torrent-set-location`）。
     pub save_path: Option<String>,
@@ -538,6 +574,8 @@ pub struct DownloaderTorrent {
     pub tags: Vec<String>,
     /// 分享率。
     pub ratio: f64,
+    /// 分享率是否为“无限”。
+    pub ratio_infinite: bool,
     /// 做种者数量。
     pub seeds: Option<u32>,
     /// 下载者数量。
@@ -709,26 +747,33 @@ impl DownloaderDriver {
     }
 
     /// 解析远端当前 TorrentID；qBittorrent 在 hybrid metadata 到达后可能迁移 TorrentID。
-    pub async fn resolve_info_hash(&self, info_hash: &str) -> Result<String, ClientError> {
+    /// 找不到种子返回 [`ClientError::NotFound`]，绝不静默返回原 hash。
+    pub async fn resolve_info_hash(&self, torrent: &TorrentRef) -> Result<String, ClientError> {
         match self {
-            Self::QBittorrent(client) => client.resolve_torrent_id(info_hash).await,
-            Self::Transmission(_) => Ok(info_hash.to_owned()),
+            Self::QBittorrent(client) => client.resolve_torrent_id(torrent).await,
+            Self::Transmission(_) => Ok(torrent.info_hash.clone()),
         }
     }
 
-    /// 暂停种子。
-    pub async fn pause(&self, info_hash: &str) -> Result<(), ClientError> {
+    /// 暂停种子；返回远端当前 TorrentID（Transmission 原样返回主 hash）。
+    pub async fn pause(&self, torrent: &TorrentRef) -> Result<String, ClientError> {
         match self {
-            Self::QBittorrent(client) => client.pause(info_hash).await,
-            Self::Transmission(client) => client.pause(info_hash).await,
+            Self::QBittorrent(client) => client.pause(torrent).await,
+            Self::Transmission(client) => {
+                client.pause(&torrent.info_hash).await?;
+                Ok(torrent.info_hash.clone())
+            }
         }
     }
 
-    /// 恢复种子。
-    pub async fn resume(&self, info_hash: &str) -> Result<(), ClientError> {
+    /// 恢复种子；返回远端当前 TorrentID（Transmission 原样返回主 hash）。
+    pub async fn resume(&self, torrent: &TorrentRef) -> Result<String, ClientError> {
         match self {
-            Self::QBittorrent(client) => client.resume(info_hash).await,
-            Self::Transmission(client) => client.resume(info_hash).await,
+            Self::QBittorrent(client) => client.resume(torrent).await,
+            Self::Transmission(client) => {
+                client.resume(&torrent.info_hash).await?;
+                Ok(torrent.info_hash.clone())
+            }
         }
     }
 
@@ -761,22 +806,29 @@ impl DownloaderDriver {
     }
 
     /// 删除种子（可选同时删除本地文件）。
-    pub async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), ClientError> {
+    pub async fn delete(
+        &self,
+        torrent: &TorrentRef,
+        delete_files: bool,
+    ) -> Result<(), ClientError> {
         match self {
-            Self::QBittorrent(client) => client.delete(info_hash, delete_files).await,
-            Self::Transmission(client) => client.delete(info_hash, delete_files).await,
+            Self::QBittorrent(client) => client.delete(torrent, delete_files).await,
+            Self::Transmission(client) => client.delete(&torrent.info_hash, delete_files).await,
         }
     }
 
-    /// 更新限速/标签/分类/保存路径/分享率。
+    /// 更新限速/标签/分类/保存路径/分享率；返回远端当前 TorrentID。
     pub async fn update(
         &self,
-        info_hash: &str,
+        torrent: &TorrentRef,
         update: &DownloaderTaskUpdate,
-    ) -> Result<(), ClientError> {
+    ) -> Result<String, ClientError> {
         match self {
-            Self::QBittorrent(client) => client.update(info_hash, update).await,
-            Self::Transmission(client) => client.update(info_hash, update).await,
+            Self::QBittorrent(client) => client.update(torrent, update).await,
+            Self::Transmission(client) => {
+                client.update(&torrent.info_hash, update).await?;
+                Ok(torrent.info_hash.clone())
+            }
         }
     }
 }
@@ -935,6 +987,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             secrets: &["super-secret"],
             bypass_breaker: false,
+            max_response_bytes: None,
         };
         let debug = format!("{request:?}");
         assert!(!debug.contains("super-secret"));

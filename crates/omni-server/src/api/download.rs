@@ -29,7 +29,7 @@ const MAX_MEDIA_ID_BYTES: usize = 128;
 const MAX_TAG_CHARS: usize = 128;
 const MAX_TAGS: usize = 64;
 const MAX_RATIO: f64 = 1_000.0;
-const MAX_LIMIT_BYTES_PER_SEC: u64 = 1_000_000_000_000;
+const MAX_LIMIT_BYTES_PER_SEC: u64 = i32::MAX as u64;
 const MAX_SEEDING_MINUTES: u64 = 1_000_000;
 const MAX_CACHE_HASH_CHARS: usize = 128;
 
@@ -44,6 +44,8 @@ pub(crate) struct DownloadListQuery {
     page: Option<u32>,
     #[serde(default)]
     page_size: Option<u32>,
+    #[serde(default)]
+    retry_auth: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +168,9 @@ fn validate_tags(raw: Option<Vec<String>>) -> Result<Option<Vec<String>>, ApiErr
         if trimmed.chars().any(char::is_control) {
             return Err(field_error("body", "tags", "标签不能包含控制字符"));
         }
+        if trimmed.contains(',') {
+            return Err(field_error("body", "tags", "标签不能包含逗号"));
+        }
         if !result.iter().any(|existing: &String| existing == trimmed) {
             result.push(trimmed.to_owned());
         }
@@ -278,6 +283,8 @@ pub(crate) async fn list_downloads(
                 .map_err(|_| field_error("query", "status", "status 不合法"))?,
         ),
     };
+    let retry_auth =
+        parse_boolish_query(query.retry_auth.as_deref(), "retry_auth")?.unwrap_or(false);
     let result = state
         .downloads
         .list_live_downloads(
@@ -287,6 +294,7 @@ pub(crate) async fn list_downloads(
                 status,
                 page,
                 page_size,
+                retry_auth,
             },
         )
         .await

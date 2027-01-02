@@ -6166,20 +6166,55 @@ async fn user_open_downloads_page_recovers_after_rejected_login() {
                 status: None,
                 page: 1,
                 page_size: 20,
+                retry_auth: false,
             },
         )
         .await
         .expect("downloads page");
     assert_eq!(
         fixture.mock.state().login_requests,
-        3,
-        "opening the downloads page must attempt one login"
+        2,
+        "default polling must not retry rejected credentials"
     );
-    fixture.service.tick().await.expect("background after page");
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("background after default page");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        2,
+        "background must keep respecting the rejected marker"
+    );
+    fixture
+        .harness
+        .downloads
+        .list_live_downloads(
+            &user,
+            &LiveDownloadQuery {
+                downloader_id: Some(fixture.downloader_id),
+                status: None,
+                page: 1,
+                page_size: 20,
+                retry_auth: true,
+            },
+        )
+        .await
+        .expect("explicit retry page");
     assert_eq!(
         fixture.mock.state().login_requests,
         3,
-        "background must reuse the session from the downloads page"
+        "retry_auth=true must clear the marker and attempt one login"
+    );
+    fixture
+        .service
+        .tick()
+        .await
+        .expect("background after retry");
+    assert_eq!(
+        fixture.mock.state().login_requests,
+        3,
+        "background must reuse the session from the explicit retry"
     );
 }
 

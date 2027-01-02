@@ -21,9 +21,9 @@ use url::Url;
 use crate::bencode::{parse_magnet_infohashes_checked, parse_torrent};
 use crate::downloader::{
     AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlState,
-    DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS,
-    MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
-    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success,
+    DownloaderTaskUpdate, DownloaderTorrent, MAX_SNAPSHOT_TIMEOUT_SECS, MAX_TORRENT_FILE_ENTRIES,
+    QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget, TorrentDetail,
+    TorrentFileEntry, TorrentRef, TorrentSource, TransferSnapshot, endpoint_url, is_success,
     normalize_hash, sanitize_filename, sanitize_torrent_relative_path, status_error,
     status_message,
 };
@@ -32,6 +32,17 @@ use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, Htt
 use crate::redact::redact_exact_secrets;
 
 static BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 仅 `GET /api/v2/torrents/info` 放宽到的响应体上限（160 MiB）。
+pub const MAX_TORRENT_INFO_RESPONSE_BYTES: usize = 160 * 1024 * 1024;
+/// `list_torrents` 请求 qB 的条数上限（引擎 `MAX_LIVE_ITEMS + 1`，用于判断是否截断）。
+const LIST_TORRENTS_LIMIT: usize = 10_001;
+/// 登录 Cookie 合并上限。
+const MAX_LOGIN_COOKIE_PAIRS: usize = 16;
+/// 登录 Cookie 合并后的总字节上限。
+const MAX_LOGIN_COOKIE_BYTES: usize = 8_192;
+/// 单个登录 Cookie 键值对的字节上限。
+const MAX_LOGIN_COOKIE_PAIR_BYTES: usize = 4_096;
 
 /// qBittorrent WebUI API v2 客户端。
 pub struct QBittorrentClient {
@@ -100,6 +111,11 @@ impl QBittorrentClient {
             secrets.push(password.to_owned());
         }
         if let Some(cookie) = self.state.qb_cookie() {
+            for segment in cookie.split("; ") {
+                if !segment.trim().is_empty() {
+                    secrets.push(segment.to_owned());
+                }
+            }
             secrets.push(cookie);
         }
         for value in extra {
@@ -136,6 +152,7 @@ impl QBittorrentClient {
                 timeout: self.timeout,
                 secrets: &secrets,
                 bypass_breaker: self.bypass_breaker,
+                max_response_bytes: None,
             })
             .await
             .map_err(|error| error.redact_secrets(&secrets))?;
@@ -164,26 +181,7 @@ impl QBittorrentClient {
                 "qBittorrent login rejected: invalid credentials".to_owned(),
             ));
         }
-        let mut sid: Option<String> = None;
-        let mut legacy: Option<String> = None;
-        for header in response.header_values("set-cookie") {
-            let pair = header.split(';').next().unwrap_or("").trim();
-            let Some((name, value)) = pair.split_once('=') else {
-                continue;
-            };
-            if value.is_empty() || pair.chars().any(char::is_control) || pair.len() > 4096 {
-                continue;
-            }
-            // 新版名字优先：旧名 `SID` 太常见，可能是反向代理自己的 Cookie。
-            if name.to_ascii_uppercase().starts_with("QBT_SID_") {
-                sid = Some(pair.to_owned());
-                break;
-            }
-            if name.eq_ignore_ascii_case("SID") && legacy.is_none() {
-                legacy = Some(pair.to_owned());
-            }
-        }
-        let Some(cookie) = sid.or(legacy) else {
+        let Some(cookie) = parse_login_cookies(&response.header_values("set-cookie")) else {
             return Err(ClientError::InvalidResponse(
                 "qBittorrent login succeeded without a session cookie".to_owned(),
             ));
@@ -194,7 +192,7 @@ impl QBittorrentClient {
 
     async fn ensure_login(&self, failed_cookie: Option<&str>) -> Result<(), ClientError> {
         let _guard = self.state.lock_qb_login().await;
-        if self.bypass_breaker && self.state.credentials_rejected() {
+        if self.state.credentials_rejected() {
             return Err(ClientError::AuthRejected(
                 "qBittorrent login rejected".to_owned(),
             ));
@@ -225,6 +223,19 @@ impl QBittorrentClient {
         form: Option<&[(&str, &str)]>,
         multipart: Option<&MultipartBody>,
         extra_secrets: &[&str],
+    ) -> Result<DownloaderHttpResponse, ClientError> {
+        self.send_with_limit(method, path, form, multipart, extra_secrets, None)
+            .await
+    }
+
+    async fn send_with_limit(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        form: Option<&[(&str, &str)]>,
+        multipart: Option<&MultipartBody>,
+        extra_secrets: &[&str],
+        max_response_bytes: Option<usize>,
     ) -> Result<DownloaderHttpResponse, ClientError> {
         let url = self.endpoint(path)?;
         let mut relogin_attempts = 0_u8;
@@ -272,6 +283,7 @@ impl QBittorrentClient {
                     timeout: self.timeout,
                     secrets: &secrets,
                     bypass_breaker: self.bypass_breaker,
+                    max_response_bytes,
                 })
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
@@ -411,7 +423,7 @@ impl QBittorrentClient {
         let accepted = is_success(&response) && !trimmed.eq_ignore_ascii_case("Fails.");
         if accepted {
             if !expected_hashes.is_empty() {
-                if let Some(added) = self.find_torrent_unfiltered(&expected_hashes).await? {
+                if let Some(added) = self.find_torrent_by_hashes(&expected_hashes).await? {
                     return Ok(DownloaderAddOutcome {
                         info_hash: Some(added.info_hash),
                         duplicate: false,
@@ -438,7 +450,7 @@ impl QBittorrentClient {
             ));
         }
         if (is_success(&response) || response.status == 409) && !expected_hashes.is_empty() {
-            if let Some(existing) = self.find_torrent_unfiltered(&expected_hashes).await? {
+            if let Some(existing) = self.find_torrent_by_hashes(&expected_hashes).await? {
                 return Ok(DownloaderAddOutcome {
                     info_hash: Some(existing.info_hash),
                     duplicate: true,
@@ -462,7 +474,7 @@ impl QBittorrentClient {
         }
     }
 
-    /// 按 info hash 精确预查（`GET /api/v2/torrents/info?hashes=<hash>`）。
+    /// 按 info hash 精确预查（`GET /api/v2/torrents/info?hashes=<id1>|<id2>`）。
     ///
     /// 真实 qBittorrent 对已存在种子的 `POST /torrents/add` 响应可能为 `200 Ok.`（不暴露
     /// duplicate 信号）或 `Fails.`，因此必须在提交前预查，命中即返回 duplicate，避免绕过认领防护或修改既有任务。
@@ -470,99 +482,62 @@ impl QBittorrentClient {
         &self,
         info_hashes: &[String],
     ) -> Result<Option<QbTorrentIdentity>, ClientError> {
-        let mut normalized: Vec<String> = Vec::new();
-        for raw in info_hashes {
-            let Some(hash) = normalize_hash(raw) else {
-                return Err(ClientError::Config(
-                    "invalid info hash for qBittorrent lookup".to_owned(),
-                ));
-            };
-            if !normalized.contains(&hash) {
-                normalized.push(hash);
-            }
-        }
-        let Some(first) = normalized.first() else {
+        let normalized = normalize_known_hashes(info_hashes)?;
+        if normalized.is_empty() {
             return Ok(None);
-        };
-        if let Some(existing) = self
-            .query_torrents_by_hashes(std::slice::from_ref(first), &normalized)
-            .await?
-        {
-            return Ok(Some(existing));
         }
-        // 真实 qBittorrent 5.x 对 v2-only 种子可能只接受/返回截断 40 位 hash；
-        // 同时检查其余 xt 候选，覆盖 hybrid 链接中 btih 与 btmh 混用的场景。
-        let mut extra: Vec<String> = Vec::new();
-        for hash in normalized.iter().skip(1) {
-            if !extra.contains(hash) {
-                extra.push(hash.clone());
-            }
-        }
-        for hash in &normalized {
-            if hash.len() == 64 {
-                let prefix = hash[..40].to_owned();
-                if first != &prefix && !extra.contains(&prefix) {
-                    extra.push(prefix);
-                }
-            }
-        }
-        if !extra.is_empty() {
-            if let Some(existing) = self.query_torrents_by_hashes(&extra, &normalized).await? {
-                return Ok(Some(existing));
-            }
-        }
-        // qB 5.x hybrid 的 TorrentID 是截断 v2；无论候选是纯 btih 还是混合 btih+btmh，
-        // 过滤/extra 未命中后都必须以同一字段感知谓词扫描未过滤列表，保证与 accepted 后扫描对称。
-        self.find_torrent_unfiltered(&normalized).await
-    }
-
-    async fn find_torrent_unfiltered(
-        &self,
-        hashes: &[String],
-    ) -> Result<Option<QbTorrentIdentity>, ClientError> {
-        self.scan_torrents_at("/api/v2/torrents/info", hashes).await
-    }
-
-    async fn query_torrents_by_hashes(
-        &self,
-        query_hashes: &[String],
-        match_hashes: &[String],
-    ) -> Result<Option<QbTorrentIdentity>, ClientError> {
-        let joined = query_hashes.join("|");
+        let ids = torrent_ids(&normalized);
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("hashes", &joined)
+            .append_pair("hashes", &ids.join("|"))
             .finish();
         let path = format!("/api/v2/torrents/info?{query}");
-        self.scan_torrents_at(&path, match_hashes).await
+        let Some(raw) = self.scan_torrent_at(&path, &normalized).await? else {
+            return Ok(None);
+        };
+        let Some(info_hash) = normalize_hash(&raw.hash)
+            .or_else(|| normalize_hash(&raw.infohash_v1))
+            .or_else(|| normalize_hash(&raw.infohash_v2))
+        else {
+            return Ok(None);
+        };
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        Ok(Some(QbTorrentIdentity {
+            info_hash,
+            info_hash_v1: normalize_hash(&raw.infohash_v1),
+            info_hash_v2: normalize_hash(&raw.infohash_v2),
+            name: sanitize_output(&raw.name, &secrets, 512),
+        }))
     }
 
-    /// 解析远端当前 TorrentID。
-    ///
-    /// qBittorrent 5.x 对 hybrid 种子在 metadata 到达后可能把 TorrentID 从 v1 迁移为
-    /// 截断 40 位 v2；先按传入 hash 过滤查询，未命中时无论候选长度均用流式未过滤扫描定位。
-    pub async fn resolve_torrent_id(&self, info_hash: &str) -> Result<String, ClientError> {
-        let Some(hash) = normalize_hash(info_hash) else {
-            return Err(ClientError::Config(
-                "invalid info hash for qBittorrent lookup".to_owned(),
-            ));
-        };
-        match self
-            .find_torrent_by_hashes(std::slice::from_ref(&hash))
-            .await?
-        {
+    /// 解析远端当前 TorrentID；查不到返回 [`ClientError::NotFound`]，绝不静默返回原 hash。
+    pub async fn resolve_torrent_id(&self, torrent: &TorrentRef) -> Result<String, ClientError> {
+        let hashes = torrent.known_hashes();
+        match self.find_torrent_by_hashes(&hashes).await? {
             Some(existing) => Ok(existing.info_hash),
-            None => Ok(hash),
+            None => Err(ClientError::NotFound(
+                "qBittorrent torrent not found".to_owned(),
+            )),
         }
     }
 
-    /// 流式扫描完整列表响应，逐元素仅保留匹配所需的 4 个轻量字段；
-    /// 命中后仅保留唯一匹配项，其余元素以 `IgnoredAny` 跳过，内存 O(1) 于种子数量。
-    async fn scan_torrents_at(
+    /// 流式扫描过滤后的列表响应，只保留唯一匹配项的轻结构；其余元素以 `IgnoredAny` 跳过，
+    /// 内存 O(1) 于响应中的种子数量。
+    async fn scan_torrent_at(
         &self,
         path: &str,
         hashes: &[String],
-    ) -> Result<Option<QbTorrentIdentity>, ClientError> {
-        let response = self.send(HttpMethod::Get, path, None, None, &[]).await?;
+    ) -> Result<Option<QbTorrentRaw>, ClientError> {
+        let response = self
+            .send_with_limit(
+                HttpMethod::Get,
+                path,
+                None,
+                None,
+                &[],
+                Some(MAX_TORRENT_INFO_RESPONSE_BYTES),
+            )
+            .await?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
         if !is_success(&response) {
@@ -575,32 +550,27 @@ impl QBittorrentClient {
         }
         let mut deserializer = serde_json::Deserializer::from_slice(&response.body);
         let matched = deserializer
-            .deserialize_seq(QbTorrentScan { hashes })
+            .deserialize_seq(QbTorrentRawScan { hashes })
             .map_err(|error| {
                 ClientError::InvalidResponse(format!("qBittorrent returned invalid json: {error}"))
             })?;
         deserializer.end().map_err(|error| {
             ClientError::InvalidResponse(format!("qBittorrent returned invalid json: {error}"))
         })?;
-        let Some(probe) = matched else {
-            return Ok(None);
-        };
-        let Some(info_hash) = normalize_hash(&probe.hash)
-            .or_else(|| normalize_hash(&probe.infohash_v1))
-            .or_else(|| normalize_hash(&probe.infohash_v2))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(QbTorrentIdentity {
-            info_hash,
-            info_hash_v1: normalize_hash(&probe.infohash_v1),
-            info_hash_v2: normalize_hash(&probe.infohash_v2),
-            name: sanitize_output(&probe.name, &secrets, 512),
-        }))
+        Ok(matched)
     }
 
     async fn fetch_torrent_info_raw(&self, path: &str) -> Result<Vec<QbTorrentRaw>, ClientError> {
-        let response = self.send(HttpMethod::Get, path, None, None, &[]).await?;
+        let response = self
+            .send_with_limit(
+                HttpMethod::Get,
+                path,
+                None,
+                None,
+                &[],
+                Some(MAX_TORRENT_INFO_RESPONSE_BYTES),
+            )
+            .await?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
         if !is_success(&response) {
@@ -638,39 +608,7 @@ impl QBittorrentClient {
         let raw: Vec<QbFileRaw> = serde_json::from_slice(&response.body).map_err(|error| {
             ClientError::InvalidResponse(format!("qBittorrent returned invalid file list: {error}"))
         })?;
-        let raw_file_count = raw.len();
-        if raw_file_count > MAX_TORRENT_FILE_ENTRIES {
-            return Err(ClientError::SnapshotLimit {
-                limit: "torrent file count",
-            });
-        }
-        let mut files = Vec::with_capacity(raw_file_count);
-        for item in raw {
-            let Some(relative_path) = sanitize_torrent_relative_path(&item.name) else {
-                continue;
-            };
-            let mut progress = if item.progress.is_finite() {
-                item.progress.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            if progress <= 0.0 {
-                if let Some(completed) = item.bytes_completed {
-                    if item.size > 0 && completed >= item.size {
-                        progress = 1.0;
-                    } else if item.size > 0 {
-                        progress = (completed as f64 / item.size as f64).clamp(0.0, 1.0);
-                    }
-                }
-            }
-            files.push(TorrentFileEntry {
-                relative_path,
-                size_bytes: item.size,
-                progress,
-                is_complete: progress >= 1.0,
-            });
-        }
-        Ok((files, raw_file_count))
+        files_from_raw(raw)
     }
 
     fn detail_from_raw(
@@ -724,11 +662,8 @@ impl QBittorrentClient {
             state,
             progress,
             total_size_bytes: qb_total_size(item.total_size, item.size),
-            ratio: if item.ratio.is_finite() {
-                item.ratio.max(0.0)
-            } else {
-                0.0
-            },
+            ratio: qb_ratio(item.ratio).0,
+            ratio_infinite: qb_ratio(item.ratio).1,
             seeding_time_secs: item.seeding_time.max(0).unsigned_abs(),
             save_path: sanitize_output(&item.save_path, secrets, 1024),
             is_downloading,
@@ -739,103 +674,99 @@ impl QBittorrentClient {
         }
     }
 
-    /// `GET /api/v2/torrents/info` + 逐个 `/api/v2/torrents/files`：全部种子详情。
+    /// `GET /api/v2/torrents/info?includeFiles=true`：全部种子详情。
     ///
-    /// 文件列表请求以 4 路并发上限执行；每个请求仍受 HttpClient 单下载器信号量、
-    /// 超时与 4 MiB 响应体上限约束。
+    /// qB 5.3+ 在 info 响应内联 `files`（`Some`，含空数组）；4.6/5.2 不返回该字段（`None`），
+    /// 自动回退 4 路并发 `/api/v2/torrents/files`。两条路径共用同一 `SnapshotBudget` 与
+    /// 单种子文件数上限，超限 fail-closed。
     pub async fn list_torrent_details(&self) -> Result<Vec<TorrentDetail>, ClientError> {
-        let raw = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
-        if raw.len() > MAX_DOWNLOADER_TORRENTS {
-            return Err(ClientError::SnapshotLimit {
-                limit: "torrent count",
-            });
-        }
+        let raw = self
+            .fetch_torrent_info_raw("/api/v2/torrents/info?includeFiles=true")
+            .await?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        let items: Vec<(String, String, QbTorrentRaw)> = raw
-            .into_iter()
-            .take(MAX_DOWNLOADER_TORRENTS)
-            .filter_map(|item| {
-                let hash = normalize_hash(&item.hash)?;
+        let mut budget = SnapshotBudget::new();
+        let mut details = Vec::new();
+        let mut fallback: Vec<(String, String, QbTorrentRaw)> = Vec::new();
+        for mut item in raw {
+            let Some(hash) = normalize_hash(&item.hash) else {
+                continue;
+            };
+            if let Some(files_raw) = item.files.take() {
+                let (files, raw_file_count) = files_from_raw(files_raw)?;
+                let detail = Self::detail_from_raw(item, hash, files, raw_file_count, &secrets);
+                budget.try_add_detail(&detail)?;
+                details.push(detail);
+            } else {
                 let torrent_id = item.hash.clone();
-                Some((torrent_id, hash, item))
-            })
-            .collect();
+                fallback.push((torrent_id, hash, item));
+            }
+        }
+        if fallback.is_empty() {
+            return Ok(details);
+        }
         // 按种子数量放宽总预算（每轮 4 路并发 × 单请求超时），并受硬上界约束。
-        let rounds = items.len().div_ceil(4).saturating_add(1);
-        let budget = self
+        let rounds = fallback.len().div_ceil(4).saturating_add(1);
+        let timeout = self
             .timeout
             .saturating_mul(u32::try_from(rounds).unwrap_or(u32::MAX))
             .min(Duration::from_secs(MAX_SNAPSHOT_TIMEOUT_SECS));
-        let snapshot = tokio::time::timeout(budget, async {
-            let mut stream = futures_util::stream::iter(items.into_iter().map(
+        let this = self;
+        let snapshot = tokio::time::timeout(timeout, async {
+            let mut stream = futures_util::stream::iter(fallback.into_iter().map(
                 |(torrent_id, hash, item)| async move {
-                    let (files, raw_file_count) = self.fetch_torrent_files(&torrent_id).await?;
+                    let (files, raw_file_count) = this.fetch_torrent_files(&torrent_id).await?;
                     Ok::<_, ClientError>((item, hash, files, raw_file_count))
                 },
             ))
             .buffer_unordered(4);
-            let mut budget = SnapshotBudget::new();
-            let mut details = Vec::new();
             while let Some(result) = stream.next().await {
                 let (item, hash, files, raw_file_count) = result?;
                 let detail = Self::detail_from_raw(item, hash, files, raw_file_count, &secrets);
                 budget.try_add_detail(&detail)?;
                 details.push(detail);
             }
-            Ok::<_, ClientError>(details)
+            Ok::<(), ClientError>(())
         })
         .await;
         match snapshot {
-            Ok(result) => result,
+            Ok(result) => {
+                result?;
+                Ok(details)
+            }
             Err(_) => Err(ClientError::Timeout(
                 "qBittorrent file snapshot budget exhausted".to_owned(),
             )),
         }
     }
 
-    /// 先按 hashes 过滤读取原始种子；空结果时回退全量列表按 v1/v2 别名匹配。
-    async fn fetch_torrent_raw_by_hash(
+    /// 按全部已知 hash 过滤读取唯一匹配的原始种子（单次 `hashes=id1|id2` 查询，无未过滤回退）。
+    async fn fetch_torrent_raw(
         &self,
-        info_hash: &str,
+        torrent: &TorrentRef,
     ) -> Result<Option<QbTorrentRaw>, ClientError> {
-        let Some(normalized) = normalize_hash(info_hash) else {
+        let known = torrent.known_hashes();
+        let normalized = normalize_known_hashes(&known)?;
+        if normalized.is_empty() {
             return Ok(None);
-        };
-        let encoded = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("hashes", &normalized)
+        }
+        let ids = torrent_ids(&normalized);
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("hashes", &ids.join("|"))
             .finish();
-        let raw = self
-            .fetch_torrent_info_raw(&format!("/api/v2/torrents/info?{encoded}"))
-            .await?;
-        if raw.len() > MAX_DOWNLOADER_TORRENTS {
-            return Err(ClientError::InvalidResponse(
-                "qBittorrent torrent list exceeds safety limit".to_owned(),
-            ));
-        }
-        if let Some(found) = raw
-            .into_iter()
-            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)))
-        {
-            return Ok(Some(found));
-        }
-        let all = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
-        if all.len() > MAX_DOWNLOADER_TORRENTS {
-            return Err(ClientError::InvalidResponse(
-                "qBittorrent torrent list exceeds safety limit".to_owned(),
-            ));
-        }
-        Ok(all
-            .into_iter()
-            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized))))
+        self.scan_torrent_at(&format!("/api/v2/torrents/info?{query}"), &normalized)
+            .await
     }
 
-    /// 查询单个种子实时详情；先按 hashes 过滤，空结果时回退全量列表按 v1/v2 别名匹配。
+    /// 查询单个种子实时详情；按 hashes 过滤，找不到返回 `Ok(None)`。
     pub async fn get_torrent_detail(
         &self,
         info_hash: &str,
     ) -> Result<Option<TorrentDetail>, ClientError> {
-        let Some(item) = self.fetch_torrent_raw_by_hash(info_hash).await? else {
+        let Some(item) = self
+            .fetch_torrent_raw(&TorrentRef::new(info_hash, None))
+            .await?
+        else {
             return Ok(None);
         };
         let Some(hash) = normalize_hash(&item.hash) else {
@@ -854,13 +785,25 @@ impl QBittorrentClient {
         )))
     }
 
-    /// `GET /api/v2/torrents/info`：归一化列表。
+    /// `GET /api/v2/torrents/info`：归一化列表（最多请求 `MAX_LIVE_ITEMS + 1` 条用于判断截断）。
     pub async fn list_torrents(&self) -> Result<Vec<DownloaderTorrent>, ClientError> {
-        self.list_torrents_at("/api/v2/torrents/info").await
+        self.list_torrents_at(&format!(
+            "/api/v2/torrents/info?limit={LIST_TORRENTS_LIMIT}"
+        ))
+        .await
     }
 
     async fn list_torrents_at(&self, path: &str) -> Result<Vec<DownloaderTorrent>, ClientError> {
-        let response = self.send(HttpMethod::Get, path, None, None, &[]).await?;
+        let response = self
+            .send_with_limit(
+                HttpMethod::Get,
+                path,
+                None,
+                None,
+                &[],
+                Some(MAX_TORRENT_INFO_RESPONSE_BYTES),
+            )
+            .await?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
         if !is_success(&response) {
@@ -874,8 +817,8 @@ impl QBittorrentClient {
         let raw: Vec<QbTorrentRaw> = serde_json::from_slice(&response.body).map_err(|error| {
             ClientError::InvalidResponse(format!("qBittorrent returned invalid json: {error}"))
         })?;
-        let mut torrents = Vec::with_capacity(raw.len().min(MAX_DOWNLOADER_TORRENTS));
-        for item in raw.into_iter().take(MAX_DOWNLOADER_TORRENTS) {
+        let mut torrents = Vec::with_capacity(raw.len());
+        for item in raw.into_iter() {
             let Some(info_hash) = normalize_hash(&item.hash) else {
                 continue;
             };
@@ -929,11 +872,8 @@ impl QBittorrentClient {
                 save_path,
                 category,
                 tags,
-                ratio: if item.ratio.is_finite() {
-                    item.ratio.max(0.0)
-                } else {
-                    0.0
-                },
+                ratio: qb_ratio(item.ratio).0,
+                ratio_infinite: qb_ratio(item.ratio).1,
                 seeds: item.num_seeds,
                 peers: item.num_leechs,
                 added_on: item.added_on.filter(|value| *value > 0),
@@ -997,20 +937,32 @@ impl QBittorrentClient {
         })
     }
 
-    /// 暂停种子（优先 `/pause`，404 时回退 `/stop`）。
-    pub async fn pause(&self, info_hash: &str) -> Result<(), ClientError> {
-        self.action_with_fallback("/api/v2/torrents/pause", "/api/v2/torrents/stop", info_hash)
-            .await
+    /// 暂停种子（先按 `hashes=id1|id2` 确认存在，优先 `/pause`，404 时回退 `/stop`）。
+    /// 返回远端当前 TorrentID，供调用方同步本地任务键。
+    pub async fn pause(&self, torrent: &TorrentRef) -> Result<String, ClientError> {
+        let current = self
+            .fetch_torrent_raw(torrent)
+            .await?
+            .ok_or_else(|| ClientError::NotFound("qBittorrent torrent not found".to_owned()))?;
+        let current_hash = raw_info_hash(&current)?;
+        let hashes = action_hashes(torrent, &current)?;
+        self.action_with_fallback("/api/v2/torrents/pause", "/api/v2/torrents/stop", &hashes)
+            .await?;
+        Ok(current_hash)
     }
 
-    /// 恢复种子（优先 `/resume`，404 时回退 `/start`）。
-    pub async fn resume(&self, info_hash: &str) -> Result<(), ClientError> {
-        self.action_with_fallback(
-            "/api/v2/torrents/resume",
-            "/api/v2/torrents/start",
-            info_hash,
-        )
-        .await
+    /// 恢复种子（先按 `hashes=id1|id2` 确认存在，优先 `/resume`，404 时回退 `/start`）。
+    /// 返回远端当前 TorrentID，供调用方同步本地任务键。
+    pub async fn resume(&self, torrent: &TorrentRef) -> Result<String, ClientError> {
+        let current = self
+            .fetch_torrent_raw(torrent)
+            .await?
+            .ok_or_else(|| ClientError::NotFound("qBittorrent torrent not found".to_owned()))?;
+        let current_hash = raw_info_hash(&current)?;
+        let hashes = action_hashes(torrent, &current)?;
+        self.action_with_fallback("/api/v2/torrents/resume", "/api/v2/torrents/start", &hashes)
+            .await?;
+        Ok(current_hash)
     }
 
     async fn fetch_speed_limits_mode(&self) -> Result<bool, ClientError> {
@@ -1138,10 +1090,15 @@ impl QBittorrentClient {
         .await
     }
 
-    /// 删除种子。
-    pub async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), ClientError> {
+    /// 删除种子（动作直接携带全部已知 40 位 ID；远端已不存在时保持幂等成功语义）。
+    pub async fn delete(
+        &self,
+        torrent: &TorrentRef,
+        delete_files: bool,
+    ) -> Result<(), ClientError> {
+        let hashes = torrent_hashes_param(torrent)?;
         let delete_value = if delete_files { "true" } else { "false" };
-        let form = [("hashes", info_hash), ("deleteFiles", delete_value)];
+        let form = [("hashes", hashes.as_str()), ("deleteFiles", delete_value)];
         let response = self
             .send(
                 HttpMethod::Post,
@@ -1199,40 +1156,63 @@ impl QBittorrentClient {
     }
 
     /// 更新限速/分类/标签/分享率/保存路径。
+    ///
+    /// 前置只发一次 `GET /api/v2/torrents/info?hashes=id1|id2`：同时完成存在性校验、
+    /// 远端别名补齐、读取当前标签计算差集、读取当前分享率字段保真；随后所有动作
+    /// POST 都直接携带全部已知 40 位 ID（含远端 `infohash_v1`/`infohash_v2`）。
     pub async fn update(
         &self,
-        info_hash: &str,
+        torrent: &TorrentRef,
         update: &DownloaderTaskUpdate,
-    ) -> Result<(), ClientError> {
+    ) -> Result<String, ClientError> {
+        let current = self
+            .fetch_torrent_raw(torrent)
+            .await?
+            .ok_or_else(|| ClientError::NotFound("qBittorrent torrent not found".to_owned()))?;
+        let current_hash = raw_info_hash(&current)?;
+        let hashes = action_hashes(torrent, &current)?;
+        let hashes_ref = hashes.as_str();
         if let Some(limit) = update.download_limit {
             let value = qb_limit(limit);
-            let form = [("hashes", info_hash), ("limit", value.as_str())];
+            let form = [("hashes", hashes_ref), ("limit", value.as_str())];
             self.post_form("/api/v2/torrents/setDownloadLimit", &form)
                 .await?;
         }
         if let Some(limit) = update.upload_limit {
             let value = qb_limit(limit);
-            let form = [("hashes", info_hash), ("limit", value.as_str())];
+            let form = [("hashes", hashes_ref), ("limit", value.as_str())];
             self.post_form("/api/v2/torrents/setUploadLimit", &form)
                 .await?;
         }
         if let Some(category) = update.category.as_deref() {
-            let form = [("hashes", info_hash), ("category", category)];
+            let form = [("hashes", hashes_ref), ("category", category)];
             self.post_form("/api/v2/torrents/setCategory", &form)
                 .await?;
         }
         if let Some(tags) = update.tags.as_ref() {
-            let joined = tags.join(",");
-            if !joined.is_empty() {
-                let form = [("hashes", info_hash), ("tags", joined.as_str())];
+            let current_tags = parse_tag_list(&current.tags);
+            let to_add: Vec<&str> = tags
+                .iter()
+                .map(String::as_str)
+                .filter(|tag| !current_tags.iter().any(|existing| existing == tag))
+                .collect();
+            let to_remove: Vec<&str> = current_tags
+                .iter()
+                .map(String::as_str)
+                .filter(|tag| !tags.iter().any(|wanted| wanted == tag))
+                .collect();
+            if !to_add.is_empty() {
+                let joined = to_add.join(",");
+                let form = [("hashes", hashes_ref), ("tags", joined.as_str())];
                 self.post_form("/api/v2/torrents/addTags", &form).await?;
+            }
+            if !to_remove.is_empty() {
+                let joined = to_remove.join(",");
+                let form = [("hashes", hashes_ref), ("tags", joined.as_str())];
+                self.post_form("/api/v2/torrents/removeTags", &form).await?;
             }
         }
         if update.ratio_limit.is_some() || update.seeding_time_limit.is_some() {
-            let current = self
-                .fetch_torrent_raw_by_hash(info_hash)
-                .await?
-                .ok_or_else(|| ClientError::NotFound("qBittorrent torrent not found".to_owned()))?;
             let ratio = update
                 .ratio_limit
                 .or(current.ratio_limit)
@@ -1257,7 +1237,7 @@ impl QBittorrentClient {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "Default".to_owned());
             let form = [
-                ("hashes", current.hash.as_str()),
+                ("hashes", hashes_ref),
                 ("ratioLimit", ratio.as_str()),
                 ("seedingTimeLimit", seeding.as_str()),
                 ("inactiveSeedingTimeLimit", inactive.as_str()),
@@ -1272,15 +1252,26 @@ impl QBittorrentClient {
             .as_deref()
             .filter(|value| !value.is_empty())
         {
-            let form = [("hashes", info_hash), ("location", location)];
+            let form = [("hashes", hashes_ref), ("location", location)];
             self.post_form("/api/v2/torrents/setLocation", &form)
                 .await?;
         }
-        Ok(())
+        Ok(current_hash)
+    }
+}
+
+fn qb_ratio(raw: f64) -> (f64, bool) {
+    if raw.is_finite() && raw < 0.0 {
+        (0.0, true)
+    } else if raw.is_finite() {
+        (raw, false)
+    } else {
+        (0.0, false)
     }
 }
 
 fn qb_limit(limit: u64) -> String {
+    let limit = limit.min(i32::MAX as u64);
     if limit == 0 {
         "-1".to_owned()
     } else {
@@ -1314,11 +1305,9 @@ fn map_state(state: &str, progress: f64) -> DownloadStatus {
     match state {
         "error" | "missingFiles" => DownloadStatus::Failed,
         "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP" => DownloadStatus::Paused,
-        "uploading" | "stalledUP" | "queuedUP" | "checkingUP" | "forcedUP" => {
-            DownloadStatus::Seeding
-        }
+        "uploading" | "stalledUP" | "queuedUP" | "forcedUP" => DownloadStatus::Seeding,
         "downloading" | "metaDL" | "forcedMetaDL" | "queuedDL" | "stalledDL" | "checkingDL"
-        | "forcedDL" | "allocating" | "checkingResumeData" | "moving" => {
+        | "forcedDL" | "allocating" | "checkingResumeData" | "moving" | "checkingUP" => {
             DownloadStatus::Downloading
         }
         _ => {
@@ -1399,21 +1388,12 @@ struct QbTorrentIdentity {
     name: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(default)]
-struct QbTorrentProbe {
-    hash: String,
-    infohash_v1: String,
-    infohash_v2: String,
-    name: String,
-}
-
-struct QbTorrentScan<'a> {
+struct QbTorrentRawScan<'a> {
     hashes: &'a [String],
 }
 
-impl<'de> Visitor<'de> for QbTorrentScan<'_> {
-    type Value = Option<QbTorrentProbe>;
+impl<'de> Visitor<'de> for QbTorrentRawScan<'_> {
+    type Value = Option<QbTorrentRaw>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON array of qBittorrent torrent objects")
@@ -1424,9 +1404,9 @@ impl<'de> Visitor<'de> for QbTorrentScan<'_> {
         A: SeqAccess<'de>,
     {
         let mut matched = None;
-        while let Some(probe) = seq.next_element::<QbTorrentProbe>()? {
-            if matched.is_none() && probe_matches_hashes(&probe, self.hashes) {
-                matched = Some(probe);
+        while let Some(item) = seq.next_element::<QbTorrentRaw>()? {
+            if matched.is_none() && raw_matches_hashes(&item, self.hashes) {
+                matched = Some(item);
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 break;
             }
@@ -1436,19 +1416,9 @@ impl<'de> Visitor<'de> for QbTorrentScan<'_> {
 }
 
 fn raw_matches_hashes(item: &QbTorrentRaw, hashes: &[String]) -> bool {
-    let probe = QbTorrentProbe {
-        hash: item.hash.clone(),
-        infohash_v1: item.infohash_v1.clone(),
-        infohash_v2: item.infohash_v2.clone(),
-        name: String::new(),
-    };
-    probe_matches_hashes(&probe, hashes)
-}
-
-fn probe_matches_hashes(probe: &QbTorrentProbe, hashes: &[String]) -> bool {
-    let hash = normalize_hash(&probe.hash);
-    let v1 = normalize_hash(&probe.infohash_v1);
-    let v2 = normalize_hash(&probe.infohash_v2);
+    let hash = normalize_hash(&item.hash);
+    let v1 = normalize_hash(&item.infohash_v1);
+    let v2 = normalize_hash(&item.infohash_v2);
     hashes.iter().any(|candidate| {
         hash.as_deref() == Some(candidate.as_str())
             || v1.as_deref() == Some(candidate.as_str())
@@ -1458,6 +1428,180 @@ fn probe_matches_hashes(probe: &QbTorrentProbe, hashes: &[String]) -> bool {
                     value.len() == 64 && value.starts_with(candidate.as_str())
                 }))
     })
+}
+
+/// 规范化全部已知 hash（跳过空值；非法非空值返回配置错误）。
+fn normalize_known_hashes(hashes: &[String]) -> Result<Vec<String>, ClientError> {
+    let mut normalized = Vec::new();
+    for raw in hashes {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Some(hash) = normalize_hash(raw) else {
+            return Err(ClientError::Config(
+                "invalid info hash for qBittorrent lookup".to_owned(),
+            ));
+        };
+        if !normalized.contains(&hash) {
+            normalized.push(hash);
+        }
+    }
+    Ok(normalized)
+}
+
+/// 将已知 hash 归一化为 qB 的 40 位 TorrentID（64 位 v2 取前 40 位），小写去重。
+fn torrent_ids(hashes: &[String]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for hash in hashes {
+        let id = if hash.len() == 64 {
+            hash[..40].to_owned()
+        } else {
+            hash.clone()
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn torrent_hashes_param(torrent: &TorrentRef) -> Result<String, ClientError> {
+    let normalized = normalize_known_hashes(&torrent.known_hashes())?;
+    let ids = torrent_ids(&normalized);
+    if ids.is_empty() {
+        return Err(ClientError::Config(
+            "invalid info hash for qBittorrent lookup".to_owned(),
+        ));
+    }
+    Ok(ids.join("|"))
+}
+
+fn action_hashes(torrent: &TorrentRef, current: &QbTorrentRaw) -> Result<String, ClientError> {
+    let mut known = torrent.known_hashes();
+    known.push(current.hash.clone());
+    known.push(current.infohash_v1.clone());
+    known.push(current.infohash_v2.clone());
+    let normalized = normalize_known_hashes(&known)?;
+    let ids = torrent_ids(&normalized);
+    if ids.is_empty() {
+        return Err(ClientError::Config(
+            "invalid info hash for qBittorrent lookup".to_owned(),
+        ));
+    }
+    Ok(ids.join("|"))
+}
+
+fn raw_info_hash(raw: &QbTorrentRaw) -> Result<String, ClientError> {
+    normalize_hash(&raw.hash)
+        .or_else(|| normalize_hash(&raw.infohash_v1))
+        .or_else(|| normalize_hash(&raw.infohash_v2))
+        .ok_or_else(|| {
+            ClientError::InvalidResponse("qBittorrent returned an invalid info hash".to_owned())
+        })
+}
+
+fn parse_tag_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 解析登录响应的全部 `Set-Cookie`。
+///
+/// 若存在 `QBT_SID_*`（不区分大小写）前缀则只用官方 Cookie（防反代 `SID` 干扰）；
+/// 否则收集全部合法 `name=value`，同名后者覆盖前者，按条数与总长度上限用 `"; "` 拼接。
+fn parse_login_cookies(headers: &[&str]) -> Option<String> {
+    let mut official: Vec<(String, String)> = Vec::new();
+    let mut all: Vec<(String, String)> = Vec::new();
+    for header in headers {
+        let pair = header.split(';').next().unwrap_or("").trim();
+        let Some((raw_name, raw_value)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if name.is_empty()
+            || value.is_empty()
+            || name.chars().any(char::is_whitespace)
+            || pair.chars().any(char::is_control)
+            || pair.len() > MAX_LOGIN_COOKIE_PAIR_BYTES
+        {
+            continue;
+        }
+        let pair = pair.to_owned();
+        if name
+            .get(.."QBT_SID_".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("QBT_SID_"))
+        {
+            push_cookie_pair(&mut official, name, pair.clone());
+        }
+        push_cookie_pair(&mut all, name, pair);
+    }
+    let chosen = if official.is_empty() { all } else { official };
+    join_cookie_pairs(chosen)
+}
+
+fn push_cookie_pair(list: &mut Vec<(String, String)>, name: &str, pair: String) {
+    if let Some(existing) = list.iter_mut().find(|(key, _)| key == name) {
+        existing.1 = pair;
+    } else {
+        list.push((name.to_owned(), pair));
+    }
+}
+
+fn join_cookie_pairs(mut pairs: Vec<(String, String)>) -> Option<String> {
+    pairs.truncate(MAX_LOGIN_COOKIE_PAIRS);
+    let mut joined = String::new();
+    for (_, pair) in pairs {
+        let separator = usize::from(!joined.is_empty()) * 2;
+        if joined.len() + separator + pair.len() > MAX_LOGIN_COOKIE_BYTES {
+            break;
+        }
+        if !joined.is_empty() {
+            joined.push_str("; ");
+        }
+        joined.push_str(&pair);
+    }
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// 将 qB 文件条目转换为受控相对路径条目；单种子原始条目超限 fail-closed。
+fn files_from_raw(raw: Vec<QbFileRaw>) -> Result<(Vec<TorrentFileEntry>, usize), ClientError> {
+    let raw_file_count = raw.len();
+    if raw_file_count > MAX_TORRENT_FILE_ENTRIES {
+        return Err(ClientError::SnapshotLimit {
+            limit: "torrent file count",
+        });
+    }
+    let mut files = Vec::with_capacity(raw_file_count);
+    for item in raw {
+        let Some(relative_path) = sanitize_torrent_relative_path(&item.name) else {
+            continue;
+        };
+        let mut progress = if item.progress.is_finite() {
+            item.progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if progress <= 0.0 {
+            if let Some(completed) = item.bytes_completed {
+                if item.size > 0 && completed >= item.size {
+                    progress = 1.0;
+                } else if item.size > 0 {
+                    progress = (completed as f64 / item.size as f64).clamp(0.0, 1.0);
+                }
+            }
+        }
+        files.push(TorrentFileEntry {
+            relative_path,
+            size_bytes: item.size,
+            progress,
+            is_complete: progress >= 1.0,
+        });
+    }
+    Ok((files, raw_file_count))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1490,6 +1634,7 @@ struct QbTorrentRaw {
     inactive_seeding_time_limit: Option<i64>,
     share_limit_action: Option<String>,
     share_limits_mode: Option<String>,
+    files: Option<Vec<QbFileRaw>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1532,35 +1677,47 @@ mod tests {
     }
 
     #[test]
-    fn probe_matches_exact_fields_and_only_v2_prefix() {
+    fn raw_matching_accepts_both_hash_sides_and_rejects_crafted_prefixes() {
         let v1 = "0123456789abcdef0123456789abcdef01234567";
         let v2 = format!("{v1}abcdef0123456789abcdef01");
         assert_eq!(v2.len(), 64);
         let crafted = format!("{v1}{}", "b".repeat(24));
-        let probe = QbTorrentProbe {
+        let raw = QbTorrentRaw {
             hash: v1.to_ascii_uppercase(),
             infohash_v1: v1.to_ascii_uppercase(),
             infohash_v2: String::new(),
-            name: String::new(),
+            ..QbTorrentRaw::default()
         };
-        assert!(probe_matches_hashes(&probe, &[v1.to_owned()]));
-        assert!(!probe_matches_hashes(
-            &probe,
-            std::slice::from_ref(&crafted)
-        ));
-        assert!(!probe_matches_hashes(
-            &probe,
+        assert!(raw_matches_hashes(&raw, &[v1.to_owned()]));
+        assert!(!raw_matches_hashes(&raw, std::slice::from_ref(&crafted)));
+        assert!(!raw_matches_hashes(
+            &raw,
             &["fedcba9876543210fedcba9876543210fedcba98".to_owned()]
         ));
-        let v2_probe = QbTorrentProbe {
+        let v2_raw = QbTorrentRaw {
             hash: v1.to_owned(),
             infohash_v1: v1.to_owned(),
             infohash_v2: v2.clone(),
-            name: String::new(),
+            ..QbTorrentRaw::default()
         };
-        assert!(probe_matches_hashes(&v2_probe, std::slice::from_ref(&v2)));
-        assert!(probe_matches_hashes(&v2_probe, &[v1.to_owned()]));
-        assert!(!probe_matches_hashes(&v2_probe, &[crafted]));
+        assert!(raw_matches_hashes(&v2_raw, std::slice::from_ref(&v2)));
+        assert!(raw_matches_hashes(
+            &v2_raw,
+            std::slice::from_ref(&v2[..40].to_owned())
+        ));
+        assert!(raw_matches_hashes(&v2_raw, &[v1.to_owned()]));
+        assert!(!raw_matches_hashes(&v2_raw, &[crafted]));
+        let truncated_raw = QbTorrentRaw {
+            hash: v2[..40].to_owned(),
+            infohash_v1: v1.to_owned(),
+            infohash_v2: v2.clone(),
+            ..QbTorrentRaw::default()
+        };
+        assert!(raw_matches_hashes(
+            &truncated_raw,
+            std::slice::from_ref(&v2)
+        ));
+        assert!(raw_matches_hashes(&truncated_raw, &[v1.to_owned()]));
     }
 
     #[test]
@@ -1591,7 +1748,7 @@ mod tests {
         assert_eq!(map_state("uploading", 1.0), DownloadStatus::Seeding);
         assert_eq!(map_state("stalledUP", 1.0), DownloadStatus::Seeding);
         assert_eq!(map_state("queuedUP", 1.0), DownloadStatus::Seeding);
-        assert_eq!(map_state("checkingUP", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("checkingUP", 1.0), DownloadStatus::Downloading);
         assert_eq!(map_state("forcedUP", 1.0), DownloadStatus::Seeding);
         assert_eq!(map_state("error", 0.0), DownloadStatus::Failed);
         assert_eq!(map_state("missingFiles", 0.0), DownloadStatus::Failed);
@@ -1644,8 +1801,70 @@ mod tests {
     }
 
     #[test]
-    fn qb_limit_maps_zero_to_unlimited() {
+    fn qb_limit_maps_zero_to_unlimited_and_caps_at_i32_max() {
         assert_eq!(qb_limit(0), "-1");
         assert_eq!(qb_limit(1024), "1024");
+        assert_eq!(qb_limit(i32::MAX as u64), i32::MAX.to_string());
+        assert_eq!(qb_limit(u64::MAX), i32::MAX.to_string());
+    }
+
+    #[test]
+    fn login_cookies_prefer_official_prefix_and_merge_custom_pairs() {
+        let official = parse_login_cookies(&["SID=proxy; Path=/", "QBT_SID_8080=abc; HttpOnly"])
+            .expect("official cookie");
+        assert_eq!(official, "QBT_SID_8080=abc");
+
+        let custom = parse_login_cookies(&[
+            "SID=first; Path=/",
+            "theme=dark",
+            "SID=second",
+            "QBT_SIDPROXY=proxy",
+            "empty=",
+            "bad=va\u{0007}lue",
+            "noequals",
+        ])
+        .expect("custom cookies");
+        assert_eq!(custom, "SID=second; theme=dark; QBT_SIDPROXY=proxy");
+        assert!(parse_login_cookies(&["SID=", "bad", "empty=; Path=/"]).is_none());
+    }
+
+    #[test]
+    fn login_cookies_respect_count_and_total_byte_limits() {
+        let headers: Vec<String> = (0..20).map(|index| format!("c{index}=v{index}")).collect();
+        let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        let merged = parse_login_cookies(&refs).expect("bounded cookies");
+        assert_eq!(merged.split("; ").count(), MAX_LOGIN_COOKIE_PAIRS);
+
+        let big = "x".repeat(MAX_LOGIN_COOKIE_PAIR_BYTES - 3);
+        let mut headers = Vec::new();
+        for index in 0..4 {
+            headers.push(format!("c{index}={big}"));
+        }
+        let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        let merged = parse_login_cookies(&refs).expect("bounded total");
+        assert!(merged.len() <= MAX_LOGIN_COOKIE_BYTES);
+        assert!(merged.starts_with("c0="));
+    }
+
+    #[test]
+    fn qb_ratio_maps_negative_finite_to_infinite() {
+        assert_eq!(qb_ratio(-1.0), (0.0, true));
+        assert_eq!(qb_ratio(0.75), (0.75, false));
+        assert_eq!(qb_ratio(0.0), (0.0, false));
+        assert_eq!(qb_ratio(f64::INFINITY), (0.0, false));
+        assert_eq!(qb_ratio(f64::NAN), (0.0, false));
+    }
+
+    #[test]
+    fn checking_up_is_downloading_in_details() {
+        let raw = QbTorrentRaw {
+            hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            state: "checkingUP".to_owned(),
+            progress: 1.0,
+            ..QbTorrentRaw::default()
+        };
+        let detail = QBittorrentClient::detail_from_raw(raw, "hash".to_owned(), Vec::new(), 0, &[]);
+        assert!(detail.is_downloading);
+        assert!(!detail.is_seeding);
     }
 }

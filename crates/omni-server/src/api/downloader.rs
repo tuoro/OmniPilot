@@ -184,6 +184,9 @@ fn validate_tags(raw: Option<Vec<String>>) -> Result<Vec<String>, ApiError> {
         if trimmed.chars().any(char::is_control) {
             return Err(field_error("body", "default_tags", "标签不能包含控制字符"));
         }
+        if trimmed.contains(',') {
+            return Err(field_error("body", "default_tags", "标签不能包含逗号"));
+        }
         if !result.iter().any(|existing: &String| existing == trimmed) {
             result.push(trimmed.to_owned());
         }

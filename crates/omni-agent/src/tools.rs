@@ -190,6 +190,11 @@ fn validate_tags(raw: Option<Vec<String>>) -> Result<Option<Vec<String>>, ToolEr
                 "tags must not contain control characters".to_owned(),
             ));
         }
+        if trimmed.contains(',') {
+            return Err(ToolError::InvalidParams(
+                "tags must not contain commas".to_owned(),
+            ));
+        }
         if !result.iter().any(|existing: &String| existing == trimmed) {
             result.push(trimmed.to_owned());
         }
@@ -199,9 +204,10 @@ fn validate_tags(raw: Option<Vec<String>>) -> Result<Option<Vec<String>>, ToolEr
 
 fn validate_limit(field: &str, raw: Option<u64>) -> Result<Option<u64>, ToolError> {
     if let Some(limit) = raw {
-        if limit > 1_000_000_000_000 {
+        if limit > i32::MAX as u64 {
             return Err(ToolError::InvalidParams(format!(
-                "{field} must be at most 1000000000000"
+                "{field} must be at most {}",
+                i32::MAX
             )));
         }
     }
@@ -1155,6 +1161,7 @@ async fn list_downloads(ctx: &McpContext, user: &User, args: &Value) -> Result<V
         status,
         page: args.page.unwrap_or(1).max(1),
         page_size: args.page_size.unwrap_or(20).clamp(1, 50),
+        retry_auth: false,
     };
     let result = ctx
         .downloads
@@ -1799,4 +1806,23 @@ pub(crate) fn tool_name_from_params(params: &Value) -> Option<String> {
         .get("name")
         .and_then(Value::as_str)
         .map(|name| truncate_text(name, 64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_limit, validate_tags};
+
+    #[test]
+    fn mcp_limits_and_tags_reject_overflows_and_commas() {
+        assert_eq!(
+            validate_limit("download_limit", Some(1024)).expect("limit"),
+            Some(1024)
+        );
+        assert!(validate_limit("download_limit", Some(i32::MAX as u64 + 1)).is_err());
+        assert!(validate_tags(Some(vec!["a,b".to_owned()])).is_err());
+        assert_eq!(
+            validate_tags(Some(vec![" hd ".to_owned(), "hd".to_owned()])).expect("tags"),
+            Some(vec!["hd".to_owned()])
+        );
+    }
 }

@@ -19,7 +19,7 @@ use axum::routing::{get, post};
 use common::{Harness, magnet, spawn_router};
 use omni_clients::ScraperConfig;
 use omni_core::{Event, MediaType};
-use omni_engine::{SubscribeError, SubscriptionScheduler};
+use omni_engine::{SubmitDownloadInput, SubscribeError, SubscriptionScheduler};
 use omni_storage::{
     DownloadStatus, DownloaderKind, MediaServerKind, NewDownloadTask, NewDownloader,
     NewMediaServer, NewPriorityProfile, NewSite, NewSubscription, PriorityProfilePatch, SitePatch,
@@ -624,6 +624,60 @@ fn feed_items() -> Vec<FeedItem> {
             size: 2_100_000_000,
         },
     ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_submit_never_clears_rejected_login_but_manual_submit_does() {
+    let feed_addr = spawn_feed(feed_items()).await;
+    let (qb_addr, qb) = spawn_qb_mock().await;
+    let harness = Harness::new("rejected-submit", ScraperConfig::default()).await;
+    let admin = harness.admin().await;
+    let site_id = add_site(&harness, "TvSite", feed_addr).await;
+    let downloader_id = add_qb_downloader(&harness, qb_addr).await;
+    let record = harness
+        .subscription_service
+        .create(&admin, tv_subscription(admin.id, downloader_id, site_id))
+        .await
+        .expect("subscription creates");
+    let downloader = harness
+        .downloaders
+        .get_by_id(downloader_id)
+        .await
+        .expect("lookup")
+        .expect("downloader");
+    let controls = harness.http.downloader_controls();
+    controls.state(&downloader).mark_credentials_rejected();
+
+    let result = harness
+        .subscription_service
+        .check_subscription(&admin, record.id)
+        .await
+        .expect("subscription check");
+    assert!(!result.submitted, "{result:?}");
+    assert_eq!(qb.add_requests(), 0, "background must not log in or add");
+    assert!(
+        controls.state(&downloader).credentials_rejected(),
+        "background submit must keep the rejected marker"
+    );
+
+    let submission = harness
+        .downloads
+        .submit_download(
+            &admin,
+            SubmitDownloadInput {
+                enclosure: Some(magnet(HASH_E1_1080, "Manual.Retry")),
+                downloader_id: Some(downloader_id),
+                title: Some("Manual.Retry".to_owned()),
+                ..SubmitDownloadInput::default()
+            },
+        )
+        .await
+        .expect("manual submit clears marker and logs in");
+    assert_eq!(submission.task.info_hash, HASH_E1_1080);
+    assert!(
+        !controls.state(&downloader).credentials_rejected(),
+        "manual submit must clear the rejected marker"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2602,6 +2656,7 @@ async fn tv_season_pack_without_total_cases() {
                     downloader_id,
                     user_id: owner_id,
                     info_hash: HASH_OFFSET.to_owned(),
+                    alternate_hash: None,
                     title: "Existing submission".to_owned(),
                     site_id: Some(site_id),
                     site_name: Some("PackSite".to_owned()),

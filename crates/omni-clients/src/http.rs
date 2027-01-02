@@ -284,6 +284,8 @@ pub struct DownloaderHttpRequest<'a> {
     pub secrets: &'a [&'a str],
     /// 后台只读/限速检查绕过共享熔断器（失败由调用方自己的退避处理）。
     pub bypass_breaker: bool,
+    /// 本次请求的响应体上限；`None` 使用共享客户端默认的 4 MiB 上限。
+    pub max_response_bytes: Option<usize>,
 }
 
 impl fmt::Debug for DownloaderHttpRequest<'_> {
@@ -297,6 +299,7 @@ impl fmt::Debug for DownloaderHttpRequest<'_> {
             .field("body_len", &self.body.map_or(0, <[u8]>::len))
             .field("timeout", &self.timeout)
             .field("secret_count", &self.secrets.len())
+            .field("max_response_bytes", &self.max_response_bytes)
             .finish()
     }
 }
@@ -524,7 +527,9 @@ impl HttpClient {
         let response = builder.send().await.map_err(ClientError::from_reqwest)?;
         let status = response.status().as_u16();
         let headers = collect_response_headers(response.headers());
-        let limit = self.inner.max_response_bytes;
+        let limit = request
+            .max_response_bytes
+            .unwrap_or(self.inner.max_response_bytes);
         let body = if status < 400 {
             if let Some(length) = response.content_length() {
                 if length > limit as u64 {

@@ -1268,6 +1268,27 @@ impl QBittorrentClient {
         let current_hash = raw_info_hash(&current)?;
         let hashes = action_hashes(torrent, &current)?;
         let hashes_ref = hashes.as_str();
+        // 先写分类（真实 qB 对不存在的分类返回 409，自动创建分类后重试一次），
+        // 避免分类名非法时已经先写完限速造成远端部分更新。
+        if let Some(category) = update.category.as_deref() {
+            let form = [("hashes", hashes_ref), ("category", category)];
+            match self.post_form("/api/v2/torrents/setCategory", &form).await {
+                Ok(()) => {}
+                Err(ClientError::Status { status: 409, .. }) if !category.is_empty() => {
+                    let create_form = [("category", category), ("savePath", "")];
+                    match self
+                        .post_form("/api/v2/torrents/createCategory", &create_form)
+                        .await
+                    {
+                        Ok(()) | Err(ClientError::Status { status: 409, .. }) => {}
+                        Err(err) => return Err(err),
+                    }
+                    self.post_form("/api/v2/torrents/setCategory", &form)
+                        .await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
         if let Some(limit) = update.download_limit {
             let value = qb_limit(limit);
             let form = [("hashes", hashes_ref), ("limit", value.as_str())];
@@ -1278,11 +1299,6 @@ impl QBittorrentClient {
             let value = qb_limit(limit);
             let form = [("hashes", hashes_ref), ("limit", value.as_str())];
             self.post_form("/api/v2/torrents/setUploadLimit", &form)
-                .await?;
-        }
-        if let Some(category) = update.category.as_deref() {
-            let form = [("hashes", hashes_ref), ("category", category)];
-            self.post_form("/api/v2/torrents/setCategory", &form)
                 .await?;
         }
         if let Some(raw_tags) = update.tags.as_ref() {
@@ -1396,8 +1412,9 @@ fn qb_ratio(raw: f64) -> (f64, bool) {
     }
 }
 
+/// qB 5.3.2 将 `i32::MAX`（2_147_483_647）视为不限速（存成 0），底层防御上限取 `i32::MAX - 1`。
 fn qb_limit(limit: u64) -> String {
-    let limit = limit.min(i32::MAX as u64);
+    let limit = limit.min(i32::MAX as u64 - 1);
     if limit == 0 {
         "-1".to_owned()
     } else {
@@ -1974,11 +1991,12 @@ mod tests {
     }
 
     #[test]
-    fn qb_limit_maps_zero_to_unlimited_and_caps_at_i32_max() {
+    fn qb_limit_maps_zero_to_unlimited_and_caps_below_i32_max() {
         assert_eq!(qb_limit(0), "-1");
         assert_eq!(qb_limit(1024), "1024");
-        assert_eq!(qb_limit(i32::MAX as u64), i32::MAX.to_string());
-        assert_eq!(qb_limit(u64::MAX), i32::MAX.to_string());
+        assert_eq!(qb_limit(i32::MAX as u64 - 1), (i32::MAX - 1).to_string());
+        assert_eq!(qb_limit(i32::MAX as u64), (i32::MAX - 1).to_string());
+        assert_eq!(qb_limit(u64::MAX), (i32::MAX - 1).to_string());
     }
 
     #[test]

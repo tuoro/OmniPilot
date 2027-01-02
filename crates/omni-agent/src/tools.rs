@@ -203,11 +203,11 @@ fn validate_tags(raw: Option<Vec<String>>) -> Result<Option<Vec<String>>, ToolEr
 }
 
 fn validate_limit(field: &str, raw: Option<u64>) -> Result<Option<u64>, ToolError> {
+    const MAX_SPEED_LIMIT: u64 = i32::MAX as u64 - 1;
     if let Some(limit) = raw {
-        if limit > i32::MAX as u64 {
+        if limit > MAX_SPEED_LIMIT {
             return Err(ToolError::InvalidParams(format!(
-                "{field} must be at most {}",
-                i32::MAX
+                "{field} must be at most {MAX_SPEED_LIMIT}"
             )));
         }
     }
@@ -1818,7 +1818,11 @@ mod tests {
             validate_limit("download_limit", Some(1024)).expect("limit"),
             Some(1024)
         );
-        assert!(validate_limit("download_limit", Some(i32::MAX as u64 + 1)).is_err());
+        assert_eq!(
+            validate_limit("download_limit", Some(i32::MAX as u64 - 1)).expect("max limit"),
+            Some(i32::MAX as u64 - 1)
+        );
+        assert!(validate_limit("download_limit", Some(i32::MAX as u64)).is_err());
         assert!(validate_tags(Some(vec!["a,b".to_owned()])).is_err());
         assert_eq!(
             validate_tags(Some(vec![" hd ".to_owned(), "hd".to_owned()])).expect("tags"),

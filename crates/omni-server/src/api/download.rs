@@ -29,7 +29,8 @@ const MAX_MEDIA_ID_BYTES: usize = 128;
 const MAX_TAG_CHARS: usize = 128;
 const MAX_TAGS: usize = 64;
 const MAX_RATIO: f64 = 1_000.0;
-const MAX_LIMIT_BYTES_PER_SEC: u64 = i32::MAX as u64;
+/// 单任务限速上限：qB 5.3.2 将 `i32::MAX`（2_147_483_647）视为不限速（存成 0），最大有效值为 `i32::MAX - 1`。
+const MAX_LIMIT_BYTES_PER_SEC: u64 = i32::MAX as u64 - 1;
 const MAX_SEEDING_MINUTES: u64 = 1_000_000;
 const MAX_CACHE_HASH_CHARS: usize = 128;
 

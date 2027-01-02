@@ -5034,8 +5034,8 @@ async fn download_limits_tags_and_retry_auth_are_validated() {
     let qb_id = created.json()["id"].as_i64().expect("qb id");
     let hash = "44".repeat(20);
     let magnet = format!("magnet:?xt=urn:btih:{hash}");
-    let over = i32::MAX as u64 + 1;
-    for field in ["download_limit", "upload_limit", "seeding_time_limit"] {
+    let over = i32::MAX as u64;
+    for field in ["download_limit", "upload_limit"] {
         let response = app
             .request(
                 Method::POST,
@@ -5052,6 +5052,20 @@ async fn download_limits_tags_and_retry_auth_are_validated() {
         );
         assert!(response.text().contains(field));
     }
+    let over_seeding = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"enclosure": magnet, "seeding_time_limit": i32::MAX as u64 + 1})),
+        )
+        .await;
+    assert_eq!(
+        over_seeding.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        over_seeding.text()
+    );
     let bad_tags = app
         .request(
             Method::POST,

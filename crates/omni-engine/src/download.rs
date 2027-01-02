@@ -35,8 +35,10 @@ pub const MAX_LIVE_DOWNLOADERS: usize = 64;
 pub const MAX_LIVE_ITEMS: usize = 10_000;
 /// 合并任务元信息时最多读取的任务行数（与实时列表上限对齐，避免 5000 条后丢失归属）。
 const MAX_TASK_MERGE_ROWS: u32 = MAX_LIVE_ITEMS as u32;
-/// 单任务限速/做种时间上限（qB WebAPI `toInt()` 的 i32 上界）。
-const MAX_TASK_LIMIT: u64 = i32::MAX as u64;
+/// 单任务限速上限：qB 5.3.2 将 `i32::MAX`（2_147_483_647）视为不限速（存成 0），最大有效值为 `i32::MAX - 1`。
+const MAX_TASK_SPEED_LIMIT: u64 = i32::MAX as u64 - 1;
+/// 单任务做种时间上限（qB WebAPI `toInt()` 的 i32 上界）。
+const MAX_TASK_SEEDING_LIMIT: u64 = i32::MAX as u64;
 
 /// 下载服务错误。
 #[derive(Debug, Error)]
@@ -1761,15 +1763,19 @@ fn validate_task_limits(
     upload_limit: Option<u64>,
     seeding_time_limit: Option<u64>,
 ) -> Result<(), DownloadError> {
-    for (value, field) in [
-        (download_limit, "download_limit"),
-        (upload_limit, "upload_limit"),
-        (seeding_time_limit, "seeding_time_limit"),
+    for (value, field, max) in [
+        (download_limit, "download_limit", MAX_TASK_SPEED_LIMIT),
+        (upload_limit, "upload_limit", MAX_TASK_SPEED_LIMIT),
+        (
+            seeding_time_limit,
+            "seeding_time_limit",
+            MAX_TASK_SEEDING_LIMIT,
+        ),
     ] {
-        if value.is_some_and(|limit| limit > MAX_TASK_LIMIT) {
+        if value.is_some_and(|limit| limit > max) {
             return Err(DownloadError::InvalidInput {
                 field,
-                message: format!("{field} 不能超过 {MAX_TASK_LIMIT}"),
+                message: format!("{field} 不能超过 {max}"),
             });
         }
     }
@@ -1935,8 +1941,9 @@ fn client_error_message(error: &ClientError) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadError, MAX_LIVE_ITEMS, MAX_TASK_LIMIT, MAX_TASK_MERGE_ROWS, alternate_hash_for,
-        map_client_error, map_torrent_fetch_error, validate_task_limits, validate_task_tags,
+        DownloadError, MAX_LIVE_ITEMS, MAX_TASK_MERGE_ROWS, MAX_TASK_SEEDING_LIMIT,
+        MAX_TASK_SPEED_LIMIT, alternate_hash_for, map_client_error, map_torrent_fetch_error,
+        validate_task_limits, validate_task_tags,
     };
     use omni_clients::{ClientError, DownloaderAddOutcome};
 
@@ -1987,23 +1994,24 @@ mod tests {
 
     #[test]
     fn task_limit_and_tag_validation_rejects_without_clamping() {
-        assert!(validate_task_limits(Some(MAX_TASK_LIMIT), Some(0), None).is_ok());
+        assert!(validate_task_limits(Some(MAX_TASK_SPEED_LIMIT), Some(0), None).is_ok());
         assert!(matches!(
-            validate_task_limits(Some(MAX_TASK_LIMIT + 1), None, None),
+            validate_task_limits(Some(MAX_TASK_SPEED_LIMIT + 1), None, None),
             Err(DownloadError::InvalidInput {
                 field: "download_limit",
                 ..
             })
         ));
         assert!(matches!(
-            validate_task_limits(None, Some(MAX_TASK_LIMIT + 1), None),
+            validate_task_limits(None, Some(MAX_TASK_SPEED_LIMIT + 1), None),
             Err(DownloadError::InvalidInput {
                 field: "upload_limit",
                 ..
             })
         ));
+        assert!(validate_task_limits(None, None, Some(MAX_TASK_SEEDING_LIMIT)).is_ok());
         assert!(matches!(
-            validate_task_limits(None, None, Some(MAX_TASK_LIMIT + 1)),
+            validate_task_limits(None, None, Some(MAX_TASK_SEEDING_LIMIT + 1)),
             Err(DownloadError::InvalidInput {
                 field: "seeding_time_limit",
                 ..

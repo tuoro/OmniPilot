@@ -3235,3 +3235,102 @@ async fn qb_delete_64_char_key_does_not_delete_unrelated_v1_prefix_torrent() {
         "must not POST /torrents/delete when full v2 hash does not match"
     );
 }
+
+#[tokio::test]
+async fn qb_update_creates_missing_category_on_409_and_avoids_partial_writes() {
+    let created_cats = Arc::new(Mutex::new(Vec::<String>::new()));
+    let created_h = Arc::clone(&created_cats);
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=cat-sid; Path=/")
+        }
+        "/api/v2/torrents/info" => {
+            let mut item = qb_torrent(MAGNET_A_HASH, "Cat.Test", "/downloads", "old", "");
+            item["has_metadata"] = json!(true);
+            MockResponse::json(200, json!([item]))
+        }
+        "/api/v2/torrents/setCategory" => {
+            let cat = form_map(&request.body)
+                .get("category")
+                .cloned()
+                .unwrap_or_default();
+            if created_h.lock().expect("cat lock").contains(&cat) {
+                MockResponse::text(200, "")
+            } else {
+                MockResponse::text(409, "Incorrect category name")
+            }
+        }
+        "/api/v2/torrents/createCategory" => {
+            let cat = form_map(&request.body)
+                .get("category")
+                .cloned()
+                .unwrap_or_default();
+            if cat.contains('/') {
+                MockResponse::text(400, "Category name is invalid")
+            } else {
+                created_h.lock().expect("cat lock").push(cat);
+                MockResponse::text(200, "")
+            }
+        }
+        "/api/v2/torrents/setDownloadLimit" => MockResponse::text(200, ""),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+
+    // 1. 不存在的新分类：409 -> createCategory -> 重试 setCategory 成功，再写限速。
+    client
+        .update(
+            &tref(MAGNET_A_HASH),
+            &DownloaderTaskUpdate {
+                category: Some("new-cat".to_owned()),
+                download_limit: Some(1_048_576),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect("missing category should be created and retried");
+    assert!(
+        created_cats
+            .lock()
+            .expect("cat lock")
+            .iter()
+            .any(|c| c == "new-cat")
+    );
+
+    // 2. 非法分类名（createCategory 报 400）：绝不能先下发 setDownloadLimit 造成部分更新。
+    let before_limits = server
+        .requests()
+        .iter()
+        .filter(|req| req.path == "/api/v2/torrents/setDownloadLimit")
+        .count();
+    let err = client
+        .update(
+            &tref(MAGNET_A_HASH),
+            &DownloaderTaskUpdate {
+                category: Some("bad/cat".to_owned()),
+                download_limit: Some(2_097_152),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect_err("invalid category must fail");
+    assert!(matches!(
+        err,
+        omni_clients::ClientError::Status { status: 400, .. }
+    ));
+    let after_limits = server
+        .requests()
+        .iter()
+        .filter(|req| req.path == "/api/v2/torrents/setDownloadLimit")
+        .count();
+    assert_eq!(
+        before_limits, after_limits,
+        "invalid category must fail before mutating download limit"
+    );
+}

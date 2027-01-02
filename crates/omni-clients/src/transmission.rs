@@ -975,7 +975,7 @@ fn map_status(status: i64, progress: f64, error: i64) -> DownloadStatus {
 
 /// Transmission `uploadRatio`：`-2` (`TR_RATIO_INF`) 为无限，`-1` (`TR_RATIO_NA`) 为无数据。
 fn tr_ratio(raw: f64) -> (f64, bool) {
-    if raw.is_finite() && raw <= -1.5 {
+    if raw == -2.0 {
         (0.0, true)
     } else if raw.is_finite() && raw >= 0.0 {
         (raw, false)

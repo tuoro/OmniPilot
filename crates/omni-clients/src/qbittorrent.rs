@@ -1161,14 +1161,21 @@ impl QBittorrentClient {
 
     /// 删除种子。
     ///
-    /// 已知双编号时直接携带全部 40 位 ID；若只有单个 40 位 v1 且未记录别名，先查过滤结果，
-    /// 未命中时回退一次 160 MiB 扫描以识别远端已迁移到截断 v2 的旧任务（确认不存在时保持幂等返回 `Ok(())`）。
+    /// 已知双编号时直接携带全部 40 位 ID；
+    /// 若只有单个 64 位 v2 且无别名，先按过滤查询校验远端 `infohash_v2` 完整一致，防止前缀误删无关种子；
+    /// 若只有单个 40 位 v1 且未记录别名，先查过滤结果，未命中时回退一次 160 MiB 扫描识别已迁移 hybrid。
+    /// 确认远端不存在时保持幂等返回 `Ok(())`。
     pub async fn delete(
         &self,
         torrent: &TorrentRef,
         delete_files: bool,
     ) -> Result<(), ClientError> {
-        let hashes = if torrent.alternate_hash.is_none() && torrent.info_hash.len() == 40 {
+        let hashes = if torrent.alternate_hash.is_none() && torrent.info_hash.len() == 64 {
+            let Some(current) = self.fetch_torrent_raw(torrent).await? else {
+                return Ok(());
+            };
+            action_hashes(torrent, &current)?
+        } else if torrent.alternate_hash.is_none() && torrent.info_hash.len() == 40 {
             if let Some(current) = self.fetch_torrent_raw(torrent).await? {
                 action_hashes(torrent, &current)?
             } else {
@@ -1297,16 +1304,25 @@ impl QBittorrentClient {
                 .map(String::as_str)
                 .filter(|tag| !tags.contains(tag))
                 .collect();
-            if has_untrimmed_legacy_tag(&current.tags) && (tags.is_empty() || !to_remove.is_empty())
-            {
+            if has_untrimmed_legacy_tag(&current.tags) {
                 // 旧版含逗号/前导空格的 qB 4.6 标签无法被按名 `removeTags` 删掉；
                 // 清空全部标签（空 tags 触发 qB `removeAllTags`）再写回目标集合。
+                // 若后续 `addTags` 失败，尽力恢复原有清洗后标签，避免标签全空。
                 let form = [("hashes", hashes_ref), ("tags", "")];
                 self.post_form("/api/v2/torrents/removeTags", &form).await?;
                 if !tags.is_empty() {
                     let joined = tags.join(",");
                     let form = [("hashes", hashes_ref), ("tags", joined.as_str())];
-                    self.post_form("/api/v2/torrents/addTags", &form).await?;
+                    if let Err(err) = self.post_form("/api/v2/torrents/addTags", &form).await {
+                        if !current_tags.is_empty() {
+                            let restore = current_tags.join(",");
+                            let restore_form = [("hashes", hashes_ref), ("tags", restore.as_str())];
+                            let _ = self
+                                .post_form("/api/v2/torrents/addTags", &restore_form)
+                                .await;
+                        }
+                        return Err(err);
+                    }
                 }
             } else {
                 if !to_add.is_empty() {
@@ -1679,7 +1695,16 @@ fn parse_login_cookies(headers: &[&str]) -> Option<String> {
     if !official.is_empty() {
         return join_cookie_pairs(None, official);
     }
-    join_cookie_pairs(legacy_sid, others)
+    // 无官方 `QBT_SID_*` 且无 `SID` 时（qB 4.6 自定义会话名），固定首个合法 Cookie，
+    // 避免反代在后面追加超过 15 个 Cookie 时把位于前面的自定义会话 Cookie 淘汰。
+    let pinned = if legacy_sid.is_some() {
+        legacy_sid
+    } else if !others.is_empty() {
+        Some(others.remove(0).1)
+    } else {
+        None
+    };
+    join_cookie_pairs(pinned, others)
 }
 
 fn push_cookie_pair(list: &mut Vec<(String, String)>, name: &str, pair: String) {
@@ -1993,6 +2018,19 @@ mod tests {
             merged.contains("QBT_CUSTOM=real"),
             "trailing override must survive truncation: {merged}"
         );
+
+        // 无 SID 时（qB 4.6 自定义会话名 `QBT_CUSTOM` 在前、反代追加 20 个 Cookie 在后），
+        // 首个自定义 Cookie 也必须固定保留，不被尾部截断淘汰。
+        let mut custom_first = vec!["QBT_CUSTOM=real-session".to_owned()];
+        for index in 0..20 {
+            custom_first.push(format!("x{index}=v{index}"));
+        }
+        let refs: Vec<&str> = custom_first.iter().map(String::as_str).collect();
+        let merged = parse_login_cookies(&refs).expect("pinned custom cookie kept");
+        assert!(
+            merged.contains("QBT_CUSTOM=real-session"),
+            "leading custom session cookie must be pinned against proxy tail flood: {merged}"
+        );
     }
 
     #[test]
@@ -2003,7 +2041,7 @@ mod tests {
         assert_eq!(merged.split("; ").count(), MAX_LOGIN_COOKIE_PAIRS);
         assert!(merged.contains("c19=v19"), "must keep trailing cookies");
 
-        let big = "x".repeat(MAX_LOGIN_COOKIE_PAIR_BYTES - 3);
+        let big = "x".repeat(3_000);
         let mut headers = Vec::new();
         for index in 0..4 {
             headers.push(format!("c{index}={big}"));
@@ -2011,6 +2049,7 @@ mod tests {
         let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let merged = parse_login_cookies(&refs).expect("bounded total");
         assert!(merged.len() <= MAX_LOGIN_COOKIE_BYTES);
+        assert!(merged.contains("c0="), "must keep pinned leading cookie");
         assert!(merged.contains("c3="), "must keep trailing upstream cookie");
     }
 

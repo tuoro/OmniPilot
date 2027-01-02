@@ -144,6 +144,7 @@ pub struct TorrentDetail {
     /// 分享率。
     pub ratio: f64,
     /// 分享率是否为“无限”（qBittorrent 以负有限值表示；对外 `ratio` 固定为 0）。
+    #[serde(default)]
     pub ratio_infinite: bool,
     /// 已做种秒数。
     pub seeding_time_secs: u64,
@@ -578,6 +579,7 @@ pub struct DownloaderTorrent {
     /// 分享率。
     pub ratio: f64,
     /// 分享率是否为“无限”。
+    #[serde(default)]
     pub ratio_infinite: bool,
     /// 做种者数量。
     pub seeds: Option<u32>,
@@ -839,11 +841,19 @@ impl DownloaderDriver {
     }
 }
 
-/// 将错误响应体裁剪为安全摘要（先限定 64 KiB 窗口，再精确脱敏、转义，最后截断）。
+/// 将错误响应体裁剪为安全摘要（窗口预留最大 secret 长度并对齐 UTF-8 边界，避免截断 secret 前缀残留）。
 pub(crate) fn sanitize_excerpt(body: &[u8], secrets: &[&str]) -> String {
     const MAX_EXCERPT_WINDOW_BYTES: usize = 64 * 1024;
-    let window = &body[..body.len().min(MAX_EXCERPT_WINDOW_BYTES)];
-    let text = String::from_utf8_lossy(window);
+    let max_secret = secrets
+        .iter()
+        .map(|secret| secret.len())
+        .max()
+        .unwrap_or(0)
+        .min(16 * 1024);
+    let cap = body
+        .len()
+        .min(MAX_EXCERPT_WINDOW_BYTES.saturating_add(max_secret));
+    let text = String::from_utf8_lossy(&body[..cap]);
     let trimmed = text.trim();
     let exact = redact_exact_secrets(trimmed, secrets);
     let redacted = redact_secrets_in_text(&exact);

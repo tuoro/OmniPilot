@@ -539,9 +539,7 @@ impl HttpClient {
             read_limited(response, limit, deadline).await?
         } else {
             let error_limit = limit.min(MAX_REDACT_WINDOW_BYTES);
-            read_limited(response, error_limit, deadline)
-                .await
-                .unwrap_or_default()
+            read_prefix_limited(response, error_limit, deadline).await
         };
         Ok(DownloaderHttpResponse {
             status,
@@ -1759,6 +1757,32 @@ async fn read_limited(
             "http response body read timed out".to_owned(),
         )),
     }
+}
+
+/// 读取错误响应体前缀：最多保留前 `limit` 字节，超限时截断保留已读前缀而不是清空，
+/// 既防止大错误体放大内存，又保留排障所需的上游错误摘要。
+async fn read_prefix_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+    deadline: Instant,
+) -> Vec<u8> {
+    let read = async {
+        let mut body: Vec<u8> = Vec::new();
+        while body.len() < limit {
+            let Ok(Some(chunk)) = response.chunk().await else {
+                break;
+            };
+            let take = (limit - body.len()).min(chunk.len());
+            body.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                break;
+            }
+        }
+        body
+    };
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_default()
 }
 
 /// 错误响应体摘要：先把进入脱敏的 body 限定在 UTF-8 安全的有界窗口（最多前

@@ -3192,4 +3192,46 @@ async fn qb_info_500_with_oversized_error_body_is_bounded() {
         err,
         omni_clients::ClientError::Status { status: 500, .. }
     ));
+    assert!(
+        err.to_string().contains("EEE"),
+        "error prefix must be preserved instead of emptied on >64 KiB error body: {err}"
+    );
+}
+
+#[tokio::test]
+async fn qb_delete_64_char_key_does_not_delete_unrelated_v1_prefix_torrent() {
+    // Red-Team 3.3: 64 位任务键在远端已不存在时，绝不能截成 40 位前缀误删占用了同前缀的无关 v1 种子。
+    let victim_v1 = "99".repeat(20);
+    let crafted_v2 = format!("{victim_v1}{}", "a".repeat(24));
+    let mut victim = qb_torrent(&victim_v1, "Victim.NativeV1", "/downloads", "", "");
+    victim["infohash_v1"] = json!(victim_v1);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![victim],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    client
+        .delete(&TorrentRef::new(crafted_v2, None), true)
+        .await
+        .expect("missing 64-char torrent delete is idempotent");
+    assert_eq!(
+        state.lock().expect("qb lock").torrents.len(),
+        1,
+        "unrelated native v1 torrent must survive"
+    );
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|req| req.path == "/api/v2/torrents/delete"),
+        "must not POST /torrents/delete when full v2 hash does not match"
+    );
 }

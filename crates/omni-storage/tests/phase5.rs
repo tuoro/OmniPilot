@@ -438,6 +438,7 @@ async fn watch_directory_crud_validation_and_transfer_cascade() {
             media_id: "42".to_owned(),
             year: Some(2024),
             season: None,
+            episode_offset: 0,
             total_episodes: None,
             downloaded_episodes: Vec::new(),
             quality_filter: None,
@@ -488,6 +489,7 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
         media_id: "100".to_owned(),
         year: Some(2020),
         season,
+        episode_offset: 0,
         total_episodes: season.map(|_| 10),
         downloaded_episodes: vec![3, 1, 1, 2],
         quality_filter: Some("  BluRay, WEB-DL ".to_owned()),
@@ -571,6 +573,9 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
             Some(alice.id),
             &SubscriptionPatch {
                 season: Some(Some(2)),
+                episode_offset: None,
+                total_episodes: Some(Some(10)),
+                downloaded_episodes: Some(vec![1, 2, 3]),
                 ..SubscriptionPatch::default()
             },
         )
@@ -620,6 +625,485 @@ async fn subscription_uniqueness_validation_and_owner_scoping() {
 }
 
 #[tokio::test]
+async fn tv_subscription_requires_season() {
+    let (db, vault, _dir) = test_db("season-required").await;
+    let alice = create_user(&db, &vault, "alice").await;
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let mut input = NewSubscription {
+        user_id: alice.id,
+        title: "Show".to_owned(),
+        media_type: MediaType::Tv,
+        media_source: "tmdb".to_owned(),
+        media_id: "season-required".to_owned(),
+        year: Some(2024),
+        season: None,
+        episode_offset: 0,
+        total_episodes: Some(10),
+        downloaded_episodes: Vec::new(),
+        quality_filter: None,
+        resolution_filter: None,
+        site_ids: Vec::new(),
+        downloader_id: None,
+        save_path: None,
+        status: SubscriptionStatus::Active,
+        check_interval_secs: 3600,
+        next_check_at: None,
+        priority_profile_id: None,
+    };
+    let error = repo.create(&input).await.expect_err("tv without season");
+    match error {
+        StorageError::InvalidData(message) => {
+            assert!(
+                message.starts_with("season: "),
+                "message must start with season prefix: {message}"
+            );
+            assert!(
+                message.contains("必须指定季号"),
+                "message must explain season is required: {message}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    input.season = Some(0);
+    repo.create(&input).await.expect("season zero is valid");
+    input.media_id = "season-too-large".to_owned();
+    input.season = Some(10_001);
+    let error = repo.create(&input).await.expect_err("season range");
+    assert!(matches!(error, StorageError::InvalidData(_)));
+
+    input.media_type = MediaType::Movie;
+    input.media_id = "movie-with-season".to_owned();
+    input.season = Some(1);
+    let error = repo.create(&input).await.expect_err("movie season");
+    assert!(matches!(error, StorageError::InvalidData(_)));
+}
+
+#[tokio::test]
+async fn legacy_tv_without_season_can_be_renamed_and_paused_but_not_resumed() {
+    let (db, vault, _dir) = test_db("completed-legacy-season").await;
+    let alice = create_user(&db, &vault, "alice").await;
+    for (media_id, status) in [
+        ("legacy-completed", "completed"),
+        ("legacy-paused", "paused"),
+    ] {
+        sqlx::query(
+            "INSERT INTO subscriptions \
+             (user_id, title, media_type, media_source, media_id, season, status, \
+              check_interval_secs, next_check_at, created_at, updated_at) \
+             VALUES (?, 'Legacy Show', 'tv', 'tmdb', ?, NULL, ?, 3600, 1, 1, 1)",
+        )
+        .bind(alice.id)
+        .bind(media_id)
+        .bind(status)
+        .execute(db.pool())
+        .await
+        .expect("legacy subscription");
+    }
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let completed_id: i64 =
+        sqlx::query_scalar("SELECT id FROM subscriptions WHERE media_id = 'legacy-completed'")
+            .fetch_one(db.pool())
+            .await
+            .expect("completed id");
+    let updated = repo
+        .update(
+            completed_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                title: Some("Renamed Show".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("completed legacy patch")
+        .expect("completed exists");
+    assert_eq!(updated.title, "Renamed Show");
+    assert_eq!(updated.season, None);
+    assert_eq!(updated.status, SubscriptionStatus::Completed);
+
+    let change_season = repo
+        .update(
+            completed_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("completed cannot change season");
+    assert!(matches!(change_season, StorageError::Conflict(_)));
+
+    let paused_id: i64 =
+        sqlx::query_scalar("SELECT id FROM subscriptions WHERE media_id = 'legacy-paused'")
+            .fetch_one(db.pool())
+            .await
+            .expect("paused id");
+    let renamed = repo
+        .update(
+            paused_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                title: Some("Renamed Show".to_owned()),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("paused legacy rename")
+        .expect("paused exists");
+    assert_eq!(renamed.title, "Renamed Show");
+    assert_eq!(renamed.season, None);
+    assert_eq!(renamed.status, SubscriptionStatus::Paused);
+    repo.pause(paused_id, Some(alice.id))
+        .await
+        .expect("paused legacy pause again");
+
+    let error = repo
+        .update(
+            paused_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                status: Some(SubscriptionStatus::Active),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("becoming active still requires season");
+    match error {
+        StorageError::InvalidData(message) => {
+            assert!(message.starts_with("season: "), "{message}");
+            assert!(message.contains("必须指定季号"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let set_error = || async {
+        sqlx::query(
+            "UPDATE subscriptions SET last_error = \
+             '请填写季号（并确认已下载集数和总集数）后恢复订阅' WHERE id = ?",
+        )
+        .bind(paused_id)
+        .execute(db.pool())
+        .await
+        .expect("seed last_error");
+    };
+    set_error().await;
+    let activated = repo
+        .update(
+            paused_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(1)),
+                status: Some(SubscriptionStatus::Active),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("fill season and activate")
+        .expect("paused exists");
+    assert_eq!(activated.status, SubscriptionStatus::Active);
+    assert_eq!(activated.season, Some(1));
+    assert_eq!(
+        activated.last_error, None,
+        "activation must clear last_error"
+    );
+
+    repo.pause(paused_id, Some(alice.id))
+        .await
+        .expect("pause before resume");
+    set_error().await;
+    let resumed = repo
+        .resume(paused_id, Some(alice.id))
+        .await
+        .expect("resume")
+        .expect("paused exists");
+    assert_eq!(resumed.status, SubscriptionStatus::Active);
+    assert_eq!(resumed.last_error, None, "resume must clear last_error");
+
+    let kept_season = repo
+        .update(
+            paused_id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                media_type: Some(MediaType::Movie),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("a movie cannot keep the season");
+    assert!(
+        kept_season.to_string().contains("电影订阅不能指定季号"),
+        "{kept_season}"
+    );
+}
+
+#[tokio::test]
+async fn subscription_patch_identity_requires_total_and_immediate_recheck() {
+    let (db, vault, _dir) = test_db("subscription-patch-guards").await;
+    let alice = create_user(&db, &vault, "alice").await;
+    let repo = SubscriptionRepo::new(db.pool().clone());
+    let new = |media_id: &str, season: i64, total: Option<i64>, downloaded: Vec<u32>, status| {
+        NewSubscription {
+            user_id: alice.id,
+            title: "Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: media_id.to_owned(),
+            year: Some(2020),
+            season: Some(season),
+            episode_offset: 0,
+            total_episodes: total,
+            downloaded_episodes: downloaded,
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status,
+            check_interval_secs: 3600,
+            next_check_at: Some(4_000_000_000),
+            priority_profile_id: None,
+        }
+    };
+
+    // 两个字段都缺时一次说全，且记录保持原样。
+    let both = repo
+        .create(&new("100", 1, Some(1), vec![1], SubscriptionStatus::Active))
+        .await
+        .expect("create both");
+    let original = repo.get_by_id(both.id).await.expect("get").expect("exists");
+    let error = repo
+        .update(
+            both.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("missing both");
+    assert!(
+        matches!(
+            &error,
+            StorageError::InvalidData(message)
+                if message.starts_with("downloaded_episodes: ")
+                    && message.contains("请同时提交已下载集数")
+                    && message.contains("请同时提交总集数")
+                    && !message.contains("total_episodes:")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        repo.get_by_id(both.id).await.expect("get").expect("exists"),
+        original
+    );
+
+    // total_episodes 传 null 可通过，并立刻进入检查。
+    let before = omni_storage::unix_now();
+    let patched = repo
+        .update(
+            both.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                downloaded_episodes: Some(Vec::new()),
+                total_episodes: Some(None),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("null total")
+        .expect("exists");
+    let after = omni_storage::unix_now();
+    assert_eq!(patched.season, Some(2));
+    assert_eq!(patched.total_episodes, None);
+    assert!(patched.downloaded_episodes.is_empty());
+    assert!(
+        patched.next_check_at >= before && patched.next_check_at <= after,
+        "identity change must schedule an immediate check: {} not in {before}..={after}",
+        patched.next_check_at
+    );
+
+    // 只缺总集数也拒绝；只改偏移不要求总集数，且总集数保持不变。
+    let only_total = repo
+        .create(&new(
+            "101",
+            1,
+            Some(12),
+            Vec::new(),
+            SubscriptionStatus::Active,
+        ))
+        .await
+        .expect("create only total");
+    let original = repo
+        .get_by_id(only_total.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    let error = repo
+        .update(
+            only_total.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("missing total");
+    assert!(
+        matches!(&error, StorageError::InvalidData(message) if message.contains("total_episodes")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        repo.get_by_id(only_total.id)
+            .await
+            .expect("get")
+            .expect("exists"),
+        original
+    );
+    let shifted = repo
+        .update(
+            only_total.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                episode_offset: Some(3),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("offset only")
+        .expect("exists");
+    assert_eq!(shifted.episode_offset, 3);
+    assert_eq!(shifted.total_episodes, Some(12));
+
+    // 已完结订阅修改季被拒绝，提示新建订阅。
+    let completed = repo
+        .create(&new(
+            "102",
+            1,
+            Some(1),
+            vec![1],
+            SubscriptionStatus::Completed,
+        ))
+        .await
+        .expect("create completed");
+    let original = repo
+        .get_by_id(completed.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    let error = repo
+        .update(
+            completed.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                season: Some(Some(2)),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect_err("completed season change");
+    assert!(
+        matches!(&error, StorageError::Conflict(message) if message.contains("new subscription")),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        repo.get_by_id(completed.id)
+            .await
+            .expect("get")
+            .expect("exists"),
+        original
+    );
+
+    // 电影新建带非零偏移拒绝；0 偏移可正常保存。
+    let mut movie_input = new(
+        "movie-check",
+        1,
+        None,
+        Vec::new(),
+        SubscriptionStatus::Active,
+    );
+    movie_input.media_type = MediaType::Movie;
+    movie_input.season = None;
+    for offset_value in [4, -4] {
+        movie_input.episode_offset = offset_value;
+        let movie_error = repo
+            .create(&movie_input)
+            .await
+            .expect_err("movie with non-zero episode offset must fail creation");
+        assert!(matches!(
+            movie_error,
+            StorageError::InvalidData(ref message) if message.starts_with("episode_offset: ")
+        ));
+    }
+    movie_input.episode_offset = 0;
+    movie_input.total_episodes = Some(5);
+    let zero_movie = repo
+        .create(&movie_input)
+        .await
+        .expect("movie with zero offset and total five");
+
+    // 剧集改电影时：不带偏移清零失败；带 0 后成功。
+    let mut shifted_tv = new(
+        "switching-to-movie",
+        2,
+        None,
+        Vec::new(),
+        SubscriptionStatus::Active,
+    );
+    shifted_tv.episode_offset = 4;
+    let shifted_tv = repo
+        .create(&shifted_tv)
+        .await
+        .expect("create shifted TV subscription");
+    let forget_offset_patch = SubscriptionPatch {
+        media_type: Some(MediaType::Movie),
+        season: Some(None),
+        ..SubscriptionPatch::default()
+    };
+    let unset_clear_error = repo
+        .update(shifted_tv.id, Some(alice.id), &forget_offset_patch)
+        .await
+        .expect_err("TV to Movie without clearing offset must be rejected");
+    assert!(matches!(
+        unset_clear_error,
+        StorageError::InvalidData(ref message) if message.starts_with("episode_offset: ")
+    ));
+    let mut clear_offset_patch = forget_offset_patch.clone();
+    clear_offset_patch.episode_offset = Some(0);
+    let movie_result = repo
+        .update(shifted_tv.id, Some(alice.id), &clear_offset_patch)
+        .await
+        .expect("clearing offset on TV to Movie succeeds")
+        .expect("converted subscription exists");
+    assert_eq!(movie_result.media_type, MediaType::Movie);
+    assert_eq!(movie_result.episode_offset, 0);
+
+    // 电影改回剧集后又能设置偏移。
+    let back_to_tv = repo
+        .update(
+            movie_result.id,
+            Some(alice.id),
+            &SubscriptionPatch {
+                media_type: Some(MediaType::Tv),
+                season: Some(Some(3)),
+                episode_offset: Some(-4),
+                ..SubscriptionPatch::default()
+            },
+        )
+        .await
+        .expect("Movie back to TV with episode offset")
+        .expect("back-converted subscription exists");
+    assert_eq!(back_to_tv.media_type, MediaType::Tv);
+    assert_eq!(zero_movie.episode_offset, 0);
+    assert_eq!(back_to_tv.season, Some(3));
+    assert_eq!(back_to_tv.episode_offset, -4);
+}
+
+#[tokio::test]
 async fn subscription_due_query_and_check_state_round_trip() {
     let (db, vault, _dir) = test_db("due").await;
     let user = create_user(&db, &vault, "carol").await;
@@ -632,6 +1116,7 @@ async fn subscription_due_query_and_check_state_round_trip() {
         media_id: media_id.to_owned(),
         year: None,
         season: None,
+        episode_offset: 0,
         total_episodes: None,
         downloaded_episodes: Vec::new(),
         quality_filter: None,
@@ -767,6 +1252,7 @@ async fn subscription_same_second_cas_is_monotonic_and_completed_is_terminal() {
         media_id: media_id.to_owned(),
         year: None,
         season: None,
+        episode_offset: 0,
         total_episodes: None,
         downloaded_episodes: Vec::new(),
         quality_filter: None,
@@ -1042,7 +1528,7 @@ async fn watch_overlap_active_source_conflict_and_template_extension_validation(
 }
 
 #[tokio::test]
-async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
+async fn list_due_skips_inactive_owners_and_episode_limits_follow_max_episode_number() {
     let (db, vault, _dir) = test_db("due-owner").await;
     let users = UserRepo::new(db.pool().clone(), vault.clone());
     let repo = SubscriptionRepo::new(db.pool().clone());
@@ -1070,6 +1556,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             media_id: format!("inactive-{index}"),
             year: Some(2024),
             season: Some(1),
+            episode_offset: 0,
             total_episodes: Some(1),
             downloaded_episodes: Vec::new(),
             quality_filter: None,
@@ -1095,6 +1582,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             media_id: "active".to_owned(),
             year: Some(2024),
             season: Some(1),
+            episode_offset: 0,
             total_episodes: Some(1),
             downloaded_episodes: Vec::new(),
             quality_filter: None,
@@ -1114,7 +1602,58 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
     assert_eq!(due[0].id, active.id);
     assert!(inactive_ids.len() == 16);
 
-    // total_episodes 上限与 downloaded 上限统一为 1000。
+    let long = repo
+        .create(&NewSubscription {
+            user_id: active_user.id,
+            title: "Long Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: "long-show".to_owned(),
+            year: Some(2024),
+            season: Some(1),
+            episode_offset: 0,
+            total_episodes: Some(1_001),
+            downloaded_episodes: (1..=1_001).collect(),
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            next_check_at: None,
+            priority_profile_id: None,
+        })
+        .await
+        .expect("1001 episodes accepted");
+    assert_eq!(long.downloaded_episodes.len(), 1_001);
+
+    let max = repo
+        .create(&NewSubscription {
+            user_id: active_user.id,
+            title: "Max Show".to_owned(),
+            media_type: MediaType::Tv,
+            media_source: "tmdb".to_owned(),
+            media_id: "max-show".to_owned(),
+            year: Some(2024),
+            season: Some(1),
+            episode_offset: 0,
+            total_episodes: Some(10_000),
+            downloaded_episodes: (1..=10_000).collect(),
+            quality_filter: None,
+            resolution_filter: None,
+            site_ids: Vec::new(),
+            downloader_id: None,
+            save_path: None,
+            status: SubscriptionStatus::Active,
+            check_interval_secs: 300,
+            next_check_at: None,
+            priority_profile_id: None,
+        })
+        .await
+        .expect("10000 episodes accepted");
+    assert_eq!(max.downloaded_episodes.len(), 10_000);
+
     assert!(matches!(
         repo.create(&NewSubscription {
             user_id: active_user.id,
@@ -1124,7 +1663,8 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             media_id: "too-long".to_owned(),
             year: Some(2024),
             season: Some(1),
-            total_episodes: Some(1001),
+            episode_offset: 0,
+            total_episodes: Some(10_001),
             downloaded_episodes: Vec::new(),
             quality_filter: None,
             resolution_filter: None,
@@ -1139,17 +1679,18 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
         .await,
         Err(StorageError::InvalidData(_))
     ));
-    let max = repo
-        .create(&NewSubscription {
+    assert!(matches!(
+        repo.create(&NewSubscription {
             user_id: active_user.id,
-            title: "Max Show".to_owned(),
+            title: "Bad Episode Show".to_owned(),
             media_type: MediaType::Tv,
             media_source: "tmdb".to_owned(),
-            media_id: "max-show".to_owned(),
+            media_id: "bad-episode".to_owned(),
             year: Some(2024),
             season: Some(1),
-            total_episodes: Some(1000),
-            downloaded_episodes: (1..=1000).collect(),
+            episode_offset: 0,
+            total_episodes: None,
+            downloaded_episodes: vec![0],
             quality_filter: None,
             resolution_filter: None,
             site_ids: Vec::new(),
@@ -1160,7 +1701,7 @@ async fn list_due_skips_inactive_owners_and_total_episode_limit_is_1000() {
             next_check_at: None,
             priority_profile_id: None,
         })
-        .await
-        .expect("1000 episodes accepted");
-    assert_eq!(max.downloaded_episodes.len(), 1000);
+        .await,
+        Err(StorageError::InvalidData(_))
+    ));
 }

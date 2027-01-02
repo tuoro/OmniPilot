@@ -28,6 +28,8 @@ const DEFAULT_L2_MAX_ENTRIES: usize = 256;
 /// 每个 L1 条目的固定开销（键/值之外的近似结构体与指针成本）。
 const L1_ENTRY_OVERHEAD_BYTES: usize = 64;
 const RECOGNIZE_SEARCH_COUNT: u32 = 8;
+/// 空结果的 L1 过期时间；空结果不写 L2。
+const EMPTY_RESULT_TTL: Duration = Duration::from_secs(600);
 
 /// 允许访问的媒体数据源集合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -325,10 +327,11 @@ impl MediaScraper {
 
     /// 第二阶段：不可失败地原子替换为已预构建状态。
     ///
-    /// 有效配置与当前完全一致时直接 no-op（不递增 generation、不重建 L1）；
-    /// 否则在写锁内一次性替换 `(state, l1, generation)`：TMDB 的 key/token/
-    /// base_url/language、豆瓣的 base_url/enabled 或 L1 字节/TTL 上限变化时重建
-    /// L1，其它变化保留现有 L1；generation 自增使旧在途 flight 无法写入新 L1。
+    /// 有效配置与当前完全一致时保留现有 L1 与 generation（不递增 generation、
+    /// 不重建 L1）；否则在写锁内一次性替换 `(state, l1, generation)`：
+    /// TMDB 的 key/token/base_url/language、豆瓣的 base_url/enabled 或 L1
+    /// 字节/TTL 上限变化时重建 L1，其它变化保留现有 L1；generation 自增使旧在途
+    /// flight 无法写入新 L1。
     /// 新 `TmdbClient`/`DoubanClient` 自然重置各自熔断器，共享 `HttpClient`
     /// 连接池与站点/下载器/媒体服务器控制状态完全保留。
     pub fn install_prepared(&self, prepared: PreparedScraperUpdate) {
@@ -365,6 +368,19 @@ impl MediaScraper {
                 eprintln!("omni-clients: scraper config update rejected: {error}");
             }
         }
+    }
+
+    /// 清空 L1 缓存并递增 generation；之后的同一查询会立即重新请求上游。
+    ///
+    /// 不影响 L2 正缓存；空结果只存在于 L1，因此手动重新识别会立刻重新查询。
+    pub fn invalidate_all(&self) {
+        let mut runtime = self
+            .inner
+            .runtime
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        runtime.generation = runtime.generation.wrapping_add(1);
+        runtime.l1 = Arc::new(build_l1(&runtime.state.config));
     }
 
     /// 共享底层 [`HttpClient`]（站点搜索等子系统复用同一连接池与 TLS 配置）。
@@ -483,19 +499,20 @@ impl MediaScraper {
         if let Some(client) = douban {
             let start = page.saturating_sub(1).saturating_mul(count);
             let key = format!(
-                "{CACHE_KEY_VERSION}:{SOURCE_DOUBAN}:search:kind={}:sources={sources_token}:q={title}:page={page}:count={count}:base={:016x}",
+                "{CACHE_KEY_VERSION}:{SOURCE_DOUBAN}:search_filtered:kind={}:sources={sources_token}:q={title}:page={page}:count={count}:base={:016x}",
                 kind.cache_token(),
                 fingerprint(client.base_url())
             );
             let query = title.to_owned();
             let result = self
                 .cached::<SearchPage, _, _>(&key, SOURCE_DOUBAN, move || async move {
-                    client.search_movie(&query, start, count).await
+                    let mut found = client.search_movie(&query, start, count).await?;
+                    filter_search_kind(&mut found.results, kind);
+                    Ok(found)
                 })
                 .await;
             match result {
                 Ok(mut found) => {
-                    filter_search_kind(&mut found.results, kind);
                     found.results.truncate(count as usize);
                     if !found.results.is_empty() {
                         return Ok(found);
@@ -825,10 +842,11 @@ impl MediaScraper {
 
     /// 读取 → 回写 L1/L2 → 仅 leader 写缓存 的统一缓存路径。
     ///
-    /// 所有调用方先查 L1，再查 L2（命中回填 L1）；未命中则进入 SingleFlight。
-    /// 只有执行 loader 的 leader 在 loader 内写 L2 与 L1（受 generation 保护），
-    /// 等待者只消费 leader 返回的 `Arc<String>` 负载并反序列化，不写缓存。
+    /// 所有调用方先查 L1，再查 L2（命中回填 L1）；仍未命中才进入 SingleFlight
+    /// 访问上游。只有执行 loader 的 leader 在 loader 内写缓存（受 generation
+    /// 保护），等待者只消费 leader 返回的 `Arc<String>` 负载并反序列化，不写缓存。
     /// 序列化负载超过 `l1_max_entry_bytes` 时不写 L1/L2，但仍返回给调用方。
+    /// 空结果只写 L1（600 秒），不写 L2；失败不缓存。
     async fn cached<T, F, Fut>(
         &self,
         cache_key: &str,
@@ -836,7 +854,7 @@ impl MediaScraper {
         loader: F,
     ) -> Result<T, ClientError>
     where
-        T: Serialize + DeserializeOwned + Send + 'static,
+        T: Serialize + DeserializeOwned + Send + 'static + CacheValue,
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<T, ClientError>> + Send,
     {
@@ -873,7 +891,7 @@ impl MediaScraper {
                 let remaining_seconds = expires_at.saturating_sub(unix_now_seconds());
                 if remaining_seconds > 0 {
                     match serde_json::from_str::<T>(&payload) {
-                        Ok(value) => {
+                        Ok(value) if !value.is_empty_result() => {
                             if payload.len() <= max_entry_bytes {
                                 if let Some(entry) = L1Entry::with_remaining(payload, expires_at) {
                                     l1.insert(l1_key.clone(), entry).await;
@@ -881,6 +899,7 @@ impl MediaScraper {
                             }
                             return Ok(value);
                         }
+                        Ok(_) => {}
                         Err(error) => {
                             eprintln!(
                                 "omni-clients: ignoring undecodable L2 cache entry {}: {error}",
@@ -901,7 +920,7 @@ impl MediaScraper {
 
         let repo = self.inner.repo.clone();
         let inner = Arc::clone(&self.inner);
-        let flight_key = cache_key.to_owned();
+        let flight_key = format!("{generation}:{cache_key}");
         let loader_key = cache_key.to_owned();
         let provider_name = provider.to_owned();
         let payload = self
@@ -909,24 +928,33 @@ impl MediaScraper {
             .flights
             .run(flight_key, move || async move {
                 let value = loader().await?;
+                let empty = value.is_empty_result();
                 let payload = Arc::new(serde_json::to_string(&value).map_err(|error| {
                     ClientError::Serialization(format!(
                         "serialize {provider_name} cache payload: {error}"
                     ))
                 })?);
                 if payload.len() <= max_entry_bytes && inner.is_generation_current(generation) {
-                    if let Err(error) = repo
-                        .put_with_limit(&loader_key, payload.as_str(), ttl, max_entries)
-                        .await
-                    {
-                        eprintln!(
-                            "omni-clients: L2 cache write failed for {}: {error}",
-                            sanitize_for_log(&loader_key)
-                        );
+                    if !empty {
+                        if let Err(error) = repo
+                            .put_with_limit(&loader_key, payload.as_str(), ttl, max_entries)
+                            .await
+                        {
+                            eprintln!(
+                                "omni-clients: L2 cache write failed for {}: {error}",
+                                sanitize_for_log(&loader_key)
+                            );
+                        }
                     }
                     if let Some(target) = inner.l1_for_generation(generation) {
                         target
-                            .insert(loader_key, L1Entry::new(payload.as_ref().clone(), ttl))
+                            .insert(
+                                loader_key,
+                                L1Entry::new(
+                                    payload.as_ref().clone(),
+                                    l1_ttl_for_payload(empty, ttl),
+                                ),
+                            )
                             .await;
                     }
                 }
@@ -941,6 +969,33 @@ impl MediaScraper {
     }
 }
 
+/// 判断缓存值是否代表“空结果”（空结果只写 L1，不写 L2）。
+trait CacheValue {
+    fn is_empty_result(&self) -> bool;
+}
+
+impl CacheValue for SearchPage {
+    fn is_empty_result(&self) -> bool {
+        self.results.is_empty()
+    }
+}
+
+impl CacheValue for MediaInfo {
+    fn is_empty_result(&self) -> bool {
+        self.title.trim().is_empty()
+    }
+}
+
+impl CacheValue for SeasonInfo {
+    fn is_empty_result(&self) -> bool {
+        self.episodes.is_empty()
+    }
+}
+
+fn l1_ttl_for_payload(empty: bool, ttl: Duration) -> Duration {
+    if empty { EMPTY_RESULT_TTL } else { ttl }
+}
+
 fn build_l1(config: &ScraperConfig) -> Cache<String, L1Entry> {
     Cache::builder()
         .max_capacity(config.l1_max_bytes.max(1))
@@ -951,7 +1006,7 @@ fn build_l1(config: &ScraperConfig) -> Cache<String, L1Entry> {
                 .saturating_add(L1_ENTRY_OVERHEAD_BYTES);
             u32::try_from(weight).unwrap_or(u32::MAX)
         })
-        .time_to_live(config.cache_ttl)
+        .time_to_live(config.cache_ttl.max(EMPTY_RESULT_TTL))
         .build()
 }
 
@@ -1151,8 +1206,9 @@ mod tests {
     use omni_storage::{Database, MetadataCacheRepo};
 
     use super::{
-        DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, L1Entry, MediaScraper, MediaSources,
-        ScraperConfig, build_l1, configs_effectively_equal, l1_should_rebuild,
+        DEFAULT_L1_MAX_BYTES, DEFAULT_L1_MAX_ENTRY_BYTES, EMPTY_RESULT_TTL, L1Entry, MediaScraper,
+        MediaSources, ScraperConfig, build_l1, configs_effectively_equal, l1_should_rebuild,
+        l1_ttl_for_payload,
     };
     use crate::douban::DoubanConfig;
     use crate::tmdb::TmdbConfig;
@@ -1558,5 +1614,146 @@ mod tests {
         let mut changed = tmdb.clone();
         changed.l2_max_entries += 1;
         assert!(!configs_effectively_equal(&tmdb, &changed));
+    }
+
+    #[test]
+    fn empty_results_use_600s_l1_ttl_and_positive_results_keep_configured_ttl() {
+        assert_eq!(EMPTY_RESULT_TTL, Duration::from_secs(600));
+        assert_eq!(
+            l1_ttl_for_payload(true, Duration::from_secs(60)),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            l1_ttl_for_payload(false, Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
+        let entry = L1Entry::new("{}".to_owned(), EMPTY_RESULT_TTL);
+        let remaining = entry.expires_at.saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::from_secs(599) && remaining <= Duration::from_secs(600));
+    }
+
+    #[test]
+    fn empty_results_keep_600s_l1_ttl_when_configured_ttl_is_shorter() {
+        let short = ScraperConfig {
+            cache_ttl: Duration::from_secs(60),
+            ..ScraperConfig::default()
+        };
+        let l1 = build_l1(&short);
+        assert_eq!(
+            l1.policy().time_to_live(),
+            Some(EMPTY_RESULT_TTL),
+            "L1 global TTL must not evict empty results before their 600s entry TTL"
+        );
+        let entry = L1Entry::new("{}".to_owned(), l1_ttl_for_payload(true, short.cache_ttl));
+        let remaining = entry.expires_at.saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::from_secs(599) && remaining <= Duration::from_secs(600));
+
+        let long = ScraperConfig {
+            cache_ttl: Duration::from_secs(900),
+            ..ScraperConfig::default()
+        };
+        assert_eq!(
+            build_l1(&long).policy().time_to_live(),
+            Some(Duration::from_secs(900)),
+            "configured TTL longer than the empty-result TTL must still apply"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_all_isolates_stale_flight_and_l1_write() {
+        use crate::model::{MediaInfo, SearchPage};
+
+        let (scraper, dir) = test_scraper(ScraperConfig::default()).await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let first = {
+            let scraper = scraper.clone();
+            tokio::spawn(async move {
+                scraper
+                    .cached::<SearchPage, _, _>("flight-key", "tmdb", || async move {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.await;
+                        Ok(SearchPage {
+                            results: vec![MediaInfo {
+                                title: "old".to_owned(),
+                                ..MediaInfo::default()
+                            }],
+                            ..SearchPage::default()
+                        })
+                    })
+                    .await
+            })
+        };
+        started_rx.await.expect("old loader started");
+        scraper.invalidate_all();
+        let fresh = tokio::time::timeout(
+            Duration::from_millis(200),
+            scraper.cached::<SearchPage, _, _>("flight-key", "tmdb", || async {
+                Ok(SearchPage {
+                    results: vec![MediaInfo {
+                        title: "new".to_owned(),
+                        ..MediaInfo::default()
+                    }],
+                    ..SearchPage::default()
+                })
+            }),
+        )
+        .await
+        .expect("new generation must not join the stale flight")
+        .expect("fresh result");
+        assert_eq!(fresh.results[0].title, "new");
+        release_tx.send(()).expect("release old loader");
+        let old = first.await.expect("join old task").expect("old result");
+        assert_eq!(old.results[0].title, "old");
+
+        // 失效发生在旧 leader 通过外层检查、正卡在 L2 写入时：写回后必须重新检查
+        // generation，不能再把旧结果写进当前 L1。
+        let (late_started_tx, late_started_rx) = tokio::sync::oneshot::channel();
+        let (late_release_tx, late_release_rx) = tokio::sync::oneshot::channel();
+        let late = {
+            let scraper = scraper.clone();
+            tokio::spawn(async move {
+                scraper
+                    .cached::<SearchPage, _, _>("late-key", "tmdb", || async move {
+                        let _ = late_started_tx.send(());
+                        let _ = late_release_rx.await;
+                        Ok(SearchPage {
+                            results: vec![MediaInfo {
+                                title: "late".to_owned(),
+                                ..MediaInfo::default()
+                            }],
+                            ..SearchPage::default()
+                        })
+                    })
+                    .await
+            })
+        };
+        late_started_rx.await.expect("late loader started");
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.join("test.db").display()))
+                .await
+                .expect("test database opens");
+        let mut conn = pool.acquire().await.expect("test database connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .expect("hold the metadata write lock");
+        late_release_tx.send(()).expect("release late loader");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        scraper.invalidate_all();
+        sqlx::query("ROLLBACK")
+            .execute(&mut *conn)
+            .await
+            .expect("release the metadata write lock");
+        drop(conn);
+        pool.close().await;
+        let late_result = late.await.expect("join late task").expect("late result");
+        assert_eq!(late_result.results[0].title, "late");
+        let current_l1 = Arc::clone(&scraper.runtime_read().l1);
+        assert!(
+            current_l1.get("late-key").await.is_none(),
+            "a stale leader must not write into the current generation L1 after invalidation"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

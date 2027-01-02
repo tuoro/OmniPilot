@@ -8,6 +8,8 @@ mod cover_cache;
 mod etag;
 mod managed;
 mod nfo;
+mod playback;
+mod playback_stream;
 mod probe;
 mod router;
 mod scanner;
@@ -22,7 +24,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use omni_core::TrustedProxies;
+use omni_core::{PlaybackSessionTracker, TrustedProxies};
 use omni_storage::{EmbySessionRepo, LibraryRepo, PlayStateRepo, StorageError, UserRepo};
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -43,6 +45,9 @@ pub use managed::{
 };
 pub use nfo::{
     MAX_NFO_BYTES, NfoKind, NfoMetadata, parse_nfo_bytes, read_nfo_file, read_nfo_file_contained,
+};
+pub use playback::{
+    estimate_bitrate_bps, resolve_client_ip, resolve_playback_client_ip, wrap_playback_response,
 };
 pub use probe::{
     MAX_EBML_DEPTH, MAX_EBML_ELEMENTS, MAX_MOOV_BYTES, MAX_MP4_BOXES, MAX_MP4_DEPTH,
@@ -163,6 +168,8 @@ pub struct EmbyState {
     pub cover_cache: Arc<CoverCache>,
     /// 托管媒体数据根目录（`{data_dir}/media`，下含 `artwork/` 与 `subtitles/`）。
     pub managed_media_dir: Option<PathBuf>,
+    /// 可选活跃播放会话注册表（供播放智能限速引擎追踪 LAN/WAN 播放）。
+    pub playback_sessions: Option<Arc<PlaybackSessionTracker>>,
 }
 
 impl fmt::Debug for EmbyState {
@@ -204,6 +211,7 @@ impl EmbyState {
             stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS)),
             cover_cache: Arc::new(CoverCache::new()),
             managed_media_dir: None,
+            playback_sessions: None,
         }
     }
 
@@ -253,6 +261,13 @@ impl EmbyState {
     #[must_use]
     pub fn with_session_ttl_secs(mut self, session_ttl_secs: i64) -> Self {
         self.session_ttl_secs = session_ttl_secs;
+        self
+    }
+
+    /// 注入活跃播放会话注册表（供播放智能限速引擎追踪）。
+    #[must_use]
+    pub fn with_playback_sessions(mut self, playback_sessions: PlaybackSessionTracker) -> Self {
+        self.playback_sessions = Some(Arc::new(playback_sessions));
         self
     }
 }

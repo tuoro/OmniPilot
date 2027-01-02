@@ -247,7 +247,10 @@ async fn migration_0005_creates_downloader_schema_and_records_version() {
             .fetch_all(database.pool())
             .await
             .expect("migration versions");
-    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    assert_eq!(
+        versions,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
     let applied_0005: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 5")
             .fetch_one(database.pool())
@@ -446,6 +449,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
                 is_active: Some(false),
                 timeout_secs: Some(30),
             },
+            false,
         )
         .await
         .expect("update")
@@ -490,6 +494,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
                 is_active: Some(true),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("reactivate")
@@ -511,6 +516,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
                 is_default: Some(false),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("clear default")
@@ -527,7 +533,7 @@ async fn downloader_crud_lists_default_switching_and_redaction() {
     assert_eq!(defaults, 0);
 
     assert!(
-        repo.update(9_999, &DownloaderPatch::default())
+        repo.update(9_999, &DownloaderPatch::default(), false)
             .await
             .expect("update missing")
             .is_none()
@@ -707,6 +713,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: None,
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("update")
@@ -726,6 +733,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: Some(Some("[REDACTED]".to_owned())),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("update")
@@ -745,6 +753,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: Some(Some("replacement-password".to_owned())),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("update")
@@ -771,6 +780,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: Some(None),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("update")
@@ -802,6 +812,7 @@ async fn downloader_password_patch_keeps_on_redacted_or_missing_and_clears_on_nu
                 password: Some(Some("missing".to_owned())),
                 ..DownloaderPatch::default()
             },
+            false
         )
         .await
         .expect("update missing")
@@ -835,6 +846,7 @@ async fn downloader_name_conflict_is_case_insensitive_and_names_are_trimmed() {
                 name: Some("alpha".to_owned()),
                 ..DownloaderPatch::default()
             },
+            false
         )
         .await,
         Err(StorageError::DownloaderNameConflict(_))
@@ -846,6 +858,7 @@ async fn downloader_name_conflict_is_case_insensitive_and_names_are_trimmed() {
                 name: Some("  BETA  ".to_owned()),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("rename own row")
@@ -864,6 +877,7 @@ async fn downloader_name_conflict_is_case_insensitive_and_names_are_trimmed() {
                 name: Some("   ".to_owned()),
                 ..DownloaderPatch::default()
             },
+            false
         )
         .await,
         Err(StorageError::InvalidData(_))
@@ -931,6 +945,7 @@ async fn downloader_base_url_and_tag_validation_reject_invalid_input() {
                 base_url: Some("http://user@host".to_owned()),
                 ..DownloaderPatch::default()
             },
+            false
         )
         .await,
         Err(StorageError::InvalidData(_))
@@ -1164,6 +1179,126 @@ async fn download_task_upsert_is_idempotent_and_keeps_first_owner_and_created_at
         tasks.upsert(&bad_tags).await,
         Err(StorageError::InvalidData(_))
     ));
+    database.close().await;
+}
+
+#[tokio::test]
+async fn upsert_merges_media_fields_and_keeps_season_only_for_same_media() {
+    let (database, _dir, _db_path) = test_database("task-merge-media").await;
+    let alice = insert_user(&database, "alice").await;
+    let downloader = DownloaderRepo::new(database.pool().clone(), test_vault(0x64))
+        .create(&new_downloader("MergeMedia"))
+        .await
+        .expect("downloader");
+    let tasks = DownloadTaskRepo::new(database.pool().clone());
+    let show = (MediaType::Tv, Some("tmdb"), Some("show-1"), Some(2));
+    let mut cases = Vec::new();
+    // 每个字段都试没带、一样、不一样。
+    for media_type in [MediaType::Unknown, MediaType::Tv, MediaType::Movie] {
+        for source in [None, Some("tmdb"), Some("douban")] {
+            for id in [None, Some("show-1"), Some("show-2")] {
+                for season in [None, Some(2), Some(3)] {
+                    let pushed = (media_type, source, id, season);
+                    let same_media = media_type != MediaType::Movie
+                        && source != Some("douban")
+                        && id != Some("show-2");
+                    let expected = if same_media {
+                        (show.0, show.1, show.2, season.or(show.3))
+                    } else {
+                        pushed
+                    };
+                    cases.push((show, pushed, expected));
+                }
+            }
+        }
+    }
+    // 原来缺的由新任务补上，不算换了媒体。
+    let pushed = (show.0, show.1, show.2, None);
+    for (media_type, source, id) in [
+        (MediaType::Unknown, show.1, show.2),
+        (MediaType::Unknown, None, None),
+        (MediaType::Tv, None, None),
+    ] {
+        cases.push(((media_type, source, id, show.3), pushed, show));
+    }
+
+    for (index, (stored, pushed, expected)) in cases.into_iter().enumerate() {
+        let task = |(media_type, source, id, season): (_, Option<&str>, Option<&str>, _)| {
+            let mut task = new_task(downloader.id, alice, &format!("{index:040x}"));
+            task.media_type = media_type;
+            task.media_source = source.map(str::to_owned);
+            task.media_id = id.map(str::to_owned);
+            task.season = season;
+            task
+        };
+        tasks.upsert(&task(stored)).await.expect("first push");
+        let merged = tasks.upsert(&task(pushed)).await.expect("second push");
+        assert_eq!(
+            (
+                merged.media_type,
+                merged.media_source.as_deref(),
+                merged.media_id.as_deref(),
+                merged.season
+            ),
+            expected,
+            "{stored:?} then {pushed:?}"
+        );
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn has_tv_submission_matches_lowercase_normalized_media_id() {
+    let (database, _dir, _db_path) = test_database("task-tv-submission").await;
+    let alice = insert_user(&database, "alice").await;
+    let downloaders = DownloaderRepo::new(database.pool().clone(), test_vault(0x62));
+    let downloader = downloaders
+        .create(&new_downloader("Submission"))
+        .await
+        .expect("downloader");
+    let tasks = DownloadTaskRepo::new(database.pool().clone());
+    let mut task = new_task(downloader.id, alice, &info_hash('e'));
+    task.media_type = MediaType::Tv;
+    task.media_source = Some("tmdb".to_owned());
+    task.media_id = Some("abc-123".to_owned());
+    task.season = Some(2);
+    tasks.upsert(&task).await.expect("task insert");
+
+    assert!(
+        tasks
+            .has_tv_submission(alice, "tmdb", "ABC-123", 2)
+            .await
+            .expect("lookup"),
+        "subscription media_id may keep uppercase while tasks store lowercase"
+    );
+    assert!(
+        !tasks
+            .has_tv_submission(alice, "tmdb", "ABC-123", 1)
+            .await
+            .expect("lookup"),
+        "different season must not match"
+    );
+    assert!(
+        !tasks
+            .has_tv_submission(alice, "douban", "ABC-123", 2)
+            .await
+            .expect("lookup"),
+        "different source must not match"
+    );
+    let bob = insert_user(&database, "bob").await;
+    let mut movie = new_task(downloader.id, bob, &info_hash('f'));
+    movie.media_type = MediaType::Movie;
+    movie.media_source = Some("tmdb".to_owned());
+    movie.media_id = Some("abc-123".to_owned());
+    movie.season = Some(2);
+    tasks.upsert(&movie).await.expect("movie task insert");
+    assert!(
+        !tasks
+            .has_tv_submission(bob, "tmdb", "ABC-123", 2)
+            .await
+            .expect("lookup"),
+        "a manual movie download carrying a season must not block a season pack"
+    );
     database.close().await;
 }
 
@@ -2175,6 +2310,7 @@ async fn path_mappings_validation_normalization_and_persistence() {
                 }]),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("replace mappings")
@@ -2188,7 +2324,7 @@ async fn path_mappings_validation_normalization_and_persistence() {
     );
 
     let kept = repo
-        .update(created.id, &DownloaderPatch::default())
+        .update(created.id, &DownloaderPatch::default(), false)
         .await
         .expect("keep mappings")
         .expect("exists");
@@ -2201,6 +2337,7 @@ async fn path_mappings_validation_normalization_and_persistence() {
                 path_mappings: Some(Vec::new()),
                 ..DownloaderPatch::default()
             },
+            false,
         )
         .await
         .expect("clear mappings")

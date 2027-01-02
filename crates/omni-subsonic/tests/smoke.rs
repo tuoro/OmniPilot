@@ -8,16 +8,19 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, Response, StatusCode};
 use md5::{Digest, Md5};
+use omni_core::{PlaybackSessionTracker, TrustedProxies};
 use omni_emby::{EmbyAuth, EmbyError, LoginThrottle};
 use omni_storage::{
-    CredentialVault, Database, LibraryItemType, LibraryRepo, LibraryRootKind, NewLibraryItem,
-    NewLibraryRoot, NewUser, PlayStateRepo, SubsonicCredentialRepo, SubsonicStarRepo, UserRepo,
+    CredentialVault, Database, LibraryItemType, LibraryRepo, LibraryRootKind, MediaStream,
+    MediaStreamType, NewLibraryItem, NewLibraryRoot, NewUser, PlayStateRepo,
+    SubsonicCredentialRepo, SubsonicStarRepo, UserRepo,
 };
 use omni_subsonic::{SubsonicState, build_subsonic_router};
 use sha2::Sha256;
@@ -109,6 +112,10 @@ struct Fixture {
 }
 
 async fn setup() -> Fixture {
+    setup_with_ttl(Duration::from_secs(90)).await
+}
+
+async fn setup_with_ttl(playback_ttl: Duration) -> Fixture {
     let dir = temp_dir("main");
     let media_root = dir.0.join("media");
     let album_dir = media_root.join("Artist").join("Album");
@@ -313,7 +320,8 @@ async fn setup() -> Fixture {
         credentials,
         Arc::new(TestAuth),
     )
-    .with_server_version(SERVER_VERSION);
+    .with_server_version(SERVER_VERSION)
+    .with_playback_sessions(PlaybackSessionTracker::with_limits(playback_ttl, 64));
     let router = build_subsonic_router(state.clone());
     Fixture {
         router,
@@ -393,6 +401,26 @@ fn api(uri: &str) -> String {
         "{uri}{}apiKey={API_KEY}&f=json",
         if uri.contains('?') { "&" } else { "?" }
     )
+}
+
+async fn send_with_peer(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    peer: SocketAddr,
+    xff: Option<&str>,
+) -> Response<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(value) = xff {
+        builder = builder.header("x-forwarded-for", value);
+    }
+    let mut request = builder.body(Body::empty()).expect("request builds");
+    request.extensions_mut().insert(ConnectInfo(peer));
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds")
 }
 
 fn fresh_router(state: &SubsonicState) -> Router {
@@ -2254,4 +2282,389 @@ async fn unicode_search_genre_and_indexed_artist_id_use_rust_normalized_columns(
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_bytes(response).await, cover);
+}
+
+#[tokio::test]
+async fn subsonic_download_head_and_scrobble_lifecycle() {
+    let fixture = setup_with_ttl(Duration::from_millis(400)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+
+    // /rest/download 同样占上传带宽，注册播放会话。
+    let download = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/download?id=tr-{}", fixture.track1_id)),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(download.status(), StatusCode::OK);
+    let _ = body_bytes(download).await;
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1, "download must register a session");
+    assert!(snapshot[0].is_lan);
+    tracker.clear();
+
+    // HEAD /rest/stream 不注册播放会话。
+    let head = send(
+        &fixture.router,
+        Method::HEAD,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let _ = body_bytes(head).await;
+    assert!(tracker.is_empty(), "HEAD stream must not register session");
+
+    // submission=false 只续期已有会话，不创建新会话。
+    let refresh_only = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=false",
+            fixture.track1_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(refresh_only.status(), StatusCode::OK);
+    let _ = body_bytes(refresh_only).await;
+    assert!(
+        tracker.is_empty(),
+        "submission=false must not create a playback session"
+    );
+
+    let unsatisfiable = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[("Range", "bytes=999999999-")],
+    )
+    .await;
+    assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let _ = body_bytes(unsatisfiable).await;
+    assert!(
+        tracker.is_empty(),
+        "unsatisfiable range must not register a playback session"
+    );
+
+    // Range 播放流成功打开后才注册会话（127.0.0.1 → LAN）。
+    let stream = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[("Range", "bytes=0-10")],
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = body_bytes(stream).await;
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert!(snapshot[0].is_lan);
+
+    assert!(
+        snapshot[0].session_key.starts_with("subsonic:")
+            && snapshot[0].session_key.contains(":127.0.0.1|"),
+        "Subsonic key must be subsonic:<user>:<ip>|<c>, got {}",
+        snapshot[0].session_key
+    );
+
+    // submission=false 续期：睡过原 TTL 的一半后续期，再睡过剩余一半；
+    // 若不续期，会话会在第二次睡眠中过期。
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let renew = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=false",
+            fixture.track1_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(renew.status(), StatusCode::OK);
+    let _ = body_bytes(renew).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        tracker.len(),
+        1,
+        "submission=false must renew the existing session past its TTL"
+    );
+
+    // 旧条目的 submission=true 到达时，正在播的会话仍然保留。
+    let submitted = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=true",
+            fixture.track2_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::OK);
+    let _ = body_bytes(submitted).await;
+    assert_eq!(
+        tracker.len(),
+        1,
+        "submission=true must keep the active session"
+    );
+    assert_eq!(tracker.snapshot()[0].session_key, snapshot[0].session_key);
+}
+
+#[tokio::test]
+async fn subsonic_long_stream_renews_past_short_ttl_and_waits_for_ttl_after_eof() {
+    let fixture = setup_with_ttl(Duration::from_millis(240)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let long_path = PathBuf::from(&fixture.root_path)
+        .join("Artist")
+        .join("Album")
+        .join("long.mp3");
+    let payload = vec![0x5A_u8; 1024 * 1024];
+    std::fs::write(&long_path, &payload).expect("long track writes");
+    let mut draft = NewLibraryItem::new(
+        fixture.root_id,
+        LibraryItemType::Audio,
+        "Long Track",
+        long_path.to_string_lossy().into_owned(),
+    );
+    draft.parent_id = Some(fixture.album_id);
+    draft.container = Some("mp3".to_owned());
+    draft.file_size = Some(payload.len() as i64);
+    draft.duration_ticks = Some(600 * 10_000_000);
+    draft.media_streams = vec![MediaStream::new(0, MediaStreamType::Audio, "mp3")];
+    let long = fixture
+        .state
+        .library
+        .upsert_item(&draft)
+        .await
+        .expect("long item creates");
+
+    let response = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", long.id)),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let started = std::time::Instant::now();
+    let mut chunks = 0usize;
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        chunk.expect("chunk");
+        chunks += 1;
+        assert!(
+            !tracker.is_empty(),
+            "session expired mid-stream at chunk {chunks}"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(chunks >= 4, "expected multiple chunks, got {chunks}");
+    assert!(
+        started.elapsed() > Duration::from_millis(240),
+        "stream must outlive TTL to exercise guard renewal"
+    );
+    assert_eq!(tracker.len(), 1, "EOF must leave session to TTL");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        tracker.is_empty(),
+        "session expires after TTL once data stops"
+    );
+}
+
+#[tokio::test]
+async fn subsonic_trusted_proxy_missing_or_invalid_xff_and_head_register_no_session() {
+    let fixture = setup_with_ttl(Duration::from_secs(90)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let mut state = fixture.state.clone();
+    state.trusted_proxies = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
+    let router = build_subsonic_router(state);
+    let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
+    let stream_uri = api(&format!(
+        "/rest/stream?id=tr-{}&c=TestClient",
+        fixture.track1_id
+    ));
+    for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9, bad"), Some("0.0.0.0")] {
+        let response = send_with_peer(&router, Method::GET, &stream_uri, peer, bad_xff).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = body_bytes(response).await;
+        assert!(
+            tracker.is_empty(),
+            "trusted proxy with missing/invalid XFF must not register session: {bad_xff:?}"
+        );
+    }
+    let head = send_with_peer(
+        &router,
+        Method::HEAD,
+        &stream_uri,
+        peer,
+        Some("203.0.113.10"),
+    )
+    .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let _ = body_bytes(head).await;
+    assert!(
+        tracker.is_empty(),
+        "HEAD must not register a playback session"
+    );
+
+    let response = send_with_peer(
+        &router,
+        Method::GET,
+        &stream_uri,
+        peer,
+        Some("203.0.113.10"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = body_bytes(response).await;
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].client_ip,
+        "203.0.113.10".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert!(!snapshot[0].is_lan);
+    assert!(
+        snapshot[0].session_key.starts_with("subsonic:")
+            && snapshot[0]
+                .session_key
+                .ends_with(":203.0.113.10|TestClient"),
+        "unexpected session key: {}",
+        snapshot[0].session_key
+    );
+}
+
+#[tokio::test]
+async fn subsonic_submission_true_does_not_refresh_session() {
+    let fixture = setup_with_ttl(Duration::from_millis(240)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let stream = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[("Range", "bytes=0-10")],
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = body_bytes(stream).await;
+    assert_eq!(tracker.len(), 1);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let submitted = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=true",
+            fixture.track2_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(submitted.status(), StatusCode::OK);
+    let _ = body_bytes(submitted).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        tracker.is_empty(),
+        "submission=true must not refresh the active session"
+    );
+}
+
+#[tokio::test]
+async fn subsonic_scrobble_for_another_track_renews_session_without_overwriting_ip_or_bitrate() {
+    let fixture = setup_with_ttl(Duration::from_millis(300)).await;
+    let tracker = fixture
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+
+    // track1（估算约 1 bps）以 127.0.0.1 建立 LAN 会话。
+    let stream = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[("Range", "bytes=0-10")],
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = body_bytes(stream).await;
+    let before = tracker.snapshot();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].bitrate_bps, Some(1));
+    assert_eq!(
+        before[0].client_ip,
+        "127.0.0.1".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert!(before[0].is_lan);
+
+    // 另一 track（track2，估算约 3 bps）的 submission=false 来自同一客户端：
+    // 会话键匹配，只续期，不覆盖正在播放会话的码率/IP/LAN 分类。
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let renew = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!(
+            "/rest/scrobble?id=tr-{}&submission=false",
+            fixture.track2_id
+        )),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(renew.status(), StatusCode::OK);
+    let _ = body_bytes(renew).await;
+    let after = tracker.snapshot();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].bitrate_bps, before[0].bitrate_bps,
+        "scrobble for another track must not overwrite the active session bitrate"
+    );
+    assert_eq!(
+        after[0].client_ip, before[0].client_ip,
+        "scrobble for another track must not overwrite the active session client IP"
+    );
+    assert_eq!(
+        after[0].is_lan, before[0].is_lan,
+        "scrobble for another track must not overwrite the active session LAN classification"
+    );
+    assert_eq!(
+        after[0].session_key, before[0].session_key,
+        "scrobble for another track must not replace the active session key"
+    );
+
+    // 原 TTL 已过：scrobble 必须已把会话续到新的 TTL 之后。
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        tracker.snapshot(),
+        before,
+        "scrobble for another track must renew the active session past its original TTL"
+    );
 }

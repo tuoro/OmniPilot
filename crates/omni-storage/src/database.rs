@@ -100,6 +100,15 @@ impl Database {
             .max_connections(1)
             .min_connections(0)
             .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
+            // 播放限速记账时会临时提到 FULL；归还时恢复，免得后面的普通写跟着变慢。
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA synchronous = NORMAL")
+                        .execute(conn)
+                        .await?;
+                    Ok(true)
+                })
+            })
             .connect_with(options)
             .await?;
         if let Err(error) = verify_sqlite_database_location(&write_pool, &location).await {
@@ -593,13 +602,24 @@ mod tests {
     use crate::vault::{CIPHERTEXT_PREFIX, CredentialVault};
 
     fn copy_legacy_migrations(target: &Path) {
+        copy_migrations_through(target, 3);
+    }
+
+    fn copy_migrations_through(target: &Path, max_version: u32) {
         let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        for file in [
-            "0001_initial.sql",
-            "0002_metadata_cache.sql",
-            "0003_sites_and_search.sql",
-        ] {
-            fs::copy(source_dir.join(file), target.join(file)).expect("legacy migration copied");
+        for entry in fs::read_dir(&source_dir).expect("migration directory readable") {
+            let entry = entry.expect("migration entry readable");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(version) = name
+                .split('_')
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if version <= max_version {
+                fs::copy(entry.path(), target.join(&name)).expect("legacy migration copied");
+            }
         }
     }
 
@@ -704,7 +724,10 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(migrations, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            migrations,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
 
         let user_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('users') ORDER BY cid")
@@ -1033,7 +1056,10 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            versions,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
 
         let user_row: (String, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name, email, otp_secret FROM users WHERE name = 'legacy-user'")
@@ -1545,6 +1571,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrade_0015_pauses_active_tv_without_season_and_keeps_completed() {
+        let dir = temp_dir("upgrade-0015-season");
+        let db_path = dir.path().join("omnipilot.db");
+        let legacy_migrations = temp_dir("upgrade-0015-season-migrations");
+        copy_migrations_through(legacy_migrations.path(), 14);
+        {
+            let pool = legacy_pool(&db_path, legacy_migrations.path()).await;
+            sqlx::query("INSERT INTO users (id, name) VALUES (1, 'legacy')")
+                .execute(&pool)
+                .await
+                .expect("legacy user");
+            sqlx::query(
+                "INSERT INTO subscriptions \
+                 (user_id, title, media_type, media_source, media_id, season, status, \
+                  check_interval_secs, next_check_at, created_at, updated_at) \
+                 VALUES \
+                 (1, 'Legacy Active', 'tv', 'tmdb', 'legacy-active', NULL, 'active', 3600, 1, 1, 1), \
+                 (1, 'Legacy Done', 'tv', 'tmdb', 'legacy-done', NULL, 'completed', 3600, 1, 1, 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("legacy subscriptions");
+            sqlx::query(
+                "INSERT INTO subscriptions \
+                 (user_id, title, media_type, media_source, media_id, season, total_episodes, \
+                  downloaded_episodes_json, status, check_interval_secs, next_check_at, \
+                  created_at, updated_at) \
+                 VALUES \
+                 (1, 'Legacy Paused', 'tv', 'tmdb', 'legacy-paused', NULL, 12, '[1,2,3]', \
+                  'paused', 3600, 1, 1, 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("legacy paused subscription");
+            pool.close().await;
+        }
+        let database = Database::init(&format!("sqlite://{}", db_path.display()), 2)
+            .await
+            .expect("0015 applies");
+        let active: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, last_error FROM subscriptions WHERE media_id = 'legacy-active'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("active row");
+        assert_eq!(active.0, "paused");
+        assert_eq!(
+            active.1.as_deref(),
+            Some("请填写季号（并确认已下载集数和总集数）后恢复订阅")
+        );
+        let completed: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, last_error FROM subscriptions WHERE media_id = 'legacy-done'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("completed row");
+        assert_eq!(completed.0, "completed");
+        assert_eq!(completed.1, None);
+
+        let paused: (String, Option<String>, Option<i64>, String, Option<i64>) = sqlx::query_as(
+            "SELECT status, last_error, total_episodes, downloaded_episodes_json, season \
+             FROM subscriptions WHERE media_id = 'legacy-paused'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("paused row");
+        assert_eq!(paused.0, "paused");
+        assert_eq!(paused.1, None, "already paused rows keep their diagnostics");
+        assert_eq!(paused.2, Some(12));
+        assert_eq!(paused.3, "[1,2,3]");
+        assert_eq!(paused.4, None);
+
+        use crate::subscription::{SubscriptionPatch, SubscriptionRepo, SubscriptionStatus};
+        let repo = SubscriptionRepo::new(database.pool().clone());
+        let paused_id: i64 =
+            sqlx::query_scalar("SELECT id FROM subscriptions WHERE media_id = 'legacy-paused'")
+                .fetch_one(database.pool())
+                .await
+                .expect("paused id");
+        let error = repo
+            .resume(paused_id, Some(1))
+            .await
+            .expect_err("resume still requires a season");
+        assert!(error.to_string().contains("必须指定季号"), "{error}");
+        let missing = repo
+            .update(
+                paused_id,
+                Some(1),
+                &SubscriptionPatch {
+                    season: Some(Some(1)),
+                    status: Some(SubscriptionStatus::Active),
+                    ..SubscriptionPatch::default()
+                },
+            )
+            .await
+            .expect_err("changing season requires submitting history and total");
+        assert!(
+            missing.to_string().contains("downloaded_episodes"),
+            "{missing}"
+        );
+        let restored = repo
+            .update(
+                paused_id,
+                Some(1),
+                &SubscriptionPatch {
+                    season: Some(Some(1)),
+                    downloaded_episodes: Some(vec![1, 2, 3]),
+                    total_episodes: Some(Some(12)),
+                    status: Some(SubscriptionStatus::Active),
+                    ..SubscriptionPatch::default()
+                },
+            )
+            .await
+            .expect("fill season and activate")
+            .expect("paused exists");
+        assert_eq!(restored.status, SubscriptionStatus::Active);
+        assert_eq!(restored.season, Some(1));
+        assert_eq!(restored.downloaded_episodes, vec![1, 2, 3]);
+        assert_eq!(restored.total_episodes, Some(12));
+        assert_eq!(restored.last_error, None);
+        let due = repo
+            .list_due(crate::unix_now() + 1, 64)
+            .await
+            .expect("due subscriptions");
+        assert!(
+            due.iter().any(|record| record.id == paused_id),
+            "restored subscription must be schedulable"
+        );
+        database.close().await;
+    }
+
+    #[tokio::test]
     async fn upgrade_0004_drops_obsolete_settings_normalizes_domains_and_keeps_sequences() {
         let dir = temp_dir("upgrade-0004-minor");
         let db_path = dir.path().join("omnipilot.db");
@@ -1743,16 +1901,7 @@ mod tests {
         let dir = temp_dir("phase8b-upgrade-0010");
         let db_path = dir.path().join("omnipilot.db");
         let legacy_migrations = temp_dir("phase8b-upgrade-0010-migrations");
-        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        for entry in fs::read_dir(&source_dir).expect("read migrations") {
-            let entry = entry.expect("migration entry");
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.ends_with(".sql") && name_text.as_ref() < "0011" {
-                fs::copy(entry.path(), legacy_migrations.path().join(&name))
-                    .expect("copy legacy migration");
-            }
-        }
+        copy_migrations_through(legacy_migrations.path(), 10);
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)
@@ -1832,7 +1981,10 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            versions,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
 
         // 既有行与自增 ID 保留，新元数据列默认 NULL。
         let root_kind: String = sqlx::query_scalar("SELECT kind FROM library_roots WHERE id = 7")
@@ -1992,16 +2144,7 @@ mod tests {
         let dir = temp_dir("virtual-library-upgrade-0012");
         let db_path = dir.path().join("omnipilot.db");
         let legacy_migrations = temp_dir("virtual-library-upgrade-0012-migrations");
-        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        for entry in fs::read_dir(&source_dir).expect("read migrations") {
-            let entry = entry.expect("migration entry");
-            let name = entry.file_name();
-            let name_text = name.to_string_lossy();
-            if name_text.ends_with(".sql") && name_text.as_ref() < "0013" {
-                fs::copy(entry.path(), legacy_migrations.path().join(&name))
-                    .expect("copy legacy migration");
-            }
-        }
+        copy_migrations_through(legacy_migrations.path(), 12);
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)
@@ -2061,7 +2204,10 @@ mod tests {
                 .fetch_all(database.pool())
                 .await
                 .expect("migration versions");
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            versions,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
 
         // 高水位保留：被删除的 5/11 不得复用。
         let root_seq: i64 =

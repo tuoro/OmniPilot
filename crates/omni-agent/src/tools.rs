@@ -9,14 +9,14 @@ use omni_engine::{
     LibrarySafetyError, LibrarySafetyService, LiveDownloadQuery, MAX_SCRAPE_TASKS,
     MediaSearchQuery, PriorityProfileRules, ResourceFilter, ScrapeError, ScrapeOptions,
     ScrapeService, ScrapeStorageMode, SearchEngine, SearchQuery, SearchSort, SearchSortBy,
-    SortOrder, SubmitDownloadInput, SubscriptionService, filter_and_sort, parse_hdr_format_list,
-    parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
+    SortOrder, SubmitDownloadInput, SubscribeError, SubscriptionService, filter_and_sort,
+    parse_hdr_format_list, parse_keyword_list, parse_priority_profile_rules, parse_resolution_list,
     parse_video_source_list,
 };
 use omni_music::{MusicSearchKind, MusicService};
 use omni_storage::{
-    DownloadStatus, NewSubscription, PriorityProfileRepo, SubscriptionStatus, TransferRecordRepo,
-    TransferStatus, User,
+    DownloadStatus, NewSubscription, PriorityProfileRepo, StorageError, SubscriptionStatus,
+    TransferRecordRepo, TransferStatus, User,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1347,6 +1347,8 @@ async fn create_subscription(
         #[serde(default)]
         season: Option<i64>,
         #[serde(default)]
+        episode_offset: Option<i64>,
+        #[serde(default)]
         total_episodes: Option<i64>,
         #[serde(default)]
         quality_filter: Option<String>,
@@ -1408,6 +1410,7 @@ async fn create_subscription(
         media_id,
         year: args.year,
         season: args.season,
+        episode_offset: args.episode_offset.unwrap_or(0),
         total_episodes: args.total_episodes,
         downloaded_episodes: Vec::new(),
         quality_filter: args.quality_filter,
@@ -1427,7 +1430,15 @@ async fn create_subscription(
         .subscriptions
         .create(user, input)
         .await
-        .map_err(|error| ToolError::Execution(truncate_text(&error.to_string(), 512)))?;
+        .map_err(|error| match &error {
+            SubscribeError::InvalidInput { field, message } => {
+                ToolError::InvalidParams(truncate_text(&format!("{field}: {message}"), 512))
+            }
+            SubscribeError::Storage(StorageError::InvalidData(detail)) => {
+                ToolError::InvalidParams(truncate_text(detail, 512))
+            }
+            _ => ToolError::Execution(truncate_text(&error.to_string(), 512)),
+        })?;
     serialize_sanitized(&record)
 }
 

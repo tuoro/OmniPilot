@@ -13,6 +13,7 @@ use omni_storage::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::playback_throttle;
 use crate::api::validation::{
     EmptyQuery, PageQuery, body_rejection, deserialize_double_option, field_error,
     parse_pagination, path_rejection, query_rejection,
@@ -324,6 +325,8 @@ pub(crate) async fn create_downloader(
         .create(&new_downloader)
         .await
         .map_err(map_downloader_storage_error)?;
+    // 同一台之前登录被拒绝过也要重新登录：添加是用户的操作。
+    state.http.downloader_controls().evict(&record);
     Ok((StatusCode::CREATED, Json(record)).into_response())
 }
 
@@ -411,12 +414,16 @@ pub(crate) async fn patch_downloader(
             .transpose()?,
     };
     let updated = state
-        .downloaders
-        .update(downloader_id, &patch)
+        .playback_throttle
+        .update_downloader(downloader_id, &patch)
         .await
-        .map_err(map_downloader_storage_error)?
+        .map_err(|error| match error {
+            omni_engine::PlaybackThrottleError::Storage(error) => {
+                map_downloader_storage_error(error)
+            }
+            other => playback_throttle::map_error(other),
+        })?
         .ok_or_else(|| ApiError::not_found("下载器不存在"))?;
-    state.http.evict_downloader(downloader_id);
     Ok(Json(updated))
 }
 
@@ -428,12 +435,12 @@ pub(crate) async fn delete_downloader(
     _query: EmptyQuery,
 ) -> Result<Response, ApiError> {
     let downloader_id = parse_id_path(path)?;
+    // 同一把锁内先尽力释放播放限速再删除下载器；失败由服务层记 warn，不阻止删除。
     let removed = state
-        .downloaders
-        .delete(downloader_id)
+        .playback_throttle
+        .delete_downloader(downloader_id)
         .await
-        .map_err(ApiError::internal)?;
-    state.http.evict_downloader(downloader_id);
+        .map_err(playback_throttle::map_error)?;
     if !removed {
         return Err(ApiError::not_found("下载器不存在"));
     }

@@ -485,6 +485,11 @@ impl ScrapeService {
             selected.push(candidate);
         }
 
+        if !options.dry_run && !selected.is_empty() {
+            // 手动刮削（HTTP / MCP）：只有真正有待写入条目时才清空 L1；L2 里的正确结果仍直接复用。
+            self.scraper.invalidate_all();
+        }
+
         let units = build_units(selected);
         let root = &resolved.root;
         let option_ref = &options;
@@ -2082,6 +2087,8 @@ impl ScrapeService {
             .ok_or_else(|| ScrapeError::NotFound("媒体库根目录不存在".to_owned()))?;
         validate_root_kind(&root)?;
         let managed = self.managed_dir()?;
+        // 手动识别：校验全部通过后清空 L1（含空结果）；L2 正缓存仍直接命中，不重查上游。
+        self.scraper.invalidate_all();
         let type_name = if request.media_type == MediaType::Movie {
             "movie"
         } else {

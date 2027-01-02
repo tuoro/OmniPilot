@@ -1,7 +1,8 @@
 //! qBittorrent WebUI API v2 原生驱动。
 //!
-//! 认证使用 `POST /api/v2/auth/login` 获取 `SID` Cookie 并缓存在有界会话中
-//! （TTL 30 分钟）；收到 401/403 时清除会话、重新登录并**最多重试一次**。
+//! 认证使用 `POST /api/v2/auth/login` 获取会话 Cookie（旧版 `SID=…`，5.2+
+//! `QBT_SID_<端口>=…`）并缓存在有界会话中（TTL 30 分钟）；收到 401/403 时清除
+//! 会话、重新登录并**最多重试一次**。
 //! 所有错误文本与 `Debug` 均不输出 password、Cookie 或会话 ID。
 
 use std::fmt;
@@ -9,19 +10,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt as _;
+use omni_core::SpeedLimit;
 use omni_storage::{DownloadStatus, DownloaderKind, DownloaderRecord};
 use serde::Deserialize;
 use serde::Deserializer as _;
 use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde_json::json;
 use url::Url;
 
 use crate::bencode::{parse_magnet_infohashes_checked, parse_torrent};
 use crate::downloader::{
-    AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS,
-    MAX_TORRENT_FILE_ENTRIES, SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource,
-    endpoint_url, is_success, normalize_hash, sanitize_filename, sanitize_torrent_relative_path,
-    status_error,
+    AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlState,
+    DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_SNAPSHOT_TIMEOUT_SECS,
+    MAX_TORRENT_FILE_ENTRIES, QB_TCP_OVERHEAD_NOT_LIMITED, QB_UTP_RATE_NOT_LIMITED, SnapshotBudget,
+    TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url, is_success,
+    normalize_hash, sanitize_filename, sanitize_torrent_relative_path, status_error,
+    status_message,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, DownloaderHttpResponse, HttpClient, HttpMethod};
@@ -37,7 +41,8 @@ pub struct QBittorrentClient {
     username: String,
     password: Option<String>,
     timeout: Duration,
-    controls: std::sync::Arc<DownloaderControlRegistry>,
+    state: std::sync::Arc<DownloaderControlState>,
+    bypass_breaker: bool,
 }
 
 impl fmt::Debug for QBittorrentClient {
@@ -72,7 +77,7 @@ impl QBittorrentClient {
                 "invalid qbittorrent base_url".to_owned(),
             ));
         }
-        let controls = http.downloader_controls();
+        let state = http.downloader_controls().state(record);
         Ok(Self {
             http,
             downloader_id: record.id,
@@ -80,8 +85,13 @@ impl QBittorrentClient {
             username: record.username.clone().unwrap_or_default(),
             password: record.password.clone(),
             timeout: Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs()),
-            controls,
+            state,
+            bypass_breaker: false,
         })
+    }
+
+    pub(crate) fn set_bypass_breaker(&mut self, value: bool) {
+        self.bypass_breaker = value;
     }
 
     fn secret_strings(&self, extra: &[&str]) -> Vec<String> {
@@ -89,7 +99,7 @@ impl QBittorrentClient {
         if let Some(password) = self.password.as_deref().filter(|value| !value.is_empty()) {
             secrets.push(password.to_owned());
         }
-        if let Some(cookie) = self.controls.state(self.downloader_id).qb_cookie() {
+        if let Some(cookie) = self.state.qb_cookie() {
             secrets.push(cookie);
         }
         for value in extra {
@@ -118,16 +128,27 @@ impl QBittorrentClient {
             .http
             .downloader_request(DownloaderHttpRequest {
                 downloader_id: self.downloader_id,
+                control: self.state.as_ref(),
                 method: HttpMethod::Post,
                 url: &url,
                 headers: &headers,
                 body: Some(form.as_bytes()),
                 timeout: self.timeout,
                 secrets: &secrets,
+                bypass_breaker: self.bypass_breaker,
             })
             .await
             .map_err(|error| error.redact_secrets(&secrets))?;
-        if response.status != 200 {
+        if matches!(response.status, 401 | 403) {
+            self.state.mark_credentials_rejected();
+            return Err(ClientError::AuthRejected(status_message(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent login",
+            )));
+        }
+        if !is_success(&response) {
             return Err(status_error(
                 response.status,
                 &response.body,
@@ -138,12 +159,13 @@ impl QBittorrentClient {
         let body = String::from_utf8_lossy(&response.body);
         let trimmed = body.trim();
         if trimmed.eq_ignore_ascii_case("Fails.") || trimmed.starts_with("Fails") {
-            return Err(ClientError::InvalidResponse(
-                "qBittorrent login failed".to_owned(),
+            self.state.mark_credentials_rejected();
+            return Err(ClientError::AuthRejected(
+                "qBittorrent login rejected: invalid credentials".to_owned(),
             ));
         }
         let mut sid: Option<String> = None;
-        let mut fallback: Option<String> = None;
+        let mut legacy: Option<String> = None;
         for header in response.header_values("set-cookie") {
             let pair = header.split(';').next().unwrap_or("").trim();
             let Some((name, value)) = pair.split_once('=') else {
@@ -152,35 +174,38 @@ impl QBittorrentClient {
             if value.is_empty() || pair.chars().any(char::is_control) || pair.len() > 4096 {
                 continue;
             }
-            if name.eq_ignore_ascii_case("SID") {
+            // 新版名字优先：旧名 `SID` 太常见，可能是反向代理自己的 Cookie。
+            if name.to_ascii_uppercase().starts_with("QBT_SID_") {
                 sid = Some(pair.to_owned());
                 break;
             }
-            if name.to_ascii_uppercase().starts_with("QBT_SID") {
-                fallback = Some(pair.to_owned());
+            if name.eq_ignore_ascii_case("SID") && legacy.is_none() {
+                legacy = Some(pair.to_owned());
             }
         }
-        let Some(cookie) = sid.or(fallback) else {
+        let Some(cookie) = sid.or(legacy) else {
             return Err(ClientError::InvalidResponse(
                 "qBittorrent login succeeded without a session cookie".to_owned(),
             ));
         };
-        self.controls
-            .state(self.downloader_id)
-            .set_qb_cookie(cookie);
+        self.state.set_qb_cookie(cookie);
         Ok(())
     }
 
     async fn ensure_login(&self, failed_cookie: Option<&str>) -> Result<(), ClientError> {
-        let state = self.controls.state(self.downloader_id);
-        let _guard = state.lock_qb_login().await;
-        let current = state.qb_cookie();
+        let _guard = self.state.lock_qb_login().await;
+        if self.bypass_breaker && self.state.credentials_rejected() {
+            return Err(ClientError::AuthRejected(
+                "qBittorrent login rejected".to_owned(),
+            ));
+        }
+        let current = self.state.qb_cookie();
         match failed_cookie {
             Some(failed) => {
                 if current.as_deref().is_some_and(|cookie| cookie != failed) {
                     return Ok(());
                 }
-                state.clear_qb_cookie();
+                self.state.clear_qb_cookie();
                 self.login_locked().await
             }
             None => {
@@ -204,21 +229,12 @@ impl QBittorrentClient {
         let url = self.endpoint(path)?;
         let mut relogin_attempts = 0_u8;
         loop {
-            if self
-                .controls
-                .state(self.downloader_id)
-                .qb_cookie()
-                .is_none()
-            {
+            if self.state.qb_cookie().is_none() {
                 self.ensure_login(None).await?;
             }
-            let cookie = self
-                .controls
-                .state(self.downloader_id)
-                .qb_cookie()
-                .ok_or_else(|| {
-                    ClientError::InvalidResponse("qBittorrent session is unavailable".to_owned())
-                })?;
+            let cookie = self.state.qb_cookie().ok_or_else(|| {
+                ClientError::InvalidResponse("qBittorrent session is unavailable".to_owned())
+            })?;
             let (content_type, body): (Option<String>, Option<Vec<u8>>) =
                 if let Some(multipart) = multipart {
                     (
@@ -243,18 +259,19 @@ impl QBittorrentClient {
             headers.push(("Cookie", cookie.as_str()));
             let mut secrets_owned = self.secret_strings(extra_secrets);
             secrets_owned.push(cookie.clone());
-            secrets_owned.push(format!("SID={cookie}"));
             let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
             let response = self
                 .http
                 .downloader_request(DownloaderHttpRequest {
                     downloader_id: self.downloader_id,
+                    control: self.state.as_ref(),
                     method,
                     url: &url,
                     headers: &headers,
                     body: body.as_deref(),
                     timeout: self.timeout,
                     secrets: &secrets,
+                    bypass_breaker: self.bypass_breaker,
                 })
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
@@ -303,6 +320,7 @@ impl QBittorrentClient {
             fields.push(("tags".to_owned(), request.tags.join(",")));
         }
         fields.push(("paused".to_owned(), request.paused.to_string()));
+        fields.push(("stopped".to_owned(), request.paused.to_string()));
         if let Some(ratio) = request.ratio_limit {
             fields.push(("ratioLimit".to_owned(), format!("{ratio}")));
         }
@@ -419,7 +437,7 @@ impl QBittorrentClient {
                 "qBittorrent add",
             ));
         }
-        if is_success(&response) && !expected_hashes.is_empty() {
+        if (is_success(&response) || response.status == 409) && !expected_hashes.is_empty() {
             if let Some(existing) = self.find_torrent_unfiltered(&expected_hashes).await? {
                 return Ok(DownloaderAddOutcome {
                     info_hash: Some(existing.info_hash),
@@ -705,11 +723,7 @@ impl QBittorrentClient {
             name: sanitize_output(&item.name, secrets, 512),
             state,
             progress,
-            total_size_bytes: if item.total_size > 0 {
-                item.total_size
-            } else {
-                item.size
-            },
+            total_size_bytes: qb_total_size(item.total_size, item.size),
             ratio: if item.ratio.is_finite() {
                 item.ratio.max(0.0)
             } else {
@@ -780,18 +794,18 @@ impl QBittorrentClient {
         }
     }
 
-    /// 查询单个种子实时详情；先按 hashes 过滤，空结果时回退全量列表按 v1/v2 别名匹配。
-    pub async fn get_torrent_detail(
+    /// 先按 hashes 过滤读取原始种子；空结果时回退全量列表按 v1/v2 别名匹配。
+    async fn fetch_torrent_raw_by_hash(
         &self,
         info_hash: &str,
-    ) -> Result<Option<TorrentDetail>, ClientError> {
+    ) -> Result<Option<QbTorrentRaw>, ClientError> {
         let Some(normalized) = normalize_hash(info_hash) else {
             return Ok(None);
         };
         let encoded = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("hashes", &normalized)
             .finish();
-        let mut raw = self
+        let raw = self
             .fetch_torrent_info_raw(&format!("/api/v2/torrents/info?{encoded}"))
             .await?;
         if raw.len() > MAX_DOWNLOADER_TORRENTS {
@@ -799,21 +813,29 @@ impl QBittorrentClient {
                 "qBittorrent torrent list exceeds safety limit".to_owned(),
             ));
         }
-        let mut found = raw
-            .drain(..)
-            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)));
-        if found.is_none() {
-            let all = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
-            if all.len() > MAX_DOWNLOADER_TORRENTS {
-                return Err(ClientError::InvalidResponse(
-                    "qBittorrent torrent list exceeds safety limit".to_owned(),
-                ));
-            }
-            found = all
-                .into_iter()
-                .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)));
+        if let Some(found) = raw
+            .into_iter()
+            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized)))
+        {
+            return Ok(Some(found));
         }
-        let Some(item) = found else {
+        let all = self.fetch_torrent_info_raw("/api/v2/torrents/info").await?;
+        if all.len() > MAX_DOWNLOADER_TORRENTS {
+            return Err(ClientError::InvalidResponse(
+                "qBittorrent torrent list exceeds safety limit".to_owned(),
+            ));
+        }
+        Ok(all
+            .into_iter()
+            .find(|item| raw_matches_hashes(item, std::slice::from_ref(&normalized))))
+    }
+
+    /// 查询单个种子实时详情；先按 hashes 过滤，空结果时回退全量列表按 v1/v2 别名匹配。
+    pub async fn get_torrent_detail(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<TorrentDetail>, ClientError> {
+        let Some(item) = self.fetch_torrent_raw_by_hash(info_hash).await? else {
             return Ok(None);
         };
         let Some(hash) = normalize_hash(&item.hash) else {
@@ -863,11 +885,7 @@ impl QBittorrentClient {
                 0.0
             };
             let status = map_state(&item.state, progress);
-            let size_bytes = if item.total_size > 0 {
-                item.total_size
-            } else {
-                item.size
-            };
+            let size_bytes = qb_total_size(item.total_size, item.size);
             let downloaded_bytes = ((size_bytes as f64) * progress).round() as u64;
             let name = sanitize_output(&item.name, &secrets, 512);
             let save_path = sanitize_output(&item.save_path, &secrets, 1024);
@@ -958,7 +976,28 @@ impl QBittorrentClient {
         }
     }
 
-    /// 暂停种子（优先 `/pause`，404 时回退 v5 `/stop`）。
+    async fn fetch_preferences(&self) -> Result<QbPreferencesRaw, ClientError> {
+        let response = self
+            .send(HttpMethod::Get, "/api/v2/app/preferences", None, None, &[])
+            .await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        if !is_success(&response) {
+            return Err(status_error(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent preferences",
+            ));
+        }
+        serde_json::from_slice(&response.body).map_err(|error| {
+            ClientError::InvalidResponse(format!(
+                "qBittorrent returned invalid preferences: {error}"
+            ))
+        })
+    }
+
+    /// 暂停种子（优先 `/pause`，404 时回退 `/stop`）。
     pub async fn pause(&self, info_hash: &str) -> Result<(), ClientError> {
         self.action_with_fallback("/api/v2/torrents/pause", "/api/v2/torrents/stop", info_hash)
             .await
@@ -970,6 +1009,131 @@ impl QBittorrentClient {
             "/api/v2/torrents/resume",
             "/api/v2/torrents/start",
             info_hash,
+        )
+        .await
+    }
+
+    async fn fetch_speed_limits_mode(&self) -> Result<bool, ClientError> {
+        let response = self
+            .send(
+                HttpMethod::Get,
+                "/api/v2/transfer/speedLimitsMode",
+                None,
+                None,
+                &[],
+            )
+            .await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        if !is_success(&response) {
+            return Err(status_error(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent speed limits mode",
+            ));
+        }
+        match std::str::from_utf8(&response.body).map(str::trim) {
+            Ok("1") => Ok(true),
+            Ok("0") => Ok(false),
+            _ => Err(ClientError::InvalidResponse(
+                "qBittorrent returned invalid speed limits mode".to_owned(),
+            )),
+        }
+    }
+
+    async fn fetch_transfer_info(&self) -> Result<QbTransferInfoRaw, ClientError> {
+        let response = self
+            .send(HttpMethod::Get, "/api/v2/transfer/info", None, None, &[])
+            .await?;
+        let secrets_owned = self.secret_strings(&[]);
+        let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+        if !is_success(&response) {
+            return Err(status_error(
+                response.status,
+                &response.body,
+                &secrets,
+                "qBittorrent transfer info",
+            ));
+        }
+        serde_json::from_slice(&response.body).map_err(|error| {
+            ClientError::InvalidResponse(format!(
+                "qBittorrent returned invalid transfer info: {error}"
+            ))
+        })
+    }
+
+    /// 将期望限速量化为 qBittorrent 实际可设置的有效字节/秒。
+    ///
+    /// `app/preferences` 的 `up_limit`/`dl_limit` 是字节/秒，但内部以 1 KiB（1024 字节）
+    /// 存储并向下取整（非零至少 1 KiB）；上限受 API `toInt()` 约束。
+    #[must_use]
+    pub fn quantize_limit(bytes: u64) -> u64 {
+        const MAX: u64 = (i32::MAX as u64 / 1024) * 1024;
+        if bytes == 0 {
+            0
+        } else {
+            ((bytes / 1024).max(1) * 1024).min(MAX)
+        }
+    }
+
+    /// 一次读取传输快照：先读 transfer/info 的实时速度，最后读 preferences 的常规/备用
+    /// 限速与风险开关。限速是随后写入决策的依据，读得越晚越不容易用旧值覆盖用户刚改的限速。
+    pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
+        let info = self.fetch_transfer_info().await?;
+        let prefs = self.fetch_preferences().await?;
+        let alt_speed_enabled = self.fetch_speed_limits_mode().await?;
+        let mut bypass_risks = Vec::new();
+        if prefs.limit_utp_rate == Some(false) {
+            bypass_risks.push(QB_UTP_RATE_NOT_LIMITED.to_owned());
+        }
+        if prefs.limit_tcp_overhead == Some(false) {
+            bypass_risks.push(QB_TCP_OVERHEAD_NOT_LIMITED.to_owned());
+        }
+        Ok(TransferSnapshot {
+            upload: DirectionSnapshot {
+                regular: qb_preference_limit(prefs.up_limit),
+                alt: qb_preference_limit(prefs.alt_up_limit),
+                speed_bps: qb_non_negative(info.up_info_speed),
+            },
+            download: DirectionSnapshot {
+                regular: qb_preference_limit(prefs.dl_limit),
+                alt: qb_preference_limit(prefs.alt_dl_limit),
+                speed_bps: qb_non_negative(info.dl_info_speed),
+            },
+            bypass_risks,
+            utp_rate_limited: prefs.limit_utp_rate,
+            tcp_overhead_limited: prefs.limit_tcp_overhead,
+            alt_speed_enabled,
+        })
+    }
+
+    /// 通过一次 `app/setPreferences` 写入四通道限速（字节/秒，0 为不限速）。
+    pub async fn set_global_transfer_limits(
+        &self,
+        writes: [Option<SpeedLimit>; 4],
+    ) -> Result<(), ClientError> {
+        let mut preferences = serde_json::Map::new();
+        for (key, update) in ["up_limit", "dl_limit", "alt_up_limit", "alt_dl_limit"]
+            .into_iter()
+            .zip(writes)
+        {
+            if let Some(update) = update {
+                preferences.insert(
+                    key.to_owned(),
+                    json!(Self::quantize_limit(update.limit_cap().unwrap_or(0))),
+                );
+            }
+        }
+        if preferences.is_empty() {
+            return Ok(());
+        }
+        let payload = serde_json::Value::Object(preferences).to_string();
+        let form = [("json", payload.as_str())];
+        self.post_form_labeled(
+            "/api/v2/app/setPreferences",
+            &form,
+            "qBittorrent preferences",
         )
         .await
     }
@@ -1007,6 +1171,16 @@ impl QBittorrentClient {
     }
 
     async fn post_form(&self, path: &str, form: &[(&str, &str)]) -> Result<(), ClientError> {
+        self.post_form_labeled(path, form, "qBittorrent update")
+            .await
+    }
+
+    async fn post_form_labeled(
+        &self,
+        path: &str,
+        form: &[(&str, &str)],
+        label: &str,
+    ) -> Result<(), ClientError> {
         let response = self
             .send(HttpMethod::Post, path, Some(form), None, &[])
             .await?;
@@ -1019,7 +1193,7 @@ impl QBittorrentClient {
                 response.status,
                 &response.body,
                 &secrets,
-                "qBittorrent update",
+                label,
             ))
         }
     }
@@ -1055,16 +1229,40 @@ impl QBittorrentClient {
             }
         }
         if update.ratio_limit.is_some() || update.seeding_time_limit.is_some() {
+            let current = self
+                .fetch_torrent_raw_by_hash(info_hash)
+                .await?
+                .ok_or_else(|| ClientError::NotFound("qBittorrent torrent not found".to_owned()))?;
             let ratio = update
                 .ratio_limit
-                .map_or_else(|| "-2".to_owned(), |value| format!("{value}"));
+                .or(current.ratio_limit)
+                .unwrap_or(-2.0)
+                .to_string();
             let seeding = update
                 .seeding_time_limit
-                .map_or_else(|| "-2".to_owned(), |value| value.to_string());
+                .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+                .or(current.seeding_time_limit)
+                .unwrap_or(-2)
+                .to_string();
+            let inactive = current
+                .inactive_seeding_time_limit
+                .unwrap_or(-2)
+                .to_string();
+            let action = current
+                .share_limit_action
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "Default".to_owned());
+            let mode = current
+                .share_limits_mode
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "Default".to_owned());
             let form = [
-                ("hashes", info_hash),
+                ("hashes", current.hash.as_str()),
                 ("ratioLimit", ratio.as_str()),
                 ("seedingTimeLimit", seeding.as_str()),
+                ("inactiveSeedingTimeLimit", inactive.as_str()),
+                ("shareLimitAction", action.as_str()),
+                ("shareLimitsMode", mode.as_str()),
             ];
             self.post_form("/api/v2/torrents/setShareLimits", &form)
                 .await?;
@@ -1090,15 +1288,39 @@ fn qb_limit(limit: u64) -> String {
     }
 }
 
+/// 负值/0 视为不限速（enabled=false, bytes=0）。
+fn qb_preference_limit(raw: Option<i64>) -> SpeedLimit {
+    match raw {
+        Some(value) if value > 0 => SpeedLimit {
+            bytes: value.unsigned_abs(),
+            enabled: true,
+        },
+        _ => SpeedLimit::default(),
+    }
+}
+
+fn qb_non_negative(value: i64) -> u64 {
+    value.max(0).unsigned_abs()
+}
+
+fn qb_total_size(total_size: i64, size: u64) -> u64 {
+    match qb_non_negative(total_size) {
+        0 => size,
+        total => total,
+    }
+}
+
 fn map_state(state: &str, progress: f64) -> DownloadStatus {
     match state {
         "error" | "missingFiles" => DownloadStatus::Failed,
-        "pausedDL" | "pausedUP" => DownloadStatus::Paused,
+        "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP" => DownloadStatus::Paused,
         "uploading" | "stalledUP" | "queuedUP" | "checkingUP" | "forcedUP" => {
             DownloadStatus::Seeding
         }
-        "downloading" | "metaDL" | "queuedDL" | "stalledDL" | "checkingDL" | "forcedDL"
-        | "allocating" | "checkingResumeData" | "moving" => DownloadStatus::Downloading,
+        "downloading" | "metaDL" | "forcedMetaDL" | "queuedDL" | "stalledDL" | "checkingDL"
+        | "forcedDL" | "allocating" | "checkingResumeData" | "moving" => {
+            DownloadStatus::Downloading
+        }
         _ => {
             if progress >= 1.0 {
                 DownloadStatus::Completed
@@ -1251,7 +1473,7 @@ struct QbTorrentRaw {
     upspeed: u64,
     eta: i64,
     size: u64,
-    total_size: u64,
+    total_size: i64,
     save_path: String,
     category: String,
     tags: String,
@@ -1263,6 +1485,29 @@ struct QbTorrentRaw {
     completion_on: Option<i64>,
     dl_limit: Option<i64>,
     up_limit: Option<i64>,
+    ratio_limit: Option<f64>,
+    seeding_time_limit: Option<i64>,
+    inactive_seeding_time_limit: Option<i64>,
+    share_limit_action: Option<String>,
+    share_limits_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct QbPreferencesRaw {
+    limit_utp_rate: Option<bool>,
+    limit_tcp_overhead: Option<bool>,
+    dl_limit: Option<i64>,
+    up_limit: Option<i64>,
+    alt_dl_limit: Option<i64>,
+    alt_up_limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct QbTransferInfoRaw {
+    up_info_speed: i64,
+    dl_info_speed: i64,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1278,6 +1523,13 @@ struct QbFileRaw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torrent_size_falls_back_when_total_is_not_positive() {
+        assert_eq!(qb_total_size(1024, 4096), 1024);
+        assert_eq!(qb_total_size(0, 4096), 4096);
+        assert_eq!(qb_total_size(-1, 4096), 4096);
+    }
 
     #[test]
     fn probe_matches_exact_fields_and_only_v2_prefix() {
@@ -1332,9 +1584,31 @@ mod tests {
     #[test]
     fn state_mapping_and_filename_sanitization() {
         assert_eq!(map_state("pausedDL", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("pausedUP", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("stoppedDL", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("stoppedUP", 0.2), DownloadStatus::Paused);
+        assert_eq!(map_state("stoppedUP", 1.0), DownloadStatus::Paused);
         assert_eq!(map_state("uploading", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("stalledUP", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("queuedUP", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("checkingUP", 1.0), DownloadStatus::Seeding);
+        assert_eq!(map_state("forcedUP", 1.0), DownloadStatus::Seeding);
         assert_eq!(map_state("error", 0.0), DownloadStatus::Failed);
+        assert_eq!(map_state("missingFiles", 0.0), DownloadStatus::Failed);
         assert_eq!(map_state("downloading", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("metaDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("forcedMetaDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("queuedDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("stalledDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("checkingDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("forcedDL", 0.3), DownloadStatus::Downloading);
+        assert_eq!(
+            map_state("checkingResumeData", 0.3),
+            DownloadStatus::Downloading
+        );
+        assert_eq!(map_state("moving", 0.3), DownloadStatus::Downloading);
+        assert_eq!(map_state("unknown", 0.3), DownloadStatus::Queued);
+        assert_eq!(map_state("unknown", 1.0), DownloadStatus::Completed);
         assert_eq!(
             sanitize_filename("../../evil name.torrent"),
             "evilname.torrent"

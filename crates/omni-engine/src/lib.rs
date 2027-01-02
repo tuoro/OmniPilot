@@ -7,6 +7,7 @@ pub mod download;
 pub mod library_safety;
 mod managed;
 pub mod nfo;
+pub mod playback_throttle;
 pub mod scrape;
 pub mod search;
 pub mod subscribe;
@@ -29,6 +30,10 @@ pub use library_safety::{
 pub use nfo::{
     NfoError, artwork_paths, artwork_url, build_nfo_xml, build_tvshow_nfo_xml, nfo_path_for,
     tvshow_nfo_path,
+};
+pub use playback_throttle::{
+    PlaybackThrottleDownloaderStatus, PlaybackThrottleError, PlaybackThrottlePreflightEntry,
+    PlaybackThrottleService, PlaybackThrottleStatus,
 };
 pub use scrape::{
     DEFAULT_SCRAPE_LIMIT, IdentifyRequest, MAX_ARTWORK_BYTES, MAX_SCRAPE_CONCURRENCY,

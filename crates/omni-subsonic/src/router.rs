@@ -6,7 +6,7 @@
 //! 与 `Retry-After`。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use axum::Router;
@@ -16,8 +16,10 @@ use axum::http::header::{self, HeaderName};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::Response;
 use axum::routing::get;
-use omni_core::TrustedProxies;
-use omni_emby::{EmbyError, LocalMediaFile, build_stream_response, open_contained_file};
+use omni_emby::{
+    EmbyError, LocalMediaFile, build_stream_response, estimate_bitrate_bps, open_contained_file,
+    resolve_client_ip, resolve_playback_client_ip, wrap_playback_response,
+};
 use omni_storage::{
     LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot, LibraryRootKind, LibrarySort,
     MusicAlbumListKind, MusicAlbumListQuery, MusicAlbumStats,
@@ -35,8 +37,6 @@ use crate::params::{MAX_FORM_BODY_BYTES, Params, parse_pairs, resolve_format};
 use crate::response::{Node, OutputFormat, Scalar, failed_envelope, ok_envelope};
 use crate::util::sanitize_download_filename;
 
-/// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不读取 XFF）。
-const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 /// `getAlbumList2` 默认分页大小。
 const DEFAULT_ALBUM_LIST_SIZE: u64 = 10;
 /// `getAlbumList2` 最大分页大小。
@@ -121,6 +121,7 @@ async fn handle_request(
         _ => return error_response(&state, format, &ApiError::not_found()),
     };
 
+    let playback_ip = resolve_playback_client_ip(peer, &parts.headers, &state.trusted_proxies);
     let ip = resolve_client_ip(peer, &parts.headers, &state.trusted_proxies);
     let user = match authenticate(&state, ip, &params).await {
         Ok(user) => user,
@@ -131,6 +132,7 @@ async fn handle_request(
     match dispatch(
         &state,
         user.id,
+        playback_ip,
         endpoint,
         &params,
         &parts.headers,
@@ -176,26 +178,10 @@ fn is_known_endpoint(endpoint: &str) -> bool {
     )
 }
 
-fn resolve_client_ip(
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-    trusted: &TrustedProxies,
-) -> IpAddr {
-    // 缺少 ConnectInfo 时使用固定匿名哨兵，绝不伪造 127.0.0.1，也不读取 XFF。
-    let Some(Extension(ConnectInfo(address))) = peer else {
-        return ANONYMOUS_CLIENT_IP;
-    };
-    let forwarded: Vec<&[u8]> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .map(HeaderValue::as_bytes)
-        .collect();
-    trusted.resolve_client_ip_bytes(address.ip(), &forwarded)
-}
-
 async fn dispatch(
     state: &SubsonicState,
     user_id: i64,
+    client_ip: Option<IpAddr>,
     endpoint: &str,
     params: &Params,
     headers: &HeaderMap,
@@ -213,13 +199,13 @@ async fn dispatch(
         "getAlbumList2" => DispatchOutcome::Payload(get_album_list2(state, user_id, params).await?),
         "search3" => DispatchOutcome::Payload(search3(state, user_id, params).await?),
         "getCoverArt" => DispatchOutcome::Raw(cover_response(state, params, headers).await?),
-        "stream" => {
-            DispatchOutcome::Raw(stream_response(state, params, headers, false, head_only).await?)
-        }
-        "download" => {
-            DispatchOutcome::Raw(stream_response(state, params, headers, true, head_only).await?)
-        }
-        "scrobble" => DispatchOutcome::Payload(scrobble(state, user_id, params).await?),
+        "stream" => DispatchOutcome::Raw(
+            stream_response(state, user_id, client_ip, params, headers, false, head_only).await?,
+        ),
+        "download" => DispatchOutcome::Raw(
+            stream_response(state, user_id, client_ip, params, headers, true, head_only).await?,
+        ),
+        "scrobble" => DispatchOutcome::Payload(scrobble(state, user_id, client_ip, params).await?),
         "star" => DispatchOutcome::Payload(set_star(state, user_id, params, true).await?),
         "unstar" => DispatchOutcome::Payload(set_star(state, user_id, params, false).await?),
         "getStarred2" => DispatchOutcome::Payload(get_starred2(state, user_id).await?),
@@ -633,7 +619,12 @@ async fn set_star(
     Ok(Node::payload())
 }
 
-async fn scrobble(state: &SubsonicState, user_id: i64, params: &Params) -> Result<Node, ApiError> {
+async fn scrobble(
+    state: &SubsonicState,
+    user_id: i64,
+    client_ip: Option<IpAddr>,
+    params: &Params,
+) -> Result<Node, ApiError> {
     let raw_id = params.required("id")?;
     let (track, _root) = resolve_track(state, raw_id).await?;
     if let Some(raw_time) = params.get("time") {
@@ -641,7 +632,12 @@ async fn scrobble(state: &SubsonicState, user_id: i64, params: &Params) -> Resul
             .parse::<u64>()
             .map_err(|_| ApiError::invalid("Invalid parameter: time"))?;
     }
-    if params.get("submission") != Some("false") {
+    if params.get("submission") == Some("false") {
+        if let (Some(tracker), Some(ip)) = (state.playback_sessions.as_ref(), client_ip) {
+            let session_key = subsonic_playback_session_key(user_id, params, ip);
+            tracker.renew(&session_key);
+        }
+    } else {
         state
             .play_states
             .set_played(user_id, track.id, true)
@@ -736,8 +732,15 @@ async fn get_starred2(state: &SubsonicState, user_id: i64) -> Result<Node, ApiEr
     Ok(Node::payload().child(starred2))
 }
 
+fn subsonic_playback_session_key(user_id: i64, params: &Params, client_ip: IpAddr) -> String {
+    let client = params.get("c").unwrap_or("");
+    format!("subsonic:{user_id}:{}|{client}", client_ip.to_canonical())
+}
+
 async fn stream_response(
     state: &SubsonicState,
+    user_id: i64,
+    client_ip: Option<IpAddr>,
     params: &Params,
     headers: &HeaderMap,
     download: bool,
@@ -781,6 +784,20 @@ async fn stream_response(
                 .headers_mut()
                 .insert(header::CONTENT_DISPOSITION, value);
         }
+    }
+    // 真实播放流与下载（非 HEAD、文件打开成功）都占上传带宽，交给公共包装器登记/续期会话。
+    if !head_only && response.status().is_success() {
+        let session_key = client_ip
+            .map(|ip| subsonic_playback_session_key(user_id, params, ip))
+            .unwrap_or_default();
+        let bitrate = estimate_bitrate_bps(&track);
+        response = wrap_playback_response(
+            response,
+            state.playback_sessions.as_ref(),
+            &session_key,
+            client_ip,
+            bitrate,
+        );
     }
     Ok(response)
 }
@@ -853,7 +870,10 @@ fn page_slice<T>(items: &[T], offset: u64, size: u64) -> &[T] {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlbumFilters, endpoint_from_path, genre_matches, is_known_endpoint, page_slice};
+    use super::{
+        AlbumFilters, endpoint_from_path, genre_matches, is_known_endpoint, page_slice,
+        subsonic_playback_session_key,
+    };
     use crate::params::Params;
 
     fn params(pairs: &[(&str, &str)]) -> Params {
@@ -954,5 +974,47 @@ mod tests {
         assert_eq!(page_slice(&items, u64::MAX, 10), &[] as &[u8]);
         assert_eq!(page_slice(&items, 1, u64::MAX), &[2, 3, 4, 5]);
         assert_eq!(page_slice(&items, 0, 0), &[] as &[u8]);
+    }
+
+    #[test]
+    fn playback_session_key_uses_device_fields() {
+        let ip: std::net::IpAddr = "203.0.113.7".parse().expect("ip");
+        assert_eq!(
+            subsonic_playback_session_key(7, &params(&[]), ip),
+            "subsonic:7:203.0.113.7|"
+        );
+        assert_eq!(
+            subsonic_playback_session_key(7, &params(&[("c", "app")]), ip),
+            "subsonic:7:203.0.113.7|app"
+        );
+        let mapped: std::net::IpAddr = "::ffff:203.0.113.7".parse().expect("ip");
+        assert_eq!(
+            subsonic_playback_session_key(7, &params(&[]), mapped),
+            "subsonic:7:203.0.113.7|"
+        );
+        let first: std::net::IpAddr = "::1".parse().expect("ip");
+        let second: std::net::IpAddr = "::1:2".parse().expect("ip");
+        assert_ne!(
+            subsonic_playback_session_key(7, &params(&[("c", "2:app")]), first),
+            subsonic_playback_session_key(7, &params(&[("c", "app")]), second),
+            "IPv6 and client names containing colons must not collide"
+        );
+    }
+
+    #[test]
+    fn playback_session_key_keeps_distinct_ips_when_client_is_long() {
+        let tracker = omni_core::PlaybackSessionTracker::new();
+        let long_client = "x".repeat(200);
+        let first: std::net::IpAddr = "203.0.113.7".parse().expect("ip");
+        let second: std::net::IpAddr = "198.51.100.8".parse().expect("ip");
+        for ip in [first, second] {
+            let key = subsonic_playback_session_key(7, &params(&[("c", long_client.as_str())]), ip);
+            tracker.report(key, ip, Some(1_000_000));
+        }
+        assert_eq!(
+            tracker.snapshot().len(),
+            2,
+            "different source IPs must not merge after 128-byte key truncation"
+        );
     }
 }

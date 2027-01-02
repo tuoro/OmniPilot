@@ -1,0 +1,199 @@
+//! 播放智能限速管理 API（全部端点仅允许启用超级管理员 Bearer / X-API-Key）。
+//!
+//! 响应仅包含脱敏配置、会话计数、限速/恢复状态与诊断码，绝不返回下载器
+//! 地址、凭据或宿主机路径。
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use omni_engine::{
+    PlaybackThrottleError, PlaybackThrottlePreflightEntry, PlaybackThrottleService,
+    PlaybackThrottleStatus,
+};
+use omni_storage::{
+    MAX_COOLDOWN_SECS, MAX_THROTTLE_KIB, MIN_COOLDOWN_SECS, PlaybackThrottleConfigPatch,
+    StorageError, validate_downloader_ids,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::validation::field_error;
+use crate::auth::Superuser;
+use crate::error::ApiError;
+use crate::state::AppState;
+
+const MIN_FLOOR_KIB: i64 = 1;
+
+/// `PATCH /api/v1/system/playback-throttle` 请求体。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlaybackThrottlePatchRequest {
+    enabled: Option<bool>,
+    total_upload_kib: Option<i64>,
+    wan_safety_factor: Option<f64>,
+    min_upload_floor_kib: Option<i64>,
+    lan_download_limit_kib: Option<i64>,
+    cooldown_secs: Option<i64>,
+    downloader_ids: Option<Vec<i64>>,
+}
+
+/// `POST /api/v1/system/playback-throttle/preflight` 可选请求体。
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlaybackThrottlePreflightRequest {
+    downloader_ids: Option<Vec<i64>>,
+}
+
+/// `POST /api/v1/system/playback-throttle/restore` 可选空请求体（拒绝未知字段）。
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlaybackThrottleRestoreRequest {}
+
+fn validate_kib(field: &'static str, value: i64, minimum: i64) -> Result<i64, ApiError> {
+    if !(minimum..=MAX_THROTTLE_KIB).contains(&value) {
+        return Err(field_error(
+            "body",
+            field,
+            format!("{field} 必须在 {minimum} 到 {MAX_THROTTLE_KIB} 之间"),
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_safety_factor(value: f64) -> Result<f64, ApiError> {
+    if !value.is_finite() || !(1.0..=3.0).contains(&value) {
+        return Err(field_error(
+            "body",
+            "wan_safety_factor",
+            "wan_safety_factor 必须在 1.0 到 3.0 之间",
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_cooldown(value: i64) -> Result<i64, ApiError> {
+    if !(MIN_COOLDOWN_SECS..=MAX_COOLDOWN_SECS).contains(&value) {
+        return Err(field_error(
+            "body",
+            "cooldown_secs",
+            format!("cooldown_secs 必须在 {MIN_COOLDOWN_SECS} 到 {MAX_COOLDOWN_SECS} 之间"),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_optional_body<T: Default + for<'de> Deserialize<'de>>(
+    body: &Bytes,
+) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice::<T>(body)
+        .map_err(|_| field_error("body", "request", "请求体不是合法 JSON 或包含未知字段"))
+}
+
+pub(crate) fn map_error(error: PlaybackThrottleError) -> ApiError {
+    match error {
+        PlaybackThrottleError::NotFound(message) => ApiError::not_found(message),
+        PlaybackThrottleError::ShuttingDown => {
+            ApiError::service_unavailable("shutting_down", "服务正在停止")
+        }
+        PlaybackThrottleError::Storage(StorageError::InvalidData(message)) => {
+            let field = ["downloader_ids", "min_upload_floor_kib"]
+                .into_iter()
+                .find(|field| message.starts_with(field))
+                .unwrap_or("request");
+            field_error("body", field, message)
+        }
+        PlaybackThrottleError::Storage(other) => ApiError::internal(other),
+    }
+}
+
+fn service(state: &AppState) -> PlaybackThrottleService {
+    state.playback_throttle.clone()
+}
+
+/// `GET /api/v1/system/playback-throttle`。
+pub(crate) async fn get_playback_throttle(
+    State(state): State<AppState>,
+    _admin: Superuser,
+) -> Result<Response, ApiError> {
+    let status = service(&state).status().await.map_err(map_error)?;
+    Ok(Json(status).into_response())
+}
+
+/// `PATCH /api/v1/system/playback-throttle`。
+pub(crate) async fn patch_playback_throttle(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    payload: Result<Json<PlaybackThrottlePatchRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = payload
+        .map_err(|_| field_error("body", "request", "请求体不是合法 JSON 或包含未知字段"))?;
+    let total_upload_kib = request
+        .total_upload_kib
+        .map(|value| validate_kib("total_upload_kib", value, 0))
+        .transpose()?;
+    let min_upload_floor_kib = request
+        .min_upload_floor_kib
+        .map(|value| validate_kib("min_upload_floor_kib", value, MIN_FLOOR_KIB))
+        .transpose()?;
+    let lan_download_limit_kib = request
+        .lan_download_limit_kib
+        .map(|value| validate_kib("lan_download_limit_kib", value, 0))
+        .transpose()?;
+    let wan_safety_factor = request
+        .wan_safety_factor
+        .map(validate_safety_factor)
+        .transpose()?;
+    let cooldown_secs = request.cooldown_secs.map(validate_cooldown).transpose()?;
+    let patch = PlaybackThrottleConfigPatch {
+        enabled: request.enabled,
+        total_upload_kib,
+        wan_safety_factor,
+        min_upload_floor_kib,
+        lan_download_limit_kib,
+        cooldown_secs,
+        downloader_ids: request.downloader_ids,
+    };
+    let status = service(&state)
+        .update_config(patch)
+        .await
+        .map_err(map_error)?;
+    Ok(Json(status).into_response())
+}
+
+/// `POST /api/v1/system/playback-throttle/preflight`。
+pub(crate) async fn preflight_playback_throttle(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let request: PlaybackThrottlePreflightRequest = parse_optional_body(&body)?;
+    let downloader_ids = request
+        .downloader_ids
+        .as_deref()
+        .map(|ids| {
+            validate_downloader_ids(ids)
+                .map_err(|error| map_error(PlaybackThrottleError::Storage(error)))
+        })
+        .transpose()?;
+    let entries: Vec<PlaybackThrottlePreflightEntry> = service(&state)
+        .preflight(downloader_ids)
+        .await
+        .map_err(map_error)?;
+    Ok(Json(json!({ "downloaders": entries })).into_response())
+}
+
+/// `POST /api/v1/system/playback-throttle/restore`。
+pub(crate) async fn restore_playback_throttle(
+    State(state): State<AppState>,
+    _admin: Superuser,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let _request: PlaybackThrottleRestoreRequest = parse_optional_body(&body)?;
+    service(&state).restore_all().await.map_err(map_error)?;
+    let status: PlaybackThrottleStatus = service(&state).status().await.map_err(map_error)?;
+    Ok(Json(status).into_response())
+}

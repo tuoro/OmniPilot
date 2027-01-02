@@ -105,6 +105,23 @@ fn scopes_parse_render_and_tool_specs_are_complete() {
         tool_input_schema("create_subscription")["required"],
         json!(["title", "media_type", "media_source", "media_id"])
     );
+    let create_schema = tool_input_schema("create_subscription");
+    let total_episodes_limits = &create_schema["properties"]["total_episodes"];
+    assert_eq!(total_episodes_limits["minimum"], 1);
+    assert_eq!(total_episodes_limits["maximum"], json!(10_000));
+    let season_limits = &create_schema["properties"]["season"];
+    assert_eq!(season_limits["minimum"], 0);
+    assert_eq!(season_limits["maximum"], json!(10_000));
+    assert_eq!(
+        create_schema["properties"]["episode_offset"],
+        json!({
+            "type": "integer",
+            "minimum": -2000,
+            "maximum": 2000,
+            "default": 0,
+            "description": "换算后的集号 = 标题里的集号 + 偏移"
+        })
+    );
 }
 
 #[test]

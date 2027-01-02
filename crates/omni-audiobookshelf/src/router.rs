@@ -5,7 +5,7 @@
 //! 都不输出宿主绝对路径。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::Json;
@@ -13,15 +13,15 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State};
 use axum::http::header;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use omni_core::TrustedProxies;
 use omni_emby::{
     CoverCacheEntry, CoverCacheKey, CoverCandidateStamp, CoverEmbeddedRead, CoverImageRead,
-    CoverSourceStamp, EmbyError, build_stream_response, cached_bytes_body, if_none_match_matches,
-    open_contained_file, read_contained_image_candidate, read_embedded_cover_candidate,
-    sniff_image_mime,
+    CoverSourceStamp, EmbyError, build_stream_response, cached_bytes_body, estimate_bitrate_bps,
+    if_none_match_matches, open_contained_file, read_contained_image_candidate,
+    read_embedded_cover_candidate, resolve_client_ip, resolve_playback_client_ip, sniff_image_mime,
+    wrap_playback_response,
 };
 use omni_storage::{
     AudiobookProgress, EmbyUser, LibraryItem, LibraryItemFilter, LibraryItemType, LibraryRoot,
@@ -65,8 +65,6 @@ const MAX_SEARCH_QUERY_CHARS: usize = 200;
 /// `/login`、`/authorize`、`/api/me` 与 `/personalized` 内嵌进度摘要时最多读取的
 /// 最近更新进度行数（按 `last_update_ms` 倒序），防止单用户海量进度放大响应与查询。
 const MAX_PROGRESS_ROWS: usize = 500;
-/// 缺少 `ConnectInfo` 时使用的固定匿名限流键（绝不伪造 127.0.0.1，也不信任 XFF）。
-const ANONYMOUS_CLIENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 /// 封面响应的 Cache-Control（私有缓存一小时）。
 const CACHE_CONTROL_PRIVATE: &str = "private, max-age=3600";
 
@@ -144,21 +142,10 @@ async fn read_limited_body(body: Body) -> Result<Bytes, AbsError> {
         .map_err(|_| AbsError::PayloadTooLarge)
 }
 
-fn resolve_client_ip(
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: &HeaderMap,
-    trusted: &TrustedProxies,
-) -> IpAddr {
-    // 缺少 ConnectInfo 时使用固定匿名哨兵，绝不伪造 127.0.0.1，也不读取 XFF。
-    let Some(Extension(ConnectInfo(address))) = peer else {
-        return ANONYMOUS_CLIENT_IP;
-    };
-    let forwarded: Vec<&[u8]> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .map(HeaderValue::as_bytes)
-        .collect();
-    trusted.resolve_client_ip_bytes(address.ip(), &forwarded)
+fn abs_playback_session_key<const ALLOW_QUERY: bool>(
+    auth: &crate::auth::AbsAuthContext<ALLOW_QUERY>,
+) -> String {
+    format!("abs:{}", auth.authenticated.session.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,38 +1015,38 @@ async fn item_play(
     )))
 }
 
-/// 解析 `ino` 对应的音频文件路径：单文件条目只允许 `ino = 0`；多文件条目取排序后
-/// 第 `ino` 个子 Audio 条目。
-async fn resolve_audio_path(
+/// 解析 `ino` 对应的音频条目：单文件条目只允许 `ino = 0` 并返回父条目本身；
+/// 多文件条目取排序后第 `ino` 个子 Audio 条目。路径与码率都从选中的条目取。
+async fn resolve_audio_item(
     state: &AbsState,
     item: &LibraryItem,
     ino: u32,
-) -> Result<String, AbsError> {
+) -> Result<LibraryItem, AbsError> {
     let children = load_children(state, item).await?;
     if children.is_empty() {
         return if ino == 0 {
-            Ok(item.path.clone())
+            Ok(item.clone())
         } else {
             Err(AbsError::NotFound)
         };
     }
     let index = usize::try_from(ino).map_err(|_| AbsError::NotFound)?;
-    children
-        .get(index)
-        .map(|child| child.path.clone())
-        .ok_or(AbsError::NotFound)
+    children.get(index).cloned().ok_or(AbsError::NotFound)
 }
 
 async fn item_file(
     State(state): State<AbsState>,
-    _auth: AbsMediaAuth,
+    auth: AbsMediaAuth,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath((id, ino)): AxumPath<(String, String)>,
     headers: HeaderMap,
+    method: Method,
 ) -> Result<Response, AbsError> {
     let item_id = parse_item_id(&id)?;
     let ino = ino.trim().parse::<u32>().map_err(|_| AbsError::NotFound)?;
     let (item, root) = load_book(&state, item_id).await?;
-    let path = resolve_audio_path(&state, &item, ino).await?;
+    let entry = resolve_audio_item(&state, &item, ino).await?;
+    let path = entry.path.clone();
     let filename = sanitize_filename(&basename(&path));
     let permit = acquire_stream_permit(&state)?;
     let root_path = root.path.clone();
@@ -1087,6 +1074,18 @@ async fn item_file(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
+    if method != Method::HEAD && response.status().is_success() {
+        let session_key = abs_playback_session_key(&auth);
+        let bitrate = estimate_bitrate_bps(&entry);
+        let ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
+        response = wrap_playback_response(
+            response,
+            state.playback_sessions.as_ref(),
+            &session_key,
+            ip,
+            bitrate,
+        );
+    }
     Ok(response)
 }
 
@@ -1133,6 +1132,12 @@ async fn me_progress_patch(
         now_unix_ms(),
     )?;
     let stored = state.progress.upsert(&computed).await?;
+    if !stored.is_finished {
+        if let Some(tracker) = state.playback_sessions.as_ref() {
+            let session_key = abs_playback_session_key(&auth);
+            tracker.renew(&session_key);
+        }
+    }
     Ok(Json(progress_json(&stored)))
 }
 

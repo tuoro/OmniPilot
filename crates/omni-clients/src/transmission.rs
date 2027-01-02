@@ -11,16 +11,18 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use omni_core::SpeedLimit;
 use omni_storage::{DownloadStatus, DownloaderKind, DownloaderRecord};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::downloader::{
-    AddTorrentRequest, DownloaderAddOutcome, DownloaderControlRegistry, DownloaderTaskUpdate,
-    DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES, SnapshotBudget,
-    TorrentDetail, TorrentFileEntry, TorrentSource, endpoint_url, is_success, normalize_hash,
-    sanitize_excerpt, sanitize_torrent_relative_path, status_error,
+    AddTorrentRequest, DirectionSnapshot, DownloaderAddOutcome, DownloaderControlState,
+    DownloaderTaskUpdate, DownloaderTorrent, MAX_DOWNLOADER_TORRENTS, MAX_TORRENT_FILE_ENTRIES,
+    SnapshotBudget, TorrentDetail, TorrentFileEntry, TorrentSource, TransferSnapshot, endpoint_url,
+    is_success, normalize_hash, sanitize_excerpt, sanitize_torrent_relative_path, status_error,
+    status_message,
 };
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpRequest, HttpClient, HttpMethod};
@@ -34,7 +36,8 @@ pub struct TransmissionClient {
     password: Option<String>,
     authorization: Option<String>,
     timeout: Duration,
-    controls: std::sync::Arc<DownloaderControlRegistry>,
+    state: std::sync::Arc<DownloaderControlState>,
+    bypass_breaker: bool,
 }
 
 impl fmt::Debug for TransmissionClient {
@@ -81,7 +84,7 @@ impl TransmissionClient {
         } else {
             None
         };
-        let controls = http.downloader_controls();
+        let state = http.downloader_controls().state(record);
         Ok(Self {
             http,
             downloader_id: record.id,
@@ -89,8 +92,13 @@ impl TransmissionClient {
             password,
             authorization,
             timeout: Duration::from_secs(record.timeout_secs.clamp(1, 300).unsigned_abs()),
-            controls,
+            state,
+            bypass_breaker: false,
         })
+    }
+
+    pub(crate) fn set_bypass_breaker(&mut self, value: bool) {
+        self.bypass_breaker = value;
     }
 
     fn secret_strings(&self, extra: &[&str]) -> Vec<String> {
@@ -104,7 +112,7 @@ impl TransmissionClient {
                 secrets.push(encoded.to_owned());
             }
         }
-        if let Some(session_id) = self.controls.state(self.downloader_id).tr_session_id() {
+        if let Some(session_id) = self.state.tr_session_id() {
             secrets.push(session_id);
         }
         for value in extra {
@@ -123,7 +131,12 @@ impl TransmissionClient {
         .map_err(|error| ClientError::Serialization(error.to_string()))?;
         let mut attempts = 0_u8;
         loop {
-            let session_id = self.controls.state(self.downloader_id).tr_session_id();
+            if self.bypass_breaker && self.state.credentials_rejected() {
+                return Err(ClientError::AuthRejected(
+                    "Transmission authentication rejected".to_owned(),
+                ));
+            }
+            let session_id = self.state.tr_session_id();
             let mut headers: Vec<(&str, &str)> = Vec::new();
             headers.push(("Content-Type", "application/json"));
             if let Some(authorization) = self.authorization.as_deref() {
@@ -138,15 +151,26 @@ impl TransmissionClient {
                 .http
                 .downloader_request(DownloaderHttpRequest {
                     downloader_id: self.downloader_id,
+                    control: self.state.as_ref(),
                     method: HttpMethod::Post,
                     url: &self.rpc_url,
                     headers: &headers,
                     body: Some(&payload),
                     timeout: self.timeout,
                     secrets: &secrets,
+                    bypass_breaker: self.bypass_breaker,
                 })
                 .await
                 .map_err(|error| error.redact_secrets(&secrets))?;
+            if response.status == 401 || response.status == 403 {
+                self.state.mark_credentials_rejected();
+                return Err(ClientError::AuthRejected(status_message(
+                    response.status,
+                    &response.body,
+                    &secrets,
+                    "Transmission authentication",
+                )));
+            }
             if response.status == 409 {
                 let next_session = response
                     .header("x-transmission-session-id")
@@ -160,9 +184,7 @@ impl TransmissionClient {
                 if attempts == 0 {
                     if let Some(next_session) = next_session {
                         attempts = attempts.saturating_add(1);
-                        self.controls
-                            .state(self.downloader_id)
-                            .set_tr_session_id(next_session);
+                        self.state.set_tr_session_id(next_session);
                         continue;
                     }
                 }
@@ -172,12 +194,6 @@ impl TransmissionClient {
                     &secrets,
                     "Transmission session handshake",
                 ));
-            }
-            if response.status == 401 || response.status == 403 {
-                return Err(ClientError::Status {
-                    status: response.status,
-                    message: "Transmission authentication failed".to_owned(),
-                });
             }
             if !is_success(&response) {
                 return Err(status_error(
@@ -200,6 +216,7 @@ impl TransmissionClient {
                     "Transmission {method} failed: {safe_result}"
                 )));
             }
+            self.state.clear_credentials_rejected();
             return Ok(parsed.get("arguments").cloned().unwrap_or(Value::Null));
         }
     }
@@ -404,12 +421,12 @@ impl TransmissionClient {
                 completion_on: item.done_date.filter(|value| *value > 0),
                 error,
                 download_limit: if item.download_limited && item.download_limit > 0 {
-                    Some((item.download_limit as u64).saturating_mul(1024))
+                    Some((item.download_limit as u64).saturating_mul(1000))
                 } else {
                     None
                 },
                 upload_limit: if item.upload_limited && item.upload_limit > 0 {
-                    Some((item.upload_limit as u64).saturating_mul(1024))
+                    Some((item.upload_limit as u64).saturating_mul(1000))
                 } else {
                     None
                 },
@@ -717,11 +734,11 @@ impl TransmissionClient {
         Ok(details.into_iter().find(|detail| detail.hash == normalized))
     }
 
-    async fn resolve_id(&self, info_hash: &str) -> Result<i64, ClientError> {
+    async fn fetch_torrent_ids(&self) -> Result<Vec<TrIdRaw>, ClientError> {
         let result = self
             .rpc("torrent-get", json!({ "fields": ["id", "hashString"] }))
             .await?;
-        let raw: Vec<TrIdRaw> = result
+        result
             .get("torrents")
             .cloned()
             .map(serde_json::from_value)
@@ -730,9 +747,14 @@ impl TransmissionClient {
                 ClientError::InvalidResponse(format!(
                     "Transmission returned invalid torrent ids: {error}"
                 ))
-            })?
-            .unwrap_or_default();
-        raw.into_iter()
+            })
+            .map(Option::unwrap_or_default)
+    }
+
+    async fn resolve_id(&self, info_hash: &str) -> Result<i64, ClientError> {
+        self.fetch_torrent_ids()
+            .await?
+            .into_iter()
             .find(|item| normalize_hash(&item.hash_string).is_some_and(|hash| hash == info_hash))
             .map(|item| item.id)
             .ok_or_else(|| ClientError::NotFound("transmission torrent not found".to_owned()))
@@ -749,6 +771,83 @@ impl TransmissionClient {
     pub async fn resume(&self, info_hash: &str) -> Result<(), ClientError> {
         let id = self.resolve_id(info_hash).await?;
         self.rpc("torrent-start", json!({ "ids": [id] })).await?;
+        Ok(())
+    }
+
+    async fn session_get(&self) -> Result<TrSessionRaw, ClientError> {
+        let arguments = self.rpc("session-get", json!({})).await?;
+        serde_json::from_value(arguments).map_err(|error| {
+            ClientError::InvalidResponse(format!(
+                "Transmission returned invalid session settings: {error}"
+            ))
+        })
+    }
+
+    /// 将期望限速量化为 Transmission 实际可设置的有效字节/秒。
+    #[must_use]
+    pub fn quantize_limit(bytes: u64) -> u64 {
+        bytes_to_kilobytes(bytes).saturating_mul(1000)
+    }
+
+    /// 一次读取传输快照：先读 `session-stats`（速度），最后读 `session-get`（常规/备用
+    /// 限速、风险开关）。限速是随后写入决策的依据，读得越晚越不容易用旧值覆盖用户刚改的限速。
+    pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
+        let stats_value = self.rpc("session-stats", json!({})).await?;
+        let raw = self.session_get().await?;
+        let stats: TrSessionStatsRaw = serde_json::from_value(stats_value).map_err(|error| {
+            ClientError::InvalidResponse(format!(
+                "Transmission returned invalid session stats: {error}"
+            ))
+        })?;
+        let regular = tr_session_limits(&raw);
+        Ok(TransferSnapshot {
+            upload: DirectionSnapshot {
+                regular: regular.0,
+                alt: tr_alt_limit(raw.alt_speed_up),
+                speed_bps: stats.upload_speed as u64,
+            },
+            download: DirectionSnapshot {
+                regular: regular.1,
+                alt: tr_alt_limit(raw.alt_speed_down),
+                speed_bps: stats.download_speed as u64,
+            },
+            bypass_risks: Vec::new(),
+            utp_rate_limited: None,
+            tcp_overhead_limited: None,
+            alt_speed_enabled: raw.alt_speed_enabled == Some(true),
+        })
+    }
+
+    /// `session-set`：一次写入四通道限速（kB/s，非零按 1 kB/s 向下取整，至少 1）。
+    ///
+    /// 常规方向同时写启用标志；备用方向没有启用开关，0 表示完全停止。
+    /// 绝不发送 `alt-speed-enabled`，也不触碰替代限速模式。
+    pub async fn set_global_transfer_limits(
+        &self,
+        writes: [Option<SpeedLimit>; 4],
+    ) -> Result<(), ClientError> {
+        let mut arguments = Map::new();
+        for (key, update) in [
+            "speed-limit-up",
+            "speed-limit-down",
+            "alt-speed-up",
+            "alt-speed-down",
+        ]
+        .into_iter()
+        .zip(writes)
+        {
+            let Some(update) = update else {
+                continue;
+            };
+            if key.starts_with("speed-limit-") {
+                arguments.insert(format!("{key}-enabled"), Value::Bool(update.enabled));
+            }
+            arguments.insert(key.to_owned(), json!(bytes_to_kilobytes(update.bytes)));
+        }
+        if arguments.is_empty() {
+            return Ok(());
+        }
+        self.rpc("session-set", Value::Object(arguments)).await?;
         Ok(())
     }
 
@@ -798,12 +897,48 @@ impl TransmissionClient {
     }
 }
 
-/// API 契约单位为 bytes/s，Transmission RPC 单位为 KiB/s，最小粒度为 1 KiB/s（1024 bytes/s）；
-/// 非零亚 KiB 值按 `div_ceil(1024)` 向上取整，至少 1 KiB/s。
+/// API 契约单位为 bytes/s，Transmission RPC 的 `speed-limit-*` 单位为 kB/s
+///（1 kB/s = 1000 bytes/s，见 Transmission `libtransmission/values.h` 的
+/// `Kilo = 1000U`）；非零值向下取整到 kB/s 并至少保留 1 kB/s，避免超过请求 cap。
 fn bytes_to_kilobytes(bytes: u64) -> u64 {
-    bytes.div_ceil(1024).max(1)
+    if bytes == 0 { 0 } else { (bytes / 1000).max(1) }
 }
 
+/// 由 `session-get` 的常规限速字段换算全局限速。
+///
+/// 数值与启用标志原样保留：即使 `enabled == false`，`speed-limit-up/down`
+/// 的非零预设值也绝不清零（恢复时需精确写回）。
+fn tr_session_limits(raw: &TrSessionRaw) -> (SpeedLimit, SpeedLimit) {
+    (
+        SpeedLimit {
+            bytes: tr_limit_bytes(raw.speed_limit_up),
+            enabled: raw.speed_limit_up_enabled == Some(true),
+        },
+        SpeedLimit {
+            bytes: tr_limit_bytes(raw.speed_limit_down),
+            enabled: raw.speed_limit_down_enabled == Some(true),
+        },
+    )
+}
+
+fn tr_limit_bytes(kilobytes: Option<i64>) -> u64 {
+    kilobytes
+        .unwrap_or(0)
+        .max(0)
+        .unsigned_abs()
+        .saturating_mul(1000)
+}
+
+/// Transmission 备用限速没有启用开关：0 是“完全停止”，按硬上限 0 表示。带宽层看似不限速，
+/// 但种子层的 `is_piece_transfer_allowed` 会禁止传输（3.00 与 4.1.5 相同，真机验证过）。
+fn tr_alt_limit(kilobytes: Option<i64>) -> SpeedLimit {
+    SpeedLimit {
+        bytes: tr_limit_bytes(kilobytes),
+        enabled: true,
+    }
+}
+
+/// 写入方向限速：0 关闭并保留预设值，非零按 kB/s 取整。
 fn apply_limit_args(
     arguments: &mut Map<String, Value>,
     download_limit: Option<u64>,
@@ -959,6 +1094,35 @@ struct TrIdRaw {
     hash_string: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TrSessionRaw {
+    #[serde(rename = "speed-limit-up")]
+    speed_limit_up: Option<i64>,
+    #[serde(rename = "speed-limit-up-enabled")]
+    speed_limit_up_enabled: Option<bool>,
+    #[serde(rename = "speed-limit-down")]
+    speed_limit_down: Option<i64>,
+    #[serde(rename = "speed-limit-down-enabled")]
+    speed_limit_down_enabled: Option<bool>,
+    #[serde(rename = "alt-speed-up")]
+    alt_speed_up: Option<i64>,
+    #[serde(rename = "alt-speed-down")]
+    alt_speed_down: Option<i64>,
+    #[serde(rename = "alt-speed-enabled")]
+    alt_speed_enabled: Option<bool>,
+}
+
+/// 3.00 的速度是小数（`12345.0000`），4.x 是整数，统一用 `f64` 接。
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TrSessionStatsRaw {
+    #[serde(rename = "uploadSpeed")]
+    upload_speed: f64,
+    #[serde(rename = "downloadSpeed")]
+    download_speed: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,8 +1179,8 @@ mod tests {
         let mut args = Map::new();
         apply_limit_args(&mut args, Some(1_048_576), Some(1));
         assert_eq!(args.get("downloadLimited"), Some(&Value::Bool(true)));
-        assert_eq!(args.get("downloadLimit"), Some(&json!(1024)));
+        assert_eq!(args.get("downloadLimit"), Some(&json!(1048)));
         assert_eq!(args.get("uploadLimit"), Some(&json!(1)));
-        assert_eq!(bytes_to_kilobytes(1_048_576), 1024);
+        assert_eq!(bytes_to_kilobytes(1_048_576), 1048);
     }
 }

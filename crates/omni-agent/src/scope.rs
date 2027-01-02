@@ -3,6 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use omni_storage::{MAX_EPISODE_NUMBER, MAX_EPISODE_OFFSET};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -165,7 +166,7 @@ pub const TOOL_SPECS: [ToolSpec; 15] = [
     },
     ToolSpec {
         name: "create_subscription",
-        description: "为当前用户创建电影/剧集订阅。",
+        description: "为当前用户创建电影/剧集订阅；剧集必须指定季号。",
         scope: McpScope::SubscriptionsWrite,
         superuser_only: false,
     },
@@ -329,8 +330,20 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "media_source": {"type": "string"},
                 "media_id": {"type": "string"},
                 "year": {"type": "integer"},
-                "season": {"type": "integer"},
-                "total_episodes": {"type": "integer"},
+                "season": {"type": "integer", "minimum": 0, "maximum": 10_000, "description": "剧集必填季号（0-10000）；电影不填"},
+                "episode_offset": {
+                    "type": "integer",
+                    "minimum": -MAX_EPISODE_OFFSET,
+                    "maximum": MAX_EPISODE_OFFSET,
+                    "default": 0,
+                    "description": "换算后的集号 = 标题里的集号 + 偏移"
+                },
+                "total_episodes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_EPISODE_NUMBER,
+                    "description": "最后一集换算后的集号，必须大于集数偏移；不知道就不填，总集数未知时不会按集数自动完结（整季包提交成功后仍直接完结）"
+                },
                 "quality_filter": {"type": "string"},
                 "resolution_filter": {"type": "string"},
                 "site_ids": {"type": "array", "items": {"type": "integer"}},

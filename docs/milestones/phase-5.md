@@ -16,7 +16,7 @@
   - 名称不区分大小写唯一；`api_key` 经 `CredentialVault::encrypt_field("media_servers", "api_key", id, ...)` 加密，AAD 为 `omnipilot:v1:media_servers:api_key:{id}`。
 - `watch_directories`：`id, name, source_dir, target_dir, transfer_mode('hardlink'|'symlink'|'copy'|'move'), media_type, rename_template, overwrite_mode('skip'|'overwrite_larger'|'overwrite'), scrape_nfo, download_artwork, auto_refresh_media_servers, is_active, created_at, updated_at`。
 - `transfer_records`：`id, watch_directory_id, user_id, source_path, target_path, file_size, media_type, media_source, media_id, title, year, season, episode, status('pending'|'completed'|'skipped'|'failed'|'rolled_back'), nfo_written, artwork_written, error_message, created_at, updated_at`；`watch_directory_id ON DELETE SET NULL`、`user_id ON DELETE SET NULL`，保留历史记录。
-- `subscriptions`：`id, user_id, title, media_type, media_source, media_id, year, season, total_episodes, downloaded_episodes(JSON), quality_filter, resolution_filter, site_ids(JSON), downloader_id, save_path, status('active'|'paused'|'completed'), check_interval_secs, last_checked_at, next_check_at, last_error, created_at, updated_at`。
+- `subscriptions`：`id, user_id, title, media_type, media_source, media_id, year, season, episode_offset, total_episodes, downloaded_episodes(JSON), quality_filter, resolution_filter, site_ids(JSON), downloader_id, save_path, status('active'|'paused'|'completed'), check_interval_secs, last_checked_at, next_check_at, last_error, created_at, updated_at`。
   - 部分唯一索引 `ux_subscriptions_active ON subscriptions(user_id, media_source, media_id, COALESCE(season, -1)) WHERE status <> 'completed'`：同一用户同一媒体（同季）最多一个未完成订阅；仓储在 `BEGIN IMMEDIATE` 事务内先查重，唯一索引兜底并发。
 
 ### 1.2 仓储与校验
@@ -24,7 +24,7 @@
 - `MediaServerRecord` 自定义 `Debug`/`Serialize`：非空 `api_key` 输出统一脱敏占位符（旧说明为 `"[REDACTED"`，已在后续 PR #12 统一为 `omni_core::REDACTED` / `[REDACTED]`），空值输出 `null`。读取时非 `enc:v1:` 前缀 fail-closed；`PATCH` 缺省或统一脱敏占位符 `[REDACTED]` 保留旧密文，`null` 清空，新值重新加密。`list_active_options_page` 只返回 `id/name/kind`，**不解密密钥**。
 - `WatchDirectoryRepo`：`validate_watch_path` 要求绝对路径、无 `..`、无控制字符；`validate_rename_template` 仅允许 `{title}{year}{season}{episode}{ext}`，季/集支持 `:0N` 宽度 1..=6，禁止 `\`、空段、点段与控制字符。
 - `TransferRecordRepo`：分页列表支持 `user_filter` 与状态过滤；状态机只允许 `pending → completed/skipped/failed`、`completed → rolled_back`。
-- `SubscriptionRepo`：`update(id, owner, ..)` / `delete(id, owner)` 在 SQL 中同时绑定 `id + user_id` 实现原子隔离；`list_due(now, batch)` 仅返回 `active` 且 `next_check_at <= now` 的订阅；`downloaded_episodes` 排序去重且有界（1000 集、集号 1..=10000）；`site_ids` 有界 200 且必须为正整数；检查间隔 300..=604800 秒；总集数 1..=1000。
+- `SubscriptionRepo`：`update(id, owner, ..)` / `delete(id, owner)` 在 SQL 中同时绑定 `id + user_id` 实现原子隔离；`list_due(now, batch)` 仅返回 `active` 且 `next_check_at <= now` 的订阅；`downloaded_episodes` 排序去重（集号 1..=10000）；`site_ids` 有界 200 且必须为正整数；检查间隔 300..=604800 秒；总集数 1..=10000，且必须大于集数偏移。
 - `credential_migration::validate_all_credentials` 增加 `media_servers.api_key` 的 fail-closed 校验；无历史明文列，不做回填。
 
 ## 2. 客户端（`omni-clients`）
@@ -70,15 +70,15 @@
 
 - 权限：普通用户仅可见/可改自己的订阅（`owner_filter`），超管全量；`update/delete` 使用 `id + user_id` 原子条件，越权返回 `NotFound`。
 - 检查流程（`CheckGuard` 有界重入守卫，单订阅并发检查返回 `Conflict`）：
-  1. 活跃媒体服务器判存（离线/失败降级继续）；命中则置 `completed`、`message="library_present"`、不推种。
+  1. 活跃媒体服务器判存（离线/失败降级继续）；电影命中即置 `completed`、`message="library_present"`、不推种；TV 仅当这一季集数齐全时命中并置 `completed`，只命中部分集数不会完结。
   2. 搜索：优先按 `media_source/media_id` 的媒体搜索，失败或为空回退标题搜索；支持限定站点。
   3. 候选过滤与评分：画质/分辨率过滤（`4k/uhd/2160` 等别名）、TV 季号匹配、集数解析（单集或整季包）、跳过已下载集；按 `(score, seeders, size)` 选优。
-  4. 以订阅所有者身份调用 `DownloadService::submit_download`；成功后合并 `downloaded_episodes`、更新检查时间与下次检查时间；电影推种即 `completed`，TV 覆盖 `1..=total_episodes` 即 `completed`；失败写 `last_error` 保持 `active`。
+  4. 以订阅所有者身份调用 `DownloadService::submit_download`；成功后合并 `downloaded_episodes`、更新检查时间与下次检查时间；电影推种即 `completed`，TV 覆盖 `1..=total_episodes`（正偏移时从偏移+1 起）即 `completed`，总集数未知时只有整季包提交成功才完结；失败写 `last_error` 保持 `active`。
   5. 发布 `subscription_checked` 事件。
 - 已完成订阅再次检查返回 `checked=false, message="already_completed"`，不搜索、不推种；暂停订阅检查返回 `Conflict`；`pause` 幂等，`resume` 置 `active` 并立即可调度。
 - `SubscriptionScheduler`：单循环 `interval` + `list_due(now, batch)` + `FuturesUnordered` + `Semaphore(concurrency)`；默认 60 秒 tick、批量 16、并发 2；`shutdown().await` 在 5 秒有界超时内等待循环退出（超时显式 `abort()` 并 `warn`），`is_shutdown` 可观测；`Clone` 仅增 `Arc<SchedulerInner>` 引用计数，`Drop` 只在 `SchedulerInner` 上取消共享 token。
 - 检查写回为 CAS（`WHERE id=? AND user_id=? AND status='active' AND updated_at=?`），并发 pause/PATCH/delete 不会被覆盖；提交前重新查询确认仍为 active；`resume` 拒绝复活 `completed`（409）；目标下载器必须 `is_active=true`；`list_due` 关联 `users.is_active=1`，停用用户的订阅不占用调度批次，运行期遇到停用所有者也会推进 `next_check_at`。
-- `total_episodes` 与 `downloaded_episodes` 上限统一为 1000；提交前先校验合并集数不超限；`total_episodes=None` 的 TV 整季包成功提交后直接置为 `completed`，避免每次检查重复推种。
+- `total_episodes` 与集号上限都是 10000，已下载集数不另设条数上限；`total_episodes=None` 的 TV 整季包成功提交后直接置为 `completed`，避免每次检查重复推种。
 
 ## 4. 服务端（`omni-server`）
 
@@ -124,7 +124,7 @@
 - **M1**：错误摘要先跳过前导空白再取 `64 KiB + max_secret_len` 窗口脱敏后截断；单测 + 500 响应集成测试验证 31/32 字节前缀零泄漏。
 - **M2**：封面默认只允许公网；绝对 URL 字面量私网/回环/ULA/链路本地/未指定/保留地址全部拒绝，域名请求前 `lookup_host` 校验全部解析为公网 IP，仅同源重定向；mock 回归验证 127.0.0.1 封面零发包，测试夹具显式开关才允许 loopback。
 - **M3**：检查写回改为 `id + user_id + status='active' + updated_at` CAS；提交前重新确认订阅仍 active；`resume` 拒绝 completed（409）；下载器必须启用。回归覆盖搜索期 pause（零推种）、提交期 pause（CAS 不覆盖、最终保持 Paused）。
-- **M4**：`MAX_TOTAL_EPISODES=1000` 与 `MAX_DOWNLOADED_EPISODES=1000` 统一；`plan_candidate` 与提交前双重校验合并集数；回归验证超限时不推种、不推进状态、不进入永久 due 循环。
+- **M4**：总集数与集号统一以 10000 为上限，已下载集数不另设条数上限；回归验证超过 1000 集的一季仍能继续下载并完结。
 - **M5**：`total_episodes=None` 的 TV 整季包成功提交即置 `completed`；回归验证第二次检查返回 `already_completed` 且 qBittorrent add 次数不再增长。
 - **M6/M9**：存储层 `BEGIN IMMEDIATE` 校验 source/target 不重叠、活跃规则 source 不重叠（409），`reload` 防御性校验并跳过重叠目录，事件分发跳过任一活跃 `target_dir` 子树；回归覆盖 `/s → /s/out`、`/s/in → /s`、重复活跃源、停用后可启用。
 - **M7**：0 字节文件首次到期即丢弃 pending；回归投放 1024 个空 `.mkv` 后真实媒体仍自动转移。

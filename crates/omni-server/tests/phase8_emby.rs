@@ -9,6 +9,7 @@ use axum::extract::ConnectInfo;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{Method, Request, StatusCode};
 use common::{Auth, HttpResponse, Session, TempDir, TestApp};
+use omni_core::PlaybackSessionTracker;
 use omni_server::build_emby_app;
 use omni_storage::{
     LibraryItemFilter, LibraryItemType, LibraryRootKind, NewLibraryItem, NewLibraryRoot,
@@ -18,6 +19,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tower::ServiceExt as _;
 
@@ -1796,6 +1798,181 @@ async fn playback_progress_resume_and_played_items() {
 }
 
 #[tokio::test]
+async fn paused_emby_progress_lets_session_expire_and_resume_registers() {
+    let (app, session) = setup_app("phase8-paused-progress").await;
+    let fixture = build_movie_fixture("phase8-paused-progress-media");
+    let root_id = setup_movie_library(&app, &session, &fixture).await;
+    let tracker = PlaybackSessionTracker::with_limits(Duration::from_secs(2), 16);
+    let mut emby_state = omni_server_build_state(&app);
+    emby_state.playback_sessions = Some(Arc::new(tracker.clone()));
+    let router = omni_emby::build_emby_router(emby_state);
+    let (token, uid) = emby_login(&router, "admin", ADMIN_PW).await;
+    let response = send(
+        &router,
+        Method::GET,
+        &format!(
+            "/Users/{uid}/Items?ParentId={root_id}&Recursive=true&IncludeItemTypes=Movie&SearchTerm=Inception"
+        ),
+        &token,
+        &[],
+        None,
+    )
+    .await;
+    let item_id = response.json()["Items"][0]["Id"]
+        .as_str()
+        .expect("item id")
+        .to_owned();
+    let numeric_id = item_id.parse::<i64>().expect("numeric item id");
+
+    // 播放上报登记会话；把会话老化到只剩 1 秒后，暂停上报既不结束也不续期。
+    let response = send(
+        &router,
+        Method::POST,
+        "/Sessions/Playing",
+        &token,
+        &[],
+        Some(&json!({"ItemId": item_id, "PositionTicks": 1_000})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1, "playing report registers a session");
+    let aged_at = Instant::now();
+    tracker.clear();
+    tracker.report_at(
+        snapshot[0].session_key.clone(),
+        snapshot[0].client_ip,
+        snapshot[0].bitrate_bps,
+        aged_at
+            .checked_sub(Duration::from_secs(1))
+            .expect("monotonic clock is older than one second"),
+    );
+    let response = send(
+        &router,
+        Method::POST,
+        "/Sessions/Playing/Progress",
+        &token,
+        &[],
+        Some(&json!({"ItemId": item_id, "PositionTicks": 2_000, "IsPaused": true})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        tracker.snapshot_at(aged_at).len(),
+        1,
+        "paused progress must not end the active session"
+    );
+    assert!(
+        tracker
+            .snapshot_at(aged_at + Duration::from_millis(1_500))
+            .is_empty(),
+        "paused progress must not renew the active session"
+    );
+    let state = app
+        .state
+        .play_states
+        .get(uid, numeric_id)
+        .await
+        .expect("play state read")
+        .expect("paused progress saved");
+    assert_eq!(
+        state.position_ticks, 2_000,
+        "paused progress must still save position"
+    );
+
+    // 会话已过期：暂停上报不得新建会话，进度仍写库。
+    assert!(tracker.is_empty());
+    let response = send(
+        &router,
+        Method::POST,
+        "/Sessions/Playing/Progress",
+        &token,
+        &[],
+        Some(&json!({"ItemId": item_id, "PositionTicks": 3_000, "IsPaused": true})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    assert!(
+        tracker.is_empty(),
+        "paused progress must not register a session"
+    );
+    let state = app
+        .state
+        .play_states
+        .get(uid, numeric_id)
+        .await
+        .expect("play state read")
+        .expect("paused progress saved");
+    assert_eq!(state.position_ticks, 3_000);
+
+    // 恢复播放后的第一次上报立刻重新登记。
+    let response = send(
+        &router,
+        Method::POST,
+        "/Sessions/Playing/Progress",
+        &token,
+        &[],
+        Some(&json!({"ItemId": item_id, "PositionTicks": 4_000, "IsPaused": false})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        tracker.len(),
+        1,
+        "resume progress must re-register the session"
+    );
+
+    // 缺省与 null 都按未暂停处理。
+    for body in [
+        json!({"ItemId": item_id, "PositionTicks": 5_000}),
+        json!({"ItemId": item_id, "PositionTicks": 6_000, "IsPaused": null}),
+        json!({"ItemId": item_id, "PositionTicks": 7_000, "IsPaused": "unrecognized"}),
+    ] {
+        tracker.clear();
+        let response = send(
+            &router,
+            Method::POST,
+            "/Sessions/Playing/Progress",
+            &token,
+            &[],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            tracker.len(),
+            1,
+            "missing/non-boolean IsPaused registers a playback session: {body}"
+        );
+    }
+
+    let item_url = format!("/Users/{uid}/Items/{item_id}");
+    let progress_item = send(&router, Method::GET, &item_url, &token, &[], None).await;
+    assert_eq!(
+        progress_item.json()["UserData"]["PlaybackPositionTicks"],
+        7_000
+    );
+
+    let stopped_response = send(
+        &router,
+        Method::POST,
+        "/Sessions/Playing/Stopped",
+        &token,
+        &[],
+        Some(&json!({
+            "ItemId": item_id, "PositionTicks": 12_345, "Played": false, "IsPaused": "stopped-flag"
+        })),
+    )
+    .await;
+    assert_eq!(stopped_response.status, StatusCode::NO_CONTENT);
+    let stopped_item = send(&router, Method::GET, &item_url, &token, &[], None).await;
+    assert_eq!(
+        stopped_item.json()["UserData"]["PlaybackPositionTicks"],
+        12_345
+    );
+}
+
+#[tokio::test]
 async fn audio_cover_reads_use_contained_handle_and_reject_symlink_replacement() {
     let (app, session) = setup_app("phase8-audio-cover").await;
     let router = build_emby_app(&app.state);
@@ -2421,7 +2598,6 @@ async fn emby_explicit_auth_headers_fail_closed_without_query_fallback() {
         ("Authorization", "Basic dXNlcjpwYXNz"),
         ("Authorization", "Bearer "),
         ("X-Emby-Authorization", "Token=\"x\""),
-        ("X-Emby-Authorization", "MediaBrowser Client=\"x\""),
         ("X-MediaBrowser-Token", "   "),
     ] {
         let response = send(
@@ -2478,6 +2654,42 @@ async fn emby_explicit_auth_headers_fail_closed_without_query_fallback() {
         .await
         .expect("router responds");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // 仅信息头不提供令牌：可回退到 X-Emby-Token 或 ?api_key=；单独使用仍 401。
+    let info_header = "MediaBrowser Client=\"x\"";
+    let response = send(
+        &router,
+        Method::GET,
+        "/Users/Me",
+        "",
+        &[
+            ("X-Emby-Authorization", info_header),
+            ("X-Emby-Token", token.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let response = send(
+        &router,
+        Method::GET,
+        &query_path,
+        "",
+        &[("X-Emby-Authorization", info_header)],
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let response = send(
+        &router,
+        Method::GET,
+        "/Users/Me",
+        "",
+        &[("X-Emby-Authorization", info_header)],
+        None,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
 
     // 合法 Bearer 可用；无显式头时 ?api_key= 回退仍可用。
     let bearer = format!("Bearer {token}");

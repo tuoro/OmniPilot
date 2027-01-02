@@ -7,7 +7,7 @@ mod common;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Json;
@@ -73,6 +73,7 @@ struct Mock {
     tmdb_hits: Arc<AtomicUsize>,
     detail_entered: Arc<AtomicUsize>,
     detail_gate: Option<Arc<tokio::sync::Semaphore>>,
+    empty_detail: Arc<AtomicBool>,
 }
 
 async fn hold_detail_gate(mock: &Mock) {
@@ -157,6 +158,9 @@ async fn mock_movie(State(mock): State<Mock>, AxumPath(id): AxumPath<String>) ->
     hold_detail_gate(&mock).await;
     let poster = Some(format!("{}/poster.jpg", mock.base));
     let backdrop = Some(format!("{}/fanart.jpg", mock.base));
+    if id == "550" && mock.empty_detail.load(Ordering::SeqCst) {
+        return Json(json!({"id": 550, "overview": "no title"})).into_response();
+    }
     let value = match id.as_str() {
         "550" => movie_json(
             550,
@@ -217,6 +221,7 @@ async fn spawn_mock_with_gate(gated: bool) -> (SocketAddr, Mock) {
         tmdb_hits: Arc::new(AtomicUsize::new(0)),
         detail_entered: Arc::new(AtomicUsize::new(0)),
         detail_gate: gated.then(|| Arc::new(tokio::sync::Semaphore::new(0))),
+        empty_detail: Arc::new(AtomicBool::new(false)),
     };
     let router = Router::new()
         .route("/search/movie", get(mock_search_movie))
@@ -1882,4 +1887,81 @@ async fn mcp_scrape_concurrency_is_capped_at_two_tasks() {
     assert_eq!(first["result"]["isError"], false, "{first}");
     assert_eq!(second["result"]["isError"], false, "{second}");
     assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn identify_item_refetches_empty_detail_after_manual_reidentify() {
+    let _scan_guard = SCAN_TEST_LOCK.lock().await;
+    let (mock_addr, mock) = spawn_mock_with_addr().await;
+    mock.empty_detail.store(true, Ordering::SeqCst);
+    let app = TestApp::new("identify-empty-detail").await;
+    let (admin, _api_key) = app.bootstrap_admin("identify-empty-detail").await;
+    configure_tmdb(&app, &admin, mock_addr).await;
+
+    let dir = TestDir::new("identify-empty-detail-root");
+    write_file(&dir.path().join("01.mkv"), b"video");
+    let root_id = create_library_root(&app, &admin, "Movies", "mixed", dir.path()).await;
+    let scan = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/library/roots/{root_id}/scan"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.text());
+    let items = app
+        .state
+        .library
+        .list_items(&LibraryItemFilter {
+            root_ids: Some(vec![root_id]),
+            ..LibraryItemFilter::default()
+        })
+        .await
+        .expect("items");
+    let leaf = items
+        .iter()
+        .find(|item| {
+            matches!(
+                item.item_type,
+                LibraryItemType::Movie | LibraryItemType::Episode
+            )
+        })
+        .expect("video leaf item");
+    let identify_path = format!("/api/v1/library/items/{}/identify", leaf.id);
+    let body = json!({
+        "media_type": "movie",
+        "tmdb_id": 550,
+        "download_artwork": false,
+        "lock": true
+    });
+
+    let first = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(first.json()["title"], "01");
+    assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+
+    mock.empty_detail.store(false, Ordering::SeqCst);
+    let second = app
+        .request(
+            Method::PATCH,
+            &identify_path,
+            Auth::Bearer(&admin.access_token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    assert_eq!(second.json()["title"], "Fight Club");
+    assert_eq!(
+        mock.tmdb_hits.load(Ordering::SeqCst),
+        2,
+        "manual reidentify must clear empty L1 and refetch detail"
+    );
 }

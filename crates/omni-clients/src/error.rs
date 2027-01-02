@@ -38,6 +38,9 @@ pub enum ClientError {
         /// 截断后的响应摘要。
         message: String,
     },
+    /// 下载器登录被拒绝（账号密码错误、来源 IP 被封禁或认证未通过）。
+    #[error("login rejected: {0}")]
+    AuthRejected(String),
     /// 数据源返回 404 或资源不存在。
     #[error("not found: {0}")]
     NotFound(String),
@@ -100,6 +103,7 @@ impl ClientError {
                 status,
                 message: redact(message),
             },
+            Self::AuthRejected(message) => Self::AuthRejected(redact(message)),
             Self::NotFound(message) => Self::NotFound(redact(message)),
             Self::CircuitOpen(message) => Self::CircuitOpen(redact(message)),
             Self::Busy(message) => Self::Busy(redact(message)),

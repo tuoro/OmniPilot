@@ -18,6 +18,7 @@ mod media_server;
 mod metadata_cache;
 mod notification;
 mod password;
+mod playback_throttle;
 mod priority_profile;
 mod site;
 mod site_statistic;
@@ -77,6 +78,11 @@ pub use notification::{
     NotificationChannelRepo, NotificationKind, SUPPORTED_EVENT_NAMES, validate_event_names,
 };
 pub use password::{hash_password, verify_password};
+pub use playback_throttle::{
+    MAX_COOLDOWN_SECS, MAX_THROTTLE_KIB, MAX_THROTTLE_WRITTEN, MIN_COOLDOWN_SECS,
+    PlaybackThrottleConfig, PlaybackThrottleConfigPatch, PlaybackThrottleRepo,
+    PlaybackThrottleState, ThrottleLedger, validate_downloader_ids,
+};
 pub use priority_profile::{
     MAX_PRIORITY_DESCRIPTION_CHARS, MAX_PRIORITY_NAME_CHARS, MAX_PRIORITY_PROFILES,
     MAX_PRIORITY_RULES_BYTES, NewPriorityProfile, PriorityProfilePatch, PriorityProfileRecord,
@@ -87,9 +93,9 @@ pub use site::{
 };
 pub use site_statistic::{MAX_STAT_SAMPLES, SiteStatisticRecord, SiteStatisticRepo};
 pub use subscription::{
-    CheckStateUpdate, MAX_CHECK_INTERVAL_SECS, MAX_DOWNLOADED_EPISODES, MAX_EPISODE_NUMBER,
-    MAX_SUBSCRIPTION_SITE_IDS, MAX_TOTAL_EPISODES, MIN_CHECK_INTERVAL_SECS, NewSubscription,
-    SubscriptionPatch, SubscriptionRecord, SubscriptionRepo, SubscriptionStatus,
+    CheckStateUpdate, MAX_CHECK_INTERVAL_SECS, MAX_EPISODE_NUMBER, MAX_EPISODE_OFFSET,
+    MAX_SUBSCRIPTION_SITE_IDS, MIN_CHECK_INTERVAL_SECS, NewSubscription, SubscriptionPatch,
+    SubscriptionRecord, SubscriptionRepo, SubscriptionStatus, episode_range,
 };
 pub use system_settings::{
     PUBLIC_SETTING_KEYS, SystemSettingsRepo, is_public_setting_key, is_sensitive_setting_key,

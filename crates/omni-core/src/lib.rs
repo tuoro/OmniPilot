@@ -6,16 +6,20 @@
 mod config;
 mod error;
 mod events;
+mod playback;
 mod proxy;
 mod redaction;
+mod speed_limit;
 mod types;
 
 pub use config::AppConfig;
 pub use error::{Error, Result};
 pub use events::{Event, EventBus, OmniEvent};
+pub use playback::{PlaybackSessionSnapshot, PlaybackSessionTracker};
 pub use proxy::{TRUSTED_PROXIES_ENV, TrustedProxies};
 pub use redaction::{
     REDACTED, has_private_segment, is_sensitive_key, is_sensitive_text_key, normalize_key,
     redact_embedded_paths,
 };
+pub use speed_limit::SpeedLimit;
 pub use types::{DEFAULT_PAGE, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MediaType, Page};

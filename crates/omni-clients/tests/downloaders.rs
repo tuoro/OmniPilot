@@ -1082,6 +1082,51 @@ async fn qbittorrent_btih_only_hybrid_metadata_migration_returns_current_torrent
 }
 
 #[tokio::test]
+async fn qbittorrent_share_limits_use_current_truncated_v2_torrent_id() {
+    let bytes = hybrid_torrent_bytes("Hybrid.ShareLimits");
+    let meta = parse_torrent(&bytes).expect("hybrid parse");
+    let v1 = meta.info_hash.clone();
+    let v2 = meta.info_hash_v2.clone().expect("hybrid v2 hash");
+    let truncated_v2 = v2[..40].to_owned();
+    let mut torrent = qb_torrent(&truncated_v2, "Hybrid.ShareLimits", "/downloads", "", "");
+    torrent["infohash_v1"] = json!(v1);
+    torrent["infohash_v2"] = json!(v2);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![torrent],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(16, 8).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let update = DownloaderTaskUpdate {
+        ratio_limit: Some(2.0),
+        ..DownloaderTaskUpdate::default()
+    };
+    client
+        .update(&v1, &update)
+        .await
+        .expect("share limits update");
+
+    let requests = server.requests();
+    let share = requests
+        .iter()
+        .find(|item| item.path == "/api/v2/torrents/setShareLimits")
+        .expect("setShareLimits request");
+    let form = form_map(&share.body);
+    assert_eq!(
+        form.get("hashes").map(String::as_str),
+        Some(truncated_v2.as_str()),
+        "hybrid share limits must target qB's current truncated v2 TorrentID"
+    );
+}
+
+#[tokio::test]
 async fn qbittorrent_preflight_scans_full_response_beyond_display_limit() {
     let bytes = hybrid_torrent_bytes("Hybrid.2005");
     let meta = parse_torrent(&bytes).expect("hybrid parse");
@@ -1629,7 +1674,7 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         .expect("file torrent stored");
     assert_eq!(
         raw_file_limits,
-        (Some(true), Some(1024), Some(true), Some(1)),
+        (Some(true), Some(1048), Some(true), Some(1)),
         "RPC limits are KB/s"
     );
 
@@ -1641,8 +1686,8 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         .expect("show listed");
     assert_eq!(show.status, omni_storage::DownloadStatus::Paused);
     assert_eq!(show.tags, vec!["anime".to_owned()]);
-    assert_eq!(show.download_limit, Some(1_048_576));
-    assert_eq!(show.upload_limit, Some(1024));
+    assert_eq!(show.download_limit, Some(1_048_000));
+    assert_eq!(show.upload_limit, Some(1000));
 
     client.pause(&meta.info_hash).await.expect("pause");
     client.resume(&meta.info_hash).await.expect("resume");
@@ -1664,7 +1709,7 @@ async fn transmission_handshake_basic_auth_add_duplicate_and_control_flow() {
         .iter()
         .find(|item| item.info_hash == meta.info_hash)
         .expect("show listed");
-    assert_eq!(show.download_limit, Some(2048));
+    assert_eq!(show.download_limit, Some(2000));
     assert_eq!(show.upload_limit, None);
     assert_eq!(show.tags, vec!["hd".to_owned()]);
     assert_eq!(show.save_path, "/downloads/moved");

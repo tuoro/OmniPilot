@@ -1815,3 +1815,243 @@ fn blocking_pool_headroom_keeps_argon2_login_responsive() {
         }
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_tv_requires_season_in_api_and_mcp() {
+    let app = TestApp::new("season-required").await;
+    let (admin, _api_key) = app.bootstrap_admin("season").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/subscriptions",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "title": "Show Name",
+                "media_type": "tv",
+                "media_source": "tmdb",
+                "media_id": "999"
+            })),
+        )
+        .await;
+    assert_eq!(
+        created.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        created.text()
+    );
+    let body = created.json();
+    assert_eq!(body["details"][0]["location"], json!(["body", "season"]));
+    assert!(
+        body["details"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("剧集订阅必须指定季号")),
+        "{body}"
+    );
+
+    let admin_id = admin.user["id"].as_i64().expect("admin id");
+    sqlx::query(
+        "INSERT INTO subscriptions \
+         (user_id, title, media_type, media_source, media_id, season, status, \
+          check_interval_secs, next_check_at, created_at, updated_at) \
+         VALUES (?, 'Legacy Show', 'tv', 'tmdb', 'legacy-999', NULL, 'paused', 3600, 1, 1, 1)",
+    )
+    .bind(admin_id)
+    .execute(app.state.db.pool())
+    .await
+    .expect("legacy subscription");
+    let legacy_id: i64 =
+        sqlx::query_scalar("SELECT id FROM subscriptions WHERE media_id = 'legacy-999'")
+            .fetch_one(app.state.db.pool())
+            .await
+            .expect("legacy id");
+    let resumed = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{legacy_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"status": "active"})),
+        )
+        .await;
+    assert_eq!(
+        resumed.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        resumed.text()
+    );
+    let body = resumed.json();
+    assert_eq!(body["details"][0]["location"], json!(["body", "season"]));
+    assert!(
+        body["details"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("剧集订阅必须指定季号")),
+        "{body}"
+    );
+
+    let resumed_endpoint = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/subscriptions/{legacy_id}/resume"),
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        resumed_endpoint.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        resumed_endpoint.text()
+    );
+    let body = resumed_endpoint.json();
+    assert_eq!(body["details"][0]["location"], json!(["body", "season"]));
+
+    let key = app
+        .request(
+            Method::POST,
+            "/api/v1/mcp/keys",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"name": "season-check", "scopes": ["subscriptions:write"]})),
+        )
+        .await;
+    assert_eq!(key.status, StatusCode::CREATED, "{}", key.text());
+    let raw_key = key.json()["raw_key"].as_str().expect("raw key").to_owned();
+    let mcp = app
+        .request(
+            Method::POST,
+            "/api/v1/mcp",
+            Auth::Bearer(&raw_key),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_subscription",
+                    "arguments": {
+                        "title": "MCP Show",
+                        "media_type": "tv",
+                        "media_source": "tmdb",
+                        "media_id": "1000"
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(mcp.status, StatusCode::OK, "{}", mcp.text());
+    let body = mcp.json();
+    assert_eq!(body["error"]["code"], -32602, "{body}");
+    let text = body["error"]["message"].as_str().expect("error text");
+    assert!(text.contains("剧集订阅必须指定季号"), "{text}");
+}
+
+#[tokio::test]
+async fn movie_patch_accepts_null_season_and_storage_validation_keeps_fields() {
+    let app = TestApp::new("movie-season-null").await;
+    let (admin, _api_key) = app.bootstrap_admin("movie-season").await;
+    let created = app
+        .request(
+            Method::POST,
+            "/api/v1/subscriptions",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "title": "Movie Name",
+                "media_type": "movie",
+                "media_source": "tmdb",
+                "media_id": "777"
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let id = created.json()["id"].as_i64().expect("subscription id");
+
+    let patched = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"season": null})),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    assert_eq!(patched.json()["season"], Value::Null);
+
+    for (body, field, message) in [
+        (json!({"season": 1}), "season", "电影订阅不能指定季号"),
+        (
+            json!({"total_episodes": 0}),
+            "total_episodes",
+            "总集数必须在 1 到 10000 之间",
+        ),
+        (
+            json!({"total_episodes": 10001}),
+            "total_episodes",
+            "总集数必须在 1 到 10000 之间",
+        ),
+    ] {
+        let response = app
+            .request(
+                Method::PATCH,
+                &format!("/api/v1/subscriptions/{id}"),
+                Auth::Bearer(&admin.access_token),
+                Some(&body),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body} -> {}",
+            response.text()
+        );
+        let json = response.json();
+        assert_eq!(
+            json["details"][0]["location"],
+            json!(["body", field]),
+            "{body}"
+        );
+        let text = json["details"][0]["message"]
+            .as_str()
+            .expect("detail message");
+        assert!(text.contains(message), "{body}: {text}");
+    }
+
+    let tv = app
+        .request(
+            Method::POST,
+            "/api/v1/subscriptions",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "title": "Show Name",
+                "media_type": "tv",
+                "media_source": "tmdb",
+                "media_id": "778",
+                "season": 2
+            })),
+        )
+        .await;
+    assert_eq!(tv.status, StatusCode::CREATED, "{}", tv.text());
+    let tv_id = tv.json()["id"].as_i64().expect("tv id");
+    let bad_season = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{tv_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"season": 10_001})),
+        )
+        .await;
+    assert_eq!(
+        bad_season.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad_season.text()
+    );
+    let json = bad_season.json();
+    assert_eq!(
+        json["details"][0]["location"],
+        json!(["body", "season"]),
+        "{json}"
+    );
+    assert!(
+        json["details"][0]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("季号必须在 0 到 10000 之间")),
+        "{json}"
+    );
+}

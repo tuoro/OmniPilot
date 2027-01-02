@@ -5,6 +5,7 @@
 //! 查重，并由部分唯一索引作为最后防线，冲突统一返回 [`StorageError::Conflict`]。
 
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use omni_core::MediaType;
@@ -19,20 +20,29 @@ use crate::error::StorageError;
 const SUBSCRIPTION_COLUMNS: &str = "id, user_id, title, media_type, media_source, media_id, year, \
     season, total_episodes, downloaded_episodes_json, quality_filter, resolution_filter, \
     site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
-    next_check_at, last_error, created_at, updated_at, priority_profile_id";
+    next_check_at, last_error, created_at, updated_at, priority_profile_id, episode_offset";
 
-/// 已下载集数 JSON 数组的硬上限。
-pub const MAX_DOWNLOADED_EPISODES: usize = 1_000;
 /// 站点 ID 列表的硬上限。
 pub const MAX_SUBSCRIPTION_SITE_IDS: usize = 200;
 /// 订阅检查间隔下限（秒）。
 pub const MIN_CHECK_INTERVAL_SECS: i64 = 300;
 /// 订阅检查间隔上限（秒）。
 pub const MAX_CHECK_INTERVAL_SECS: i64 = 604_800;
-/// 总集数上限。
-pub const MAX_TOTAL_EPISODES: i64 = 1_000;
 /// 单集集号上限。
 pub const MAX_EPISODE_NUMBER: i64 = 10_000;
+/// 订阅集数偏移的绝对值上限。
+pub const MAX_EPISODE_OFFSET: i64 = 2_000;
+
+/// 订阅能拿到的集号范围（换算后，含两端）；`last` 不大于正偏移时为空，返回 `None`。
+///
+/// 发布标题里的原始集号从 1 开始，所以正偏移时最小的集号是 `episode_offset + 1`。
+#[must_use]
+pub fn episode_range(episode_offset: i64, last: i64) -> Option<RangeInclusive<u32>> {
+    let first = u32::try_from(episode_offset.saturating_add(1).max(1)).ok()?;
+    let last = u32::try_from(last).ok()?;
+    (first <= last).then_some(first..=last)
+}
+
 /// 标题最大字符数。
 const MAX_TITLE_CHARS: usize = 256;
 /// 媒体 ID 最大字节数。
@@ -108,7 +118,9 @@ pub struct SubscriptionRecord {
     pub year: Option<i64>,
     /// 季号（电影为 `None`）。
     pub season: Option<i64>,
-    /// 可选总集数（用于判断剧集自动完结）。
+    /// 集数偏移（`-2000..=2000`）；换算后的集号 = 发布标题里的集号 + 偏移。
+    pub episode_offset: i64,
+    /// 可选总集数（最后一集换算后的集号，必须大于集数偏移；偏移 +10、原来 100 集要填 110，填 100 会漏最后 10 集；用于判断剧集自动完结）。
     pub total_episodes: Option<i64>,
     /// 已下载集数（去重、升序）。
     pub downloaded_episodes: Vec<u32>,
@@ -157,7 +169,9 @@ pub struct NewSubscription {
     pub year: Option<i64>,
     /// 季号。
     pub season: Option<i64>,
-    /// 可选总集数。
+    /// 集数偏移（默认 0，范围 `-2000..=2000`）。
+    pub episode_offset: i64,
+    /// 可选总集数（最后一集换算后的集号，必须大于集数偏移；偏移 +10、原来 100 集要填 110）。
     pub total_episodes: Option<i64>,
     /// 已下载集数。
     pub downloaded_episodes: Vec<u32>,
@@ -184,6 +198,10 @@ pub struct NewSubscription {
 /// 订阅部分更新补丁。
 ///
 /// 可空字段遵循 `None` = 保留、`Some(None)` = 清空、`Some(Some(v))` = 设置。
+/// 修改 `media_type` / `media_source` / `media_id` / `season` / `episode_offset`
+/// 且已有下载历史时，必须同时提交 `downloaded_episodes`；修改 `media_type` /
+/// `media_source` / `media_id` / `season` 且已有 `total_episodes` 时，必须同时提交
+/// `total_episodes`（`Some(None)` 表示清空）。已完结订阅不可修改季、偏移或媒体身份。
 #[derive(Debug, Clone, Default)]
 pub struct SubscriptionPatch {
     /// 新标题。
@@ -198,6 +216,8 @@ pub struct SubscriptionPatch {
     pub year: Option<Option<i64>>,
     /// 新季号。
     pub season: Option<Option<i64>>,
+    /// 新集数偏移；已有下载历史时变更须同时提交 `downloaded_episodes`。
+    pub episode_offset: Option<i64>,
     /// 新总集数。
     pub total_episodes: Option<Option<i64>>,
     /// 新已下载集数。
@@ -295,43 +315,62 @@ fn validate_year(year: Option<i64>) -> Result<Option<i64>, StorageError> {
     }
 }
 
-fn validate_season(
-    media_type: MediaType,
-    season: Option<i64>,
-) -> Result<Option<i64>, StorageError> {
+fn validate_season(media_type: MediaType, season: Option<i64>) -> Result<(), StorageError> {
     match (media_type, season) {
         (MediaType::Movie, Some(_)) => Err(StorageError::InvalidData(
-            "movie subscription must not specify a season".to_owned(),
+            "season: 电影订阅不能指定季号".to_owned(),
+        )),
+        (MediaType::Tv, None) => Err(StorageError::InvalidData(
+            "season: 剧集订阅必须指定季号".to_owned(),
         )),
         (MediaType::Tv, Some(value)) if !(0..=10_000).contains(&value) => Err(
-            StorageError::InvalidData("subscription season must be between 0 and 10000".to_owned()),
+            StorageError::InvalidData("season: 季号必须在 0 到 10000 之间".to_owned()),
         ),
-        (_, value) => Ok(value),
+        _ => Ok(()),
     }
 }
 
-fn validate_total_episodes(total: Option<i64>) -> Result<Option<i64>, StorageError> {
+fn validate_episode_offset(media_type: MediaType, value: i64) -> Result<i64, StorageError> {
+    if media_type == MediaType::Movie && value != 0 {
+        return Err(StorageError::InvalidData(
+            "episode_offset: 电影订阅不能设置非零集数偏移".to_owned(),
+        ));
+    }
+    if !(-MAX_EPISODE_OFFSET..=MAX_EPISODE_OFFSET).contains(&value) {
+        return Err(StorageError::InvalidData(format!(
+            "episode_offset: 集数偏移必须在 -{MAX_EPISODE_OFFSET} 到 {MAX_EPISODE_OFFSET} 之间"
+        )));
+    }
+    Ok(value)
+}
+
+fn validate_total_episodes(
+    total: Option<i64>,
+    episode_offset: i64,
+) -> Result<Option<i64>, StorageError> {
     match total {
         None => Ok(None),
-        Some(value) if (1..=MAX_TOTAL_EPISODES).contains(&value) => Ok(Some(value)),
-        Some(_) => Err(StorageError::InvalidData(format!(
-            "subscription total_episodes must be between 1 and {MAX_TOTAL_EPISODES}"
-        ))),
+        Some(value) if !(1..=MAX_EPISODE_NUMBER).contains(&value) => {
+            Err(StorageError::InvalidData(format!(
+                "total_episodes: 总集数必须在 1 到 {MAX_EPISODE_NUMBER} 之间"
+            )))
+        }
+        Some(value) if episode_range(episode_offset, value).is_none() => {
+            Err(StorageError::InvalidData(format!(
+                "total_episodes: 总集数必须大于集数偏移（当前偏移 {episode_offset}）"
+            )))
+        }
+        Some(value) => Ok(Some(value)),
     }
 }
 
 fn validate_episodes(episodes: &[u32]) -> Result<Vec<u32>, StorageError> {
-    if episodes.len() > MAX_DOWNLOADED_EPISODES {
-        return Err(StorageError::InvalidData(format!(
-            "downloaded_episodes exceeds {MAX_DOWNLOADED_EPISODES} entries"
-        )));
-    }
     let mut normalized = Vec::with_capacity(episodes.len());
     for episode in episodes {
         let value = i64::from(*episode);
         if !(1..=MAX_EPISODE_NUMBER).contains(&value) {
             return Err(StorageError::InvalidData(format!(
-                "episode number must be between 1 and {MAX_EPISODE_NUMBER}"
+                "downloaded_episodes: 集号必须在 1 到 {MAX_EPISODE_NUMBER} 之间"
             )));
         }
         normalized.push(*episode);
@@ -506,8 +545,10 @@ impl SubscriptionRepo {
         let media_source = validate_media_source(&subscription.media_source)?;
         let media_id = validate_media_id(&subscription.media_id)?;
         let year = validate_year(subscription.year)?;
-        let season = validate_season(media_type, subscription.season)?;
-        let total_episodes = validate_total_episodes(subscription.total_episodes)?;
+        let season = subscription.season;
+        validate_season(media_type, season)?;
+        let episode_offset = validate_episode_offset(media_type, subscription.episode_offset)?;
+        let total_episodes = validate_total_episodes(subscription.total_episodes, episode_offset)?;
         let downloaded_episodes = validate_episodes(&subscription.downloaded_episodes)?;
         let quality_filter =
             validate_filter(subscription.quality_filter.as_deref(), "quality_filter")?;
@@ -544,10 +585,11 @@ impl SubscriptionRepo {
         }
         let result = sqlx::query(
             "INSERT INTO subscriptions (user_id, title, media_type, media_source, media_id, year, \
-             season, total_episodes, downloaded_episodes_json, quality_filter, resolution_filter, \
-             site_ids_json, downloader_id, save_path, status, check_interval_secs, last_checked_at, \
-             next_check_at, last_error, created_at, updated_at, priority_profile_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)",
+             season, episode_offset, total_episodes, downloaded_episodes_json, quality_filter, \
+             resolution_filter, site_ids_json, downloader_id, save_path, status, \
+             check_interval_secs, last_checked_at, next_check_at, last_error, created_at, \
+             updated_at, priority_profile_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?)",
         )
         .bind(subscription.user_id)
         .bind(&title)
@@ -556,6 +598,7 @@ impl SubscriptionRepo {
         .bind(&media_id)
         .bind(year)
         .bind(season)
+        .bind(episode_offset)
         .bind(total_episodes)
         .bind(&downloaded_json)
         .bind(quality_filter.as_deref())
@@ -649,10 +692,10 @@ impl SubscriptionRepo {
         let result = sqlx::query(
             "UPDATE subscriptions SET \
                 title = ?, media_type = ?, media_source = ?, media_id = ?, year = ?, season = ?, \
-                total_episodes = ?, downloaded_episodes_json = ?, quality_filter = ?, \
-                resolution_filter = ?, site_ids_json = ?, downloader_id = ?, save_path = ?, \
-                status = ?, check_interval_secs = ?, last_checked_at = ?, next_check_at = ?, \
-                last_error = ?, updated_at = ?, priority_profile_id = ? \
+                episode_offset = ?, total_episodes = ?, downloaded_episodes_json = ?, \
+                quality_filter = ?, resolution_filter = ?, site_ids_json = ?, downloader_id = ?, \
+                save_path = ?, status = ?, check_interval_secs = ?, last_checked_at = ?, \
+                next_check_at = ?, last_error = ?, updated_at = ?, priority_profile_id = ? \
              WHERE id = ?",
         )
         .bind(&merged.title)
@@ -661,6 +704,7 @@ impl SubscriptionRepo {
         .bind(&merged.media_id)
         .bind(merged.year)
         .bind(merged.season)
+        .bind(merged.episode_offset)
         .bind(merged.total_episodes)
         .bind(&downloaded_json)
         .bind(merged.quality_filter.as_deref())
@@ -882,6 +926,7 @@ impl SubscriptionRepo {
     }
 
     /// 恢复已暂停的订阅并立即进入调度窗口；已完成订阅为不可逆终态，返回 `Conflict`。
+    /// 剧集没有季号时拒绝恢复。
     pub async fn resume(
         &self,
         id: i64,
@@ -910,11 +955,12 @@ impl SubscriptionRepo {
                 "completed subscription cannot be resumed".to_owned(),
             ));
         }
+        validate_season(existing.media_type, existing.season)?;
         let now = unix_now();
         let next_updated = now.max(existing.updated_at.saturating_add(1));
         let result = sqlx::query(
-            "UPDATE subscriptions SET status = 'active', next_check_at = ?, updated_at = ? \
-             WHERE id = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'",
+            "UPDATE subscriptions SET status = 'active', next_check_at = ?, last_error = NULL, \
+             updated_at = ? WHERE id = ? AND (? IS NULL OR user_id = ?) AND status <> 'completed'",
         )
         .bind(now)
         .bind(next_updated)
@@ -970,24 +1016,71 @@ fn merge_patch(
     };
     let media_source = match &patch.media_source {
         Some(raw) => validate_media_source(raw)?,
-        None => existing.media_source,
+        None => existing.media_source.clone(),
     };
     let media_id = match &patch.media_id {
         Some(raw) => validate_media_id(raw)?,
-        None => existing.media_id,
+        None => existing.media_id.clone(),
     };
     let year = match patch.year {
         Some(value) => validate_year(value)?,
         None => existing.year,
     };
-    let season = match patch.season {
-        Some(value) => validate_season(media_type, value)?,
-        None => validate_season(media_type, existing.season)?,
-    };
-    let total_episodes = match patch.total_episodes {
-        Some(value) => validate_total_episodes(value)?,
-        None => existing.total_episodes,
-    };
+    let status = patch.status.unwrap_or(existing.status);
+    let resuming =
+        status == SubscriptionStatus::Active && existing.status == SubscriptionStatus::Paused;
+    let season = patch.season.unwrap_or(existing.season);
+    // 已暂停或已完结的旧剧集订阅可能没有季号，改标题、再次暂停时不能拦。
+    if media_type != existing.media_type || season != existing.season || resuming {
+        validate_season(media_type, season)?;
+    }
+    let episode_offset = patch.episode_offset.unwrap_or(existing.episode_offset);
+    validate_episode_offset(media_type, episode_offset)?;
+    let media_changed = media_type != existing.media_type
+        || media_source != existing.media_source
+        || media_id != existing.media_id
+        || season != existing.season;
+    let identity_changed = media_changed || episode_offset != existing.episode_offset;
+    if existing.status == SubscriptionStatus::Completed {
+        if status != SubscriptionStatus::Completed {
+            return Err(StorageError::Conflict(
+                "completed subscription is terminal and cannot change status".to_owned(),
+            ));
+        }
+        if identity_changed {
+            return Err(StorageError::Conflict(
+                "completed subscription cannot change season, episode_offset, or media identity; create a new subscription instead"
+                    .to_owned(),
+            ));
+        }
+    }
+    let mut missing = Vec::new();
+    if identity_changed
+        && !existing.downloaded_episodes.is_empty()
+        && patch.downloaded_episodes.is_none()
+    {
+        missing.push((
+            "downloaded_episodes",
+            "修改季、集数偏移、媒体类型、数据源或媒体 ID 时，请同时提交已下载集数：新的一季没下过就提交空列表，旧记录仍然算数就原样提交，偏移填错了就按新偏移换算",
+        ));
+    }
+    if media_changed && existing.total_episodes.is_some() && patch.total_episodes.is_none() {
+        missing.push((
+            "total_episodes",
+            "修改季、媒体类型、数据源或媒体 ID 时，请同时提交总集数：新的一季集数不同就提交新值，不知道就传 null",
+        ));
+    }
+    if let Some((field, _)) = missing.first() {
+        let reasons: Vec<&str> = missing.iter().map(|(_, reason)| *reason).collect();
+        return Err(StorageError::InvalidData(format!(
+            "{field}: {}",
+            reasons.join("；")
+        )));
+    }
+    let total_episodes = validate_total_episodes(
+        patch.total_episodes.unwrap_or(existing.total_episodes),
+        episode_offset,
+    )?;
     let downloaded_episodes = match &patch.downloaded_episodes {
         Some(value) => validate_episodes(value)?,
         None => existing.downloaded_episodes,
@@ -1016,12 +1109,6 @@ fn merge_patch(
         Some(value) => validate_priority_profile_id(value)?,
         None => existing.priority_profile_id,
     };
-    let status = patch.status.unwrap_or(existing.status);
-    if existing.status == SubscriptionStatus::Completed && status != SubscriptionStatus::Completed {
-        return Err(StorageError::Conflict(
-            "completed subscription is terminal and cannot change status".to_owned(),
-        ));
-    }
     let check_interval_secs = match patch.check_interval_secs {
         Some(value) => validate_interval(value)?,
         None => existing.check_interval_secs,
@@ -1030,9 +1117,14 @@ fn merge_patch(
         Some(value) => value,
         None => existing.last_checked_at,
     };
-    let next_check_at = patch.next_check_at.unwrap_or(existing.next_check_at);
+    let next_check_at = match patch.next_check_at {
+        Some(value) => value,
+        None if identity_changed => unix_now(),
+        None => existing.next_check_at,
+    };
     let last_error = match &patch.last_error {
         Some(value) => sanitize_error(value.as_deref()),
+        None if resuming => None,
         None => existing.last_error,
     };
     Ok(SubscriptionRecord {
@@ -1044,6 +1136,7 @@ fn merge_patch(
         media_id,
         year,
         season,
+        episode_offset,
         total_episodes,
         downloaded_episodes,
         quality_filter,
@@ -1092,6 +1185,7 @@ fn subscription_from_row(row: &SqliteRow) -> Result<SubscriptionRecord, StorageE
         media_id: row.try_get("media_id")?,
         year: row.try_get("year")?,
         season: row.try_get("season")?,
+        episode_offset: row.try_get("episode_offset")?,
         total_episodes: row.try_get("total_episodes")?,
         downloaded_episodes: decode_episodes(&episodes_json)?,
         quality_filter: row.try_get("quality_filter")?,

@@ -117,9 +117,10 @@ fn client_error_code(error: &ClientError) -> String {
         ClientError::NotFound(_) => "not_found".to_owned(),
         ClientError::Status { status, .. } => format!("{}{}", "http_", status),
         ClientError::Busy(_) => "busy".to_owned(),
-        ClientError::ProvidersFailed(_) | ClientError::Recognition(_) | ClientError::Cache(_) => {
-            "unknown_error".to_owned()
-        }
+        ClientError::ProvidersFailed(_)
+        | ClientError::Recognition(_)
+        | ClientError::Cache(_)
+        | ClientError::AuthRejected(_) => "unknown_error".to_owned(),
     }
 }
 
@@ -530,15 +531,19 @@ impl SearchEngine {
         else {
             return Ok(None);
         };
-        let meta = omni_meta::recognize_title(&title, &description, &CustomWordRules::empty());
-        let data = if let Some((source, id)) = explicit {
-            let source = source.trim().to_owned();
-            let id = id.trim().to_owned();
-            if source.is_empty() || id.is_empty() {
+        if let Some((source, id)) = explicit.as_ref() {
+            if source.trim().is_empty() || id.trim().is_empty() {
                 return Err(SearchError::InvalidQuery(
                     "media_source and media_id must both be non-empty".to_owned(),
                 ));
             }
+        }
+        // 手动重新识别：校验全部通过后清空 L1，保证立刻重新查询上游元数据。
+        self.scraper.invalidate_all();
+        let meta = omni_meta::recognize_title(&title, &description, &CustomWordRules::empty());
+        let data = if let Some((source, id)) = explicit {
+            let source = source.trim().to_owned();
+            let id = id.trim().to_owned();
             let media = self.scraper.detail(&source, &id, None).await?;
             self.torrent_cache
                 .update_identity(domain, hash, &source, &id, Some(media), Some(meta))

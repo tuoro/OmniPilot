@@ -1,18 +1,19 @@
 //! 下载器驱动抽象、有界控制状态与会话缓存。
 //!
-//! 每个下载器（按数据库主键隔离）拥有：
+//! 每份下载器身份（类型 + 规范化地址 + 账号密码）拥有：
 //! - 单下载器并发信号量（上限 4）；
 //! - 独立熔断器；
 //! - 有界认证会话缓存（qBittorrent SID Cookie / Transmission Session-Id，
 //!   TTL 30 分钟，随控制状态一起按 moka 容量 64 淘汰）。
 //!
-//! 控制状态只保存在内存，下载器配置变更/删除时由调用方驱逐对应条目。
+//! 控制状态只保存在内存，按身份隔离；旧身份上晚到的请求只会写回旧身份那份状态。
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use moka::sync::Cache;
+use omni_core::SpeedLimit;
 use omni_storage::{DownloadStatus, DownloaderKind, DownloaderRecord};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -24,7 +25,7 @@ use crate::circuit::{CircuitBreaker, CircuitBreakerConfig};
 use crate::error::ClientError;
 use crate::http::{DownloaderHttpResponse, HttpClient};
 use crate::qbittorrent::QBittorrentClient;
-use crate::redact::{redact_exact_secrets, redact_secrets_in_text};
+use crate::redact::{redact_exact_secrets, redact_secrets_in_text, sanitize_for_log};
 use crate::transmission::TransmissionClient;
 
 /// 下载器控制状态缓存容量上限（moka）。
@@ -33,8 +34,6 @@ pub const DOWNLOADER_CONTROL_MAX_CAPACITY: u64 = 64;
 pub const DOWNLOADER_PER_CONCURRENCY: usize = 4;
 /// 认证会话缓存 TTL（30 分钟）。
 pub const DOWNLOADER_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
-/// 控制状态空闲过期时间（必须长于会话 TTL）。
-const DOWNLOADER_CONTROL_TIME_TO_IDLE: Duration = Duration::from_secs(65 * 60);
 /// 单次下载器列表返回的最大种子数（响应体本身另受 4 MiB 上限约束）。
 pub(crate) const MAX_DOWNLOADER_TORRENTS: usize = 2_000;
 /// 单个种子最多解析的文件条目数量（响应体同时受 4 MiB 上限约束）。
@@ -210,6 +209,51 @@ impl SessionSlot {
 struct DownloaderSessions {
     qb_cookie: Option<SessionSlot>,
     tr_session_id: Option<SessionSlot>,
+    credentials_rejected: bool,
+}
+
+/// 规范化下载器基地址：去掉末尾斜杠，Transmission 去掉 `/transmission/rpc`。
+#[must_use]
+pub fn normalize_downloader_endpoint(kind: DownloaderKind, raw: &str) -> String {
+    let parsed = Url::parse(raw).map_or_else(|_| raw.to_owned(), |url| url.to_string());
+    let trimmed = parsed.trim_end_matches('/');
+    if kind == DownloaderKind::Transmission {
+        trimmed
+            .strip_suffix("/transmission/rpc")
+            .unwrap_or(trimmed)
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 下载器身份：类型、规范化地址与账号密码都相同，才共用一份控制状态。
+#[derive(PartialEq, Eq, Hash)]
+struct DownloaderIdentity {
+    kind: DownloaderKind,
+    endpoint: String,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+impl From<&DownloaderRecord> for DownloaderIdentity {
+    fn from(record: &DownloaderRecord) -> Self {
+        Self {
+            kind: record.kind,
+            endpoint: normalize_downloader_endpoint(record.kind, &record.base_url),
+            username: record.username.clone(),
+            password: record.password.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for DownloaderIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DownloaderIdentity")
+            .field("kind", &self.kind)
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 单个下载器的控制状态：熔断器、并发信号量与有界会话缓存。
@@ -282,6 +326,23 @@ impl DownloaderControlState {
             value: Zeroizing::new(cookie),
             expires_at: Instant::now() + DOWNLOADER_SESSION_TTL,
         });
+        sessions.credentials_rejected = false;
+    }
+
+    /// 这份身份的账号密码是否刚被下载器拒绝（后台路径据此不再自动登录）。
+    #[must_use]
+    pub fn credentials_rejected(&self) -> bool {
+        self.lock_sessions().credentials_rejected
+    }
+
+    /// 记住这份身份的账号密码刚被拒绝。
+    pub fn mark_credentials_rejected(&self) {
+        self.lock_sessions().credentials_rejected = true;
+    }
+
+    /// 清除“账号密码被拒绝”标记（登录成功或管理员手动操作后）。
+    pub fn clear_credentials_rejected(&self) {
+        self.lock_sessions().credentials_rejected = false;
     }
 
     /// 清除 qBittorrent Cookie（403/401 或配置变更时）。
@@ -289,7 +350,7 @@ impl DownloaderControlState {
         self.lock_sessions().qb_cookie = None;
     }
 
-    /// 获取 qBittorrent 登录互斥锁（按 `downloader_id` 隔离，异步 single-flight）。
+    /// 获取 qBittorrent 登录互斥锁（按身份隔离，异步 single-flight）。
     pub async fn lock_qb_login(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.login_lock).lock_owned().await
     }
@@ -324,10 +385,10 @@ impl DownloaderControlState {
     }
 }
 
-/// 按下载器 ID 隔离的有界控制状态缓存（moka 容量 64，空闲 65 分钟过期）。
+/// 按下载器身份隔离的有界控制状态缓存（moka 容量 64）。
 #[derive(Debug, Clone)]
 pub struct DownloaderControlRegistry {
-    cache: Cache<i64, Arc<DownloaderControlState>>,
+    cache: Cache<DownloaderIdentity, Arc<DownloaderControlState>>,
 }
 
 impl DownloaderControlRegistry {
@@ -337,39 +398,34 @@ impl DownloaderControlRegistry {
         Self {
             cache: Cache::builder()
                 .max_capacity(DOWNLOADER_CONTROL_MAX_CAPACITY)
-                .time_to_idle(DOWNLOADER_CONTROL_TIME_TO_IDLE)
                 .build(),
         }
     }
 
-    /// 取得（或创建）下载器的控制状态。
+    /// 取得（或创建）这条记录所指下载器的控制状态。
     #[must_use]
-    pub fn state(&self, downloader_id: i64) -> Arc<DownloaderControlState> {
+    pub fn state(&self, record: &DownloaderRecord) -> Arc<DownloaderControlState> {
         self.cache
-            .get_with(downloader_id, || Arc::new(DownloaderControlState::new()))
+            .get_with(record.into(), || Arc::new(DownloaderControlState::new()))
     }
 
-    /// 淘汰单个下载器的控制状态（含会话缓存与熔断状态）。
-    pub fn evict(&self, downloader_id: i64) {
-        self.cache.invalidate(&downloader_id);
+    /// 淘汰这条记录所指下载器的控制状态（含会话缓存与熔断状态）。
+    pub fn evict(&self, record: &DownloaderRecord) {
+        self.cache.invalidate(&DownloaderIdentity::from(record));
     }
 
-    /// 清空全部控制状态。
-    pub fn clear(&self) {
-        self.cache.invalidate_all();
+    /// 清除所有下载器的“账号密码被拒绝”标记：用户的操作要真的再登录一次。
+    pub fn clear_rejected(&self) {
+        for (_, state) in self.cache.iter() {
+            state.clear_credentials_rejected();
+        }
     }
 
-    /// 当前缓存条目数。
-    #[must_use]
-    pub fn len(&self) -> u64 {
+    /// 当前缓存条目数（仅测试用于验证容量上限）。
+    #[cfg(test)]
+    fn len(&self) -> u64 {
         self.cache.run_pending_tasks();
         self.cache.entry_count()
-    }
-
-    /// 缓存是否为空。
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -513,6 +569,53 @@ pub struct DownloaderAddOutcome {
     pub info_hash_v2: Option<String>,
 }
 
+/// qBittorrent 风险码：`limit_utp_rate == false`，uTP 流量不受限速约束。
+pub const QB_UTP_RATE_NOT_LIMITED: &str = "qb_utp_rate_not_limited";
+/// qBittorrent 风险码：`limit_tcp_overhead == false`，TCP 开销不受限速约束。
+pub const QB_TCP_OVERHEAD_NOT_LIMITED: &str = "qb_tcp_overhead_not_limited";
+
+/// 单个方向的传输快照（常规与备用两套限速）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DirectionSnapshot {
+    /// 常规限速（qBittorrent preferences / Transmission speed-limit-*）。
+    pub regular: SpeedLimit,
+    /// 备用限速（qBittorrent alt_*_limit / Transmission alt-speed-*）。
+    pub alt: SpeedLimit,
+    /// 实时速度（字节/秒）。
+    pub speed_bps: u64,
+}
+
+impl DirectionSnapshot {
+    /// 正在生效的那一套限速。
+    #[must_use]
+    pub fn active(&self, alt_speed_enabled: bool) -> SpeedLimit {
+        if alt_speed_enabled {
+            self.alt
+        } else {
+            self.regular
+        }
+    }
+}
+
+/// 一次读取得到的传输快照：两套限速、实时速度与绕过风险。
+///
+/// 对账、速率校验与预检共用同一份快照，避免重复读取与额外 RPC。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TransferSnapshot {
+    /// 上传方向快照。
+    pub upload: DirectionSnapshot,
+    /// 下载方向快照。
+    pub download: DirectionSnapshot,
+    /// 可能绕过限速的风险码列表。
+    pub bypass_risks: Vec<String>,
+    /// uTP 流量是否受速率限制（`None` 表示未知/不适用）。
+    pub utp_rate_limited: Option<bool>,
+    /// TCP 开销是否计入限速（`None` 表示未知/不适用）。
+    pub tcp_overhead_limited: Option<bool>,
+    /// 当前是否启用备用限速模式。
+    pub alt_speed_enabled: bool,
+}
+
 /// 统一下载器驱动枚举。
 #[derive(Debug)]
 pub enum DownloaderDriver {
@@ -542,6 +645,20 @@ impl DownloaderDriver {
             Self::QBittorrent(_) => DownloaderKind::Qbittorrent,
             Self::Transmission(_) => DownloaderKind::Transmission,
         }
+    }
+
+    /// 构造限速检查用驱动：绕过共享熔断器，由调用方自己的退避处理失败；登录被拒后不再登录，
+    /// 用户触发的操作要先清掉标记。
+    pub fn from_record_without_breaker(
+        http: HttpClient,
+        record: &DownloaderRecord,
+    ) -> Result<Self, ClientError> {
+        let mut driver = Self::from_record(http, record)?;
+        match &mut driver {
+            Self::QBittorrent(client) => client.set_bypass_breaker(true),
+            Self::Transmission(client) => client.set_bypass_breaker(true),
+        }
+        Ok(driver)
     }
 
     /// 测试连接并返回远端版本号。
@@ -615,6 +732,34 @@ impl DownloaderDriver {
         }
     }
 
+    /// 一次读取完整传输快照（常规/备用限速、速度与风险）。
+    pub async fn transfer_snapshot(&self) -> Result<TransferSnapshot, ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.transfer_snapshot().await,
+            Self::Transmission(client) => client.transfer_snapshot().await,
+        }
+    }
+
+    /// 一次请求更新四通道限速，顺序为常规上传、常规下载、备用上传、备用下载；`None` 表示不写。
+    pub async fn set_global_transfer_limits(
+        &self,
+        writes: [Option<SpeedLimit>; 4],
+    ) -> Result<(), ClientError> {
+        match self {
+            Self::QBittorrent(client) => client.set_global_transfer_limits(writes).await,
+            Self::Transmission(client) => client.set_global_transfer_limits(writes).await,
+        }
+    }
+
+    /// 将期望限速量化为该下载器实际可设置的有效字节/秒。
+    #[must_use]
+    pub fn quantize_limit(&self, desired_bytes: u64) -> u64 {
+        match self {
+            Self::QBittorrent(_) => QBittorrentClient::quantize_limit(desired_bytes),
+            Self::Transmission(_) => TransmissionClient::quantize_limit(desired_bytes),
+        }
+    }
+
     /// 删除种子（可选同时删除本地文件）。
     pub async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), ClientError> {
         match self {
@@ -636,14 +781,15 @@ impl DownloaderDriver {
     }
 }
 
-/// 将错误响应体裁剪为安全摘要（先精确脱敏再截断）。
+/// 将错误响应体裁剪为安全摘要（先精确脱敏、转义，再截断）。
 pub(crate) fn sanitize_excerpt(body: &[u8], secrets: &[&str]) -> String {
     let text = String::from_utf8_lossy(body);
     let trimmed = text.trim();
     let exact = redact_exact_secrets(trimmed, secrets);
     let redacted = redact_secrets_in_text(&exact);
-    let mut message: String = redacted.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
-    if redacted.chars().count() > MAX_ERROR_MESSAGE_CHARS {
+    let escaped = sanitize_for_log(&redacted);
+    let mut message: String = escaped.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
+    if escaped.chars().count() > MAX_ERROR_MESSAGE_CHARS {
         message.push('…');
     }
     message
@@ -651,13 +797,20 @@ pub(crate) fn sanitize_excerpt(body: &[u8], secrets: &[&str]) -> String {
 
 /// 由非预期 HTTP 状态码构造脱敏错误。
 pub(crate) fn status_error(status: u16, body: &[u8], secrets: &[&str], label: &str) -> ClientError {
+    ClientError::Status {
+        status,
+        message: status_message(status, body, secrets, label),
+    }
+}
+
+/// 状态码加上下载器给的原因（脱敏、截断）。
+pub(crate) fn status_message(status: u16, body: &[u8], secrets: &[&str], label: &str) -> String {
     let excerpt = sanitize_excerpt(body, secrets);
-    let message = if excerpt.is_empty() {
+    if excerpt.is_empty() {
         format!("{label} returned HTTP {status}")
     } else {
         format!("{label} returned HTTP {status}: {excerpt}")
-    };
-    ClientError::Status { status, message }
+    }
 }
 
 /// 脱敏 URL 查询/片段（Debug 使用）。
@@ -708,20 +861,44 @@ pub(crate) fn is_success(response: &DownloaderHttpResponse) -> bool {
 mod tests {
     use super::*;
 
+    fn record(id: i64) -> DownloaderRecord {
+        DownloaderRecord {
+            id,
+            name: format!("mock-{id}"),
+            kind: DownloaderKind::Qbittorrent,
+            base_url: format!("http://127.0.0.1:{id}"),
+            username: Some("admin".to_owned()),
+            password: Some("secret".to_owned()),
+            default_save_path: None,
+            default_category: None,
+            default_tags: Vec::new(),
+            path_mappings: Vec::new(),
+            is_default: false,
+            is_active: true,
+            timeout_secs: 5,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
     #[test]
     fn control_registry_is_bounded_and_sessions_expire() {
         let registry = DownloaderControlRegistry::new();
         for id in 1..=100 {
-            let state = registry.state(id);
+            let state = registry.state(&record(id));
             state.set_qb_cookie(format!("SID=value-{id}"));
             state.set_tr_session_id(format!("tr-{id}"));
         }
         assert!(registry.len() <= DOWNLOADER_CONTROL_MAX_CAPACITY);
-        let state = registry.state(100);
+        assert!(
+            registry.cache.policy().time_to_idle().is_none(),
+            "rejected credentials must not expire while idle"
+        );
+        let state = registry.state(&record(100));
         assert!(state.qb_cookie().is_some());
         assert!(state.tr_session_id().is_some());
-        registry.evict(100);
-        let fresh = registry.state(100);
+        registry.evict(&record(100));
+        let fresh = registry.state(&record(100));
         assert!(fresh.qb_cookie().is_none());
         assert!(fresh.tr_session_id().is_none());
         let debug = format!("{state:?}");
@@ -747,14 +924,17 @@ mod tests {
     fn debug_of_request_and_source_redacts_secrets() {
         let url = Url::parse("http://127.0.0.1:8080/api").expect("url");
         let headers = [("Cookie", "SID=super-secret")];
+        let state = DownloaderControlState::new();
         let request = crate::http::DownloaderHttpRequest {
             downloader_id: 1,
+            control: &state,
             method: crate::http::HttpMethod::Post,
             url: &url,
             headers: &headers,
             body: Some(b"password=super-secret"),
             timeout: Duration::from_secs(5),
             secrets: &["super-secret"],
+            bypass_breaker: false,
         };
         let debug = format!("{request:?}");
         assert!(!debug.contains("super-secret"));
@@ -767,6 +947,19 @@ mod tests {
         let debug = format!("{source:?}");
         assert!(!debug.contains("passkey"));
         assert!(!debug.contains("secret"));
+    }
+
+    #[test]
+    fn error_excerpt_escapes_before_truncating() {
+        let body = "line\n".repeat(200);
+        let excerpt = sanitize_excerpt(body.as_bytes(), &[]);
+        assert!(
+            excerpt.chars().count() <= MAX_ERROR_MESSAGE_CHARS + 1,
+            "escaped excerpt exceeded the character cap: {}",
+            excerpt.chars().count()
+        );
+        assert!(!excerpt.contains('\n'), "{excerpt}");
+        assert!(excerpt.contains("\\n"), "{excerpt}");
     }
 
     #[test]

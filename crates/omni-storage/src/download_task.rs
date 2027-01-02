@@ -208,6 +208,33 @@ pub struct DownloadTaskRepo {
     pools: DbPools,
 }
 
+/// 合并同一个种子的媒体信息：两边都带了而且不一样才算换了媒体，换了就全部照新的写；
+/// 没换的话，新任务没带的沿用原来的。
+fn merge_task_media<'a>(
+    stored: &'a DownloadTaskRecord,
+    task: &'a NewDownloadTask,
+) -> (MediaType, Option<&'a str>, Option<&'a str>, Option<i64>) {
+    let differs = |old: Option<&str>, new: Option<&str>| old.zip(new).is_some_and(|(a, b)| a != b);
+    let (old_source, old_id) = (stored.media_source.as_deref(), stored.media_id.as_deref());
+    let (source, id) = (task.media_source.as_deref(), task.media_id.as_deref());
+    let type_differs = stored.media_type != task.media_type
+        && ![stored.media_type, task.media_type].contains(&MediaType::Unknown);
+    if type_differs || differs(old_source, source) || differs(old_id, id) {
+        return (task.media_type, source, id, task.season);
+    }
+    let media_type = if task.media_type == MediaType::Unknown {
+        stored.media_type
+    } else {
+        task.media_type
+    };
+    (
+        media_type,
+        source.or(old_source),
+        id.or(old_id),
+        task.season.or(stored.season),
+    )
+}
+
 impl DownloadTaskRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
@@ -256,6 +283,8 @@ impl DownloadTaskRepo {
                     "download task belongs to another user".to_owned(),
                 ));
             }
+            let (media_type, media_source, media_id, season) =
+                merge_task_media(&existing_record, task);
             sqlx::query(
                 "UPDATE download_tasks SET user_id = ?, title = ?, site_id = ?, site_name = ?, \
                  media_type = ?, media_source = ?, media_id = ?, season = ?, episodes = ?, \
@@ -266,10 +295,10 @@ impl DownloadTaskRepo {
             .bind(&task.title)
             .bind(task.site_id)
             .bind(task.site_name.as_deref())
-            .bind(task.media_type.as_str())
-            .bind(task.media_source.as_deref())
-            .bind(task.media_id.as_deref())
-            .bind(task.season)
+            .bind(media_type.as_str())
+            .bind(media_source)
+            .bind(media_id)
+            .bind(season)
             .bind(task.episodes.as_deref())
             .bind(task.save_path.as_deref())
             .bind(task.category.as_deref())
@@ -362,6 +391,30 @@ impl DownloadTaskRepo {
             Some(row) => task_from_row(row).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// 是否存在同一用户、同一剧集身份（数据源 + 媒体 ID + 季号）的剧集提交记录。
+    ///
+    /// 用于未知总集数的整季包判定：已有同身份任务时不再重复推种。手动电影任务即使带季号也不算。
+    pub async fn has_tv_submission(
+        &self,
+        user_id: i64,
+        media_source: &str,
+        media_id: &str,
+        season: i64,
+    ) -> Result<bool, StorageError> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM download_tasks \
+             WHERE user_id = ? AND media_type = 'tv' AND media_source = ? AND media_id = ? \
+             AND season = ?)",
+        )
+        .bind(user_id)
+        .bind(media_source.trim().to_ascii_lowercase())
+        .bind(media_id.trim().to_ascii_lowercase())
+        .bind(season)
+        .fetch_one(self.pools.read())
+        .await?;
+        Ok(exists != 0)
     }
 
     /// 1-based 分页返回任务与总数；`user_id` 为 `None` 时返回全部用户的任务。

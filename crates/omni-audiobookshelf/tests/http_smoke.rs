@@ -4,15 +4,19 @@
 //! Range 直连、封面 ETag/304 与进度读写。测试只使用公开 API，不依赖 `omni-server`。
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use omni_audiobookshelf::{AbsState, build_abs_router};
+use omni_core::{PlaybackSessionTracker, TrustedProxies};
 use omni_emby::cover_etag;
 use omni_emby::{EmbyAuth, EmbyError};
 use omni_storage::vault::CredentialVault;
@@ -79,6 +83,7 @@ struct Harness {
     root_id: i64,
     single_id: i64,
     multi_id: i64,
+    books_dir: PathBuf,
 }
 
 fn write_bytes(path: &std::path::Path, bytes: &[u8]) {
@@ -93,6 +98,14 @@ async fn harness() -> Harness {
 }
 
 async fn harness_with_auth(auth: Arc<dyn EmbyAuth>) -> Harness {
+    harness_with_options(auth, TrustedProxies::empty(), Duration::from_secs(90)).await
+}
+
+async fn harness_with_options(
+    auth: Arc<dyn EmbyAuth>,
+    trusted_proxies: TrustedProxies,
+    playback_ttl: Duration,
+) -> Harness {
     let dir = TempDir::new("http");
     let db_path = dir.path.join("test.db");
     let database = Database::init(&format!("sqlite://{}", db_path.display()), 1)
@@ -218,7 +231,9 @@ async fn harness_with_auth(auth: Arc<dyn EmbyAuth>) -> Harness {
     second.duration_ticks = Some(200_000_000);
     let _ = library.upsert_item(&second).await.expect("child two");
 
-    let state = AbsState::new(users, library, sessions, progress, auth);
+    let state = AbsState::new(users, library, sessions, progress, auth)
+        .with_trusted_proxies(trusted_proxies)
+        .with_playback_sessions(PlaybackSessionTracker::with_limits(playback_ttl, 64));
     let router = build_abs_router(state.clone());
     Harness {
         router,
@@ -228,6 +243,7 @@ async fn harness_with_auth(auth: Arc<dyn EmbyAuth>) -> Harness {
         root_id: root.id,
         single_id: single.id,
         multi_id: multi.id,
+        books_dir: books_dir.clone(),
     }
 }
 
@@ -2048,4 +2064,510 @@ async fn abs_cover_cache_revalidates_higher_priority_poster_creation() {
     let conditional =
         send_conditional(&h.router, &cover_uri, &auth, Some(poster_etag.as_str())).await;
     assert_eq!(conditional.status, StatusCode::NOT_MODIFIED);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_with_peer(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    authorization: Option<&str>,
+    body: Option<Vec<u8>>,
+    peer: SocketAddr,
+    xff: Option<&str>,
+    range: Option<&str>,
+) -> axum::response::Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(value) = authorization {
+        builder = builder.header(header::AUTHORIZATION, value);
+    }
+    if let Some(value) = xff {
+        builder = builder.header("x-forwarded-for", value);
+    }
+    if let Some(value) = range {
+        builder = builder.header(header::RANGE, value);
+    }
+    let body = match body {
+        Some(bytes) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(bytes)
+        }
+        None => Body::empty(),
+    };
+    let mut request = builder.body(body).expect("request builds");
+    request.extensions_mut().insert(ConnectInfo(peer));
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds")
+}
+
+#[tokio::test]
+async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
+    let h = harness_with_options(
+        Arc::new(FakeAuth),
+        TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies"),
+        Duration::from_millis(300),
+    )
+    .await;
+    let token = login(&h.router, USERNAME, CORRECT_PASSWORD).await.json()["user"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let auth = bearer(&token);
+    let tracker = h
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
+
+    // 非法 ino 不创建会话。
+    let invalid = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/99", h.single_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::NOT_FOUND);
+    assert!(tracker.is_empty(), "invalid ino must not register session");
+
+    for bad_xff in [None, Some("bad-ip"), Some("10.0.0.9, bad"), Some("0.0.0.0")] {
+        let response = send_with_peer(
+            &h.router,
+            Method::GET,
+            &format!("/api/items/{}/file/0", h.single_id),
+            Some(&auth),
+            None,
+            peer,
+            bad_xff,
+            Some("bytes=0-10"),
+        )
+        .await;
+        assert!(response.status().is_success());
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("range body");
+        assert!(
+            tracker.is_empty(),
+            "trusted proxy with missing/invalid XFF must not register session: {bad_xff:?}"
+        );
+    }
+    let head = send_with_peer(
+        &h.router,
+        Method::HEAD,
+        &format!("/api/items/{}/file/0", h.single_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert!(head.status().is_success());
+    let _ = axum::body::to_bytes(head.into_body(), usize::MAX)
+        .await
+        .expect("head body");
+    assert!(
+        tracker.is_empty(),
+        "HEAD must not register a playback session"
+    );
+
+    let progress_without_stream = send_with_peer(
+        &h.router,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", h.single_id),
+        Some(&auth),
+        Some(br#"{"currentTime": 1.0}"#.to_vec()),
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(progress_without_stream.status(), StatusCode::OK);
+    assert!(
+        tracker.is_empty(),
+        "ABS progress refresh must not create a playback session"
+    );
+
+    let unsatisfiable = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", h.single_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        Some("bytes=999999999-"),
+    )
+    .await;
+    assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let _ = axum::body::to_bytes(unsatisfiable.into_body(), usize::MAX)
+        .await
+        .expect("range body");
+    assert!(
+        tracker.is_empty(),
+        "unsatisfiable range must not register a playback session"
+    );
+
+    // 可信反代 + XFF 公网 → WAN 会话；Range 分段响应后保留会话。
+    let streamed = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", h.single_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        Some("bytes=0-10"),
+    )
+    .await;
+    assert_eq!(streamed.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = axum::body::to_bytes(streamed.into_body(), usize::MAX)
+        .await
+        .expect("range body");
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].client_ip,
+        "203.0.113.10".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert!(!snapshot[0].is_lan);
+    assert_eq!(snapshot[0].bitrate_bps, Some(133));
+    assert!(
+        snapshot[0].session_key.starts_with("abs:")
+            && snapshot[0].session_key.matches(':').count() == 1,
+        "ABS session key must be device-only abs:<session.id>, got {}",
+        snapshot[0].session_key
+    );
+
+    // 进度同步续期：等待超过初始 TTL 后仍在。
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let renew = send_with_peer(
+        &h.router,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", h.single_id),
+        Some(&auth),
+        Some(br#"{"currentTime": 5.0}"#.to_vec()),
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(renew.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        !tracker.is_empty(),
+        "progress sync must renew the active playback session past original TTL"
+    );
+
+    // isFinished=true 不再结束会话，等 TTL 到期。
+    let finish = send_with_peer(
+        &h.router,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", h.single_id),
+        Some(&auth),
+        Some(br#"{"isFinished": true}"#.to_vec()),
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(finish.status(), StatusCode::OK);
+    assert_eq!(tracker.len(), 1, "isFinished must keep the active session");
+    let deleted = send_with_peer(
+        &h.router,
+        Method::DELETE,
+        &format!("/api/me/progress/{}", h.single_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        tracker.len(),
+        1,
+        "deleting progress must keep the active session"
+    );
+}
+
+#[tokio::test]
+async fn abs_multi_file_playback_uses_track_bitrate_and_progress_preserves_it() {
+    let h = harness_with_options(
+        Arc::new(FakeAuth),
+        TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies"),
+        Duration::from_secs(90),
+    )
+    .await;
+    let token = login(&h.router, USERNAME, CORRECT_PASSWORD).await.json()["user"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let auth = bearer(&token);
+    let tracker = h
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
+
+    let streamed = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", h.multi_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        Some("bytes=0-10"),
+    )
+    .await;
+    assert_eq!(streamed.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = axum::body::to_bytes(streamed.into_body(), usize::MAX)
+        .await
+        .expect("range body");
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].bitrate_bps,
+        Some(240),
+        "multi-file playback must use the selected track's bitrate"
+    );
+
+    let progress = send_with_peer(
+        &h.router,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", h.multi_id),
+        Some(&auth),
+        Some(br#"{"currentTime": 5.0}"#.to_vec()),
+        peer,
+        Some("203.0.113.10"),
+        None,
+    )
+    .await;
+    assert_eq!(progress.status(), StatusCode::OK);
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].bitrate_bps,
+        Some(240),
+        "progress refresh must not reset a known bitrate to unknown"
+    );
+}
+
+#[tokio::test]
+async fn abs_progress_for_another_book_renews_session_without_overwriting_ip_or_bitrate() {
+    let h = harness_with_options(
+        Arc::new(FakeAuth),
+        TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies"),
+        Duration::from_millis(300),
+    )
+    .await;
+    let token = login(&h.router, USERNAME, CORRECT_PASSWORD).await.json()["user"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let auth = bearer(&token);
+    let tracker = h
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let peer = SocketAddr::from(([10, 0, 0, 5], 40_000));
+
+    // A 书（multi_id）track 0 以 240 bps、公网来源建立 WAN 会话。
+    let streamed = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", h.multi_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        Some("bytes=0-10"),
+    )
+    .await;
+    assert_eq!(streamed.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = axum::body::to_bytes(streamed.into_body(), usize::MAX)
+        .await
+        .expect("range body");
+    let before = tracker.snapshot();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].bitrate_bps, Some(240));
+    assert_eq!(
+        before[0].client_ip,
+        "203.0.113.10".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert!(!before[0].is_lan);
+
+    // B 书（single_id，估算 133 bps）的进度 PATCH 来自 LAN 地址：
+    // 会话键同为 abs:<session.id>，只应续期，不覆盖正在播放会话的码率/IP/LAN 分类。
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let progress = send_with_peer(
+        &h.router,
+        Method::PATCH,
+        &format!("/api/me/progress/{}", h.single_id),
+        Some(&auth),
+        Some(br#"{"currentTime": 5.0}"#.to_vec()),
+        peer,
+        Some("192.168.1.50"),
+        None,
+    )
+    .await;
+    assert_eq!(progress.status(), StatusCode::OK);
+    let after = tracker.snapshot();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].bitrate_bps, before[0].bitrate_bps,
+        "progress for another book must not overwrite the active session bitrate"
+    );
+    assert_eq!(
+        after[0].client_ip, before[0].client_ip,
+        "progress for another book must not overwrite the active session client IP"
+    );
+    assert_eq!(
+        after[0].is_lan, before[0].is_lan,
+        "progress for another book must not overwrite the active session LAN classification"
+    );
+    assert_eq!(
+        after[0].session_key, before[0].session_key,
+        "progress for another book must not replace the active session key"
+    );
+
+    // 原 TTL 已过：进度 PATCH 必须已把会话续到新的 TTL 之后。
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        tracker.snapshot(),
+        before,
+        "progress for another book must renew the active session past its original TTL"
+    );
+}
+
+#[tokio::test]
+async fn abs_untrusted_peer_cannot_spoof_lan_with_forwarded_for() {
+    let h = harness_with_options(
+        Arc::new(FakeAuth),
+        TrustedProxies::empty(),
+        Duration::from_secs(90),
+    )
+    .await;
+    let token = login(&h.router, USERNAME, CORRECT_PASSWORD).await.json()["user"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let auth = bearer(&token);
+    let tracker = h
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let streamed = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", h.single_id),
+        Some(&auth),
+        None,
+        SocketAddr::from(([198, 51, 100, 9], 40_000)),
+        Some("127.0.0.1"),
+        Some("bytes=0-10"),
+    )
+    .await;
+    assert_eq!(streamed.status(), StatusCode::PARTIAL_CONTENT);
+    let _ = axum::body::to_bytes(streamed.into_body(), usize::MAX)
+        .await
+        .expect("range body");
+    let snapshot = tracker.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].client_ip,
+        "198.51.100.9".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert!(
+        !snapshot[0].is_lan,
+        "untrusted X-Forwarded-For must be ignored"
+    );
+}
+
+#[tokio::test]
+async fn abs_long_stream_renews_past_short_ttl_and_waits_for_ttl_after_eof() {
+    let h = harness_with_options(
+        Arc::new(FakeAuth),
+        TrustedProxies::empty(),
+        Duration::from_millis(240),
+    )
+    .await;
+    let token = login(&h.router, USERNAME, CORRECT_PASSWORD).await.json()["user"]["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let auth = bearer(&token);
+    let tracker = h
+        .state
+        .playback_sessions
+        .clone()
+        .expect("tracker configured");
+    let long_path = h.books_dir.join("Long.m4b");
+    let payload = vec![0x5A_u8; 1024 * 1024];
+    std::fs::write(&long_path, &payload).expect("long book writes");
+    let mut draft = NewLibraryItem::new(
+        h.root_id,
+        LibraryItemType::Audiobook,
+        "Long Book",
+        long_path.to_string_lossy().into_owned(),
+    );
+    draft.file_size = Some(payload.len() as i64);
+    draft.duration_ticks = Some(600_000_000);
+    draft.container = Some("m4b".to_owned());
+    draft.media_streams = vec![MediaStream::new(0, MediaStreamType::Audio, "aac")];
+    let long = h
+        .state
+        .library
+        .upsert_item(&draft)
+        .await
+        .expect("long item creates");
+
+    let response = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", long.id),
+        Some(&auth),
+        None,
+        SocketAddr::from(([127, 0, 0, 1], 40_000)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let started = std::time::Instant::now();
+    let mut chunks = 0usize;
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        chunk.expect("chunk");
+        chunks += 1;
+        assert!(
+            !tracker.is_empty(),
+            "session expired mid-stream at chunk {chunks}"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(chunks >= 4, "expected multiple chunks, got {chunks}");
+    assert!(
+        started.elapsed() > Duration::from_millis(240),
+        "stream must outlive TTL to exercise guard renewal"
+    );
+    assert_eq!(tracker.len(), 1, "EOF must leave session to TTL");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        tracker.is_empty(),
+        "session expires after TTL once data stops"
+    );
 }

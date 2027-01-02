@@ -658,10 +658,13 @@ impl DownloaderRepo {
     }
 
     /// 原子地部分更新下载器；下载器不存在返回 `Ok(None)`。
+    ///
+    /// `clear_throttle_state` 为真时在同一事务内删除其限速账本。
     pub async fn update(
         &self,
         id: i64,
         patch: &DownloaderPatch,
+        clear_throttle_state: bool,
     ) -> Result<Option<DownloaderRecord>, StorageError> {
         let name = match patch.name.as_deref() {
             Some(raw) => {
@@ -781,6 +784,12 @@ impl DownloaderRepo {
         if result.rows_affected() == 0 {
             transaction.rollback().await?;
             return Ok(None);
+        }
+        if clear_throttle_state {
+            sqlx::query("DELETE FROM playback_throttle_state WHERE downloader_id = ?")
+                .bind(id)
+                .execute(&mut *transaction)
+                .await?;
         }
         let sql = format!("SELECT {DOWNLOADER_COLUMNS} FROM downloaders WHERE id = ?");
         let row = sqlx::query(&sql)

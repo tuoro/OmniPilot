@@ -19,7 +19,7 @@ mod util;
 
 use std::sync::Arc;
 
-use omni_core::TrustedProxies;
+use omni_core::{PlaybackSessionTracker, TrustedProxies};
 use omni_emby::{CoverCache, EmbyAuth, LoginThrottle};
 use omni_storage::{
     LibraryRepo, PlayStateRepo, SubsonicCredentialRepo, SubsonicStarRepo, UserRepo,
@@ -55,6 +55,8 @@ pub struct SubsonicState {
     pub file_read_semaphore: Arc<Semaphore>,
     /// 有界封面/ETag LRU 缓存（鉴权与可见性校验之后才查询）。
     pub cover_cache: Arc<CoverCache>,
+    /// 可选活跃播放会话注册表（供播放智能限速引擎追踪 LAN/WAN 播放）。
+    pub playback_sessions: Option<Arc<PlaybackSessionTracker>>,
 }
 
 impl SubsonicState {
@@ -80,6 +82,7 @@ impl SubsonicState {
             stream_semaphore: Arc::new(Semaphore::new(32)),
             file_read_semaphore: Arc::new(Semaphore::new(4)),
             cover_cache: Arc::new(CoverCache::new()),
+            playback_sessions: None,
         }
     }
 
@@ -122,6 +125,13 @@ impl SubsonicState {
     #[must_use]
     pub fn with_cover_cache(mut self, cover_cache: Arc<CoverCache>) -> Self {
         self.cover_cache = cover_cache;
+        self
+    }
+
+    /// 注入活跃播放会话注册表（供播放智能限速引擎追踪）。
+    #[must_use]
+    pub fn with_playback_sessions(mut self, playback_sessions: PlaybackSessionTracker) -> Self {
+        self.playback_sessions = Some(Arc::new(playback_sessions));
         self
     }
 }

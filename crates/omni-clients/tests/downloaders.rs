@@ -4336,3 +4336,112 @@ async fn transmission_second_409_redacts_new_session_id_from_body() {
     assert!(!rendered.contains("tr-second-secret"), "{rendered}");
     assert_eq!(server.request_count(), 2);
 }
+
+#[tokio::test]
+async fn transmission_resolve_id_rejects_mismatched_hash_and_picks_exact_match() {
+    let other_hash = "fedcba9876543210fedcba9876543210fedcba98";
+    let action_ids: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let action_ids_h = Arc::clone(&action_ids);
+    let mode_h = Arc::clone(&mode);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-get" => {
+                if mode_h.load(Ordering::SeqCst) == 0 {
+                    tr_ok(json!({
+                        "torrents": [{"id": 99, "hashString": other_hash}]
+                    }))
+                } else {
+                    tr_ok(json!({
+                        "torrents": [
+                            {"id": 99, "hashString": other_hash},
+                            {"id": 42, "hashString": MAGNET_A_HASH}
+                        ]
+                    }))
+                }
+            }
+            "torrent-stop" | "torrent-start" | "torrent-set" | "torrent-remove" => {
+                action_ids_h
+                    .lock()
+                    .expect("ids")
+                    .push(payload["arguments"]["ids"].clone());
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+
+    // 1. 仅返回不匹配 hash 时，一律报 NotFound 且不发出任何动作 RPC。
+    assert!(matches!(
+        client.pause(MAGNET_A_HASH).await,
+        Err(ClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        client.resume(MAGNET_A_HASH).await,
+        Err(ClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        client
+            .update(
+                MAGNET_A_HASH,
+                &DownloaderTaskUpdate {
+                    download_limit: Some(1024),
+                    ..DownloaderTaskUpdate::default()
+                }
+            )
+            .await,
+        Err(ClientError::NotFound(_))
+    ));
+    assert!(matches!(
+        client.delete(MAGNET_A_HASH, false).await,
+        Err(ClientError::NotFound(_))
+    ));
+    assert!(action_ids.lock().expect("ids").is_empty());
+
+    // 2. 多条记录中不匹配项在前时，必须命中精确 hash 对应的 id（42，而不是 99）。
+    mode.store(1, Ordering::SeqCst);
+    client.pause(MAGNET_A_HASH).await.expect("exact match");
+    assert_eq!(*action_ids.lock().expect("ids"), vec![json!([42])]);
+}
+
+#[tokio::test]
+async fn transmission_resolve_id_rejects_non_positive_id() {
+    let returned_id = Arc::new(Mutex::new(0_i64));
+    let action_calls = Arc::new(AtomicUsize::new(0));
+    let returned_id_h = Arc::clone(&returned_id);
+    let action_calls_h = Arc::clone(&action_calls);
+    let handler = move |request: &MockRequest| {
+        let payload: Value = serde_json::from_slice(&request.body).expect("rpc json");
+        match payload["method"].as_str().unwrap_or("") {
+            "torrent-get" => {
+                let id = *returned_id_h.lock().expect("id");
+                tr_ok(json!({
+                    "torrents": [{"id": id, "hashString": MAGNET_A_HASH}]
+                }))
+            }
+            "torrent-stop" | "torrent-start" | "torrent-set" | "torrent-remove" => {
+                action_calls_h.fetch_add(1, Ordering::SeqCst);
+                tr_ok(json!({}))
+            }
+            _ => tr_ok(json!({})),
+        }
+    };
+    let server = MockServer::start(handler).await;
+    let client = tr_client(&server);
+
+    for bad_id in [0_i64, -1_i64] {
+        *returned_id.lock().expect("id") = bad_id;
+        assert!(matches!(
+            client.pause(MAGNET_A_HASH).await,
+            Err(ClientError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            client.delete(MAGNET_A_HASH, true).await,
+            Err(ClientError::InvalidResponse(_))
+        ));
+    }
+    assert_eq!(action_calls.load(Ordering::SeqCst), 0);
+}

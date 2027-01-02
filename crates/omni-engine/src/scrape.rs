@@ -485,8 +485,8 @@ impl ScrapeService {
             selected.push(candidate);
         }
 
-        if options.tmdb_id.is_some() && !options.dry_run && !selected.is_empty() {
-            // 显式 tmdb_id 的手动刮削：只有真正有待写入条目时才清空 L1；L2 里的正确结果仍直接复用。
+        if !options.dry_run && !selected.is_empty() {
+            // 手动刮削（HTTP / MCP）：只有真正有待写入条目时才清空 L1；L2 里的正确结果仍直接复用。
             self.scraper.invalidate_all();
         }
 

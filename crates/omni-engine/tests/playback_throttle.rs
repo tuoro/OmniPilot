@@ -888,8 +888,8 @@ async fn release_leaves_external_value_untouched_when_changed_before_restore() {
     }
     let pending = repo_state(&fixture).await.expect("restore pending");
     assert!(
-        !pending.ledgers[0].is_occupied(),
-        "external upload is released"
+        pending.ledgers[0].is_occupied(),
+        "external upload waits for readback too"
     );
     assert!(
         pending.ledgers[2].is_occupied(),
@@ -2389,8 +2389,18 @@ async fn transmission_unchecking_zero_or_enabled_zero_baseline_lets_go() {
                 .get_state(downloader_id)
                 .await
                 .expect("state")
+                .is_some(),
+            "{label}: release waits for the next check"
+        );
+        wait_check().await;
+        service.tick().await.expect("confirm release");
+        assert!(
+            PlaybackThrottleRepo::new(harness.db.pool().clone())
+                .get_state(downloader_id)
+                .await
+                .expect("state")
                 .is_none(),
-            "{label}: ledger must be cleared"
+            "{label}: ledger must be cleared after readback"
         );
     }
 }
@@ -3240,6 +3250,183 @@ async fn inactive_mode_change_keeps_active_mode_diagnostic() {
         Some("throughput_exceeds_limit"),
         "changing the inactive mode must not clear the active diagnostic"
     );
+}
+
+#[tokio::test]
+async fn release_never_confirms_restore_for_a_delayed_write() {
+    for entry in ["shutdown", "restore"] {
+        let fixture = setup_with_interval(
+            &format!("delayed-write-{entry}"),
+            Duration::from_millis(40),
+            0,
+            0,
+        )
+        .await;
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        wan_session(&fixture, 8_000_000);
+        fixture.service.tick().await.expect("apply");
+        assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+        // 写入已发出但下载器还没处理：释放时读回旧原值。
+        {
+            let mut state = fixture.mock.state();
+            state.regular_up = 0;
+            state.alt_up = 0;
+        }
+        fixture.tracker.clear();
+        if entry == "shutdown" {
+            fixture.service.shutdown().await;
+        } else {
+            fixture.service.restore_all().await.expect("manual restore");
+        }
+        let pending = repo_state(&fixture)
+            .await
+            .expect("release readback must not confirm restore");
+        assert!(pending.ledgers[0].is_occupied());
+        // 被中断/在途的写入随后生效。
+        {
+            let mut state = fixture.mock.state();
+            state.regular_up = TARGET_UP;
+            state.alt_up = TARGET_UP;
+        }
+        let restarted = restart_service(&fixture);
+        restarted.tick().await.expect("restore on next start");
+        assert_four(&fixture, 0, 0, 0, 0);
+        assert!(
+            repo_state(&fixture).await.is_some(),
+            "ledger waits for readback after the restore write"
+        );
+        confirm_restore_service(&restarted).await;
+        assert!(repo_state(&fixture).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn shutdown_ledger_clears_on_next_start_for_every_idle_case() {
+    for case in [
+        "user_changed",
+        "never_played",
+        "disabled_feature",
+        "disabled_downloader",
+        "deleted_downloader",
+    ] {
+        let fixture = setup_with_interval(
+            &format!("shutdown-clean-{case}"),
+            Duration::from_millis(40),
+            0,
+            0,
+        )
+        .await;
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        wan_session(&fixture, 8_000_000);
+        fixture.service.tick().await.expect("apply");
+        fixture.tracker.clear();
+        fixture.service.shutdown().await;
+        let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
+        assert!(
+            repo_state(&fixture).await.is_some(),
+            "{case}: ledger survives shutdown"
+        );
+        match case {
+            "user_changed" => fixture.mock.state().regular_up = 2_000_000,
+            "disabled_feature" => {
+                repo.update_config(&PlaybackThrottleConfigPatch {
+                    enabled: Some(false),
+                    ..PlaybackThrottleConfigPatch::default()
+                })
+                .await
+                .expect("disable feature");
+            }
+            "disabled_downloader" => {
+                fixture
+                    .harness
+                    .downloaders
+                    .update(
+                        fixture.downloader_id,
+                        &DownloaderPatch {
+                            is_active: Some(false),
+                            ..DownloaderPatch::default()
+                        },
+                        false,
+                    )
+                    .await
+                    .expect("disable downloader");
+            }
+            "deleted_downloader" => {
+                fixture
+                    .harness
+                    .downloaders
+                    .delete(fixture.downloader_id)
+                    .await
+                    .expect("delete downloader");
+            }
+            _ => {}
+        }
+        let restarted = restart_service(&fixture);
+        restarted.tick().await.expect("cleanup on next start");
+        assert!(
+            all_states(&fixture.harness).await.is_empty(),
+            "{case}: ledger must clear itself"
+        );
+        if case == "user_changed" {
+            assert_eq!(fixture.mock.state().regular_up, 2_000_000);
+        }
+        let requests = fixture.mock.requests().len();
+        restarted.tick().await.expect("idle tick");
+        assert_eq!(
+            fixture.mock.requests().len(),
+            requests,
+            "{case}: idle must not contact the downloader"
+        );
+    }
+}
+
+#[tokio::test]
+async fn early_recheck_does_not_confirm_restore() {
+    for entry in ["config", "restore"] {
+        let fixture = setup_with_interval(
+            &format!("early-confirm-{entry}"),
+            Duration::from_millis(40),
+            0,
+            0,
+        )
+        .await;
+        fixture
+            .service
+            .update_config(enabled_config(10_000, 256))
+            .await
+            .expect("enable");
+        wan_session(&fixture, 8_000_000);
+        fixture.service.tick().await.expect("apply");
+        fixture.tracker.clear();
+        fixture.service.restore_all().await.expect("restore");
+        assert_eq!(fixture.mock.state().regular_up, 0);
+        if entry == "config" {
+            fixture
+                .service
+                .update_config(enabled_config(12_000, 256))
+                .await
+                .expect("save config");
+        } else {
+            fixture.service.restore_all().await.expect("second restore");
+        }
+        assert!(
+            repo_state(&fixture).await.is_some(),
+            "{entry}: early recheck must not confirm restore"
+        );
+        confirm_restore(&fixture).await;
+        assert!(
+            repo_state(&fixture).await.is_none(),
+            "{entry}: later check confirms"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4554,6 +4741,126 @@ async fn ledger_delete_failure_rolls_back_downloader_update() {
         all_states(&fixture.harness).await.is_empty(),
         "kind change must drop the old ledger after successful update"
     );
+}
+
+#[tokio::test]
+async fn update_address_only_clears_ledger_when_another_record_has_one() {
+    #[derive(Clone, Copy)]
+    enum Other {
+        Disabled,
+        Unselected,
+        SelectedNoLedger,
+        WithLedger,
+    }
+    for other in [
+        Other::Disabled,
+        Other::Unselected,
+        Other::SelectedNoLedger,
+        Other::WithLedger,
+    ] {
+        let name = match other {
+            Other::Disabled => "disabled",
+            Other::Unselected => "unselected",
+            Other::SelectedNoLedger => "selected-no-ledger",
+            Other::WithLedger => "with-ledger",
+        };
+        for same_machine in [false, true] {
+            let fixture = setup_with_interval(
+                &format!("address-owner-{name}-{same_machine}"),
+                Duration::from_millis(40),
+                0,
+                0,
+            )
+            .await;
+            let has_ledger = matches!(other, Other::WithLedger);
+            let limited = has_ledger || same_machine;
+            let new_mock = QbMock::new(
+                if limited { TARGET_UP } else { 0 },
+                if limited { TARGET_UP } else { 0 },
+            );
+            let (other_id, other_addr) =
+                add_qb_downloader(&fixture.harness, new_mock.clone(), "other").await;
+            if matches!(other, Other::Disabled) {
+                fixture
+                    .harness
+                    .downloaders
+                    .update(
+                        other_id,
+                        &DownloaderPatch {
+                            is_active: Some(false),
+                            ..DownloaderPatch::default()
+                        },
+                        false,
+                    )
+                    .await
+                    .expect("disable other");
+            }
+            let repo = PlaybackThrottleRepo::new(fixture.harness.db.pool().clone());
+            let ledger = ThrottleLedger {
+                baseline: Some(SpeedLimit {
+                    bytes: 0,
+                    enabled: false,
+                }),
+                written: vec![TARGET_UP],
+            };
+            let mut a_state = PlaybackThrottleState::new(fixture.downloader_id);
+            a_state.ledgers[0] = ledger.clone();
+            a_state.ledgers[2] = ledger.clone();
+            repo.save_state(&a_state).await.expect("save A ledger");
+            if has_ledger {
+                let mut b_state = PlaybackThrottleState::new(other_id);
+                b_state.ledgers[0] = ledger.clone();
+                b_state.ledgers[2] = ledger;
+                repo.save_state(&b_state).await.expect("save B ledger");
+            }
+            let mut config = enabled_config(10_000, 256);
+            if matches!(other, Other::Unselected) {
+                config.downloader_ids = Some(vec![fixture.downloader_id]);
+            }
+            repo.update_config(&config).await.expect("enable config");
+            fixture.mock.state().regular_up = TARGET_UP;
+            fixture.mock.state().alt_up = TARGET_UP;
+            fixture.mock.state().fail_preferences = true;
+            fixture
+                .service
+                .update_downloader(
+                    fixture.downloader_id,
+                    &DownloaderPatch {
+                        base_url: Some(format!("http://{other_addr}")),
+                        ..DownloaderPatch::default()
+                    },
+                )
+                .await
+                .expect("update address");
+            let states = all_states(&fixture.harness).await;
+            let a_still = states
+                .iter()
+                .any(|state| state.downloader_id == fixture.downloader_id);
+            if has_ledger {
+                assert!(!a_still, "{name}/{same_machine}: B owns the machine");
+                assert_eq!(states.len(), 1);
+                assert_eq!(states[0].downloader_id, other_id);
+            } else {
+                assert!(a_still, "{name}/{same_machine}: A must keep its ledger");
+            }
+            fixture.service.restore_all().await.expect("restore");
+            assert_eq!(
+                new_mock.state().regular_up,
+                0,
+                "{name}/{same_machine}: regular baseline"
+            );
+            assert_eq!(
+                new_mock.state().alt_up,
+                0,
+                "{name}/{same_machine}: alt baseline"
+            );
+            confirm_restore(&fixture).await;
+            assert!(
+                all_states(&fixture.harness).await.is_empty(),
+                "{name}/{same_machine}: ledger clears after readback"
+            );
+        }
+    }
 }
 
 #[tokio::test]

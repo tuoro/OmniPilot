@@ -1183,74 +1183,67 @@ async fn download_task_upsert_is_idempotent_and_keeps_first_owner_and_created_at
 }
 
 #[tokio::test]
-async fn upsert_keeps_season_only_for_same_tv_show() {
-    let (database, _dir, _db_path) = test_database("task-keep-season").await;
+async fn upsert_merges_media_fields_and_keeps_season_only_for_same_media() {
+    let (database, _dir, _db_path) = test_database("task-merge-media").await;
     let alice = insert_user(&database, "alice").await;
-    let downloaders = DownloaderRepo::new(database.pool().clone(), test_vault(0x64));
-    let downloader = downloaders
-        .create(&new_downloader("KeepSeason"))
+    let downloader = DownloaderRepo::new(database.pool().clone(), test_vault(0x64))
+        .create(&new_downloader("MergeMedia"))
         .await
         .expect("downloader");
     let tasks = DownloadTaskRepo::new(database.pool().clone());
-    let mut task = new_task(downloader.id, alice, &info_hash('7'));
-    task.media_type = MediaType::Tv;
-    task.media_source = Some("tmdb".to_owned());
-    task.media_id = Some("show-1".to_owned());
-    task.season = Some(2);
-    tasks.upsert(&task).await.expect("insert");
-    let mut repush = task.clone();
-    repush.season = None;
-    assert_eq!(tasks.upsert(&repush).await.expect("repush").season, Some(2));
-    assert!(
-        tasks
-            .has_tv_submission(alice, "tmdb", "show-1", 2)
-            .await
-            .expect("lookup")
-    );
-    for media_type in [MediaType::Unknown, MediaType::Tv] {
-        let mut no_media = repush.clone();
-        no_media.media_type = media_type;
-        no_media.media_source = None;
-        no_media.media_id = None;
-        let preserved = tasks
-            .upsert(&no_media)
-            .await
-            .expect("repeat push without media id");
-        assert_eq!(preserved.media_type, MediaType::Tv);
-        assert_eq!(preserved.media_source.as_deref(), Some("tmdb"));
-        assert_eq!(preserved.media_id.as_deref(), Some("show-1"));
-        assert_eq!(preserved.season, Some(2));
+    let show = (MediaType::Tv, Some("tmdb"), Some("show-1"), Some(2));
+    let mut cases = Vec::new();
+    // 每个字段都试没带、一样、不一样。
+    for media_type in [MediaType::Unknown, MediaType::Tv, MediaType::Movie] {
+        for source in [None, Some("tmdb"), Some("douban")] {
+            for id in [None, Some("show-1"), Some("show-2")] {
+                for season in [None, Some(2), Some(3)] {
+                    let pushed = (media_type, source, id, season);
+                    let same_media = media_type != MediaType::Movie
+                        && source != Some("douban")
+                        && id != Some("show-2");
+                    let expected = if same_media {
+                        (show.0, show.1, show.2, season.or(show.3))
+                    } else {
+                        pushed
+                    };
+                    cases.push((show, pushed, expected));
+                }
+            }
+        }
     }
-    let mut other_show = repush.clone();
-    other_show.media_id = Some("show-2".to_owned());
-    let mut source_changed_show = repush.clone();
-    source_changed_show.media_source = Some("douban".to_owned());
-    let mut movie = repush.clone();
-    movie.media_type = MediaType::Movie;
-    for changed_task in [other_show, source_changed_show, movie] {
+    // 原来缺的由新任务补上，不算换了媒体。
+    let pushed = (show.0, show.1, show.2, None);
+    for (media_type, source, id) in [
+        (MediaType::Unknown, show.1, show.2),
+        (MediaType::Unknown, None, None),
+        (MediaType::Tv, None, None),
+    ] {
+        cases.push(((media_type, source, id, show.3), pushed, show));
+    }
+
+    for (index, (stored, pushed, expected)) in cases.into_iter().enumerate() {
+        let task = |(media_type, source, id, season): (_, Option<&str>, Option<&str>, _)| {
+            let mut task = new_task(downloader.id, alice, &format!("{index:040x}"));
+            task.media_type = media_type;
+            task.media_source = source.map(str::to_owned);
+            task.media_id = id.map(str::to_owned);
+            task.season = season;
+            task
+        };
+        tasks.upsert(&task(stored)).await.expect("first push");
+        let merged = tasks.upsert(&task(pushed)).await.expect("second push");
         assert_eq!(
-            tasks
-                .upsert(&task)
-                .await
-                .expect("restore baseline task")
-                .season,
-            Some(2)
+            (
+                merged.media_type,
+                merged.media_source.as_deref(),
+                merged.media_id.as_deref(),
+                merged.season
+            ),
+            expected,
+            "{stored:?} then {pushed:?}"
         );
-        let changed = tasks
-            .upsert(&changed_task)
-            .await
-            .expect("changed show must not inherit season");
-        assert_eq!(changed.media_type, changed_task.media_type);
-        assert_eq!(changed.media_source, changed_task.media_source);
-        assert_eq!(changed.media_id, changed_task.media_id);
-        assert_eq!(changed.season, None);
     }
-    let mut changed = task.clone();
-    changed.season = Some(3);
-    assert_eq!(
-        tasks.upsert(&changed).await.expect("explicit").season,
-        Some(3)
-    );
     database.close().await;
 }
 

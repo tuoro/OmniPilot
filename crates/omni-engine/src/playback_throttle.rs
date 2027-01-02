@@ -235,6 +235,7 @@ fn plan_direction(
     ledger: ThrottleLedger,
     current: SpeedLimit,
     desired: Option<u64>,
+    confirm: bool,
 ) -> DirectionPlan {
     let ours = ledger.written.contains(&current.bytes);
     let Some(desired) = desired else {
@@ -246,10 +247,14 @@ fn plan_direction(
                 enabled: baseline.enabled && current.enabled,
             })
             .filter(|next| *next != current);
-        // 写成功不算还原完：下载器可能还没落盘就重启，读回旧限速。账本留到下一次
-        // 检查不再需要写为止。
+        // 写成功不算还原完：下载器可能还没落盘就重启，读回旧限速。只有定时检查
+        // 能把读回值当作确认；主动释放、配置保存和停机只写不删。
         return DirectionPlan {
-            ledger: write.map_or_else(ThrottleLedger::default, |_| ledger),
+            ledger: if confirm {
+                write.map_or_else(ThrottleLedger::default, |_| ledger)
+            } else {
+                ledger
+            },
             write,
         };
     };
@@ -510,7 +515,7 @@ impl PlaybackThrottleService {
         self.inner.tick().await
     }
 
-    /// 正常停机：尽力还原限速；写不成或超时保留账本，下次启动再还原。
+    /// 正常停机：尽力还原限速，账本总是留到下次启动再确认：被打断的写入可能还在路上。
     pub async fn shutdown(&self) {
         // 先打断其他操作：它们可能正占着锁等一台离线的下载器，也可能在还原之后再限一次。
         self.inner.shutdown.cancel();
@@ -563,8 +568,8 @@ impl PlaybackThrottleService {
     }
 
     /// 更新下载器：地址或类型变化时，同一把锁内先按旧记录尽力放手再更新。放手失败只记
-    /// warn（日志带原值）；放手成功、类型变了或另一条记录已在新地址，更新时就在同一个
-    /// 事务里删掉账本，免得旧机器的原值按新类型恢复或写进那一台。其他字段不必等锁；
+    /// warn（日志带原值）；放手成功、类型变了或另一条记录已在新地址且有账本，更新时就
+    /// 在同一个事务里删掉账本，免得旧机器的原值按新类型恢复或写进那一台。其他字段不必等锁；
     /// 任何更新都清运行态，丢弃旧退避。
     pub async fn update_downloader(
         &self,
@@ -579,16 +584,16 @@ impl PlaybackThrottleService {
         let update = async {
             let mut clear_throttle_state = false;
             if endpoint_changed {
-                let records = self.inner.downloaders.list_all().await?;
-                let endpoint_conflict = next_endpoint.0 != old.kind
-                    || records.iter().any(|record| {
-                        record.id != downloader_id && endpoint_key(record) == next_endpoint
-                    });
-                let released = self
+                clear_throttle_state = next_endpoint.0 != old.kind;
+                for record in self.inner.downloaders.list_all().await? {
+                    if record.id != downloader_id && endpoint_key(&record) == next_endpoint {
+                        clear_throttle_state |= self.inner.repo.has_state(record.id).await?;
+                    }
+                }
+                clear_throttle_state |= self
                     .inner
                     .release_downloader_best_effort(downloader_id, "update")
                     .await;
-                clear_throttle_state = endpoint_conflict || released;
             }
             let result = self
                 .inner
@@ -653,7 +658,7 @@ impl PlaybackThrottleService {
                 self.inner.runtime_lock().config = Some(updated.clone());
                 self.inner.http.downloader_controls().clear_rejected();
                 self.inner.reset_schedule();
-                if let Err(error) = self.inner.evaluate_locked().await {
+                if let Err(error) = self.inner.evaluate_locked(false).await {
                     tracing::debug!("playback throttle immediate evaluate failed: {error}");
                 }
                 Ok(())
@@ -700,7 +705,7 @@ impl Inner {
         self.reset_schedule();
         let config = self.config().await?;
         self.runtime_lock().manual_release = config.enabled && !self.sessions.is_empty();
-        self.scan(Target::default(), Instant::now()).await
+        self.scan(Target::default(), Instant::now(), false).await
     }
 
     async fn config(&self) -> Result<PlaybackThrottleConfig, PlaybackThrottleError> {
@@ -730,7 +735,7 @@ impl Inner {
     }
 
     async fn tick(&self) -> Result<(), PlaybackThrottleError> {
-        self.with_lock(self.evaluate_locked()).await
+        self.with_lock(self.evaluate_locked(true)).await
     }
 
     fn should_reconcile(&self, downloader_id: i64, target: Target, now: Instant) -> bool {
@@ -765,7 +770,7 @@ impl Inner {
                 return Ok(());
             };
             baselines = Some(state.ledgers.clone().map(|ledger| ledger.baseline));
-            self.reconcile_downloader(&record, Some(&state), Target::default())
+            self.reconcile_downloader(&record, Some(&state), Target::default(), false)
                 .await
         }
         .await;
@@ -804,7 +809,12 @@ impl Inner {
     }
 
     /// 唯一扫描入口：遍历全部下载器；启用且被配置选中的平分目标总额，否则放手。
-    async fn scan(&self, total: Target, now: Instant) -> Result<(), PlaybackThrottleError> {
+    async fn scan(
+        &self,
+        total: Target,
+        now: Instant,
+        confirm: bool,
+    ) -> Result<(), PlaybackThrottleError> {
         let config = self.config().await?;
         let mut records = self.downloaders.list_all().await?;
         let states = self.repo.list_states().await?;
@@ -833,7 +843,7 @@ impl Inner {
             self.should_reconcile(record.id, target, now)
                 .then_some(async move {
                     let result = self
-                        .reconcile_downloader(&record, state.as_ref(), target)
+                        .reconcile_downloader(&record, state.as_ref(), target, confirm)
                         .await;
                     self.runtime_lock()
                         .downloaders
@@ -846,7 +856,7 @@ impl Inner {
         Ok(())
     }
 
-    async fn evaluate_locked(&self) -> Result<(), PlaybackThrottleError> {
+    async fn evaluate_locked(&self, confirm: bool) -> Result<(), PlaybackThrottleError> {
         let now = Instant::now();
         let config = self.config().await?;
         let summary = config
@@ -894,7 +904,7 @@ impl Inner {
             self.runtime_lock().downloaders.clear();
             return Ok(());
         }
-        self.scan(target, now).await
+        self.scan(target, now, confirm).await
     }
 
     async fn reconcile_downloader(
@@ -902,6 +912,7 @@ impl Inner {
         record: &DownloaderRecord,
         state: Option<&PlaybackThrottleState>,
         target: Target,
+        confirm: bool,
     ) -> Result<(), ReconcileError> {
         let driver = DownloaderDriver::from_record_without_breaker(self.http.clone(), record)?;
         let snapshot = driver.transfer_snapshot().await?;
@@ -935,7 +946,7 @@ impl Inner {
         }
         let mut writes = [None; 4];
         for (index, (current, desired)) in current.into_iter().zip(desired).enumerate() {
-            let plan = plan_direction(next.ledgers[index].clone(), current, desired);
+            let plan = plan_direction(next.ledgers[index].clone(), current, desired, confirm);
             next.ledgers[index] = plan.ledger;
             writes[index] = plan.write;
         }
@@ -1519,7 +1530,7 @@ mod tests {
             ),
         ];
         for (name, ledger, current, desired, baseline, written, write) in cases {
-            let plan = plan_direction(ledger, current, desired);
+            let plan = plan_direction(ledger, current, desired, true);
             assert_eq!(plan.ledger.baseline, baseline, "{name}: baseline");
             assert_eq!(plan.ledger.written, written, "{name}: written");
             assert_eq!(plan.write, write, "{name}: write");

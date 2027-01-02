@@ -325,6 +325,15 @@ impl PlaybackThrottleRepo {
         row.as_ref().map(state_from_row).transpose()
     }
 
+    /// 该下载器是否有账本行（不解析内容，损坏的账本也算有）。
+    pub async fn has_state(&self, downloader_id: i64) -> Result<bool, StorageError> {
+        let row = sqlx::query("SELECT 1 FROM playback_throttle_state WHERE downloader_id = ?")
+            .bind(downloader_id)
+            .fetch_optional(self.pools.read())
+            .await?;
+        Ok(row.is_some())
+    }
+
     /// 列出全部下载器账本。
     pub async fn list_states(&self) -> Result<Vec<PlaybackThrottleState>, StorageError> {
         let sql = format!("SELECT {STATE_COLUMNS} FROM playback_throttle_state");

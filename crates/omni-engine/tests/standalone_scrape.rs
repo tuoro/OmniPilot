@@ -48,6 +48,7 @@ struct Mock {
     detail_entered: Arc<AtomicUsize>,
     detail_gate: Option<Arc<tokio::sync::Semaphore>>,
     empty_detail: Arc<AtomicBool>,
+    empty_search: Arc<AtomicBool>,
 }
 
 async fn hold_detail_gate(mock: &Mock) {
@@ -102,6 +103,9 @@ fn tv_json(id: u64, base: &str) -> Value {
 
 async fn mock_search_movie(State(mock): State<Mock>) -> Json<Value> {
     mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
+    if mock.empty_search.load(Ordering::SeqCst) {
+        return Json(json!({"page": 1, "total_pages": 1, "total_results": 0, "results": []}));
+    }
     let result = movie_json(
         550,
         "Fight Club",
@@ -121,6 +125,9 @@ async fn mock_search_movie(State(mock): State<Mock>) -> Json<Value> {
 
 async fn mock_search_tv(State(mock): State<Mock>) -> Json<Value> {
     mock.tmdb_hits.fetch_add(1, Ordering::SeqCst);
+    if mock.empty_search.load(Ordering::SeqCst) {
+        return Json(json!({"page": 1, "total_pages": 1, "total_results": 0, "results": []}));
+    }
     Json(json!({
         "page": 1,
         "total_pages": 1,
@@ -300,6 +307,7 @@ async fn spawn_mock_with_gate(gated: bool) -> (SocketAddr, Mock) {
         detail_entered: Arc::new(AtomicUsize::new(0)),
         detail_gate: gated.then(|| Arc::new(tokio::sync::Semaphore::new(0))),
         empty_detail: Arc::new(AtomicBool::new(false)),
+        empty_search: Arc::new(AtomicBool::new(false)),
     };
     let router = Router::new()
         .route("/search/movie", get(mock_search_movie))
@@ -2638,6 +2646,35 @@ async fn identify_item_validation_failure_keeps_cached_empty_detail() {
         "validation failure must not clear the cache"
     );
     assert_eq!(mock.tmdb_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scrape_path_without_tmdb_id_clears_empty_search_cache() {
+    let (harness, mock, library, service) = setup("scrape-path-empty-search-cache").await;
+    let root = root_dir(&harness, "movies");
+    create_root(&library, "Movies", LibraryRootKind::Movies, &root, true).await;
+    let movie = root.join("Fight Club (1999).mkv");
+    write_file(&movie, b"video-bytes");
+
+    mock.empty_search.store(true, Ordering::SeqCst);
+    service
+        .scrape_path(&path_str(&movie), sidecar_options())
+        .await
+        .expect("empty search scrape");
+    let hits_after_empty = mock.tmdb_hits.load(Ordering::SeqCst);
+    assert!(hits_after_empty > 0);
+
+    mock.empty_search.store(false, Ordering::SeqCst);
+    let report = service
+        .scrape_path(&path_str(&movie), sidecar_options())
+        .await
+        .expect("manual scrape without tmdb id");
+    assert_eq!(report.failed, 0, "{:?}", report.items);
+    assert_eq!(report.items[0].title.as_deref(), Some("Fight Club"));
+    assert!(
+        mock.tmdb_hits.load(Ordering::SeqCst) > hits_after_empty,
+        "manual scrape must refetch after an empty search was cached"
+    );
 }
 
 #[tokio::test]

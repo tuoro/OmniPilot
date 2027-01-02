@@ -208,6 +208,33 @@ pub struct DownloadTaskRepo {
     pools: DbPools,
 }
 
+/// 合并同一个种子的媒体信息：两边都带了而且不一样才算换了媒体，换了就全部照新的写；
+/// 没换的话，新任务没带的沿用原来的。
+fn merge_task_media<'a>(
+    stored: &'a DownloadTaskRecord,
+    task: &'a NewDownloadTask,
+) -> (MediaType, Option<&'a str>, Option<&'a str>, Option<i64>) {
+    let differs = |old: Option<&str>, new: Option<&str>| old.zip(new).is_some_and(|(a, b)| a != b);
+    let (old_source, old_id) = (stored.media_source.as_deref(), stored.media_id.as_deref());
+    let (source, id) = (task.media_source.as_deref(), task.media_id.as_deref());
+    let type_differs = stored.media_type != task.media_type
+        && ![stored.media_type, task.media_type].contains(&MediaType::Unknown);
+    if type_differs || differs(old_source, source) || differs(old_id, id) {
+        return (task.media_type, source, id, task.season);
+    }
+    let media_type = if task.media_type == MediaType::Unknown {
+        stored.media_type
+    } else {
+        task.media_type
+    };
+    (
+        media_type,
+        source.or(old_source),
+        id.or(old_id),
+        task.season.or(stored.season),
+    )
+}
+
 impl DownloadTaskRepo {
     /// 使用现有连接池构造仓储。
     #[must_use]
@@ -256,23 +283,8 @@ impl DownloadTaskRepo {
                     "download task belongs to another user".to_owned(),
                 ));
             }
-            let stored = (
-                existing_record.media_type,
-                existing_record.media_source.as_deref(),
-                existing_record.media_id.as_deref(),
-            );
-            // 裸磁力没有媒体信息，搜索结果可能只有类型：和原来的不冲突就保留原来的。
-            let media = match (
-                task.media_type,
-                task.media_source.as_deref(),
-                task.media_id.as_deref(),
-            ) {
-                (kind, None, None) if kind == MediaType::Unknown || kind == stored.0 => stored,
-                incoming => incoming,
-            };
-            let season = task
-                .season
-                .or(existing_record.season.filter(|_| media == stored));
+            let (media_type, media_source, media_id, season) =
+                merge_task_media(&existing_record, task);
             sqlx::query(
                 "UPDATE download_tasks SET user_id = ?, title = ?, site_id = ?, site_name = ?, \
                  media_type = ?, media_source = ?, media_id = ?, season = ?, episodes = ?, \
@@ -283,9 +295,9 @@ impl DownloadTaskRepo {
             .bind(&task.title)
             .bind(task.site_id)
             .bind(task.site_name.as_deref())
-            .bind(media.0.as_str())
-            .bind(media.1)
-            .bind(media.2)
+            .bind(media_type.as_str())
+            .bind(media_source)
+            .bind(media_id)
             .bind(season)
             .bind(task.episodes.as_deref())
             .bind(task.save_path.as_deref())

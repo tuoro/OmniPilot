@@ -627,14 +627,7 @@ impl MediaServerClient {
                     .append_pair("X-Plex-Container-Size", &EPISODE_PAGE_SIZE.to_string());
                 Ok(url)
             },
-            |value| {
-                let Some(items) = plex_container(value)?.get("Metadata") else {
-                    return Ok(&[][..]);
-                };
-                items.as_array().map(Vec::as_slice).ok_or_else(|| {
-                    ClientError::InvalidResponse("plex Metadata is not an array".to_owned())
-                })
-            },
+            |value| plex_metadata(plex_container(value)?.get("Metadata")),
             visit,
         )
         .await
@@ -693,6 +686,16 @@ fn plex_container(value: &Value) -> Result<&serde_json::Map<String, Value>, Clie
         .ok_or_else(|| {
             ClientError::InvalidResponse("plex response is missing MediaContainer".to_owned())
         })
+}
+
+/// Plex 的 `Metadata` 只有缺字段时才是空；存在但不是数组是协议错误。
+fn plex_metadata(metadata: Option<&Value>) -> Result<&[Value], ClientError> {
+    match metadata {
+        None => Ok(&[]),
+        Some(items) => items.as_array().map(Vec::as_slice).ok_or_else(|| {
+            ClientError::InvalidResponse("plex Metadata is not an array".to_owned())
+        }),
+    }
 }
 
 fn normalize_title(raw: &str) -> String {
@@ -807,21 +810,17 @@ fn plex_item_matches(item: &Value, query: &MediaLibraryQuery) -> bool {
 
 fn plex_find_items(value: &Value, query: &MediaLibraryQuery) -> Result<Vec<String>, ClientError> {
     let container = plex_container(value)?;
-    let mut ids: Vec<String> = container
-        .get("Metadata")
+    let mut items: Vec<&Value> = plex_metadata(container.get("Metadata"))?.iter().collect();
+    for hub in container
+        .get("Hub")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .chain(
-            container
-                .get("Hub")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|hub| hub.get("Metadata"))
-                .filter_map(Value::as_array)
-                .flatten(),
-        )
+    {
+        items.extend(plex_metadata(hub.get("Metadata"))?);
+    }
+    let mut ids: Vec<String> = items
+        .into_iter()
         .filter(|item| plex_item_matches(item, query))
         .filter_map(plex_rating_key)
         .collect();

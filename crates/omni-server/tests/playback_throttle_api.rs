@@ -450,6 +450,12 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
             "create offset {offset}: {}",
             response.text()
         );
+        let body = response.json();
+        assert_eq!(
+            body["details"][0]["location"],
+            json!(["body", "episode_offset"]),
+            "create offset {offset}: {body}"
+        );
     }
     let created = app
         .request(
@@ -531,6 +537,12 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
             StatusCode::UNPROCESSABLE_ENTITY,
             "patch offset {offset}: {}",
             response.text()
+        );
+        let body = response.json();
+        assert_eq!(
+            body["details"][0]["location"],
+            json!(["body", "episode_offset"]),
+            "patch offset {offset}: {body}"
         );
     }
     let patched = app
@@ -626,6 +638,43 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
     assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text());
     assert_eq!(accepted.json()["episode_offset"], 11);
     assert_eq!(accepted.json()["downloaded_episodes"], json!([1]));
+
+    let total_set = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"total_episodes": 20})),
+        )
+        .await;
+    assert_eq!(total_set.status, StatusCode::OK, "{}", total_set.text());
+    let both_missing = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{sub_id}"),
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({"season": 3})),
+        )
+        .await;
+    assert_eq!(
+        both_missing.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        both_missing.text()
+    );
+    let body = both_missing.json();
+    assert_eq!(
+        body["details"][0]["location"],
+        json!(["body", "downloaded_episodes"]),
+        "{body}"
+    );
+    let message = body["details"][0]["message"].as_str().expect("message");
+    assert!(message.contains("请同时提交已下载集数"), "{message}");
+    assert!(message.contains("请同时提交总集数"), "{message}");
+    assert!(
+        !message.contains("total_episodes:"),
+        "the second reason must not keep its field prefix: {message}"
+    );
 
     let null_reset_response = app
         .request(
@@ -761,11 +810,39 @@ async fn subscription_episode_offset_is_exposed_and_validated() {
             "MCP message must not carry internal error prefixes, got: {message}"
         );
     }
+    let missing_downloader = mcp_create_subscription(
+        &app,
+        &raw_key,
+        json!({
+            "title": "MCP Missing Downloader",
+            "media_type": "tv",
+            "media_source": "tmdb",
+            "media_id": "1004",
+            "season": 1,
+            "downloader_id": 999_999
+        }),
+    )
+    .await;
+    assert_eq!(
+        missing_downloader.status,
+        StatusCode::OK,
+        "{}",
+        missing_downloader.text()
+    );
+    let body = missing_downloader.json();
+    assert_eq!(body["error"]["code"], -32602, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        json!("downloader_id: downloader does not exist"),
+        "{body}"
+    );
 }
 
 mod startup_recovery {
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use axum::Router;
     use axum::body::Bytes;
@@ -788,6 +865,8 @@ mod startup_recovery {
     struct Mock {
         requests: Arc<Mutex<Vec<String>>>,
         up_limit: Arc<Mutex<u64>>,
+        dl_limit: Arc<Mutex<u64>>,
+        fail_set_preferences: Arc<AtomicBool>,
     }
 
     impl Default for Mock {
@@ -795,6 +874,8 @@ mod startup_recovery {
             Self {
                 requests: Arc::new(Mutex::new(Vec::new())),
                 up_limit: Arc::new(Mutex::new(307_200)),
+                dl_limit: Arc::new(Mutex::new(1_024_000)),
+                fail_set_preferences: Arc::new(AtomicBool::new(false)),
             }
         }
     }
@@ -823,13 +904,15 @@ mod startup_recovery {
             .lock()
             .expect("mock lock")
             .push("GET /api/v2/transfer/info".to_owned());
+        let up_limit = *mock.up_limit.lock().expect("mock lock");
+        let dl_limit = *mock.dl_limit.lock().expect("mock lock");
         (
             StatusCode::OK,
             axum::Json(serde_json::json!({
                 "up_info_speed": 0,
                 "dl_info_speed": 0,
-                "up_rate_limit": 307_200,
-                "dl_rate_limit": 1_024_000
+                "up_rate_limit": up_limit,
+                "dl_rate_limit": dl_limit
             })),
         )
             .into_response()
@@ -845,13 +928,14 @@ mod startup_recovery {
             .expect("mock lock")
             .push("GET /api/v2/app/preferences".to_owned());
         let up_limit = *mock.up_limit.lock().expect("mock lock");
+        let dl_limit = *mock.dl_limit.lock().expect("mock lock");
         (
             StatusCode::OK,
             axum::Json(serde_json::json!({
                 "limit_utp_rate": true,
                 "limit_tcp_overhead": true,
                 "up_limit": up_limit,
-                "dl_limit": 1_024_000,
+                "dl_limit": dl_limit,
                 "alt_up_limit": 0,
                 "alt_dl_limit": 0
             })),
@@ -875,11 +959,16 @@ mod startup_recovery {
             .lock()
             .expect("mock lock")
             .push(request.clone());
-        if set_preferences_json(&request)
-            .and_then(|payload| payload.get("up_limit").and_then(Value::as_u64))
-            == Some(512_000)
-        {
-            *mock.up_limit.lock().expect("mock lock") = 512_000;
+        if mock.fail_set_preferences.load(Ordering::SeqCst) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "fail").into_response();
+        }
+        if let Some(payload) = set_preferences_json(&request) {
+            if let Some(value) = payload.get("up_limit").and_then(Value::as_u64) {
+                *mock.up_limit.lock().expect("mock lock") = value;
+            }
+            if let Some(value) = payload.get("dl_limit").and_then(Value::as_u64) {
+                *mock.dl_limit.lock().expect("mock lock") = value;
+            }
         }
         (StatusCode::OK, "").into_response()
     }
@@ -896,14 +985,16 @@ mod startup_recovery {
         (StatusCode::NOT_FOUND, "").into_response()
     }
 
-    #[tokio::test]
-    async fn startup_recovers_stale_active_throttle_state() {
-        let dir = TempDir::new("prc-startup-recovery");
+    async fn seed_stale_state(
+        label: &str,
+    ) -> (TempDir, AppConfig, i64, PlaybackThrottleRepo, Mock) {
+        let dir = TempDir::new(label);
         let config = AppConfig {
             data_dir: dir.path.clone(),
             ..AppConfig::default()
         };
         let (addr, mock) = spawn_mock().await;
+        mock.fail_set_preferences.store(true, Ordering::SeqCst);
         let state = init_state(config.clone()).await.expect("first init_state");
         let downloader = state
             .downloaders
@@ -934,24 +1025,46 @@ mod startup_recovery {
         };
         repo.save_state(&ledger).await.expect("save state");
         drop(state);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (dir, config, downloader.id, repo, mock)
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_stale_active_throttle_state() {
+        let (_dir, config, downloader_id, _repo, mock) =
+            seed_stale_state("prc-startup-recovery").await;
+        mock.fail_set_preferences.store(false, Ordering::SeqCst);
 
         let recovered_state = init_state(config).await.expect("second init_state");
-        recovered_state
-            .playback_throttle
-            .tick()
+        let recovered_repo = PlaybackThrottleRepo::new(recovered_state.db.pool().clone());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while *mock.up_limit.lock().expect("mock lock") != 512_000 {
+            assert!(
+                Instant::now() < deadline,
+                "background ticker must restore the residual limit"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        while recovered_repo
+            .get_state(downloader_id)
             .await
-            .expect("first tick releases residual state");
-        recovered_state
-            .playback_throttle
-            .restore_all()
-            .await
-            .expect("next check confirms restore");
+            .expect("state")
+            .is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the next background check must confirm the restore"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let requests = mock.requests.lock().expect("mock lock").clone();
         assert!(
             requests.iter().any(|request| {
                 set_preferences_json(request).is_some_and(|payload| {
                     payload.get("up_limit").and_then(Value::as_u64) == Some(512_000)
                         && payload.get("dl_limit").is_none()
+                        && payload.get("alt_up_limit").is_none()
+                        && payload.get("alt_dl_limit").is_none()
                 })
             }),
             "startup must restore regular upload limit only: {requests:?}"
@@ -970,12 +1083,93 @@ mod startup_recovery {
             "forbidden qB toggle endpoint must never be called"
         );
         assert!(
-            PlaybackThrottleRepo::new(recovered_state.db.pool().clone())
-                .get_state(downloader.id)
+            recovered_repo
+                .get_state(downloader_id)
                 .await
                 .expect("state")
                 .is_none(),
             "recovered state row must be deleted after release"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_shutdown_restores_active_throttle_before_draining() {
+        use std::process::Command;
+
+        use omni_server::serve;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let (_dir, mut config, downloader_id, repo, mock) =
+            seed_stale_state("prc-serve-shutdown").await;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("free port")
+            .port();
+        config.host = "127.0.0.1".to_owned();
+        config.port = port;
+        let attempts = || {
+            let requests = mock.requests.lock().expect("mock lock");
+            requests
+                .iter()
+                .filter(|request| set_preferences_json(request).is_some())
+                .count()
+        };
+        let baseline_attempts = attempts();
+        let steps = async {
+            // 先占住信号：服务还没装好处理器时，信号会直接结束测试进程。
+            let _term = signal(SignalKind::terminate()).expect("sigterm handler");
+            let mut slow = loop {
+                if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            slow.write_all(
+                b"POST /api/v1/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n",
+            )
+            .await
+            .expect("slow request");
+            // 收到 100 说明服务正在等正文，优雅停机会一直等这条连接。
+            let mut interim = [0_u8; 12];
+            slow.read_exact(&mut interim).await.expect("100 continue");
+            assert_eq!(&interim, b"HTTP/1.1 100");
+            while attempts() == baseline_attempts {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(*mock.up_limit.lock().expect("mock lock"), 307_200);
+            mock.fail_set_preferences.store(false, Ordering::SeqCst);
+            for _ in 0..2 {
+                let status = Command::new("kill")
+                    .args(["-TERM", &std::process::id().to_string()])
+                    .status()
+                    .expect("send SIGTERM");
+                assert!(status.success());
+            }
+            // 后台检查失败后 5 秒才重试，2 秒内还原只能来自停机。
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *mock.up_limit.lock().expect("mock lock") != 512_000 {
+                assert!(
+                    Instant::now() < deadline,
+                    "shutdown restore must not wait for the open connection"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            drop(slow);
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(serve(config), steps)
+        })
+        .await
+        .expect("serve must stop after the connection closes");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let pending = repo
+            .get_state(downloader_id)
+            .await
+            .expect("state")
+            .expect("ledger kept until the next check");
+        assert!(pending.ledgers[0].is_occupied());
     }
 }

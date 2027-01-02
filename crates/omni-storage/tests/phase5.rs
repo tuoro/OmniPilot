@@ -888,7 +888,10 @@ async fn subscription_patch_identity_requires_total_and_immediate_recheck() {
         matches!(
             &error,
             StorageError::InvalidData(message)
-                if message.contains("downloaded_episodes") && message.contains("total_episodes")
+                if message.starts_with("downloaded_episodes: ")
+                    && message.contains("请同时提交已下载集数")
+                    && message.contains("请同时提交总集数")
+                    && !message.contains("total_episodes:")
         ),
         "unexpected error: {error:?}"
     );

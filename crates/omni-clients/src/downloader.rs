@@ -781,17 +781,18 @@ impl DownloaderDriver {
     }
 }
 
-/// 将错误响应体裁剪为安全摘要（先精确脱敏再截断）。
+/// 将错误响应体裁剪为安全摘要（先精确脱敏、转义，再截断）。
 pub(crate) fn sanitize_excerpt(body: &[u8], secrets: &[&str]) -> String {
     let text = String::from_utf8_lossy(body);
     let trimmed = text.trim();
     let exact = redact_exact_secrets(trimmed, secrets);
     let redacted = redact_secrets_in_text(&exact);
-    let mut message: String = redacted.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
-    if redacted.chars().count() > MAX_ERROR_MESSAGE_CHARS {
+    let escaped = sanitize_for_log(&redacted);
+    let mut message: String = escaped.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
+    if escaped.chars().count() > MAX_ERROR_MESSAGE_CHARS {
         message.push('…');
     }
-    sanitize_for_log(&message)
+    message
 }
 
 /// 由非预期 HTTP 状态码构造脱敏错误。
@@ -946,6 +947,19 @@ mod tests {
         let debug = format!("{source:?}");
         assert!(!debug.contains("passkey"));
         assert!(!debug.contains("secret"));
+    }
+
+    #[test]
+    fn error_excerpt_escapes_before_truncating() {
+        let body = "line\n".repeat(200);
+        let excerpt = sanitize_excerpt(body.as_bytes(), &[]);
+        assert!(
+            excerpt.chars().count() <= MAX_ERROR_MESSAGE_CHARS + 1,
+            "escaped excerpt exceeded the character cap: {}",
+            excerpt.chars().count()
+        );
+        assert!(!excerpt.contains('\n'), "{excerpt}");
+        assert!(excerpt.contains("\\n"), "{excerpt}");
     }
 
     #[test]

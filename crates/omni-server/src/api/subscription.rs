@@ -323,7 +323,7 @@ pub(crate) async fn list_subscriptions(
 
 /// `POST /api/v1/subscriptions`（201）。
 ///
-/// 剧集必须指定季号；总集数按换算后的逻辑集号计数，必须大于正偏移。
+/// 剧集必须指定季号；总集数是最后一集换算后的集号（偏移 +10、原来 100 集要填 110），必须大于集数偏移。
 /// 总集数未知（不传或 `null`）时不会按集数自动完结（整季包提交成功后仍直接完结）。
 pub(crate) async fn create_subscription(
     State(state): State<AppState>,

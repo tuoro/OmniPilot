@@ -157,7 +157,7 @@ fn upsert_torrent(torrents: &mut Vec<Value>, hash: &str, name: &str) {
     torrents.push(torrent);
 }
 
-fn apply_share_limits(torrents: &mut [Value], form: &HashMap<String, String>) {
+fn apply_share_limits(torrents: &mut [Value], form: &HashMap<String, String>, modern: bool) {
     let Some(raw) = form.get("hashes") else {
         return;
     };
@@ -190,11 +190,13 @@ fn apply_share_limits(torrents: &mut [Value], form: &HashMap<String, String>) {
         {
             torrent["inactive_seeding_time_limit"] = json!(value);
         }
-        if let Some(value) = form.get("shareLimitAction") {
-            torrent["share_limit_action"] = json!(value);
-        }
-        if let Some(value) = form.get("shareLimitsMode") {
-            torrent["share_limits_mode"] = json!(value);
+        if modern {
+            if let Some(value) = form.get("shareLimitAction") {
+                torrent["share_limit_action"] = json!(value);
+            }
+            if let Some(value) = form.get("shareLimitsMode") {
+                torrent["share_limits_mode"] = json!(value);
+            }
         }
     }
 }
@@ -246,7 +248,7 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
         }
         match request.path.as_str() {
             "/api/v2/app/version" => {
-                MockResponse::text(200, if state.modern { "v5.3.2" } else { "v4.6.0" })
+                MockResponse::text(200, if state.modern { "v5.3.2" } else { "v4.6.7" })
             }
             "/api/v2/torrents/add" => {
                 let content_type = request
@@ -336,24 +338,37 @@ fn qb_handler(state: Arc<Mutex<QbState>>) -> impl Fn(&MockRequest) -> MockRespon
             "/api/v2/torrents/files" => MockResponse::json(200, json!([])),
             "/api/v2/torrents/setShareLimits" => {
                 let form = form_map(&request.body);
-                if state.modern {
-                    let missing: Vec<&str> = [
+                let required: &[&str] = if state.modern {
+                    &[
+                        "hashes",
+                        "ratioLimit",
+                        "seedingTimeLimit",
                         "inactiveSeedingTimeLimit",
                         "shareLimitAction",
                         "shareLimitsMode",
                     ]
-                    .into_iter()
+                } else {
+                    &[
+                        "hashes",
+                        "ratioLimit",
+                        "seedingTimeLimit",
+                        "inactiveSeedingTimeLimit",
+                    ]
+                };
+                let missing: Vec<&str> = required
+                    .iter()
+                    .copied()
                     .filter(|key| !form.contains_key(*key))
                     .collect();
-                    if !missing.is_empty() {
-                        return MockResponse::text(
-                            400,
-                            &format!("Missing required parameters: {}", missing.join(", ")),
-                        );
-                    }
+                if !missing.is_empty() {
+                    return MockResponse::text(
+                        400,
+                        &format!("Missing required parameters: {}", missing.join(", ")),
+                    );
                 }
                 state.share_forms.push(form.clone());
-                apply_share_limits(&mut state.torrents, &form);
+                let modern = state.modern;
+                apply_share_limits(&mut state.torrents, &form, modern);
                 MockResponse::text(200, "")
             }
             _ => MockResponse::text(404, "Not Found"),
@@ -382,7 +397,7 @@ async fn qb_login_supports_old_and_new_webapi_success_and_failure() {
             .test_connection()
             .await
             .unwrap_or_else(|error| panic!("modern={modern}: login must succeed: {error:?}"));
-        assert_eq!(version, if modern { "v5.3.2" } else { "v4.6.0" });
+        assert_eq!(version, if modern { "v5.3.2" } else { "v4.6.7" });
 
         state.lock().expect("lock").password = "wrong".to_owned();
         let http = HttpClient::new(8, 4).expect("http client");
@@ -412,7 +427,7 @@ async fn qb_legacy_login_keeps_first_sid_cookie() {
         .test_connection()
         .await
         .expect("first SID must win over a later proxy SID");
-    assert_eq!(version, "v4.6.0");
+    assert_eq!(version, "v4.6.7");
 }
 
 #[tokio::test]
@@ -493,10 +508,10 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
     for modern in [false, true] {
         let (_server, state, client) = setup(modern).await;
         let mut torrent = existing_torrent(HASH);
+        torrent["ratio_limit"] = json!(1.5);
+        torrent["seeding_time_limit"] = json!(120);
+        torrent["inactive_seeding_time_limit"] = json!(240);
         if modern {
-            torrent["ratio_limit"] = json!(1.5);
-            torrent["seeding_time_limit"] = json!(120);
-            torrent["inactive_seeding_time_limit"] = json!(240);
             torrent["share_limit_action"] = json!("Stop");
             torrent["share_limits_mode"] = json!("MatchAll");
         }
@@ -520,16 +535,16 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
             Some("2"),
             "modern={modern}"
         );
+        assert_eq!(
+            forms[0].get("seedingTimeLimit").map(String::as_str),
+            Some("120"),
+            "unset seeding time must keep current value"
+        );
+        assert_eq!(
+            forms[0].get("inactiveSeedingTimeLimit").map(String::as_str),
+            Some("240")
+        );
         if modern {
-            assert_eq!(
-                forms[0].get("seedingTimeLimit").map(String::as_str),
-                Some("120"),
-                "unset seeding time must keep current value"
-            );
-            assert_eq!(
-                forms[0].get("inactiveSeedingTimeLimit").map(String::as_str),
-                Some("240")
-            );
             assert_eq!(
                 forms[0].get("shareLimitAction").map(String::as_str),
                 Some("Stop")
@@ -539,15 +554,6 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
                 Some("MatchAll")
             );
         } else {
-            assert_eq!(
-                forms[0].get("seedingTimeLimit").map(String::as_str),
-                Some("-2"),
-                "legacy responses without the field fall back to defaults"
-            );
-            assert_eq!(
-                forms[0].get("inactiveSeedingTimeLimit").map(String::as_str),
-                Some("-2")
-            );
             assert_eq!(
                 forms[0].get("shareLimitAction").map(String::as_str),
                 Some("Default")
@@ -563,16 +569,20 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
             json!(2.0),
             "modern={modern}: setShareLimits must update the torrent state"
         );
+        assert_eq!(torrents[0]["seeding_time_limit"], json!(120));
+        assert_eq!(torrents[0]["inactive_seeding_time_limit"], json!(240));
         if modern {
-            assert_eq!(torrents[0]["seeding_time_limit"], json!(120));
-            assert_eq!(torrents[0]["inactive_seeding_time_limit"], json!(240));
             assert_eq!(torrents[0]["share_limit_action"], json!("Stop"));
             assert_eq!(torrents[0]["share_limits_mode"], json!("MatchAll"));
         } else {
-            assert_eq!(torrents[0]["seeding_time_limit"], json!(-2));
-            assert_eq!(torrents[0]["inactive_seeding_time_limit"], json!(-2));
-            assert_eq!(torrents[0]["share_limit_action"], json!("Default"));
-            assert_eq!(torrents[0]["share_limits_mode"], json!("Default"));
+            assert!(
+                torrents[0].get("share_limit_action").is_none(),
+                "4.6.7 torrents have no share_limit_action"
+            );
+            assert!(
+                torrents[0].get("share_limits_mode").is_none(),
+                "4.6.7 torrents have no share_limits_mode"
+            );
         }
 
         state.lock().expect("lock").share_forms.clear();
@@ -602,10 +612,7 @@ async fn qb_share_limits_preserve_unset_current_values_and_default_only_legacy()
             "modern={modern}: ratio written by the first update must survive"
         );
         assert_eq!(torrents[0]["seeding_time_limit"], json!(300));
-        assert_eq!(
-            torrents[0]["inactive_seeding_time_limit"],
-            json!(if modern { 240 } else { -2 })
-        );
+        assert_eq!(torrents[0]["inactive_seeding_time_limit"], json!(240));
     }
 }
 

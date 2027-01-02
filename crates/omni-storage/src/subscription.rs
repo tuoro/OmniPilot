@@ -120,7 +120,7 @@ pub struct SubscriptionRecord {
     pub season: Option<i64>,
     /// 集数偏移（`-2000..=2000`）；换算后的集号 = 发布标题里的集号 + 偏移。
     pub episode_offset: i64,
-    /// 可选总集数（按换算后的逻辑集号计数，必须大于正偏移；用于判断剧集自动完结）。
+    /// 可选总集数（最后一集换算后的集号，必须大于集数偏移；偏移 +10、原来 100 集要填 110，填 100 会漏最后 10 集；用于判断剧集自动完结）。
     pub total_episodes: Option<i64>,
     /// 已下载集数（去重、升序）。
     pub downloaded_episodes: Vec<u32>,
@@ -171,7 +171,7 @@ pub struct NewSubscription {
     pub season: Option<i64>,
     /// 集数偏移（默认 0，范围 `-2000..=2000`）。
     pub episode_offset: i64,
-    /// 可选总集数（按换算后的逻辑集号计数，必须大于正偏移）。
+    /// 可选总集数（最后一集换算后的集号，必须大于集数偏移；偏移 +10、原来 100 集要填 110）。
     pub total_episodes: Option<i64>,
     /// 已下载集数。
     pub downloaded_episodes: Vec<u32>,
@@ -1059,17 +1059,23 @@ fn merge_patch(
         && !existing.downloaded_episodes.is_empty()
         && patch.downloaded_episodes.is_none()
     {
-        missing.push(
-            "downloaded_episodes: 修改季、集数偏移、媒体类型、数据源或媒体 ID 时，请同时提交已下载集数：新的一季没下过就提交空列表，旧记录仍然算数就原样提交，偏移填错了就按新偏移换算",
-        );
+        missing.push((
+            "downloaded_episodes",
+            "修改季、集数偏移、媒体类型、数据源或媒体 ID 时，请同时提交已下载集数：新的一季没下过就提交空列表，旧记录仍然算数就原样提交，偏移填错了就按新偏移换算",
+        ));
     }
     if media_changed && existing.total_episodes.is_some() && patch.total_episodes.is_none() {
-        missing.push(
-            "total_episodes: 修改季、媒体类型、数据源或媒体 ID 时，请同时提交总集数：新的一季集数不同就提交新值，不知道就传 null",
-        );
+        missing.push((
+            "total_episodes",
+            "修改季、媒体类型、数据源或媒体 ID 时，请同时提交总集数：新的一季集数不同就提交新值，不知道就传 null",
+        ));
     }
-    if !missing.is_empty() {
-        return Err(StorageError::InvalidData(missing.join("；")));
+    if let Some((field, _)) = missing.first() {
+        let reasons: Vec<&str> = missing.iter().map(|(_, reason)| *reason).collect();
+        return Err(StorageError::InvalidData(format!(
+            "{field}: {}",
+            reasons.join("；")
+        )));
     }
     let total_episodes = validate_total_episodes(
         patch.total_episodes.unwrap_or(existing.total_episodes),

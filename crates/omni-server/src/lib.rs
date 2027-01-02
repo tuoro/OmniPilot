@@ -619,7 +619,21 @@ pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
     if let Some(listener) = abs_listener {
         servers.push(("audiobookshelf", listener, build_abs_app(&state)));
     }
-    let outcome = run_servers(servers).await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_task = AbortOnDrop(spawn_shutdown_signal_task(shutdown_tx.clone()));
+    let serving = async {
+        let outcome = run_servers(servers, &shutdown_tx).await;
+        // 没收到信号、服务自己退出时，也要触发限速还原。
+        let _ = shutdown_tx.send(true);
+        outcome
+    };
+    // 限速还原不等播放连接收尾：有人在播时连接多半不会自己断。
+    let restoring = async {
+        wait_shutdown(shutdown_rx).await;
+        state.playback_throttle.shutdown().await;
+    };
+    let (outcome, ()) = tokio::join!(serving, restoring);
+    signal_task.abort_and_wait().await;
     state.subscription_scheduler.shutdown().await;
     state.module_runtime.shutdown().await;
     state.watcher.shutdown().await;
@@ -629,13 +643,15 @@ pub async fn serve(config: AppConfig) -> Result<(), ServerError> {
 
 /// 运行主服务与可选协议服务，共享单一优雅停机协调器。
 ///
-/// 仅主服务时直接以信号 future 驱动（零额外任务）；多服务时共享 watch 停机信号，
-/// 任一服务先退出（正常或错误）或外部停机信号到达，都会立即通知全部兄弟服务并在
-/// [`SHUTDOWN_GRACE`] 内等待收尾，超时后 `abort_all` 并等待任务结束；共享信号任务
-/// 由 [`AbortOnDrop`] 守卫，正常返回前中止并等待，future 被取消时随 drop 自动中止。
+/// 仅主服务时等它自己收尾；多服务时任一服务先退出（正常或错误）或停机信号到达，都会
+/// 立即通知全部兄弟服务并在 [`SHUTDOWN_GRACE`] 内等待收尾，超时后 `abort_all` 并等待
+/// 任务结束。
 type ProtocolServiceFuture = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
-async fn run_servers(servers: Vec<(&'static str, TcpListener, Router)>) -> Result<(), ServerError> {
+async fn run_servers(
+    servers: Vec<(&'static str, TcpListener, Router)>,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+) -> Result<(), ServerError> {
     if servers.len() <= 1 {
         let Some((_, listener, router)) = servers.into_iter().next() else {
             return Ok(());
@@ -644,16 +660,14 @@ async fn run_servers(servers: Vec<(&'static str, TcpListener, Router)>) -> Resul
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(wait_shutdown(shutdown_tx.subscribe()))
         .await
         .map_err(ServerError::from);
     }
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let signal_task = AbortOnDrop(spawn_shutdown_signal_task(shutdown_tx.clone()));
     let mut services: Vec<(&'static str, ProtocolServiceFuture)> =
         Vec::with_capacity(servers.len());
     for (name, listener, router) in servers {
-        let receiver = shutdown_rx.clone();
+        let receiver = shutdown_tx.subscribe();
         services.push((
             name,
             Box::pin(async move {
@@ -666,10 +680,7 @@ async fn run_servers(servers: Vec<(&'static str, TcpListener, Router)>) -> Resul
             }),
         ));
     }
-    drop(shutdown_rx);
-    let outcome = drive_services(services, &shutdown_tx, SHUTDOWN_GRACE).await;
-    signal_task.abort_and_wait().await;
-    outcome
+    drive_services(services, shutdown_tx, SHUTDOWN_GRACE).await
 }
 
 /// 驱动多个已启动的服务 future，共享同一个 watch 停机信号。

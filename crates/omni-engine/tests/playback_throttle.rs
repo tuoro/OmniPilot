@@ -3119,6 +3119,193 @@ async fn verification_waits_for_average_speed_then_reports_and_recovers() {
 }
 
 #[tokio::test]
+async fn status_tracks_alt_mode_after_failed_limit_write() {
+    let fixture = setup_with_interval(
+        "alt-mode-failed-write",
+        Duration::from_millis(40),
+        0,
+        20_000 * 1024,
+    )
+    .await;
+    fixture.mock.state().alt_speed = true;
+    fixture.mock.state().fail_set_preferences = true;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("record failed write");
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.baseline_limit_bytes,
+        Some((20_000 * 1024) as i64),
+        "alt mode must be visible even when the limit write fails"
+    );
+}
+
+#[tokio::test]
+async fn inactive_mode_change_keeps_active_mode_diagnostic() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.mock.state().up_speed = TARGET_UP * 2;
+    fixture.service.tick().await.expect("apply");
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    fixture.service.tick().await.expect("diagnose");
+    assert_eq!(
+        fixture.service.status().await.expect("status").downloaders[0]
+            .upload
+            .diagnostic
+            .as_deref(),
+        Some("throughput_exceeds_limit")
+    );
+    wait_check().await;
+    fixture.mock.state().alt_up = 20_000 * 1024;
+    fixture.service.tick().await.expect("write inactive mode");
+    let status = fixture.service.status().await.expect("status");
+    assert_eq!(
+        status.downloaders[0].upload.diagnostic.as_deref(),
+        Some("throughput_exceeds_limit"),
+        "changing the inactive mode must not clear the active diagnostic"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_restores_limit_and_keeps_ledger() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    fixture.service.start();
+    fixture.tracker.clear();
+    fixture.service.shutdown().await;
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    let pending = repo_state(&fixture).await.expect("ledger kept");
+    assert!(pending.ledgers[0].is_occupied());
+    wan_session(&fixture, 8_000_000);
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "the background check must not limit again after shutdown"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_restore_failure_keeps_ledger_for_next_start() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture.mock.state().fail_set_preferences = true;
+    fixture.service.shutdown().await;
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let pending = repo_state(&fixture).await.expect("ledger kept");
+    assert!(pending.ledgers[0].is_occupied());
+    fixture.mock.state().fail_set_preferences = false;
+    fixture.tracker.clear();
+    let restarted = restart_service(&fixture);
+    restarted.tick().await.expect("recovery");
+    assert_eq!(fixture.mock.state().regular_up, 0);
+    confirm_restore_service(&restarted).await;
+    assert!(repo_state(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn shutdown_restore_timeout_is_bounded_and_keeps_ledger() {
+    let fixture = setup().await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    fixture
+        .harness
+        .downloaders
+        .update(
+            fixture.downloader_id,
+            &DownloaderPatch {
+                timeout_secs: Some(60),
+                ..DownloaderPatch::default()
+            },
+            false,
+        )
+        .await
+        .expect("downloader timeout update");
+    fixture.mock.gate.hold.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(7), fixture.service.shutdown())
+        .await
+        .expect("shutdown restore must be bounded");
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "shutdown restore must be bounded"
+    );
+    assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let pending = repo_state(&fixture).await.expect("ledger kept");
+    assert!(pending.ledgers[0].is_occupied());
+    fixture.mock.gate.release.notify_one();
+}
+
+#[tokio::test]
+async fn shutdown_restores_others_while_a_check_hangs() {
+    let fixture = setup().await;
+    let offline = QbMock::new(0, 0);
+    add_qb_downloader(&fixture.harness, offline.clone(), "offline").await;
+    fixture
+        .service
+        .update_config(enabled_config(10_000, 256))
+        .await
+        .expect("enable");
+    wan_session(&fixture, 8_000_000);
+    fixture.service.tick().await.expect("apply");
+    assert_ne!(fixture.mock.state().regular_up, 0);
+    offline.gate.hold.store(true, Ordering::SeqCst);
+    fixture.service.start();
+    tokio::time::timeout(Duration::from_secs(5), offline.gate.started.notified())
+        .await
+        .expect("background check hangs on the offline downloader");
+    fixture.service.shutdown().await;
+    assert_eq!(
+        fixture.mock.state().regular_up,
+        0,
+        "a hanging check must not keep the other downloaders limited"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_without_throttle_sends_no_requests() {
+    let fixture = setup().await;
+    let started = Instant::now();
+    fixture.service.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "idle shutdown must not wait for downloaders"
+    );
+    assert!(
+        fixture.mock.state().requests.is_empty(),
+        "idle shutdown must not contact downloaders: {:?}",
+        fixture.mock.state().requests
+    );
+}
+
+#[tokio::test]
 async fn failed_preflight_entry_is_reported() {
     let fixture = setup().await;
     fixture.mock.state().fail_preferences = true;
@@ -3245,7 +3432,7 @@ async fn transmission_alt_mode_switch_during_playback_keeps_both_limits() {
 }
 
 #[tokio::test]
-async fn status_before_tick_still_releases_residual_limit() {
+async fn status_before_tick_does_not_release_residual_limit() {
     let fixture = setup().await;
     fixture
         .service

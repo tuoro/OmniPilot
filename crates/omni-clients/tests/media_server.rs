@@ -1317,3 +1317,54 @@ async fn plex_search_episode_list_and_true_empty_season_media_containers() {
         .expect("real empty season must not be treated as protocol error");
     assert_eq!(real_empty, Vec::<u32>::new());
 }
+
+#[tokio::test]
+async fn plex_non_array_metadata_is_a_protocol_error() {
+    let query = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "douban", "1");
+    let server = MockServer::start(move |request| match request.path.as_str() {
+        "/library/all" => {
+            let title = query_param(request, "title").unwrap_or_default();
+            if title == "BadTop" {
+                MockResponse::json(200, json!({"MediaContainer": {"Metadata": "not-an-array"}}))
+            } else if title == "BadHub" {
+                MockResponse::json(200, json!({"MediaContainer": {"Metadata": []}}))
+            } else {
+                MockResponse::json(
+                    200,
+                    json!({"MediaContainer": {"Metadata": [{
+                        "type": "show", "title": "Show", "year": 2020, "ratingKey": "42"
+                    }]}}),
+                )
+            }
+        }
+        "/hubs/search" => MockResponse::json(
+            200,
+            json!({"MediaContainer": {"Hub": [{"Metadata": {"not": "an-array"}}]}}),
+        ),
+        "/library/metadata/42/children" => {
+            MockResponse::json(200, json!({"MediaContainer": {"Metadata": 7}}))
+        }
+        _ => MockResponse::new(404),
+    })
+    .await;
+    let client = client(MediaServerKind::Plex, &server.base_url());
+    for title in ["BadTop", "BadHub"] {
+        let query = MediaLibraryQuery::new(title, Some(2020), MediaType::Tv, "douban", "1");
+        let error = client
+            .has_item(&query)
+            .await
+            .expect_err("present non-array Metadata must not be treated as empty");
+        assert!(
+            matches!(error, ClientError::InvalidResponse(_)),
+            "{error:?}"
+        );
+    }
+    let error = client
+        .library_episodes(&query, 2)
+        .await
+        .expect_err("children with non-array Metadata must fail");
+    assert!(
+        matches!(error, ClientError::InvalidResponse(_)),
+        "{error:?}"
+    );
+}

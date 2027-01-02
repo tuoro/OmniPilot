@@ -1660,33 +1660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalidate_all_detaches_stale_l1_handle_before_late_empty_write() {
-        let (scraper, dir) = test_scraper(ScraperConfig::default()).await;
-        let (stale_l1, generation) = {
-            let runtime = scraper.runtime_read();
-            (Arc::clone(&runtime.l1), runtime.generation)
-        };
-        assert!(
-            scraper.inner.l1_for_generation(generation).is_some(),
-            "in-flight leader can still obtain its generation's L1 handle"
-        );
-        scraper.invalidate_all();
-        stale_l1
-            .insert(
-                "stale-key".to_owned(),
-                L1Entry::new("{\"empty\":true}".to_owned(), EMPTY_RESULT_TTL),
-            )
-            .await;
-        let current_l1 = Arc::clone(&scraper.runtime_read().l1);
-        assert!(
-            current_l1.get("stale-key").await.is_none(),
-            "an in-flight empty result from before invalidate_all must not enter current L1"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn invalidate_all_does_not_join_stale_inflight_flight() {
+    async fn invalidate_all_isolates_stale_flight_and_l1_write() {
         use crate::model::{MediaInfo, SearchPage};
 
         let (scraper, dir) = test_scraper(ScraperConfig::default()).await;
@@ -1731,6 +1705,55 @@ mod tests {
         release_tx.send(()).expect("release old loader");
         let old = first.await.expect("join old task").expect("old result");
         assert_eq!(old.results[0].title, "old");
+
+        // 失效发生在旧 leader 通过外层检查、正卡在 L2 写入时：写回后必须重新检查
+        // generation，不能再把旧结果写进当前 L1。
+        let (late_started_tx, late_started_rx) = tokio::sync::oneshot::channel();
+        let (late_release_tx, late_release_rx) = tokio::sync::oneshot::channel();
+        let late = {
+            let scraper = scraper.clone();
+            tokio::spawn(async move {
+                scraper
+                    .cached::<SearchPage, _, _>("late-key", "tmdb", || async move {
+                        let _ = late_started_tx.send(());
+                        let _ = late_release_rx.await;
+                        Ok(SearchPage {
+                            results: vec![MediaInfo {
+                                title: "late".to_owned(),
+                                ..MediaInfo::default()
+                            }],
+                            ..SearchPage::default()
+                        })
+                    })
+                    .await
+            })
+        };
+        late_started_rx.await.expect("late loader started");
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.join("test.db").display()))
+                .await
+                .expect("test database opens");
+        let mut conn = pool.acquire().await.expect("test database connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .expect("hold the metadata write lock");
+        late_release_tx.send(()).expect("release late loader");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        scraper.invalidate_all();
+        sqlx::query("ROLLBACK")
+            .execute(&mut *conn)
+            .await
+            .expect("release the metadata write lock");
+        drop(conn);
+        pool.close().await;
+        let late_result = late.await.expect("join late task").expect("late result");
+        assert_eq!(late_result.results[0].title, "late");
+        let current_l1 = Arc::clone(&scraper.runtime_read().l1);
+        assert!(
+            current_l1.get("late-key").await.is_none(),
+            "a stale leader must not write into the current generation L1 after invalidation"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

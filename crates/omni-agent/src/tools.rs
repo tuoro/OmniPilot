@@ -1431,8 +1431,8 @@ async fn create_subscription(
         .create(user, input)
         .await
         .map_err(|error| match &error {
-            SubscribeError::InvalidInput { .. } => {
-                ToolError::InvalidParams(truncate_text(&error.to_string(), 512))
+            SubscribeError::InvalidInput { field, message } => {
+                ToolError::InvalidParams(truncate_text(&format!("{field}: {message}"), 512))
             }
             SubscribeError::Storage(StorageError::InvalidData(detail)) => {
                 ToolError::InvalidParams(truncate_text(detail, 512))

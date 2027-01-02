@@ -31,6 +31,8 @@ const VERIFICATION_TOLERANCE_BYTES: u64 = 65_536;
 const VERIFICATION_TOLERANCE_FACTOR: f64 = 1.25;
 /// 默认后台 tick 间隔。
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// 正常停机时尽力还原限速的最长等待时间。
+const SHUTDOWN_RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 默认成功对账后的复查间隔（5 秒）。
 const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// 写入限速后隔几个复查周期才判断是否生效（默认 20 秒）：qBittorrent 报告的是
@@ -74,7 +76,7 @@ pub struct PlaybackThrottleDirectionStatus {
     pub baseline_limit_bytes: Option<i64>,
     /// 用户原始限速是否启用。
     pub baseline_limit_enabled: Option<bool>,
-    /// 本次已确认写入的限速（字节/秒）。
+    /// 当前生效的限速上限（字节/秒）；用户原有更低的限速时就是原值。
     pub applied_limit_bytes: Option<i64>,
     /// 最近一次观测到的速度（字节/秒）。
     pub observed_bps: Option<i64>,
@@ -450,6 +452,22 @@ impl PlaybackThrottleService {
     /// 执行一次完整评估（由后台 ticker、配置变更或测试直接触发）。
     pub async fn tick(&self) -> Result<(), PlaybackThrottleError> {
         self.inner.tick().await
+    }
+
+    /// 正常停机：停止后台检查并尽力还原限速；写不成或超时保留账本，下次启动再还原。
+    pub async fn shutdown(&self) {
+        // 先停检查：它可能正卡在一台离线的下载器上，占着锁，其他下载器也还原不了。
+        let ticker = self.inner.runtime_lock().ticker.take();
+        if let Some(ticker) = ticker {
+            ticker.abort();
+        }
+        match tokio::time::timeout(SHUTDOWN_RESTORE_TIMEOUT, self.restore_all()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!("playback throttle restore on shutdown failed: {error}");
+            }
+            Err(_) => tracing::warn!("playback throttle restore on shutdown timed out"),
+        }
     }
 
     /// 管理员手动一键解除全部限速；播放尚未结束时锁存到本轮播放全部结束。
@@ -853,6 +871,11 @@ impl Inner {
     ) -> Result<(), ReconcileError> {
         let driver = DownloaderDriver::from_record_without_breaker(self.http.clone(), record)?;
         let snapshot = driver.transfer_snapshot().await?;
+        self.runtime_lock()
+            .downloaders
+            .entry(record.id)
+            .or_default()
+            .alt_speed_enabled = snapshot.alt_speed_enabled;
         let up_desired = target.upload.map(|value| driver.quantize_limit(value));
         let dl_desired = target.download.map(|value| driver.quantize_limit(value));
         let current = [
@@ -882,14 +905,14 @@ impl Inner {
             next.ledgers[index] = plan.ledger;
             writes[index] = plan.write;
         }
-        let wrote_upload = writes[0].is_some() || writes[2].is_some();
-        let wrote_download = writes[1].is_some() || writes[3].is_some();
+        let active = usize::from(snapshot.alt_speed_enabled) * 2;
+        let wrote_upload = writes[active].is_some();
+        let wrote_download = writes[active + 1].is_some();
         // 先记账再写：没写成、响应丢失或断电，下一次检查都认得出来。
         self.persist_state(state, &next).await?;
         driver.set_global_transfer_limits(writes).await?;
         let mut runtime = self.runtime_lock();
         let downloader = runtime.downloaders.entry(record.id).or_default();
-        downloader.alt_speed_enabled = snapshot.alt_speed_enabled;
         let settle = self.check_interval * SETTLE_CHECKS;
         let [upload, download] = active_ledgers(&next, snapshot.alt_speed_enabled);
         update_direction_runtime(

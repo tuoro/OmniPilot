@@ -330,6 +330,28 @@ mod tests {
     }
 
     #[test]
+    fn session_keys_truncate_to_128_bytes_at_char_boundary() {
+        let tracker = PlaybackSessionTracker::with_limits(Duration::from_secs(90), 8);
+        let start = Instant::now();
+        let prefix = "x".repeat(MAX_SESSION_KEY_BYTES);
+        let wan: IpAddr = "203.0.113.7".parse().expect("ip");
+        let lan: IpAddr = "198.51.100.8".parse().expect("ip");
+        tracker.report_at(format!("{prefix}first"), wan, None, start);
+        tracker.report_at(format!("{prefix}second"), lan, None, start);
+        let snapshot = tracker.snapshot_at(start);
+        assert_eq!(
+            snapshot.len(),
+            1,
+            "keys sharing the first 128 bytes must merge"
+        );
+        assert_eq!(snapshot[0].session_key, prefix);
+
+        let truncated = sanitize_key("界".repeat(100));
+        assert_eq!(truncated.len(), 126);
+        assert_eq!(truncated.chars().count(), 42);
+    }
+
+    #[test]
     fn renew_extends_ttl_without_overwriting_client_ip_or_bitrate_and_never_creates() {
         let tracker = PlaybackSessionTracker::with_limits(Duration::from_secs(90), 8);
         let lan: IpAddr = "192.168.1.20".parse().expect("ip");

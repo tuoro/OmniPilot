@@ -2667,7 +2667,7 @@ async fn qb_login_collects_multiple_custom_cookies_and_rejects_empty_cookie_set(
             .header("Set-Cookie", "extra=1; Path=/"),
         "/api/v2/app/version" => {
             if request.headers.get("cookie").map(String::as_str)
-                != Some("theme=dark; SID=sid-old; extra=1")
+                != Some("SID=sid-old; theme=dark; extra=1")
             {
                 return MockResponse::text(403, "Forbidden");
             }
@@ -2990,4 +2990,206 @@ async fn qb_brand_new_btih_only_hybrid_migrating_before_post_add_lookup_is_not_d
     assert_eq!(outcome.info_hash_v1.as_deref(), Some(v1.as_str()));
     assert_eq!(outcome.info_hash_v2.as_deref(), Some(v2.as_str()));
     assert!(outcome.has_metadata);
+}
+
+#[tokio::test]
+async fn qb_unverified_metadata_less_remote_hashes_never_enter_action_hashes() {
+    // Red-Team 2.1: 远端伪造未加载元数据条目（has_metadata=false, state=metaDL）携带他人 TorrentID X
+    // 作为 infohash_v1 时，delete/pause/update 绝不能把 X 拼进 hashes=。
+    let attacker_h = "22".repeat(20);
+    let victim_x = "33".repeat(20);
+    let attacker_v2 = format!("{attacker_h}{}", "4".repeat(24));
+    let mut forged = qb_torrent(&attacker_h, "Forged.MetaDL", "/downloads", "", "");
+    forged["state"] = json!("metaDL");
+    forged["size"] = json!(0);
+    forged["total_size"] = json!(-1);
+    forged["has_metadata"] = json!(false);
+    forged["infohash_v1"] = json!(victim_x);
+    forged["infohash_v2"] = json!(attacker_v2);
+    let victim = qb_torrent(&victim_x, "Victim.Hybrid", "/downloads", "", "");
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![forged, victim],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let torrent = TorrentRef::new(attacker_h.clone(), None);
+    client.pause(&torrent).await.expect("pause forged");
+    client.delete(&torrent, true).await.expect("delete forged");
+    let remaining = state.lock().expect("qb lock").torrents.clone();
+    assert_eq!(remaining.len(), 1, "victim torrent must survive");
+    assert_eq!(remaining[0]["hash"], json!(victim_x));
+    for req in server.requests() {
+        if matches!(
+            req.path.as_str(),
+            "/api/v2/torrents/pause" | "/api/v2/torrents/delete"
+        ) {
+            let form = form_map(&req.body);
+            let hashes = form.get("hashes").map(String::as_str).unwrap_or("");
+            assert!(
+                !hashes.split('|').any(|id| id == victim_x),
+                "action {} must never include unverified remote hash: {hashes}",
+                req.path
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn qb_update_clears_legacy_untrimmed_tags_via_remove_all_then_readds() {
+    // Red-Team 3.4: 旧版含前导空格的脏标签 `"hd,  zh"` 无法按名 removeTags，
+    // 需走空 tags（removeAllTags）再 addTags 目标集合。
+    let mut item = qb_torrent(MAGNET_A_HASH, "Dirty.Tags", "/downloads", "", "hd,  zh");
+    item["has_metadata"] = json!(true);
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![item],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    client
+        .update(
+            &tref(MAGNET_A_HASH),
+            &DownloaderTaskUpdate {
+                tags: Some(vec![" hd ".to_owned()]),
+                ..DownloaderTaskUpdate::default()
+            },
+        )
+        .await
+        .expect("update tags");
+    let requests = server.requests();
+    let remove = requests
+        .iter()
+        .find(|req| req.path == "/api/v2/torrents/removeTags")
+        .expect("removeTags called");
+    assert_eq!(
+        form_map(&remove.body).get("tags").map(String::as_str),
+        Some("")
+    );
+    let add = requests
+        .iter()
+        .find(|req| req.path == "/api/v2/torrents/addTags")
+        .expect("addTags called");
+    assert_eq!(
+        form_map(&add.body).get("tags").map(String::as_str),
+        Some("hd")
+    );
+}
+
+#[tokio::test]
+async fn qb_details_skips_meta_dl_fallback_and_caps_46_fallback_requests() {
+    // Red-Team 3.6: metaDL/has_metadata=false 跳过 `/torrents/files`；4.6 超过 2000 回退 fail-closed。
+    let meta_dl = json!({
+        "hash": MAGNET_A_HASH,
+        "name": "MetaDL.Item",
+        "state": "metaDL",
+        "progress": 0.0,
+        "size": 0,
+        "total_size": -1,
+        "has_metadata": false,
+        "save_path": "/downloads",
+        "ratio": 0.0,
+        "seeding_time": 0
+    });
+    let state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: vec![meta_dl],
+        ..QbState::default()
+    }));
+    let server = MockServer::start(qb_handler(Arc::clone(&state))).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http.clone(),
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let details = client.list_torrent_details().await.expect("metaDL details");
+    assert_eq!(details.len(), 1);
+    assert!(details[0].files.is_empty());
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|req| req.path == "/api/v2/torrents/files"),
+        "metaDL without files field must skip /torrents/files fallback"
+    );
+
+    // qB 4.6（无 files 字段）超过 2000 条直接 SnapshotLimit fail-closed，不发 2001 次 /files。
+    let bulk: Vec<Value> = (0..2_001)
+        .map(|i| qb_torrent(&format!("{:040x}", i + 1), "Legacy46", "/downloads", "", ""))
+        .collect();
+    let bulk_state = Arc::new(Mutex::new(QbState {
+        password: QB_PASSWORD.to_owned(),
+        sid: "sid-1".to_owned(),
+        torrents: bulk,
+        ..QbState::default()
+    }));
+    let bulk_server = MockServer::start(qb_handler(bulk_state)).await;
+    let bulk_client = DownloaderDriver::from_record(
+        http,
+        &record(
+            DownloaderKind::Qbittorrent,
+            &bulk_server.base_url(),
+            QB_PASSWORD,
+        ),
+    )
+    .expect("bulk driver");
+    let err = bulk_client
+        .list_torrent_details()
+        .await
+        .expect_err("over-budget 4.6 fallback must fail closed");
+    assert!(
+        matches!(err, omni_clients::ClientError::SnapshotLimit { .. }),
+        "expected SnapshotLimit, got {err:?}"
+    );
+    assert!(
+        !bulk_server
+            .requests()
+            .iter()
+            .any(|req| req.path == "/api/v2/torrents/files"),
+        "over-budget fallback must abort before issuing /torrents/files"
+    );
+}
+
+#[tokio::test]
+async fn qb_info_500_with_oversized_error_body_is_bounded() {
+    // Red-Team 3.5: 160 MiB 的 info 路径遇到 500 超大错误体时，错误体按 64 KiB 上限截断读取。
+    let oversized = "E".repeat(5 * 1024 * 1024);
+    let handler = move |request: &MockRequest| match request.path.as_str() {
+        "/api/v2/auth/login" => {
+            MockResponse::text(200, "Ok.").header("Set-Cookie", "SID=err-cap; Path=/")
+        }
+        "/api/v2/torrents/info" => MockResponse::text(500, &oversized),
+        _ => MockResponse::text(404, "Not Found"),
+    };
+    let server = MockServer::start(handler).await;
+    let http = HttpClient::new(8, 4).expect("http client");
+    let client = DownloaderDriver::from_record(
+        http,
+        &record(DownloaderKind::Qbittorrent, &server.base_url(), QB_PASSWORD),
+    )
+    .expect("driver");
+    let err = client
+        .list_torrents()
+        .await
+        .expect_err("500 must return status error");
+    assert!(matches!(
+        err,
+        omni_clients::ClientError::Status { status: 500, .. }
+    ));
 }

@@ -399,6 +399,7 @@ impl TransmissionClient {
                 info_hash,
                 info_hash_v1: None,
                 info_hash_v2: None,
+                has_metadata: true,
                 name,
                 status,
                 progress,

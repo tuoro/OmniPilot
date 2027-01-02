@@ -538,7 +538,8 @@ impl HttpClient {
             }
             read_limited(response, limit, deadline).await?
         } else {
-            read_limited(response, limit, deadline)
+            let error_limit = limit.min(MAX_REDACT_WINDOW_BYTES);
+            read_limited(response, error_limit, deadline)
                 .await
                 .unwrap_or_default()
         };

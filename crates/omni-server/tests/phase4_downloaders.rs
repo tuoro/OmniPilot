@@ -5798,3 +5798,77 @@ async fn non_superuser_cannot_trigger_retry_auth_on_live_downloads() {
     assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.text());
     assert_eq!(qb.logins(), 1, "superuser retry_auth=true must recover");
 }
+
+#[tokio::test]
+async fn superuser_invalid_media_pairing_does_not_clear_rejected_credentials() {
+    // Red-Team 3.1: 超管提交非法请求（media_source 未配对 media_id）返回 422 且不得清凭据拒绝标记。
+    let app = TestApp::new("p4-redteam-31-invalid-submit").await;
+    let (admin, _) = app.bootstrap_admin("p4-redteam-31-invalid-submit").await;
+    let qb = QbMock::new(QB_PASSWORD);
+    let qb_addr = spawn_router(qb_router(qb.clone())).await;
+    let created = create_downloader(
+        &app,
+        &admin.access_token,
+        "InvalidSubmitQb",
+        "qbittorrent",
+        &format!("http://{qb_addr}"),
+        "wrong-password",
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let qb_id = created.json()["id"].as_i64().expect("qb id");
+    let record = app
+        .state
+        .downloaders
+        .get_by_id(qb_id)
+        .await
+        .expect("lookup")
+        .expect("exists");
+
+    // 先触发凭据拒绝
+    let first = app
+        .request(
+            Method::GET,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert!(
+        app.state
+            .http
+            .downloader_controls()
+            .state(&record)
+            .credentials_rejected()
+    );
+
+    // 超管提交无效配对参数 → 422，标记必须保持 rejected
+    let invalid = app
+        .request(
+            Method::POST,
+            "/api/v1/downloads",
+            Auth::Bearer(&admin.access_token),
+            Some(&json!({
+                "enclosure": format!("magnet:?xt=urn:btih:{}", "ee".repeat(20)),
+                "media_source": "tmdb"
+            })),
+        )
+        .await;
+    assert_eq!(
+        invalid.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        invalid.text()
+    );
+    assert!(
+        app.state
+            .http
+            .downloader_controls()
+            .state(&record)
+            .credentials_rejected(),
+        "invalid submit must not clear credentials_rejected"
+    );
+}

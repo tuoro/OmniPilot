@@ -550,6 +550,9 @@ pub struct DownloaderTorrent {
     pub info_hash_v1: Option<String>,
     /// qBittorrent 5.x 返回的完整 v2 infohash（可选；hybrid 匹配用）。
     pub info_hash_v2: Option<String>,
+    /// 远端是否已加载真实元数据（非 `metaDL`）；未加载元数据前不可信任跨侧 `v1`/`v2` 关联。
+    #[serde(default)]
+    pub has_metadata: bool,
     /// 种子名称。
     pub name: String,
     /// 归一化状态。
@@ -836,9 +839,11 @@ impl DownloaderDriver {
     }
 }
 
-/// 将错误响应体裁剪为安全摘要（先精确脱敏、转义，再截断）。
+/// 将错误响应体裁剪为安全摘要（先限定 64 KiB 窗口，再精确脱敏、转义，最后截断）。
 pub(crate) fn sanitize_excerpt(body: &[u8], secrets: &[&str]) -> String {
-    let text = String::from_utf8_lossy(body);
+    const MAX_EXCERPT_WINDOW_BYTES: usize = 64 * 1024;
+    let window = &body[..body.len().min(MAX_EXCERPT_WINDOW_BYTES)];
+    let text = String::from_utf8_lossy(window);
     let trimmed = text.trim();
     let exact = redact_exact_secrets(trimmed, secrets);
     let redacted = redact_secrets_in_text(&exact);

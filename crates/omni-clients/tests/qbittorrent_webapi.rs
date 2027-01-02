@@ -440,17 +440,17 @@ async fn qb_login_supports_old_and_new_webapi_success_and_failure() {
 }
 
 #[tokio::test]
-async fn qb_legacy_login_later_duplicate_sid_overrides_earlier() {
+async fn qb_legacy_login_keeps_first_sid_cookie() {
     let (_server, state, client) = setup(false).await;
     {
         let mut guard = state.lock().expect("lock");
-        guard.cookie = "SID=proxy".to_owned();
+        guard.cookie = "SID=sid-old".to_owned();
         guard.legacy_cookies = vec!["SID=sid-old".to_owned(), "SID=proxy".to_owned()];
     }
     let version = client
         .test_connection()
         .await
-        .expect("a later duplicate cookie name must override the earlier value");
+        .expect("legacy login must keep the first SID cookie against trailing proxy SID");
     assert_eq!(version, "v4.6.7");
 }
 

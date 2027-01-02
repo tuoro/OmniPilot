@@ -37,6 +37,8 @@ static BOUNDARY_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub const MAX_TORRENT_INFO_RESPONSE_BYTES: usize = 160 * 1024 * 1024;
 /// `list_torrents` 请求 qB 的条数上限（引擎 `MAX_LIVE_ITEMS + 1`，用于判断是否截断）。
 const LIST_TORRENTS_LIMIT: usize = 10_001;
+/// qB 4.6 不支持 `includeFiles` 时逐种子回退 `/torrents/files` 的最大请求数预算。
+const MAX_FALLBACK_FILE_REQUESTS: usize = 2_000;
 /// 登录 Cookie 合并上限。
 const MAX_LOGIN_COOKIE_PAIRS: usize = 16;
 /// 登录 Cookie 合并后的总字节上限。
@@ -555,16 +557,12 @@ impl QBittorrentClient {
             .or_else(|| normalize_hash(&raw.infohash_v2))?;
         let secrets_owned = self.secret_strings(&[]);
         let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        let has_metadata = raw.has_metadata.unwrap_or_else(|| {
-            qb_total_size(raw.total_size, raw.size) > 0
-                && !matches!(raw.state.as_str(), "metaDL" | "forcedMetaDL")
-        });
         Some(QbTorrentIdentity {
             info_hash,
             info_hash_v1: normalize_hash(&raw.infohash_v1),
             info_hash_v2: normalize_hash(&raw.infohash_v2),
             name: sanitize_output(&raw.name, &secrets, 512),
-            has_metadata,
+            has_metadata: raw_has_metadata(raw),
         })
     }
 
@@ -754,6 +752,13 @@ impl QBittorrentClient {
                 let detail = Self::detail_from_raw(item, hash, files, raw_file_count, &secrets);
                 budget.try_add_detail(&detail)?;
                 details.push(detail);
+            } else if item.has_metadata == Some(false)
+                || matches!(item.state.as_str(), "metaDL" | "forcedMetaDL")
+            {
+                // 尚未加载元数据的磁力链没有文件列表，直接记空并跳过无意义的 `/torrents/files` 回退。
+                let detail = Self::detail_from_raw(item, hash, Vec::new(), 0, &secrets);
+                budget.try_add_detail(&detail)?;
+                details.push(detail);
             } else {
                 let torrent_id = item.hash.clone();
                 fallback.push((torrent_id, hash, item));
@@ -761,6 +766,11 @@ impl QBittorrentClient {
         }
         if fallback.is_empty() {
             return Ok(details);
+        }
+        if fallback.len() > MAX_FALLBACK_FILE_REQUESTS {
+            return Err(ClientError::SnapshotLimit {
+                limit: "fallback file requests",
+            });
         }
         // 按种子数量放宽总预算（每轮 4 路并发 × 单请求超时），并受硬上界约束。
         let rounds = fallback.len().div_ceil(4).saturating_add(1);
@@ -910,10 +920,12 @@ impl QBittorrentClient {
             } else {
                 None
             };
+            let has_metadata = raw_has_metadata(&item);
             torrents.push(DownloaderTorrent {
                 info_hash,
                 info_hash_v1: normalize_hash(&item.infohash_v1),
                 info_hash_v2: normalize_hash(&item.infohash_v2),
+                has_metadata,
                 name,
                 status,
                 progress,
@@ -1266,27 +1278,47 @@ impl QBittorrentClient {
             self.post_form("/api/v2/torrents/setCategory", &form)
                 .await?;
         }
-        if let Some(tags) = update.tags.as_ref() {
+        if let Some(raw_tags) = update.tags.as_ref() {
+            let mut tags: Vec<&str> = Vec::with_capacity(raw_tags.len());
+            for tag in raw_tags {
+                let trimmed = tag.trim();
+                if !trimmed.is_empty() && !tags.contains(&trimmed) {
+                    tags.push(trimmed);
+                }
+            }
             let current_tags = parse_tag_list(&current.tags);
             let to_add: Vec<&str> = tags
                 .iter()
-                .map(String::as_str)
+                .copied()
                 .filter(|tag| !current_tags.iter().any(|existing| existing == tag))
                 .collect();
             let to_remove: Vec<&str> = current_tags
                 .iter()
                 .map(String::as_str)
-                .filter(|tag| !tags.iter().any(|wanted| wanted == tag))
+                .filter(|tag| !tags.contains(tag))
                 .collect();
-            if !to_add.is_empty() {
-                let joined = to_add.join(",");
-                let form = [("hashes", hashes_ref), ("tags", joined.as_str())];
-                self.post_form("/api/v2/torrents/addTags", &form).await?;
-            }
-            if !to_remove.is_empty() {
-                let joined = to_remove.join(",");
-                let form = [("hashes", hashes_ref), ("tags", joined.as_str())];
+            if has_untrimmed_legacy_tag(&current.tags) && (tags.is_empty() || !to_remove.is_empty())
+            {
+                // 旧版含逗号/前导空格的 qB 4.6 标签无法被按名 `removeTags` 删掉；
+                // 清空全部标签（空 tags 触发 qB `removeAllTags`）再写回目标集合。
+                let form = [("hashes", hashes_ref), ("tags", "")];
                 self.post_form("/api/v2/torrents/removeTags", &form).await?;
+                if !tags.is_empty() {
+                    let joined = tags.join(",");
+                    let form = [("hashes", hashes_ref), ("tags", joined.as_str())];
+                    self.post_form("/api/v2/torrents/addTags", &form).await?;
+                }
+            } else {
+                if !to_add.is_empty() {
+                    let joined = to_add.join(",");
+                    let form = [("hashes", hashes_ref), ("tags", joined.as_str())];
+                    self.post_form("/api/v2/torrents/addTags", &form).await?;
+                }
+                if !to_remove.is_empty() {
+                    let joined = to_remove.join(",");
+                    let form = [("hashes", hashes_ref), ("tags", joined.as_str())];
+                    self.post_form("/api/v2/torrents/removeTags", &form).await?;
+                }
             }
         }
         if update.ratio_limit.is_some() || update.seeding_time_limit.is_some() {
@@ -1337,9 +1369,9 @@ impl QBittorrentClient {
     }
 }
 
-/// qBittorrent 无限分享率：5.2+ 返回负有限值（`-1`），4.6/5.0/5.1 返回 `MAX_RATIO = 9999`。
+/// qBittorrent 无限分享率：5.0+ 返回负有限值（`-1`），4.6 返回精确哨兵 `MAX_RATIO = 9999`。
 fn qb_ratio(raw: f64) -> (f64, bool) {
-    if raw.is_finite() && (raw < 0.0 || raw >= 9999.0) {
+    if raw.is_finite() && (raw < 0.0 || raw == 9999.0) {
         (0.0, true)
     } else if raw.is_finite() {
         (raw, false)
@@ -1555,11 +1587,22 @@ fn torrent_hashes_param(torrent: &TorrentRef) -> Result<String, ClientError> {
     Ok(ids.join("|"))
 }
 
+fn raw_has_metadata(raw: &QbTorrentRaw) -> bool {
+    raw.has_metadata.unwrap_or_else(|| {
+        qb_total_size(raw.total_size, raw.size) > 0
+            && !matches!(raw.state.as_str(), "metaDL" | "forcedMetaDL")
+    })
+}
+
 fn action_hashes(torrent: &TorrentRef, current: &QbTorrentRaw) -> Result<String, ClientError> {
     let mut known = torrent.known_hashes();
     known.push(current.hash.clone());
-    known.push(current.infohash_v1.clone());
-    known.push(current.infohash_v2.clone());
+    // 仅当远端已加载真实元数据时才并入远端 `infohash_v1`/`infohash_v2`，
+    // 防止未校验元数据的伪造 hybrid 磁力链把他人 TorrentID 注入动作 `hashes=` 参数。
+    if raw_has_metadata(current) {
+        known.push(current.infohash_v1.clone());
+        known.push(current.infohash_v2.clone());
+    }
     let normalized = normalize_known_hashes(&known)?;
     let ids = torrent_ids(&normalized);
     if ids.is_empty() {
@@ -1587,13 +1630,23 @@ fn parse_tag_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// 检测 qB 返回的标签串是否含前导/尾随空白的旧版脏标签（例如 qB 4.6 存成 `"hd,  zh"` 或 `" zh"`）。
+/// qB 序列化标签时使用 `", "` 拼接，因此按 `", "` 切分后若任意非空段仍带首尾空白即为旧版脏标签。
+fn has_untrimmed_legacy_tag(raw: &str) -> bool {
+    raw.split(", ")
+        .filter(|part| !part.trim().is_empty())
+        .any(|part| part != part.trim())
+}
+
 /// 解析登录响应的全部 `Set-Cookie`。
 ///
 /// 若存在 `QBT_SID_*`（不区分大小写）前缀则只用官方 Cookie（防反代 `SID` 干扰）；
-/// 否则收集全部合法 `name=value`，同名后者覆盖前者，按条数与总长度上限用 `"; "` 拼接。
+/// 否则保留首个合法 `SID`（防反代后置追加 `SID` 覆盖，并豁免截断淘汰），
+/// 同时合并其余自定义 Cookie（同名后者覆盖并移至末尾），按条数与总长度上限用 `"; "` 拼接。
 fn parse_login_cookies(headers: &[&str]) -> Option<String> {
     let mut official: Vec<(String, String)> = Vec::new();
-    let mut all: Vec<(String, String)> = Vec::new();
+    let mut legacy_sid: Option<String> = None;
+    let mut others: Vec<(String, String)> = Vec::new();
     for header in headers {
         let pair = header.split(';').next().unwrap_or("").trim();
         let Some((raw_name, raw_value)) = pair.split_once('=') else {
@@ -1614,12 +1667,19 @@ fn parse_login_cookies(headers: &[&str]) -> Option<String> {
             .get(.."QBT_SID_".len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("QBT_SID_"))
         {
-            push_cookie_pair(&mut official, name, pair.clone());
+            push_cookie_pair(&mut official, name, pair);
+        } else if name.eq_ignore_ascii_case("SID") {
+            if legacy_sid.is_none() {
+                legacy_sid = Some(pair);
+            }
+        } else {
+            push_cookie_pair(&mut others, name, pair);
         }
-        push_cookie_pair(&mut all, name, pair);
     }
-    let chosen = if official.is_empty() { all } else { official };
-    join_cookie_pairs(chosen)
+    if !official.is_empty() {
+        return join_cookie_pairs(None, official);
+    }
+    join_cookie_pairs(legacy_sid, others)
 }
 
 fn push_cookie_pair(list: &mut Vec<(String, String)>, name: &str, pair: String) {
@@ -1628,22 +1688,30 @@ fn push_cookie_pair(list: &mut Vec<(String, String)>, name: &str, pair: String) 
     list.push((name.to_owned(), pair));
 }
 
-fn join_cookie_pairs(pairs: Vec<(String, String)>) -> Option<String> {
-    // 反向代理通常把自己的 Cookie 放在前面，上游 qB 的自定义会话 Cookie 在后面；
-    // 达到条数/总字节上限时优先保留靠后的条目。
-    let start = pairs.len().saturating_sub(MAX_LOGIN_COOKIE_PAIRS);
+fn join_cookie_pairs(pinned: Option<String>, others: Vec<(String, String)>) -> Option<String> {
+    let max_others = MAX_LOGIN_COOKIE_PAIRS.saturating_sub(usize::from(pinned.is_some()));
+    let reserved_bytes = pinned
+        .as_ref()
+        .map_or(0, |cookie| cookie.len().saturating_add(2));
+    let budget_bytes = MAX_LOGIN_COOKIE_BYTES.saturating_sub(reserved_bytes);
+    let start = others.len().saturating_sub(max_others);
     let mut kept: Vec<&str> = Vec::new();
     let mut total_bytes = 0usize;
-    for (_, pair) in pairs[start..].iter().rev() {
+    for (_, pair) in others[start..].iter().rev() {
         let separator = usize::from(!kept.is_empty()) * 2;
-        if total_bytes + separator + pair.len() > MAX_LOGIN_COOKIE_BYTES {
+        if total_bytes + separator + pair.len() > budget_bytes {
             break;
         }
         total_bytes += separator + pair.len();
         kept.push(pair.as_str());
     }
     kept.reverse();
-    (!kept.is_empty()).then(|| kept.join("; "))
+    let mut out: Vec<&str> = Vec::with_capacity(kept.len() + usize::from(pinned.is_some()));
+    if let Some(pinned) = pinned.as_deref() {
+        out.push(pinned);
+    }
+    out.extend(kept);
+    (!out.is_empty()).then(|| out.join("; "))
 }
 
 /// 将 qB 文件条目转换为受控相对路径条目；单种子原始条目超限 fail-closed。
@@ -1895,28 +1963,34 @@ mod tests {
         assert_eq!(official, "QBT_SID_8080=abc");
 
         let custom = parse_login_cookies(&[
-            "SID=first; Path=/",
+            "SID=qb-first; Path=/",
             "theme=dark",
-            "SID=second",
-            "QBT_SIDPROXY=proxy",
+            "SID=proxy-second",
+            "QBT_CUSTOM=v1",
+            "QBT_CUSTOM=v2",
             "empty=",
             "bad=va\u{0007}lue",
             "noequals",
         ])
         .expect("custom cookies");
-        assert_eq!(custom, "theme=dark; SID=second; QBT_SIDPROXY=proxy");
+        assert_eq!(custom, "SID=qb-first; theme=dark; QBT_CUSTOM=v2");
         assert!(parse_login_cookies(&["SID=", "bad", "empty=; Path=/"]).is_none());
 
-        // 反代先设 SID、中间塞满 20 个无关 Cookie、qB 后设 SID：覆盖后移到末尾，不得被截断丢弃。
-        let mut headers = vec!["SID=proxy".to_owned()];
+        // qB 4.6 的 SID 在前、后面被反代追加 20 个 Cookie 时，SID 必须固定保留不被淘汰；
+        // 自定义 Cookie 被同名覆盖后移到末尾，也不被截断丢弃。
+        let mut headers = vec!["SID=qb-real".to_owned(), "QBT_CUSTOM=old".to_owned()];
         for index in 0..20 {
             headers.push(format!("p{index}=v{index}"));
         }
-        headers.push("SID=qb-real".to_owned());
+        headers.push("QBT_CUSTOM=real".to_owned());
         let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
-        let merged = parse_login_cookies(&refs).expect("overridden cookie kept");
+        let merged = parse_login_cookies(&refs).expect("pinned sid and trailing custom kept");
         assert!(
             merged.contains("SID=qb-real"),
+            "legacy SID must be pinned against proxy tail flood: {merged}"
+        );
+        assert!(
+            merged.contains("QBT_CUSTOM=real"),
             "trailing override must survive truncation: {merged}"
         );
     }
@@ -1944,6 +2018,7 @@ mod tests {
     fn qb_ratio_maps_negative_finite_and_legacy_max_ratio_to_infinite() {
         assert_eq!(qb_ratio(-1.0), (0.0, true));
         assert_eq!(qb_ratio(9999.0), (0.0, true));
+        assert_eq!(qb_ratio(12_000.0), (12_000.0, false));
         assert_eq!(qb_ratio(0.75), (0.75, false));
         assert_eq!(qb_ratio(0.0), (0.0, false));
         assert_eq!(qb_ratio(f64::INFINITY), (0.0, false));

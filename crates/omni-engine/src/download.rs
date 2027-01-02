@@ -326,6 +326,7 @@ fn trusted_same_torrent_migration(
     previous_hash != canonical_hash
         && remote_attests_hash(outcome, previous_hash)
         && remote_attests_hash(outcome, canonical_hash)
+        && (outcome.has_metadata || hashes_same_side(previous_hash, canonical_hash))
 }
 
 struct ResolvedSource {
@@ -445,12 +446,6 @@ impl DownloadService {
             input.seeding_time_limit,
         )?;
         let downloader = self.resolve_downloader(input.downloader_id).await?;
-        if retry_auth && actor.is_superuser {
-            self.http
-                .downloader_controls()
-                .state(&downloader)
-                .clear_credentials_rejected();
-        }
         let mut existing = None;
         for candidate in &candidate_hashes {
             if let Some(record) = self
@@ -541,6 +536,14 @@ impl DownloadService {
         };
         let paused = input.paused;
 
+        // 必须在全部输入校验通过之后、真正调用下载器之前清除凭据拒绝标记，
+        // 避免无效请求（如 media_source/media_id 未配对）提前清标记引发后台重登。
+        if retry_auth && actor.is_superuser {
+            self.http
+                .downloader_controls()
+                .state(&downloader)
+                .clear_credentials_rejected();
+        }
         let driver = DownloaderDriver::from_record(self.http.clone(), &downloader)
             .map_err(|error| map_client_error(&error, "downloader_unavailable", "下载器"))?;
         let add_request = AddTorrentRequest {
@@ -1066,17 +1069,24 @@ impl DownloadService {
                     }
                     for torrent in torrents {
                         let mut task = task_map.get(&(downloader_id, torrent.info_hash.clone()));
-                        if task.is_none() {
+                        // 仅当远端已加载真实元数据时才按跨侧 `infohash_v1`/`infohash_v2` 关联与迁移，
+                        // 防止未验证元数据的伪造 hybrid 磁力链劫持或隐藏他人任务。
+                        if task.is_none() && torrent.has_metadata {
                             if let Some(v1) = torrent.info_hash_v1.as_deref() {
                                 task = task_map.get(&(downloader_id, v1.to_owned()));
                             }
                         }
                         if task.is_none() {
                             if let Some(v2) = torrent.info_hash_v2.as_deref() {
-                                task = task_map.get(&(downloader_id, v2.to_owned()));
-                                if task.is_none() && v2.len() == 64 {
-                                    if let Some(prefix) = v2.get(..40) {
-                                        task = task_map.get(&(downloader_id, prefix.to_owned()));
+                                let allow_v2 = torrent.has_metadata
+                                    || hashes_same_side(&torrent.info_hash, v2);
+                                if allow_v2 {
+                                    task = task_map.get(&(downloader_id, v2.to_owned()));
+                                    if task.is_none() && v2.len() == 64 {
+                                        if let Some(prefix) = v2.get(..40) {
+                                            task =
+                                                task_map.get(&(downloader_id, prefix.to_owned()));
+                                        }
                                     }
                                 }
                             }
@@ -1135,9 +1145,9 @@ impl DownloadService {
                             task = Some(migrated);
                         }
                         if let Some(record) = task {
-                            // 仅在远端已加载真实元数据（size_bytes > 0）时补齐另一侧 hash，
+                            // 仅在远端已加载真实元数据（`has_metadata`）时补齐另一侧 hash，
                             // 防止未校验元数据的伪造双 xt 磁力链抢占他人别名。
-                            if torrent.size_bytes > 0
+                            if torrent.has_metadata
                                 && record.info_hash == torrent.info_hash
                                 && record.alternate_hash.is_none()
                             {
@@ -1406,24 +1416,16 @@ impl DownloadService {
             .pause(&torrent_ref)
             .await
             .map_err(|error| map_control_error(&error, "暂停"))?;
-        let info_hash = self.migrate_control_hash(&task, current_hash).await?;
+        let _ = self.migrate_control_hash(&task, current_hash).await?;
         let updated = self
             .tasks
-            .update_status(
-                downloader_id,
-                &info_hash,
-                task.user_id,
-                task.id,
-                DownloadStatus::Paused,
-            )
+            .update_status_by_id(downloader_id, task.id, task.user_id, DownloadStatus::Paused)
             .await
-            .map_err(DownloadError::Storage)?;
-        if updated.is_none() {
-            return Err(DownloadError::NotFound("下载任务不存在".to_owned()));
-        }
+            .map_err(DownloadError::Storage)?
+            .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
         let _ = self.events.publish(Event::download_updated(
             downloader_id,
-            info_hash,
+            updated.info_hash,
             task.user_id,
             "paused",
         ));
@@ -1454,24 +1456,16 @@ impl DownloadService {
             .resume(&torrent_ref)
             .await
             .map_err(|error| map_control_error(&error, "恢复"))?;
-        let info_hash = self.migrate_control_hash(&task, current_hash).await?;
+        let _ = self.migrate_control_hash(&task, current_hash).await?;
         let updated = self
             .tasks
-            .update_status(
-                downloader_id,
-                &info_hash,
-                task.user_id,
-                task.id,
-                DownloadStatus::Queued,
-            )
+            .update_status_by_id(downloader_id, task.id, task.user_id, DownloadStatus::Queued)
             .await
-            .map_err(DownloadError::Storage)?;
-        if updated.is_none() {
-            return Err(DownloadError::NotFound("下载任务不存在".to_owned()));
-        }
+            .map_err(DownloadError::Storage)?
+            .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
         let _ = self.events.publish(Event::download_updated(
             downloader_id,
-            info_hash,
+            updated.info_hash,
             task.user_id,
             "resumed",
         ));
@@ -1521,7 +1515,7 @@ impl DownloadService {
             .update(&torrent_ref, &update)
             .await
             .map_err(|error| map_control_error(&error, "更新"))?;
-        let info_hash = self.migrate_control_hash(&task, current_hash).await?;
+        let _ = self.migrate_control_hash(&task, current_hash).await?;
         let patch = DownloadTaskPatch {
             title: None,
             site_id: None,
@@ -1539,13 +1533,13 @@ impl DownloadService {
         };
         let updated = self
             .tasks
-            .update_fields(downloader_id, &info_hash, task.user_id, task.id, &patch)
+            .update_fields_by_id(downloader_id, task.id, task.user_id, &patch)
             .await
             .map_err(DownloadError::Storage)?
             .ok_or_else(|| DownloadError::NotFound("下载任务不存在".to_owned()))?;
         let _ = self.events.publish(Event::download_updated(
             downloader_id,
-            info_hash,
+            updated.info_hash.clone(),
             task.user_id,
             "updated",
         ));
@@ -1731,22 +1725,33 @@ fn normalize_legacy_default_tags(tags: &[String]) -> Vec<String> {
     const MAX_TAGS: usize = 64;
     const MAX_TAG_CHARS: usize = 128;
     let mut normalized = Vec::with_capacity(tags.len().min(MAX_TAGS));
+    let mut dropped = 0usize;
     for entry in tags {
         for part in entry.split(',') {
-            if normalized.len() >= MAX_TAGS {
-                return normalized;
-            }
             let trimmed = part.trim();
-            if trimmed.is_empty()
-                || trimmed.chars().count() > MAX_TAG_CHARS
-                || trimmed.chars().any(char::is_control)
-            {
+            if trimmed.is_empty() {
                 continue;
             }
-            if !normalized.iter().any(|existing| existing == trimmed) {
-                normalized.push(trimmed.to_owned());
+            if trimmed.chars().count() > MAX_TAG_CHARS || trimmed.chars().any(char::is_control) {
+                dropped += 1;
+                continue;
             }
+            if normalized.iter().any(|existing| existing == trimmed) {
+                continue;
+            }
+            if normalized.len() >= MAX_TAGS {
+                dropped += 1;
+                continue;
+            }
+            normalized.push(trimmed.to_owned());
         }
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            kept = normalized.len(),
+            "legacy downloader default_tags contained invalid or excess entries after comma split"
+        );
     }
     normalized
 }

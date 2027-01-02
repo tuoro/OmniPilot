@@ -740,6 +740,99 @@ impl DownloadTaskRepo {
         Ok(updated)
     }
 
+    /// 按任务主键部分更新字段并刷新 `updated_at`（不受并发 `info_hash` 迁移影响），返回最新记录。
+    pub async fn update_fields_by_id(
+        &self,
+        downloader_id: i64,
+        task_id: i64,
+        user_id: i64,
+        patch: &DownloadTaskPatch,
+    ) -> Result<Option<DownloadTaskRecord>, StorageError> {
+        if let Some(media_source) = patch
+            .media_source
+            .as_ref()
+            .and_then(|value| value.as_deref())
+        {
+            validate_media_source(Some(media_source))?;
+        }
+        let tags = match &patch.tags {
+            Some(tags) => Some(encode_tags(tags)?),
+            None => None,
+        };
+        let now = unix_now();
+        let mut transaction = self.pools.write().begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE download_tasks SET \
+                title = COALESCE(?, title), \
+                site_id = CASE WHEN ? = 1 THEN ? ELSE site_id END, \
+                site_name = CASE WHEN ? = 1 THEN ? ELSE site_name END, \
+                media_type = COALESCE(?, media_type), \
+                media_source = CASE WHEN ? = 1 THEN ? ELSE media_source END, \
+                media_id = CASE WHEN ? = 1 THEN ? ELSE media_id END, \
+                season = CASE WHEN ? = 1 THEN ? ELSE season END, \
+                episodes = CASE WHEN ? = 1 THEN ? ELSE episodes END, \
+                save_path = CASE WHEN ? = 1 THEN ? ELSE save_path END, \
+                category = CASE WHEN ? = 1 THEN ? ELSE category END, \
+                tags = COALESCE(?, tags), \
+                size_bytes = COALESCE(?, size_bytes), \
+                status = COALESCE(?, status), \
+                updated_at = ? \
+             WHERE id = ? AND downloader_id = ? AND user_id = ?",
+        )
+        .bind(patch.title.as_deref())
+        .bind(patch.site_id.is_some())
+        .bind(patch.site_id.flatten())
+        .bind(patch.site_name.is_some())
+        .bind(patch.site_name.as_ref().and_then(|value| value.as_deref()))
+        .bind(patch.media_type.map(MediaType::as_str))
+        .bind(patch.media_source.is_some())
+        .bind(
+            patch
+                .media_source
+                .as_ref()
+                .and_then(|value| value.as_deref()),
+        )
+        .bind(patch.media_id.is_some())
+        .bind(patch.media_id.as_ref().and_then(|value| value.as_deref()))
+        .bind(patch.season.is_some())
+        .bind(patch.season.flatten())
+        .bind(patch.episodes.is_some())
+        .bind(patch.episodes.as_ref().and_then(|value| value.as_deref()))
+        .bind(patch.save_path.is_some())
+        .bind(patch.save_path.as_ref().and_then(|value| value.as_deref()))
+        .bind(patch.category.is_some())
+        .bind(patch.category.as_ref().and_then(|value| value.as_deref()))
+        .bind(tags.as_deref())
+        .bind(patch.size_bytes)
+        .bind(patch.status.map(DownloadStatus::as_str))
+        .bind(now)
+        .bind(task_id)
+        .bind(downloader_id)
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
+        if result.rows_affected() == 0 {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM download_tasks \
+             WHERE id = ? AND downloader_id = ? AND user_id = ?"
+        );
+        let row = sqlx::query(&sql)
+            .bind(task_id)
+            .bind(downloader_id)
+            .bind(user_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let updated = match row.as_ref() {
+            Some(row) => task_from_row(row).map(Some),
+            None => Ok(None),
+        }?;
+        transaction.commit().await?;
+        Ok(updated)
+    }
+
     /// 原子迁移任务的 info_hash 键（保留 id / created_at），并将旧 hash 存入 alternate_hash。
     ///
     /// 目标键在 `info_hash` 或 `alternate_hash` 上被其他任务占用时返回 `Conflict`；

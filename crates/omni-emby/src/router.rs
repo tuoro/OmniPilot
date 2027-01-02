@@ -2588,6 +2588,13 @@ struct PlaybackReport {
     is_paused: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportKind {
+    Playing,
+    Progress,
+    Stopped,
+}
+
 async fn session_playing(
     State(state): State<EmbyState>,
     auth: EmbyAuthContext,
@@ -2596,7 +2603,7 @@ async fn session_playing(
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
     let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
-    report_progress(&state, &auth, payload, false, client_ip).await
+    report_progress(&state, &auth, payload, ReportKind::Playing, client_ip).await
 }
 
 async fn session_progress(
@@ -2607,7 +2614,7 @@ async fn session_progress(
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
     let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
-    report_progress(&state, &auth, payload, false, client_ip).await
+    report_progress(&state, &auth, payload, ReportKind::Progress, client_ip).await
 }
 
 async fn session_stopped(
@@ -2618,14 +2625,19 @@ async fn session_stopped(
     payload: Result<Json<PlaybackReport>, JsonRejection>,
 ) -> Result<StatusCode, EmbyError> {
     let client_ip = resolve_playback_client_ip(peer, &headers, &state.trusted_proxies);
-    report_progress(&state, &auth, payload, true, client_ip).await
+    report_progress(&state, &auth, payload, ReportKind::Stopped, client_ip).await
+}
+
+fn auto_played(duration_ticks: Option<i64>, position_ticks: i64) -> bool {
+    duration_ticks
+        .is_some_and(|duration| duration > 0 && position_ticks >= duration - duration / 10)
 }
 
 async fn report_progress(
     state: &EmbyState,
     auth: &EmbyAuthContext,
     payload: Result<Json<PlaybackReport>, JsonRejection>,
-    stopped: bool,
+    kind: ReportKind,
     client_ip: Option<IpAddr>,
 ) -> Result<StatusCode, EmbyError> {
     let report = payload.map_err(|_| EmbyError::BadRequest)?.0;
@@ -2643,7 +2655,7 @@ async fn report_progress(
         return Err(EmbyError::NotFound);
     }
     ensure_item_root_enabled(state, &item).await?;
-    if stopped {
+    if kind == ReportKind::Stopped {
         if let Some(tracker) = state.playback_sessions.as_ref() {
             tracker.end(&playback_session_key(auth));
         }
@@ -2652,25 +2664,19 @@ async fn report_progress(
             tracker.report(playback_session_key(auth), ip, estimate_bitrate_bps(&item));
         }
     }
-    let position = report.position_ticks.unwrap_or(0).max(0);
-    if stopped {
-        let explicit = report.played.unwrap_or(false);
-        let auto_played = item.duration_ticks.is_some_and(|duration| {
-            duration > 0 && position.saturating_mul(10) >= duration.saturating_mul(9)
-        });
-        if explicit || auto_played {
-            let _ = state
-                .play_states
-                .set_played(auth.user.id, item_id, true)
-                .await
-                .map_err(EmbyError::Storage)?;
-        } else {
-            let _ = state
-                .play_states
-                .upsert_progress(auth.user.id, item_id, position)
-                .await
-                .map_err(EmbyError::Storage)?;
-        }
+    let position = match kind {
+        ReportKind::Playing => report.position_ticks.filter(|ticks| *ticks > 0),
+        ReportKind::Progress | ReportKind::Stopped => report.position_ticks,
+    };
+    let completed = kind == ReportKind::Stopped
+        && (report.played == Some(true)
+            || position.is_some_and(|ticks| auto_played(item.duration_ticks, ticks)));
+    if completed {
+        let _ = state
+            .play_states
+            .set_played(auth.user.id, item_id, true)
+            .await
+            .map_err(EmbyError::Storage)?;
     } else {
         let _ = state
             .play_states
@@ -2744,6 +2750,18 @@ mod tests {
     use axum::http::Request;
     use omni_core::PlaybackSessionTracker;
     use tower::ServiceExt as _;
+
+    #[test]
+    fn auto_played_uses_exact_ninety_percent_threshold_without_overflow() {
+        assert!(!auto_played(None, 540_000_000));
+        assert!(!auto_played(Some(0), 0));
+        assert!(!auto_played(Some(600_000_000), 539_999_999));
+        assert!(auto_played(Some(600_000_000), 540_000_000));
+        let duration = i64::MAX;
+        let threshold = duration - duration / 10;
+        assert!(!auto_played(Some(duration), threshold - 1));
+        assert!(auto_played(Some(duration), threshold));
+    }
 
     #[tokio::test]
     async fn dropping_handler_future_keeps_permit_until_blocking_work_finishes() {

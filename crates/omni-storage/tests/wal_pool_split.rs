@@ -497,7 +497,7 @@ async fn concurrent_writers_and_readers_have_zero_lock_errors_and_exact_counts()
                     .upsert_progress(
                         user.id,
                         item.id,
-                        i64::try_from(iter + 1).unwrap_or(1) * 1_000,
+                        Some(i64::try_from(iter + 1).unwrap_or(1) * 1_000),
                     )
                     .await
                     .map_err(|error| format!("play state upsert w{writer} i{iter}: {error}"))?;

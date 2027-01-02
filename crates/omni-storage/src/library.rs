@@ -2930,23 +2930,24 @@ impl PlayStateRepo {
         Ok(states)
     }
 
-    /// 上报播放进度（保留已播放标记与播放次数，更新最近播放时间）。
+    /// 上报播放进度（`None` 或负数均视为未提供位置并保留已有位置；保留已播放标记与播放次数，更新最近播放时间）。
     pub async fn upsert_progress(
         &self,
         user_id: i64,
         item_id: i64,
-        position_ticks: i64,
+        position_ticks: Option<i64>,
     ) -> Result<UserPlayState, StorageError> {
         let now = unix_now();
-        let position_ticks = position_ticks.max(0);
+        let position_ticks = position_ticks.filter(|ticks| *ticks >= 0);
         sqlx::query(
-            "INSERT INTO user_play_states (user_id, item_id, position_ticks, played, play_count, last_played_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?) ON CONFLICT(user_id, item_id) DO UPDATE SET position_ticks = excluded.position_ticks, last_played_at = excluded.last_played_at, updated_at = excluded.updated_at",
+            "INSERT INTO user_play_states (user_id, item_id, position_ticks, played, play_count, last_played_at, updated_at) VALUES (?, ?, COALESCE(?, 0), 0, 0, ?, ?) ON CONFLICT(user_id, item_id) DO UPDATE SET position_ticks = COALESCE(?, user_play_states.position_ticks), last_played_at = excluded.last_played_at, updated_at = excluded.updated_at",
         )
         .bind(user_id)
         .bind(item_id)
         .bind(position_ticks)
         .bind(now)
         .bind(now)
+        .bind(position_ticks)
         .execute(self.pools.write())
         .await?;
         self.get(user_id, item_id)
@@ -5545,6 +5546,144 @@ mod tests {
         assert!(rendered.contains(omni_core::REDACTED));
         assert!(!rendered.contains(abs_issued.token.as_str()));
         assert!(rendered.contains("IssuedAbsSession"));
+    }
+
+    #[tokio::test]
+    async fn upsert_progress_keeps_existing_position_unless_ticks_are_valid() {
+        let (database, _dir) = test_database("play-state-upsert").await;
+        let users = UserRepo::new(
+            database.pool().clone(),
+            CredentialVault::generate().expect("vault"),
+        );
+        let user = users
+            .create(&NewUser {
+                name: "progress-user".to_owned(),
+                email: None,
+                hashed_password: None,
+                is_active: true,
+                is_superuser: false,
+                avatar: None,
+                is_otp: false,
+                otp_secret: None,
+            })
+            .await
+            .expect("user");
+        let library = LibraryRepo::new(database.pool().clone());
+        let root = test_root(&library, "play-state").await;
+        let item = |title: &str, file: &str| {
+            NewLibraryItem::new(
+                root.id,
+                LibraryItemType::Movie,
+                title,
+                format!("/library/play-state/{file}"),
+            )
+        };
+        let existing = library
+            .upsert_item(&item("Existing", "existing.mkv"))
+            .await
+            .expect("existing item");
+        let fresh_none = library
+            .upsert_item(&item("Fresh None", "fresh-none.mkv"))
+            .await
+            .expect("fresh none item");
+        let fresh_some = library
+            .upsert_item(&item("Fresh Some", "fresh-some.mkv"))
+            .await
+            .expect("fresh some item");
+        let repo = PlayStateRepo::new(database.pool().clone());
+
+        repo.upsert_progress(user.id, existing.id, Some(10_000))
+            .await
+            .expect("seed progress");
+        for (label, position, expected) in [
+            ("missing", None, 10_000),
+            ("negative", Some(-1), 10_000),
+            ("zero", Some(0), 0),
+            ("positive", Some(20_000), 20_000),
+        ] {
+            sqlx::query(
+                "UPDATE user_play_states SET last_played_at = 1, updated_at = 1 WHERE user_id = ? AND item_id = ?",
+            )
+            .bind(user.id)
+            .bind(existing.id)
+            .execute(database.pool())
+            .await
+            .expect("age state");
+            let state = repo
+                .upsert_progress(user.id, existing.id, position)
+                .await
+                .expect("upsert progress");
+            assert_eq!(state.position_ticks, expected, "{label}");
+            assert!(!state.played, "{label}");
+            assert_eq!(state.play_count, 0, "{label}");
+            assert!(
+                state.last_played_at.is_some_and(|at| at > 1),
+                "{label} must update last_played_at"
+            );
+            assert!(state.updated_at > 1, "{label} must update updated_at");
+            let resume_ids: Vec<i64> = repo
+                .list_resume(user.id, 100)
+                .await
+                .expect("resume")
+                .into_iter()
+                .map(|entry| entry.item.id)
+                .collect();
+            assert_eq!(
+                resume_ids.contains(&existing.id),
+                expected > 0,
+                "{label} list_resume"
+            );
+        }
+
+        for (label, item_id, position, expected) in [
+            ("new missing", fresh_none.id, None, 0),
+            ("new positive", fresh_some.id, Some(30_000), 30_000),
+        ] {
+            let state = repo
+                .upsert_progress(user.id, item_id, position)
+                .await
+                .expect("insert progress");
+            assert_eq!(state.position_ticks, expected, "{label}");
+            assert!(!state.played, "{label}");
+            assert_eq!(state.play_count, 0, "{label}");
+            assert!(state.last_played_at.is_some(), "{label}");
+            assert!(state.updated_at > 0, "{label}");
+        }
+        let resume_ids: Vec<i64> = repo
+            .list_resume(user.id, 100)
+            .await
+            .expect("resume")
+            .into_iter()
+            .map(|entry| entry.item.id)
+            .collect();
+        assert_eq!(resume_ids.len(), 2, "resume ids: {resume_ids:?}");
+        assert!(resume_ids.contains(&existing.id));
+        assert!(resume_ids.contains(&fresh_some.id));
+        assert!(!resume_ids.contains(&fresh_none.id));
+
+        repo.set_played(user.id, existing.id, true)
+            .await
+            .expect("mark played");
+        let played = repo
+            .get(user.id, existing.id)
+            .await
+            .expect("play state query")
+            .expect("play state exists");
+        assert!(played.played);
+        assert_eq!(played.play_count, 1);
+        for (label, position, expected) in [
+            ("played missing", None, 0),
+            ("played zero", Some(0), 0),
+            ("played positive", Some(7_000), 7_000),
+        ] {
+            let state = repo
+                .upsert_progress(user.id, existing.id, position)
+                .await
+                .expect("upsert played progress");
+            assert_eq!(state.position_ticks, expected, "{label}");
+            assert!(state.played, "{label} must keep played");
+            assert_eq!(state.play_count, 1, "{label} must keep play_count");
+        }
     }
 
     #[tokio::test]

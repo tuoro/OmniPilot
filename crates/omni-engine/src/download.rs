@@ -1561,7 +1561,8 @@ fn map_torrent_fetch_error(error: &ClientError) -> DownloadError {
     }
 }
 
-const LOGIN_REJECTED_HINT: &str = "登录被拒绝：账号密码错误，或输错次数太多，被下载器暂时封禁";
+const LOGIN_REJECTED_HINT: &str =
+    "登录被拒绝：账号密码错误、输错次数太多被暂时封禁，或下载器不允许从这个地址访问";
 
 fn map_client_error(error: &ClientError, code: &'static str, label: &str) -> DownloadError {
     let message = match error {
@@ -1654,14 +1655,14 @@ mod tests {
     }
 
     #[test]
-    fn login_rejected_message_names_both_causes_without_raw_response() {
+    fn login_rejected_message_names_all_causes_without_raw_response() {
         let error = ClientError::AuthRejected(
             "qBittorrent login returned HTTP 403: Your IP address has been banned".to_owned(),
         );
         let mapped = map_client_error(&error, "downloader_error", "下载器");
         assert_eq!(
             mapped.message(),
-            "下载器登录被拒绝：账号密码错误，或输错次数太多，被下载器暂时封禁"
+            "下载器登录被拒绝：账号密码错误、输错次数太多被暂时封禁，或下载器不允许从这个地址访问"
         );
         assert!(!mapped.message().contains("banned"));
     }

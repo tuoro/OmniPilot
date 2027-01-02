@@ -269,8 +269,8 @@ impl MediaServerClient {
     ///
     /// Emby / Jellyfin 优先按 TMDB provider id 精确查询，未命中或非 TMDB 数据源
     /// 时回退到标题（+年份）精确匹配；Plex 先查 `/library/all`，不可用时回退
-    /// `/hubs/search`，支持 `tmdb://<id>` / `com.plexapp.agents.themoviedb://<id>`
-    /// 的 guid 精确匹配与标题（+年份）匹配。
+    /// `/hubs/search`。两者共用同一条规则：同一次结果里有带目标 TMDB 编号的
+    /// 条目就只认这些；一个都没有才按标题（+年份）找，带其他 TMDB 编号的不认。
     pub async fn has_item(&self, query: &MediaLibraryQuery) -> Result<bool, ClientError> {
         if query.title.trim().is_empty() && query.tmdb_id().is_none() {
             return Ok(false);
@@ -464,16 +464,6 @@ impl MediaServerClient {
         &self,
         query: &MediaLibraryQuery,
     ) -> Result<Vec<String>, ClientError> {
-        let collect_ids = |items: &[Value], provider: bool| {
-            let mut ids: Vec<String> = items
-                .iter()
-                .filter(|item| emby_item_matches(item, query, provider))
-                .filter_map(|item| item.get("Id").and_then(Value::as_str).map(str::to_owned))
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        };
         if let Some(tmdb_id) = query.tmdb_id() {
             let mut url = self.endpoint("/Items")?;
             {
@@ -485,7 +475,11 @@ impl MediaServerClient {
                 pairs.append_pair("Limit", &LIBRARY_QUERY_LIMIT.to_string());
             }
             let value = self.get_json(&url).await?;
-            let ids = collect_ids(self.emby_items(&value)?, true);
+            let ids = select_matches(
+                query,
+                emby_candidates(self.emby_items(&value)?, query.media_type),
+                false,
+            );
             if !ids.is_empty() {
                 return Ok(ids);
             }
@@ -501,7 +495,11 @@ impl MediaServerClient {
             pairs.append_pair("Limit", &LIBRARY_QUERY_LIMIT.to_string());
         }
         let value = self.get_json(&url).await?;
-        Ok(collect_ids(self.emby_items(&value)?, false))
+        Ok(select_matches(
+            query,
+            emby_candidates(self.emby_items(&value)?, query.media_type),
+            true,
+        ))
     }
 
     async fn library_episodes_emby_like(
@@ -547,6 +545,7 @@ impl MediaServerClient {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("title", query.title.trim());
             pairs.append_pair("limit", &LIBRARY_QUERY_LIMIT.to_string());
+            pairs.append_pair("includeGuids", "1");
         }
         let value = match self.get_json(&url).await {
             Ok(value) => value,
@@ -571,6 +570,7 @@ impl MediaServerClient {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("query", query.title.trim());
             pairs.append_pair("limit", &PLEX_SEARCH_LIMIT.to_string());
+            pairs.append_pair("includeGuids", "1");
         }
         let value = self.get_json(&url).await?;
         plex_find_items(&value, query)
@@ -716,38 +716,69 @@ fn emby_item_type_matches(item: &Value, media_type: MediaType) -> bool {
         .is_some_and(|kind| kind.eq_ignore_ascii_case(expected))
 }
 
-fn emby_item_matches(item: &Value, query: &MediaLibraryQuery, used_provider_id: bool) -> bool {
-    if !emby_item_type_matches(item, query.media_type) {
-        return false;
-    }
-    let tmdb_id = query.tmdb_id();
-    if used_provider_id {
-        if let Some(expected) = tmdb_id {
-            if let Some(providers) = item.get("ProviderIds").and_then(Value::as_object) {
-                let matched = providers.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("tmdb")
-                        && value.as_str().is_some_and(|value| value == expected)
-                });
-                if matched {
-                    return true;
-                }
-            }
+struct Candidate<'a> {
+    id: String,
+    title: Option<&'a str>,
+    year: Option<i64>,
+    tmdb_ids: Vec<&'a str>,
+}
+
+/// 判存规则唯一实现：有条目带目标 TMDB 编号就只认这些；一个都没有才按标题（+年份）找，
+/// 带其他 TMDB 编号的是另一部。`title_fallback` 为 false 时只认编号：服务端可能忽略
+/// 编号过滤，返回的同名条目不能当成命中。
+fn select_matches(
+    query: &MediaLibraryQuery,
+    candidates: Vec<Candidate<'_>>,
+    title_fallback: bool,
+) -> Vec<String> {
+    let target = query.tmdb_id();
+    let title = normalize_title(&query.title);
+    let (mut by_id, mut by_title) = (Vec::new(), Vec::new());
+    for candidate in candidates {
+        if target.is_some_and(|target| candidate.tmdb_ids.contains(&target)) {
+            by_id.push(candidate.id);
+        } else if (target.is_none() || candidate.tmdb_ids.is_empty())
+            && candidate.title.map(normalize_title).as_ref() == Some(&title)
+            && query.year.is_none_or(|year| candidate.year == Some(year))
+        {
+            by_title.push(candidate.id);
         }
     }
-    let title_matches = item
-        .get("Name")
-        .and_then(Value::as_str)
-        .is_some_and(|name| normalize_title(name) == normalize_title(&query.title));
-    if !title_matches {
-        return false;
-    }
-    match query.year {
-        Some(year) => item
-            .get("ProductionYear")
-            .and_then(Value::as_i64)
-            .is_some_and(|item_year| item_year == year),
-        None => true,
-    }
+    let mut ids = if by_id.is_empty() && title_fallback {
+        by_title
+    } else {
+        by_id
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn emby_candidates<'a>(items: &'a [Value], media_type: MediaType) -> Vec<Candidate<'a>> {
+    items
+        .iter()
+        .filter(|item| emby_item_type_matches(item, media_type))
+        .filter_map(|item| {
+            let id = item.get("Id").and_then(Value::as_str)?.to_owned();
+            let tmdb_ids = item
+                .get("ProviderIds")
+                .and_then(Value::as_object)
+                .map(|providers| {
+                    providers
+                        .iter()
+                        .filter(|(key, _)| key.eq_ignore_ascii_case("tmdb"))
+                        .filter_map(|(_, value)| value.as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(Candidate {
+                id,
+                title: item.get("Name").and_then(Value::as_str),
+                year: item.get("ProductionYear").and_then(Value::as_i64),
+                tmdb_ids,
+            })
+        })
+        .collect()
 }
 
 fn plex_item_type_matches(item: &Value, media_type: MediaType) -> bool {
@@ -761,51 +792,44 @@ fn plex_item_type_matches(item: &Value, media_type: MediaType) -> bool {
     }
 }
 
-fn plex_guid_matches(item: &Value, media_source: &str, media_id: &str) -> bool {
-    if !media_source.trim().eq_ignore_ascii_case("tmdb") {
-        return false;
-    }
-    let mut candidates: Vec<&str> = Vec::new();
+fn plex_tmdb_id(guid: &str) -> Option<&str> {
+    let trimmed = guid.split('?').next().unwrap_or(guid);
+    trimmed
+        .strip_prefix("tmdb://")
+        .or_else(|| trimmed.strip_prefix("com.plexapp.agents.themoviedb://"))
+}
+
+fn plex_tmdb_ids(item: &Value) -> Vec<&str> {
+    let mut ids = Vec::new();
     if let Some(guid) = item.get("guid").and_then(Value::as_str) {
-        candidates.push(guid);
+        ids.extend(plex_tmdb_id(guid));
     }
     if let Some(guids) = item.get("Guid").and_then(Value::as_array) {
         for guid in guids {
             if let Some(id) = guid.get("id").and_then(Value::as_str) {
-                candidates.push(id);
+                ids.extend(plex_tmdb_id(id));
             }
         }
     }
-    candidates.into_iter().any(|guid| {
-        let trimmed = guid.split('?').next().unwrap_or(guid);
-        trimmed
-            .strip_prefix("tmdb://")
-            .or_else(|| trimmed.strip_prefix("com.plexapp.agents.themoviedb://"))
-            .is_some_and(|id| id == media_id)
-    })
+    ids
 }
 
-fn plex_item_matches(item: &Value, query: &MediaLibraryQuery) -> bool {
-    if !plex_item_type_matches(item, query.media_type) {
-        return false;
-    }
-    if plex_guid_matches(item, &query.media_source, &query.media_id) {
-        return true;
-    }
-    let title_matches = item
-        .get("title")
-        .and_then(Value::as_str)
-        .is_some_and(|title| normalize_title(title) == normalize_title(&query.title));
-    if !title_matches {
-        return false;
-    }
-    match query.year {
-        Some(year) => item
-            .get("year")
-            .and_then(Value::as_i64)
-            .is_some_and(|item_year| item_year == year),
-        None => true,
-    }
+fn plex_candidates<'a>(
+    items: impl IntoIterator<Item = &'a Value>,
+    media_type: MediaType,
+) -> Vec<Candidate<'a>> {
+    items
+        .into_iter()
+        .filter(|item| plex_item_type_matches(item, media_type))
+        .filter_map(|item| {
+            Some(Candidate {
+                id: plex_rating_key(item)?,
+                title: item.get("title").and_then(Value::as_str),
+                year: item.get("year").and_then(Value::as_i64),
+                tmdb_ids: plex_tmdb_ids(item),
+            })
+        })
+        .collect()
 }
 
 fn plex_find_items(value: &Value, query: &MediaLibraryQuery) -> Result<Vec<String>, ClientError> {
@@ -819,14 +843,11 @@ fn plex_find_items(value: &Value, query: &MediaLibraryQuery) -> Result<Vec<Strin
     {
         items.extend(plex_metadata(hub.get("Metadata"))?);
     }
-    let mut ids: Vec<String> = items
-        .into_iter()
-        .filter(|item| plex_item_matches(item, query))
-        .filter_map(plex_rating_key)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(ids)
+    Ok(select_matches(
+        query,
+        plex_candidates(items, query.media_type),
+        true,
+    ))
 }
 
 /// 分集条目里的集号：只留指定季、有文件的（缺季号的分不清归属，不算），一个文件含多集时

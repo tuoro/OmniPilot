@@ -6250,7 +6250,7 @@ fn rejected_login_is_visible_in_logs_and_test_result() {
         assert!(!result.ok);
         assert_eq!(
             result.message,
-            "下载器登录被拒绝：账号密码错误，或输错次数太多，被下载器暂时封禁"
+            "下载器登录被拒绝：账号密码错误、输错次数太多被暂时封禁，或下载器不允许从这个地址访问"
         );
         let preflight = fixture
             .service

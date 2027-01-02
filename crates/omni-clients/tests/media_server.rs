@@ -1140,6 +1140,111 @@ async fn emby_merges_matching_series_and_preserves_has_item() {
 }
 
 #[tokio::test]
+async fn emby_library_matching_prefers_tmdb_id_and_rejects_other_ids() {
+    struct Case {
+        name: &'static str,
+        source: &'static str,
+        provider: Vec<Value>,
+        title: Vec<Value>,
+        episodes: &'static [u32],
+    }
+    let target = json!({"Id": "target", "Name": "Show", "Type": "Series", "ProductionYear": 2020, "ProviderIds": {"Tmdb": "323"}});
+    let target_4k = json!({"Id": "target-4k", "Name": "Show", "Type": "Series", "ProductionYear": 2020, "ProviderIds": {"Tmdb": "323"}});
+    let same_title = json!({"Id": "same-title", "Name": "Show", "Type": "Series", "ProductionYear": 2020, "ProviderIds": {}});
+    let other = json!({"Id": "other", "Name": "Show", "Type": "Series", "ProductionYear": 2020, "ProviderIds": {"Tmdb": "999"}});
+    let cases = [
+        Case {
+            name: "provider query mixes id and title matches",
+            source: "tmdb",
+            provider: vec![target.clone(), same_title.clone(), other.clone()],
+            title: vec![],
+            episodes: &[1],
+        },
+        Case {
+            name: "title search mixes id and title matches",
+            source: "tmdb",
+            provider: vec![],
+            title: vec![target.clone(), same_title.clone(), other.clone()],
+            episodes: &[1],
+        },
+        Case {
+            name: "title search rejects another id",
+            source: "tmdb",
+            provider: vec![],
+            title: vec![other.clone()],
+            episodes: &[],
+        },
+        Case {
+            name: "provider query title-only match does not hide the target",
+            source: "tmdb",
+            provider: vec![same_title.clone()],
+            title: vec![target.clone()],
+            episodes: &[1],
+        },
+        Case {
+            name: "two libraries with the same id merge",
+            source: "tmdb",
+            provider: vec![target.clone(), target_4k.clone()],
+            title: vec![],
+            episodes: &[1, 2],
+        },
+        Case {
+            name: "other sources match by title whatever the id",
+            source: "douban",
+            provider: vec![],
+            title: vec![other.clone()],
+            episodes: &[9],
+        },
+    ];
+    for case in cases {
+        let provider = case.provider.clone();
+        let title = case.title.clone();
+        let server = MockServer::start(move |request| match request.path.as_str() {
+            "/Items" => {
+                let items = if query_param(request, "AnyProviderIdEquals").is_some() {
+                    provider.clone()
+                } else {
+                    title.clone()
+                };
+                emby_items(request, items)
+            }
+            "/Shows/target/Episodes" => emby_first_page_rows(
+                request,
+                json!([{"Type": "Episode", "ParentIndexNumber": 2, "IndexNumber": 1}]),
+            ),
+            "/Shows/target-4k/Episodes" => emby_first_page_rows(
+                request,
+                json!([{"Type": "Episode", "ParentIndexNumber": 2, "IndexNumber": 2}]),
+            ),
+            "/Shows/same-title/Episodes" => emby_first_page_rows(
+                request,
+                json!([{"Type": "Episode", "ParentIndexNumber": 2, "IndexNumber": 8}]),
+            ),
+            "/Shows/other/Episodes" => emby_first_page_rows(
+                request,
+                json!([{"Type": "Episode", "ParentIndexNumber": 2, "IndexNumber": 9}]),
+            ),
+            _ => MockResponse::new(404),
+        })
+        .await;
+        let media = client(MediaServerKind::Emby, &server.base_url());
+        let query = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, case.source, "323");
+        assert_eq!(
+            media.library_episodes(&query, 2).await.expect(case.name),
+            case.episodes,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            media.has_item(&query).await.expect(case.name),
+            !case.episodes.is_empty(),
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[tokio::test]
 async fn emby_fails_when_a_later_matching_series_cannot_be_read() {
     let server = MockServer::start(|request| match request.path.as_str() {
         "/Items" => MockResponse::json(
@@ -1242,6 +1347,132 @@ async fn plex_merges_shows_and_keeps_hub_search_for_episodes_and_has_item() {
             2,
             "duplicate show keys/query entries page the matching library once"
         );
+    }
+}
+
+#[tokio::test]
+async fn plex_library_matching_prefers_tmdb_id_and_rejects_other_ids() {
+    struct Case {
+        name: &'static str,
+        library: Vec<Value>,
+        hub: Vec<Value>,
+        episodes: &'static [u32],
+        hub_calls: usize,
+    }
+    let target = json!({"type": "show", "title": "Show", "year": 2020, "ratingKey": "target", "guid": "plex://show/target", "Guid": [{"id": "tmdb://323"}]});
+    let target_4k = json!({"type": "show", "title": "Show", "year": 2020, "ratingKey": "target-4k", "guid": "plex://show/target-4k", "Guid": [{"id": "tmdb://323"}]});
+    let same_title = json!({"type": "show", "title": "Show", "year": 2020, "ratingKey": "same-title", "guid": "plex://show/same-title"});
+    let other = json!({"type": "show", "title": "Show", "year": 2020, "ratingKey": "other", "guid": "plex://show/other", "Guid": [{"id": "tmdb://999"}]});
+    let cases = [
+        Case {
+            name: "library search mixes id and title matches",
+            library: vec![target.clone(), same_title.clone(), other.clone()],
+            hub: vec![],
+            episodes: &[1],
+            hub_calls: 0,
+        },
+        Case {
+            name: "hubs search mixes id and title matches",
+            library: vec![],
+            hub: vec![target.clone(), same_title.clone(), other.clone()],
+            episodes: &[1],
+            hub_calls: 2,
+        },
+        Case {
+            name: "hubs search rejects another id",
+            library: vec![],
+            hub: vec![other.clone()],
+            episodes: &[],
+            hub_calls: 2,
+        },
+        Case {
+            name: "library title match stops before hubs",
+            library: vec![same_title.clone()],
+            hub: vec![target.clone()],
+            episodes: &[8],
+            hub_calls: 0,
+        },
+        Case {
+            name: "two libraries with the same id merge",
+            library: vec![target.clone(), target_4k.clone()],
+            hub: vec![],
+            episodes: &[1, 2],
+            hub_calls: 0,
+        },
+    ];
+    for case in cases {
+        let library = case.library.clone();
+        let hub = case.hub.clone();
+        let server = MockServer::start(move |request| {
+            if request.path == "/library/all" {
+                return MockResponse::json(
+                    200,
+                    json!({"MediaContainer": {"Metadata": library.clone()}}),
+                );
+            }
+            if request.path == "/hubs/search" {
+                return MockResponse::json(
+                    200,
+                    json!({"MediaContainer": {"Hub": [{"Metadata": hub.clone()}]}}),
+                );
+            }
+            if let Some(key) = request
+                .path
+                .strip_prefix("/library/metadata/")
+                .and_then(|path| path.strip_suffix("/children"))
+            {
+                if let Some(show) = key.strip_suffix("-season") {
+                    let index = match show {
+                        "target" => 1,
+                        "target-4k" => 2,
+                        "same-title" => 8,
+                        "other" => 9,
+                        _ => 0,
+                    };
+                    return plex_first_page_rows(
+                        request,
+                        json!([{"type": "episode", "parentIndex": 2, "index": index}]),
+                    );
+                }
+                return plex_first_page_rows(
+                    request,
+                    json!([{"type": "season", "index": 2, "ratingKey": format!("{key}-season")}]),
+                );
+            }
+            MockResponse::new(404)
+        })
+        .await;
+        let media = client(MediaServerKind::Plex, &server.base_url());
+        let query = MediaLibraryQuery::new("Show", Some(2020), MediaType::Tv, "tmdb", "323");
+        assert_eq!(
+            media.library_episodes(&query, 2).await.expect(case.name),
+            case.episodes,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            media.has_item(&query).await.expect(case.name),
+            !case.episodes.is_empty(),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            count_requests_on_path(&server, "/hubs/search"),
+            case.hub_calls,
+            "{}",
+            case.name
+        );
+        for request in server.requests() {
+            if matches!(request.path.as_str(), "/library/all" | "/hubs/search") {
+                assert_eq!(
+                    query_param(&request, "includeGuids").as_deref(),
+                    Some("1"),
+                    "{}: {} must request Guids",
+                    case.name,
+                    request.path
+                );
+            }
+        }
     }
 }
 

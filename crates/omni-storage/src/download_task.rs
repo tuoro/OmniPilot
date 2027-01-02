@@ -256,11 +256,23 @@ impl DownloadTaskRepo {
                     "download task belongs to another user".to_owned(),
                 ));
             }
-            // 同一部剧再推一次、没带季号时，保留原来的季号。
-            let same_show = task.media_type == existing_record.media_type
-                && task.media_source == existing_record.media_source
-                && task.media_id == existing_record.media_id;
-            let season = task.season.or(existing_record.season.filter(|_| same_show));
+            let stored = (
+                existing_record.media_type,
+                existing_record.media_source.as_deref(),
+                existing_record.media_id.as_deref(),
+            );
+            // 裸磁力没有媒体信息，搜索结果可能只有类型：和原来的不冲突就保留原来的。
+            let media = match (
+                task.media_type,
+                task.media_source.as_deref(),
+                task.media_id.as_deref(),
+            ) {
+                (kind, None, None) if kind == MediaType::Unknown || kind == stored.0 => stored,
+                incoming => incoming,
+            };
+            let season = task
+                .season
+                .or(existing_record.season.filter(|_| media == stored));
             sqlx::query(
                 "UPDATE download_tasks SET user_id = ?, title = ?, site_id = ?, site_name = ?, \
                  media_type = ?, media_source = ?, media_id = ?, season = ?, episodes = ?, \
@@ -271,9 +283,9 @@ impl DownloadTaskRepo {
             .bind(&task.title)
             .bind(task.site_id)
             .bind(task.site_name.as_deref())
-            .bind(task.media_type.as_str())
-            .bind(task.media_source.as_deref())
-            .bind(task.media_id.as_deref())
+            .bind(media.0.as_str())
+            .bind(media.1)
+            .bind(media.2)
             .bind(season)
             .bind(task.episodes.as_deref())
             .bind(task.save_path.as_deref())

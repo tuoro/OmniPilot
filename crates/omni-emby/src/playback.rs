@@ -160,7 +160,6 @@ mod tests {
         let ip = resolve_playback_client_ip(peer([192, 168, 0, 5]), &headers, &trusted)
             .expect("LAN client resolves");
         assert_eq!(ip, "192.168.1.50".parse::<std::net::IpAddr>().expect("ip"));
-        assert!(omni_core::is_lan_ip(ip));
         let tracker = Arc::new(PlaybackSessionTracker::new());
         let response = Response::builder()
             .status(StatusCode::OK)

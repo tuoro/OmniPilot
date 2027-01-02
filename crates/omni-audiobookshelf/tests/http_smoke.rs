@@ -2196,6 +2196,26 @@ async fn abs_playback_proxy_ip_invalid_ino_and_progress_lifecycle() {
         "ABS progress refresh must not create a playback session"
     );
 
+    let unsatisfiable = send_with_peer(
+        &h.router,
+        Method::GET,
+        &format!("/api/items/{}/file/0", h.single_id),
+        Some(&auth),
+        None,
+        peer,
+        Some("203.0.113.10"),
+        Some("bytes=999999999-"),
+    )
+    .await;
+    assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let _ = axum::body::to_bytes(unsatisfiable.into_body(), usize::MAX)
+        .await
+        .expect("range body");
+    assert!(
+        tracker.is_empty(),
+        "unsatisfiable range must not register a playback session"
+    );
+
     // 可信反代 + XFF 公网 → WAN 会话；Range 分段响应后保留会话。
     let streamed = send_with_peer(
         &h.router,

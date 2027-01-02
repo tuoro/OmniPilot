@@ -15,7 +15,7 @@ mod types;
 pub use config::AppConfig;
 pub use error::{Error, Result};
 pub use events::{Event, EventBus, OmniEvent};
-pub use playback::{PlaybackSessionSnapshot, PlaybackSessionTracker, is_lan_ip};
+pub use playback::{PlaybackSessionSnapshot, PlaybackSessionTracker};
 pub use proxy::{TRUSTED_PROXIES_ENV, TrustedProxies};
 pub use redaction::{
     REDACTED, has_private_segment, is_sensitive_key, is_sensitive_text_key, normalize_key,

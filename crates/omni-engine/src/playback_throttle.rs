@@ -540,14 +540,15 @@ impl PlaybackThrottleService {
     ) -> Result<bool, PlaybackThrottleError> {
         self.inner
             .with_lock(async {
-                let old = self.inner.downloaders.get_by_id(downloader_id).await?;
+                // 旧记录读不出来也照删；下面放手时会再读一次并记 warn。
+                let old = self.inner.downloaders.get_by_id(downloader_id).await;
                 self.inner
                     .release_downloader_best_effort(downloader_id, "delete")
                     .await;
                 let result = self.inner.downloaders.delete(downloader_id).await;
                 self.inner.clear_runtime(downloader_id);
                 let removed = result?;
-                if let Some(old) = &old {
+                if let Ok(Some(old)) = &old {
                     self.inner.http.downloader_controls().evict(old);
                 }
                 if let Err(error) = self.inner.refresh_has_states().await {
@@ -693,11 +694,13 @@ impl Inner {
             .unwrap_or(Err(PlaybackThrottleError::ShuttingDown))
     }
 
+    /// 只放手，不计算目标；还有播放就锁存，到全部结束再恢复限速。
     async fn restore_locked(&self) -> Result<(), PlaybackThrottleError> {
-        self.runtime_lock().manual_release = !self.sessions.is_empty();
         self.http.downloader_controls().clear_rejected();
         self.reset_schedule();
-        self.evaluate_locked().await
+        let config = self.config().await?;
+        self.runtime_lock().manual_release = config.enabled && !self.sessions.is_empty();
+        self.scan(Target::default(), Instant::now()).await
     }
 
     async fn config(&self) -> Result<PlaybackThrottleConfig, PlaybackThrottleError> {

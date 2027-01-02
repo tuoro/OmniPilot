@@ -14,7 +14,7 @@ use crate::database::DbPools;
 use crate::error::StorageError;
 
 /// 下载器 ID 白名单最大条目数。
-pub const MAX_THROTTLE_DOWNLOADER_IDS: usize = 64;
+const MAX_THROTTLE_DOWNLOADER_IDS: usize = 64;
 /// 带宽配置上限（KiB/s）。
 pub const MAX_THROTTLE_KIB: i64 = 1_000_000;
 /// 冷却时间下限（秒）。

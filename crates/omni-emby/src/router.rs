@@ -3859,7 +3859,14 @@ mod tests {
         trusted: TrustedProxies,
         tracker: PlaybackSessionTracker,
         payload: Vec<u8>,
-    ) -> (axum::Router, String, i64, PlaybackSessionTracker, Cleanup) {
+    ) -> (
+        axum::Router,
+        String,
+        i64,
+        PlaybackSessionTracker,
+        Cleanup,
+        crate::EmbyState,
+    ) {
         use omni_storage::NewLibraryItem;
 
         let (mut state, _router, token, root_dir, root_id, _user_id, cleanup) =
@@ -3883,7 +3890,7 @@ mod tests {
         state.trusted_proxies = trusted;
         state.playback_sessions = Some(Arc::new(tracker.clone()));
         let router = crate::build_emby_router(state.clone());
-        (router, token, item.id, tracker, cleanup)
+        (router, token, item.id, tracker, cleanup, state)
     }
 
     fn emby_request(
@@ -3915,7 +3922,7 @@ mod tests {
     async fn trusted_proxy_forwarded_for_marks_wan_and_stream_keeps_session() {
         let tracker = PlaybackSessionTracker::new();
         let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
-        let (router, token, item_id, tracker, _cleanup) = stream_test_setup(
+        let (router, token, item_id, tracker, _cleanup, _state) = stream_test_setup(
             "proxy-trusted",
             trusted,
             tracker,
@@ -3947,7 +3954,7 @@ mod tests {
     #[tokio::test]
     async fn untrusted_peer_cannot_spoof_lan_with_forwarded_for() {
         let tracker = PlaybackSessionTracker::new();
-        let (router, token, item_id, tracker, _cleanup) = stream_test_setup(
+        let (router, token, item_id, tracker, _cleanup, _state) = stream_test_setup(
             "proxy-untrusted",
             TrustedProxies::empty(),
             tracker,
@@ -3983,7 +3990,7 @@ mod tests {
     async fn trusted_proxy_missing_or_invalid_xff_and_head_register_no_session() {
         let tracker = PlaybackSessionTracker::new();
         let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
-        let (router, token, item_id, tracker, _cleanup) = stream_test_setup(
+        let (router, token, item_id, tracker, _cleanup, _state) = stream_test_setup(
             "proxy-fail-closed",
             trusted,
             tracker,
@@ -4050,6 +4057,30 @@ mod tests {
             tracker.is_empty(),
             "HEAD must not register a playback session"
         );
+        let mut unsatisfiable = emby_request(
+            Method::GET,
+            &format!("/Videos/{item_id}/stream"),
+            &token,
+            peer,
+            Some("203.0.113.10"),
+            None,
+        );
+        unsatisfiable
+            .headers_mut()
+            .insert(header::RANGE, HeaderValue::from_static("bytes=999999999-"));
+        let response = router
+            .clone()
+            .oneshot(unsatisfiable)
+            .await
+            .expect("range responds");
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("range body");
+        assert!(
+            tracker.is_empty(),
+            "unsatisfiable range must not register a playback session"
+        );
 
         let stream = emby_request(
             Method::GET,
@@ -4095,9 +4126,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn playback_sessions_are_keyed_per_login_session() {
+        let tracker = PlaybackSessionTracker::new();
+        let (router, token, item_id, tracker, _cleanup, state) = stream_test_setup(
+            "two-devices",
+            TrustedProxies::empty(),
+            tracker,
+            b"0123456789abcdef".to_vec(),
+        )
+        .await;
+        let user = state
+            .users
+            .get_by_name("alice")
+            .await
+            .expect("user lookup")
+            .expect("alice exists");
+        let second = state
+            .sessions
+            .issue(&NewEmbySession {
+                user_id: user.id,
+                token_version: user.token_version,
+                client_name: Some("second".to_owned()),
+                device_id: Some("device-2".to_owned()),
+                device_name: Some("device-2".to_owned()),
+                ttl_secs: 3600,
+            })
+            .await
+            .expect("second session issues");
+        let peer = SocketAddr::from(([203, 0, 113, 20], 40_000));
+        for device_token in [&token, &second.token] {
+            let response = router
+                .clone()
+                .oneshot(emby_request(
+                    Method::GET,
+                    &format!("/Videos/{item_id}/stream"),
+                    device_token,
+                    peer,
+                    None,
+                    None,
+                ))
+                .await
+                .expect("stream responds");
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("stream body");
+        }
+        assert_eq!(
+            tracker.len(),
+            2,
+            "two logins of one user must be two playback sessions"
+        );
+        let stop = emby_request(
+            Method::POST,
+            "/Sessions/Playing/Stopped",
+            &token,
+            peer,
+            None,
+            Some(&format!("{{\"ItemId\": {item_id}}}")),
+        );
+        let response = router.oneshot(stop).await.expect("stopped responds");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let snapshot = tracker.snapshot();
+        assert_eq!(
+            snapshot.len(),
+            1,
+            "stopping one device must keep the other device playing"
+        );
+        assert_eq!(
+            snapshot[0].session_key,
+            format!("emby:{}", second.session.id),
+            "the surviving session must be the other login"
+        );
+    }
+
+    #[tokio::test]
     async fn playback_info_does_not_register_playback_session() {
         let tracker = PlaybackSessionTracker::new();
-        let (router, token, item_id, tracker, _cleanup) = stream_test_setup(
+        let (router, token, item_id, tracker, _cleanup, _state) = stream_test_setup(
             "playback-info-no-session",
             TrustedProxies::empty(),
             tracker,
@@ -4135,7 +4241,7 @@ mod tests {
             PlaybackSessionTracker::with_limits(std::time::Duration::from_millis(240), 16);
         let trusted = TrustedProxies::parse("10.0.0.0/8").expect("trusted proxies");
         let payload = vec![0xAB_u8; 1024 * 1024];
-        let (router, token, item_id, tracker, _cleanup) =
+        let (router, token, item_id, tracker, _cleanup, _state) =
             stream_test_setup("long-stream-ttl", trusted, tracker, payload).await;
         let request = emby_request(
             Method::GET,

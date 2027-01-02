@@ -1274,6 +1274,29 @@ async fn delete_downloader_ignores_another_corrupt_ledger() {
 }
 
 #[tokio::test]
+async fn delete_downloader_succeeds_with_unreadable_downloader_row() {
+    let fixture = setup().await;
+    sqlx::query("UPDATE downloaders SET default_tags = 'not-json' WHERE id = ?")
+        .bind(fixture.downloader_id)
+        .execute(fixture.harness.db.pool())
+        .await
+        .expect("corrupt downloader row");
+    assert!(
+        fixture
+            .service
+            .delete_downloader(fixture.downloader_id)
+            .await
+            .expect("delete must not be blocked by corrupt downloader row")
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM downloaders WHERE id = ?")
+        .bind(fixture.downloader_id)
+        .fetch_one(fixture.harness.db.pool())
+        .await
+        .expect("count downloaders");
+    assert_eq!(count, 0, "corrupt downloader row must still be deleted");
+}
+
+#[tokio::test]
 async fn update_address_with_corrupt_ledger_keeps_row_and_limit_error() {
     let fixture = setup().await;
     seed_corrupt_ledger(&fixture).await;
@@ -2969,6 +2992,44 @@ async fn restore_while_disabled_applies_immediately_when_reenabled() {
 }
 
 #[tokio::test]
+async fn release_never_limits_when_playback_starts_during_config_load() {
+    for shutdown in [false, true] {
+        let label = if shutdown { "shutdown" } else { "manual" };
+        let fixture = setup_with_interval(label, Duration::from_millis(40), 0, 0).await;
+        PlaybackThrottleRepo::new(fixture.harness.db.pool().clone())
+            .update_config(&enabled_config(10_000, 256))
+            .await
+            .expect("seed enabled config");
+        let held = fixture.harness.db.pool().acquire().await.expect("hold db");
+        let service = fixture.service.clone();
+        let release = tokio::spawn(async move {
+            if shutdown {
+                service.shutdown().await;
+                true
+            } else {
+                service.restore_all().await.is_ok()
+            }
+        });
+        tokio::task::yield_now().await;
+        wan_session(&fixture, 8_000_000);
+        drop(held);
+        assert!(
+            release.await.expect("join"),
+            "{label}: release must succeed"
+        );
+        assert_eq!(
+            fixture.mock.state().regular_up,
+            0,
+            "{label}: release must not limit playback that started while config was loading"
+        );
+        assert!(
+            repo_state(&fixture).await.is_none(),
+            "{label}: release must not leave a ledger"
+        );
+    }
+}
+
+#[tokio::test]
 async fn delete_downloader_releases_inside_service_lock() {
     let fixture = setup().await;
     fixture
@@ -2979,6 +3040,8 @@ async fn delete_downloader_releases_inside_service_lock() {
     wan_session(&fixture, 8_000_000);
     fixture.service.tick().await.expect("apply");
     assert_eq!(fixture.mock.state().regular_up, TARGET_UP);
+    let controls = fixture.harness.http.downloader_controls();
+    let control = controls.state(&fixture.record);
     assert!(
         fixture
             .service
@@ -2988,6 +3051,10 @@ async fn delete_downloader_releases_inside_service_lock() {
     );
     assert_eq!(fixture.mock.state().regular_up, 0);
     assert!(repo_state(&fixture).await.is_none());
+    assert!(
+        !Arc::ptr_eq(&control, &controls.state(&fixture.record)),
+        "deleting a downloader must drop its login session"
+    );
 }
 
 #[tokio::test]

@@ -21,7 +21,7 @@ const MAX_SESSION_KEY_BYTES: usize = 128;
 /// IPv4-mapped IPv6（如 `::ffff:192.168.1.2`）会先 `to_canonical()` 再判断。
 /// 公网与 CGNAT（100.64.0.0/10）返回 `false`（WAN）。
 #[must_use]
-pub fn is_lan_ip(ip: IpAddr) -> bool {
+fn is_lan_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {

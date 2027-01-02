@@ -2341,6 +2341,21 @@ async fn subsonic_download_head_and_scrobble_lifecycle() {
         "submission=false must not create a playback session"
     );
 
+    let unsatisfiable = send(
+        &fixture.router,
+        Method::GET,
+        &api(&format!("/rest/stream?id=tr-{}", fixture.track1_id)),
+        None,
+        &[("Range", "bytes=999999999-")],
+    )
+    .await;
+    assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let _ = body_bytes(unsatisfiable).await;
+    assert!(
+        tracker.is_empty(),
+        "unsatisfiable range must not register a playback session"
+    );
+
     // Range 播放流成功打开后才注册会话（127.0.0.1 → LAN）。
     let stream = send(
         &fixture.router,

@@ -1207,6 +1207,20 @@ async fn upsert_keeps_season_only_for_same_tv_show() {
             .await
             .expect("lookup")
     );
+    for media_type in [MediaType::Unknown, MediaType::Tv] {
+        let mut no_media = repush.clone();
+        no_media.media_type = media_type;
+        no_media.media_source = None;
+        no_media.media_id = None;
+        let preserved = tasks
+            .upsert(&no_media)
+            .await
+            .expect("repeat push without media id");
+        assert_eq!(preserved.media_type, MediaType::Tv);
+        assert_eq!(preserved.media_source.as_deref(), Some("tmdb"));
+        assert_eq!(preserved.media_id.as_deref(), Some("show-1"));
+        assert_eq!(preserved.season, Some(2));
+    }
     let mut other_show = repush.clone();
     other_show.media_id = Some("show-2".to_owned());
     let mut source_changed_show = repush.clone();
@@ -1222,14 +1236,14 @@ async fn upsert_keeps_season_only_for_same_tv_show() {
                 .season,
             Some(2)
         );
-        assert_eq!(
-            tasks
-                .upsert(&changed_task)
-                .await
-                .expect("changed show must not inherit season")
-                .season,
-            None
-        );
+        let changed = tasks
+            .upsert(&changed_task)
+            .await
+            .expect("changed show must not inherit season");
+        assert_eq!(changed.media_type, changed_task.media_type);
+        assert_eq!(changed.media_source, changed_task.media_source);
+        assert_eq!(changed.media_id, changed_task.media_id);
+        assert_eq!(changed.season, None);
     }
     let mut changed = task.clone();
     changed.season = Some(3);

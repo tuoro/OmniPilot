@@ -416,6 +416,11 @@ async fn throttle_changes_during_shutdown_return_service_unavailable() {
             Some(json!({"base_url": "http://127.0.0.1:10"})),
         ),
         (Method::DELETE, downloader.as_str(), None),
+        (
+            Method::POST,
+            "/api/v1/system/playback-throttle/restore",
+            Some(json!({})),
+        ),
     ] {
         let response = app
             .request(

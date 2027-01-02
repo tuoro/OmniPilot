@@ -7181,7 +7181,7 @@ mod tests {
             .expect("user created");
         let play_states = PlayStateRepo::new(database.pool().clone());
         play_states
-            .upsert_progress(user.id, item.id, 4321)
+            .upsert_progress(user.id, item.id, Some(4321))
             .await
             .expect("progress recorded");
         let subtitles = LibrarySubtitleRepo::new(database.pool().clone());

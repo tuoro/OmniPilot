@@ -1973,6 +1973,303 @@ async fn paused_emby_progress_lets_session_expire_and_resume_registers() {
 }
 
 #[tokio::test]
+async fn emby_playback_reports_preserve_resume_position_and_complete_only_on_valid_ticks() {
+    let (app, session) = setup_app("phase8-resume-position").await;
+    let fixture = build_movie_fixture("phase8-resume-position-media");
+    let root_id = create_root(
+        &app,
+        &session,
+        json!({
+            "name": "Resume Position",
+            "kind": "movies",
+            "path": fixture.root_path.to_string_lossy()
+        }),
+    )
+    .await;
+    let mut draft = NewLibraryItem::new(
+        root_id,
+        LibraryItemType::Movie,
+        "Resume Position",
+        fixture
+            .root_path
+            .join("Resume Position.mkv")
+            .to_string_lossy(),
+    );
+    draft.duration_ticks = Some(600_000_000);
+    let item_id = app
+        .state
+        .library
+        .upsert_item(&draft)
+        .await
+        .expect("item")
+        .id;
+    let router = build_emby_app(&app.state);
+    let (token, uid) = emby_login(&router, "admin", ADMIN_PW).await;
+
+    async fn read_state(app: &TestApp, uid: i64, item_id: i64) -> omni_storage::UserPlayState {
+        app.state
+            .play_states
+            .get(uid, item_id)
+            .await
+            .expect("play state query")
+            .expect("play state exists")
+    }
+    async fn seed(app: &TestApp, uid: i64, item_id: i64, position: i64) {
+        app.state
+            .play_states
+            .set_played(uid, item_id, false)
+            .await
+            .expect("reset played");
+        app.state
+            .play_states
+            .upsert_progress(uid, item_id, Some(position))
+            .await
+            .expect("seed position");
+    }
+    async fn age(app: &TestApp, uid: i64, item_id: i64) {
+        sqlx::query(
+            "UPDATE user_play_states SET last_played_at = 1, updated_at = 1 WHERE user_id = ? AND item_id = ?",
+        )
+        .bind(uid)
+        .bind(item_id)
+        .execute(app.state.db.pool())
+        .await
+        .expect("age play state");
+    }
+    async fn post(router: &Router, token: &str, path: &str, body: Value) -> HttpResponse {
+        send(router, Method::POST, path, token, &[], Some(&body)).await
+    }
+
+    // 尚无记录时 Playing 缺少位置也会插入零状态并记录播放活动。
+    let response = post(
+        &router,
+        &token,
+        "/Sessions/Playing",
+        json!({"ItemId": item_id}),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    let state = read_state(&app, uid, item_id).await;
+    assert_eq!(state.position_ticks, 0);
+    assert!(!state.played);
+    assert_eq!(state.play_count, 0);
+    assert!(state.last_played_at.is_some());
+
+    // Playing：缺失/null/负数/0 都不覆盖已有续播点；仅 >0 更新。
+    for (label, ticks) in [
+        ("missing", None),
+        ("null", Some(Value::Null)),
+        ("negative", Some(json!(-1))),
+        ("zero", Some(json!(0))),
+    ] {
+        seed(&app, uid, item_id, 10_000).await;
+        age(&app, uid, item_id).await;
+        let mut body = json!({"ItemId": item_id});
+        if let Some(ticks) = ticks {
+            body["PositionTicks"] = ticks;
+        }
+        let response = post(&router, &token, "/Sessions/Playing", body).await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT, "Playing {label}");
+        let state = read_state(&app, uid, item_id).await;
+        assert_eq!(state.position_ticks, 10_000, "Playing {label}");
+        assert!(!state.played, "Playing {label}");
+        assert_eq!(state.play_count, 0, "Playing {label}");
+        assert!(
+            state.last_played_at.is_some_and(|at| at > 1),
+            "Playing {label} must update last_played_at"
+        );
+        assert!(
+            state.updated_at > 1,
+            "Playing {label} must update updated_at"
+        );
+    }
+    let response = post(
+        &router,
+        &token,
+        "/Sessions/Playing",
+        json!({"ItemId": item_id, "PositionTicks": 20_000}),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    assert_eq!(read_state(&app, uid, item_id).await.position_ticks, 20_000);
+
+    // Progress：缺失/null/负数保留；明确的 0 写 0。
+    for (label, ticks, expected) in [
+        ("missing", None, 10_000),
+        ("null", Some(Value::Null), 10_000),
+        ("negative", Some(json!(-1)), 10_000),
+        ("zero", Some(json!(0)), 0),
+    ] {
+        seed(&app, uid, item_id, 10_000).await;
+        let mut body = json!({"ItemId": item_id});
+        if let Some(ticks) = ticks {
+            body["PositionTicks"] = ticks;
+        }
+        let response = post(&router, &token, "/Sessions/Playing/Progress", body).await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT, "Progress {label}");
+        let state = read_state(&app, uid, item_id).await;
+        assert_eq!(state.position_ticks, expected, "Progress {label}");
+        assert!(!state.played, "Progress {label}");
+    }
+
+    // Stopped：缺失/null/负数保留且不自动完成；旧位置达到 95% 也不反推完成。
+    for (label, ticks) in [
+        ("missing", None),
+        ("null", Some(Value::Null)),
+        ("negative", Some(json!(-1))),
+    ] {
+        seed(&app, uid, item_id, 10_000).await;
+        let mut body = json!({"ItemId": item_id});
+        if let Some(ticks) = ticks {
+            body["PositionTicks"] = ticks;
+        }
+        let response = post(&router, &token, "/Sessions/Playing/Stopped", body).await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT, "Stopped {label}");
+        let state = read_state(&app, uid, item_id).await;
+        assert_eq!(state.position_ticks, 10_000, "Stopped {label}");
+        assert!(!state.played, "Stopped {label}");
+        assert_eq!(state.play_count, 0, "Stopped {label}");
+    }
+    seed(&app, uid, item_id, 570_000_000).await;
+    let response = post(
+        &router,
+        &token,
+        "/Sessions/Playing/Stopped",
+        json!({"ItemId": item_id}),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    let state = read_state(&app, uid, item_id).await;
+    assert_eq!(state.position_ticks, 570_000_000);
+    assert!(!state.played);
+    assert_eq!(state.play_count, 0);
+
+    // Stopped 明确 0 写 0。
+    seed(&app, uid, item_id, 10_000).await;
+    let response = post(
+        &router,
+        &token,
+        "/Sessions/Playing/Stopped",
+        json!({"ItemId": item_id, "PositionTicks": 0}),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+    let state = read_state(&app, uid, item_id).await;
+    assert_eq!(state.position_ticks, 0);
+    assert!(!state.played);
+
+    // Stopped + Played:false：精确 90% 边界 540_000_000 过、539_999_999 留。
+    for (position, played) in [(539_999_999, false), (540_000_000, true)] {
+        seed(&app, uid, item_id, position).await;
+        let before = read_state(&app, uid, item_id).await.play_count;
+        let response = post(
+            &router,
+            &token,
+            "/Sessions/Playing/Stopped",
+            json!({"ItemId": item_id, "PositionTicks": position, "Played": false}),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT, "{position}");
+        let state = read_state(&app, uid, item_id).await;
+        assert_eq!(state.played, played, "{position}");
+        assert_eq!(
+            state.position_ticks,
+            if played { 0 } else { position },
+            "{position}"
+        );
+        assert_eq!(state.play_count, before + i64::from(played), "{position}");
+    }
+
+    // Stopped + Played:true：无论是否携带位置都优先标已播并清零。
+    for (label, ticks) in [("missing", None), ("present", Some(json!(123)))] {
+        seed(&app, uid, item_id, 10_000).await;
+        let before = read_state(&app, uid, item_id).await.play_count;
+        let mut body = json!({"ItemId": item_id, "Played": true});
+        if let Some(ticks) = ticks {
+            body["PositionTicks"] = ticks;
+        }
+        let response = post(&router, &token, "/Sessions/Playing/Stopped", body).await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT, "{label}");
+        let state = read_state(&app, uid, item_id).await;
+        assert!(state.played, "{label}");
+        assert_eq!(state.position_ticks, 0, "{label}");
+        assert_eq!(state.play_count, before + 1, "{label}");
+    }
+
+    // Playing / Progress 上的 Played:true 必须被忽略。
+    for (label, path, ticks, expected) in [
+        ("Playing", "/Sessions/Playing", 20_000, 20_000),
+        ("Progress", "/Sessions/Playing/Progress", 10_000, 10_000),
+    ] {
+        seed(&app, uid, item_id, 10_000).await;
+        let before = read_state(&app, uid, item_id).await.play_count;
+        let response = post(
+            &router,
+            &token,
+            path,
+            json!({"ItemId": item_id, "PositionTicks": ticks, "Played": true}),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT, "{label}");
+        let state = read_state(&app, uid, item_id).await;
+        assert!(!state.played, "{label} must ignore Played");
+        assert_eq!(state.position_ticks, expected, "{label}");
+        assert_eq!(state.play_count, before, "{label}");
+    }
+
+    // Playing / Progress 即使位置达到 90% 也不自动完成。
+    for (label, path) in [
+        ("Playing", "/Sessions/Playing"),
+        ("Progress", "/Sessions/Playing/Progress"),
+    ] {
+        seed(&app, uid, item_id, 10_000).await;
+        let before = read_state(&app, uid, item_id).await.play_count;
+        let response = post(
+            &router,
+            &token,
+            path,
+            json!({"ItemId": item_id, "PositionTicks": 540_000_000}),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::NO_CONTENT, "{label}");
+        let state = read_state(&app, uid, item_id).await;
+        assert!(!state.played, "{label} must not auto-complete");
+        assert_eq!(state.position_ticks, 540_000_000, "{label}");
+        assert_eq!(state.play_count, before, "{label}");
+    }
+
+    // 非法 PositionTicks 类型/范围 => 400 且数据库不变。
+    seed(&app, uid, item_id, 10_000).await;
+    age(&app, uid, item_id).await;
+    let snapshot = read_state(&app, uid, item_id).await;
+    for path in [
+        "/Sessions/Playing",
+        "/Sessions/Playing/Progress",
+        "/Sessions/Playing/Stopped",
+    ] {
+        for ticks in [
+            json!("123"),
+            json!(1.5),
+            json!(9_223_372_036_854_775_808_u64),
+        ] {
+            let response = post(
+                &router,
+                &token,
+                path,
+                json!({"ItemId": item_id, "PositionTicks": ticks.clone()}),
+            )
+            .await;
+            assert_eq!(response.status, StatusCode::BAD_REQUEST, "{path} {ticks}");
+            assert_eq!(
+                read_state(&app, uid, item_id).await,
+                snapshot,
+                "{path} {ticks}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn audio_cover_reads_use_contained_handle_and_reject_symlink_replacement() {
     let (app, session) = setup_app("phase8-audio-cover").await;
     let router = build_emby_app(&app.state);

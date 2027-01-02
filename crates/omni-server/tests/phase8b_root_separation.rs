@@ -766,22 +766,22 @@ async fn emby_hides_audiobooks_root_and_books_while_abs_serves_them() {
     // ---- Resume：即便存储里已有有声书条目与 Audio 子条目的进度，Emby 也不得返回 ----
     app.state
         .play_states
-        .upsert_progress(uid, fixture.solo_id, 5_000)
+        .upsert_progress(uid, fixture.solo_id, Some(5_000))
         .await
         .expect("seed audiobook progress");
     app.state
         .play_states
-        .upsert_progress(uid, fixture.child_ids[0], 5_000)
+        .upsert_progress(uid, fixture.child_ids[0], Some(5_000))
         .await
         .expect("seed audiobook child progress");
     app.state
         .play_states
-        .upsert_progress(uid, fixture.movie_id, 5_000)
+        .upsert_progress(uid, fixture.movie_id, Some(5_000))
         .await
         .expect("seed movie progress");
     app.state
         .play_states
-        .upsert_progress(uid, fixture.music_audio_id, 5_000)
+        .upsert_progress(uid, fixture.music_audio_id, Some(5_000))
         .await
         .expect("seed music audio progress");
     let resume = send_emby(
@@ -1121,12 +1121,12 @@ async fn emby_hides_audio_children_of_audiobooks_roots_everywhere() {
     // ---- Resume：Audio 子条目的进度绝不出现；可见根目录的 Audio 仍照常续播 ----
     app.state
         .play_states
-        .upsert_progress(uid, child_id, 5_000)
+        .upsert_progress(uid, child_id, Some(5_000))
         .await
         .expect("seed audiobook child progress");
     app.state
         .play_states
-        .upsert_progress(uid, fixture.movie_id, 5_000)
+        .upsert_progress(uid, fixture.movie_id, Some(5_000))
         .await
         .expect("seed movie progress");
     let resume = send_emby(
